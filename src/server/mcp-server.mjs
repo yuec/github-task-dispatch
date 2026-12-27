@@ -48,6 +48,13 @@ import {
   getActiveThinClient,
   resolveThinClientState,
 } from './thin-client-runtime.mjs';
+import {
+  THIN_CLIENT_WRITE_ACTIONS,
+  buildControlOfflineResponse,
+  cancelAllThinClientHandshakeWaits,
+  handleThinClientUiAction,
+  handleThinClientWindowHandshake,
+} from './thin-client-writes.mjs';
 
 const CONTROL_OFFLINE_ALLOWED_ACTIONS = new Set([
   'ui_check_health',
@@ -68,19 +75,6 @@ const CONTROL_ONLINE_ALLOWED_ACTIONS = new Set([
 
 // ui_save_config only accepts controlClient; controlServer transitions use ui_control_server_toggle.
 const THIN_CLIENT_CONFIG_ALLOWED_KEYS = new Set(['controlClient']);
-
-function buildControlOfflineResponse(action = '') {
-  return jsonToolResponse(
-    {
-      ok: false,
-      code: 'CONTROL_OFFLINE',
-      errorCode: 'CONTROL_OFFLINE',
-      ...(action ? { action } : {}),
-      error: 'Control plane is offline; write actions are disabled in readonly snapshot mode.',
-    },
-    `CONTROL_OFFLINE${action ? ` (${action})` : ''}`
-  );
-}
 
 function buildControlWritePendingResponse(action = '', detail = '') {
   return jsonToolResponse(
@@ -283,11 +277,14 @@ server.registerTool(
   async (args, extra) => {
     const cfg = loadConfig();
     if (isThinClientConfig(cfg)) {
-      const clientState = await resolveThinClientState(cfg, { hostAdapter });
-      if (clientState?.connectionState !== 'online') {
-        return buildControlOfflineResponse('window_handshake');
-      }
-      return buildControlWritePendingResponse('window_handshake');
+      return await handleThinClientWindowHandshake({
+        args,
+        extra,
+        cfg,
+        hostAdapter,
+        resolveThinClientState,
+        getActiveThinClient,
+      });
     }
     const db = getSharedDb();
     const action = args?.action === 'bind' ? 'bind' : 'identify';
@@ -491,10 +488,30 @@ server.registerTool(
         repo: args?.repo || '',
         hostAdapter,
       });
-      const convId = stateRuntime.extractCallConversationId(extra, args?.conversationId);
+      const identifyNonce = normalizeIdentifyNonce(
+        args?.identifyNonce || extra?._gtdIdentifyNonce || ''
+      );
+      let identifiedSession = null;
+      if (identifyNonce && clientState?.connectionState === 'online') {
+        const client = getActiveThinClient();
+        if (client && typeof client.getHandshakeStatus === 'function') {
+          try {
+            const statusRes = await client.getHandshakeStatus({ action: 'identify', nonce: identifyNonce });
+            identifiedSession = statusRes?.identifiedSession || null;
+          } catch (err) {
+            if (process.env.GTD_DEBUG === '1') {
+              console.error('[mcp-server] getHandshakeStatus failed:', err?.message || err);
+            }
+            identifiedSession = null;
+          }
+        }
+      }
+      const convId =
+        stateRuntime.extractCallConversationId(extra, args?.conversationId) ||
+        normalizeConversationId(identifiedSession?.conversationId || '');
       return jsonToolResponse(
         buildClientUiState({
-          clientState,
+          clientState: identifyNonce ? { ...clientState, identifiedSession } : clientState,
           cfg,
           hostAdapter,
           currentConversationId: convId,
@@ -615,6 +632,18 @@ server.registerTool(
       if (action === 'ui_control_server_toggle' && args?.params?.enabled !== true) {
         return buildControlWritePendingResponse(action);
       }
+      if (THIN_CLIENT_WRITE_ACTIONS.has(action)) {
+        return await handleThinClientUiAction({
+          action,
+          args,
+          extra,
+          cfg,
+          hostAdapter,
+          clientState,
+          getActiveThinClient,
+          stateRuntime,
+        });
+      }
       if (!CONTROL_ONLINE_ALLOWED_ACTIONS.has(action)) {
         return buildControlWritePendingResponse(action);
       }
@@ -668,6 +697,7 @@ server.registerTool(
 async function handleExit() {
   await detachActiveThinClient();
   cancelAllActiveHandshakeWaits('shutdown');
+  cancelAllThinClientHandshakeWaits('shutdown');
   sidecarLifecycle.releaseManagedSidecarLifecycle();
   sidecarLifecycle.sidecarWatch.close();
   slackOAuthManager.close();
@@ -680,6 +710,7 @@ process.on('SIGTERM', handleExit);
 process.on('exit', () => {
   void detachActiveThinClient();
   cancelAllActiveHandshakeWaits('exit');
+  cancelAllThinClientHandshakeWaits('exit');
   sidecarLifecycle.releaseManagedSidecarLifecycle();
   sidecarLifecycle.sidecarWatch.close();
   slackOAuthManager.close();

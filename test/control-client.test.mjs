@@ -1967,7 +1967,16 @@ test('MCP Thin Client: dynamic scopeKey/repo fetch, concurrent multi-window isol
   };
   fs.writeFileSync(thinCfgPath, `${JSON.stringify(initialThinCfg, null, 2)}\n`, 'utf8');
 
-  const mcp = startMcpStdioClient(t, { dataDir: thinDir });
+  const cleanConvEnv = {
+    CLAUDE_CODE_SESSION_ID: '',
+    GTD_CONVERSATION_ID: '',
+    MCP_CONVERSATION_ID: '',
+  };
+  for (const a of listHostAdapters()) {
+    const k = getHostAdapter(a.id)?.getConversationEnvVar?.() || '';
+    if (k) cleanConvEnv[k] = '';
+  }
+  const mcp = startMcpStdioClient(t, { dataDir: thinDir, extraEnv: cleanConvEnv });
   await mcp.init();
 
   // 1. open_task_dispatch with scopeKey returns Center authoritative state and ignores stale local config.
@@ -2012,13 +2021,17 @@ test('MCP Thin Client: dynamic scopeKey/repo fetch, concurrent multi-window isol
   assert.deepEqual(resAfterAdd.body?.configuredScopeKeys?.sort(), [SCOPE_A, SCOPE_B, SCOPE_G].sort());
   assert.equal(resAfterAdd.body?.tasks?.[0]?.number, 101);
 
-  // 4. Wave 1 online CONTROL_WRITE_PENDING gate across ui_action, ui_channel_action, and window_handshake.
+  // 4. Wave 2 online writes pass through to Center; Non-Goals stay CONTROL_WRITE_PENDING.
   for (const [action, params] of [
     ['ui_sync_now', { repo: 'acme/alpha' }],
-    ['ui_bind_conversation', { subscriptionId: 'sub:a:ctrl', conversationId: 'conv-x' }],
-    ['ui_save_subscription', { repo: 'acme/alpha', unit: 'Worker-X', role: 'worker' }],
-    ['ui_delete_subscription', { subscriptionId: 'sub:a:ctrl' }],
-    ['ui_apply_preset', { repo: 'acme/alpha', preset: 'minimal' }],
+    ['ui_connect_repo', { repo: 'acme/alpha' }],
+    ['ui_save_repo', { repo: { scopeKey: SCOPE_A, repo: 'acme/alpha' } }],
+    ['ui_delete_repo', { scopeKey: SCOPE_A }],
+    ['ui_init_factory', { repo: 'acme/alpha' }],
+    ['ui_bind_conversation_repo', { repo: 'acme/alpha' }],
+    ['ui_unbind_conversation_repo', {}],
+    ['ui_trigger_dispatch', { repo: 'acme/alpha', number: 101 }],
+    ['ui_post_comment', { repo: 'acme/alpha', number: 101, body: 'hi' }],
     ['ui_save_config', { dispatchEnabled: true }],
     ['ui_save_config', { pollIntervalSec: 15 }],
     ['ui_save_config', { controlServer: { enabled: true, port: 8443, displayName: 'TestCenter' } }],
@@ -2042,17 +2055,77 @@ test('MCP Thin Client: dynamic scopeKey/repo fetch, concurrent multi-window isol
   assert.equal(chRes.body?.code, 'CONTROL_WRITE_PENDING');
   assert.equal(chRes.body?.errorCode, 'CONTROL_WRITE_PENDING');
 
-  for (const hsArgs of [
-    { action: 'identify', conversationId: 'conv-thin-1' },
-    { action: 'bind', subscriptionId: 'sub:a:ctrl', conversationId: 'conv-thin-1' },
-  ]) {
-    const hsRes = parseToolPayload(
-      await mcp.rpc('tools/call', { name: 'window_handshake', arguments: hsArgs })
-    );
-    assert.equal(hsRes.body?.ok, false);
-    assert.equal(hsRes.body?.code, 'CONTROL_WRITE_PENDING');
-    assert.equal(hsRes.body?.errorCode, 'CONTROL_WRITE_PENDING');
-  }
+  // Wave 2 enabled writes: ui_apply_preset -> ui_save_subscription -> ui_bind_conversation -> ui_delete_subscription -> window_handshake
+  const presetRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_apply_preset', params: { repo: 'acme/alpha', preset: 'simple' } },
+    })
+  );
+  assert.equal(presetRes.body?.ok, true, `ui_apply_preset failed: ${JSON.stringify(presetRes.body)}`);
+  assert.equal(presetRes.body?.presetResult?.preset, 'simple');
+  assert.ok((presetRes.body?.state?.config?.subscriptions || []).length >= 2);
+  const presetWorkerSub = (presetRes.body?.state?.config?.subscriptions || []).find((s) => s.role === 'worker');
+  assert.ok(presetWorkerSub?.id, 'preset must create a worker subscription');
+
+  const saveSubRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_save_subscription',
+        params: { subscription: { scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'Worker-X', role: 'worker' } },
+      },
+    })
+  );
+  assert.equal(saveSubRes.body?.ok, true, `ui_save_subscription failed: ${JSON.stringify(saveSubRes.body)}`);
+  const savedSubId = saveSubRes.body?.subscription?.id;
+  assert.ok(savedSubId);
+  assert.ok(saveSubRes.body?.state?.config?.subscriptions?.some((s) => s.id === savedSubId && s.unit === 'Worker-X'));
+
+  const bindRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_bind_conversation',
+        params: { subscriptionId: savedSubId, conversationId: 'conv-x' },
+      },
+    })
+  );
+  assert.equal(bindRes.body?.ok, true, `ui_bind_conversation failed: ${JSON.stringify(bindRes.body)}`);
+  assert.equal(bindRes.body?.boundConversationId, 'conv-x');
+  const boundSub = bindRes.body?.state?.config?.subscriptions?.find((s) => s.id === savedSubId);
+  assert.equal(boundSub?.windowBound, true);
+
+  const delSubRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_delete_subscription', params: { subscriptionId: savedSubId } },
+    })
+  );
+  assert.equal(delSubRes.body?.ok, true, `ui_delete_subscription failed: ${JSON.stringify(delSubRes.body)}`);
+  assert.equal(delSubRes.body?.deleted, true);
+  assert.equal(delSubRes.body?.state?.config?.subscriptions?.some((s) => s.id === savedSubId), false);
+
+  const hsIdentifyRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'window_handshake',
+      arguments: { action: 'identify', nonce: 'pane_wave2_mcp_01', conversationId: 'conv-thin-1' },
+    })
+  );
+  assert.equal(hsIdentifyRes.body?.ok, true, `window_handshake identify failed: ${JSON.stringify(hsIdentifyRes.body)}`);
+  assert.equal(hsIdentifyRes.body?.action, 'identify');
+
+  // Bind without explicit conversationId resolves via Center GET /v1/handshakes/status?action=identify&nonce=...
+  const hsBindRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'window_handshake',
+      arguments: { action: 'bind', subscriptionId: presetWorkerSub.id, nonce: 'pane_wave2_mcp_01' },
+    })
+  );
+  assert.equal(hsBindRes.body?.ok, true, `window_handshake bind failed: ${JSON.stringify(hsBindRes.body)}`);
+  assert.equal(hsBindRes.body?.action, 'bind');
+  assert.equal(hsBindRes.body?.identitySource, 'nonce_lookup');
+  assert.equal(hsBindRes.body?.conversationId, 'conv-thin-1');
 
   // Zero dispatch.db created & non-cluster config.json keys remained untouched.
   assert.equal(fs.existsSync(path.join(thinDir, 'dispatch.db')), false, 'online Thin Client must never create dispatch.db');
@@ -3058,4 +3131,754 @@ test('regression(#265-r4): late in-flight bare/resync responses after offline or
   await waitForCondition(() => cc3.getState().connectionState === 'online', 5000, 25);
   assert.equal(cc3.getState().readonlySnapshot, false);
   assert.equal(cc3.getState().tasks?.[0]?.title, 'LATE_RESYNC_TASK');
+});
+
+
+test('Wave 2/2 (#271) control-client mutations: STALE_CONTROL_EPOCH zero-retry, protocol errors, writeTimeoutMs, offline/TLS pin, bareDirectoryHash reset & in-flight GET race', async (t) => {
+  const mods = await loadClusterModules();
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-271-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-271-client-'));
+  const rogue = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-271-rogue-'));
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center.privKeyPem,
+    pubKeyPem: center.pubKeyPem,
+    nodeId: center.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  let currentDirHash = 'dir-hash-v1';
+  let currentScopeSubs = [
+    { id: 'sub:a:w1', scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'Worker-1', role: 'worker', enabled: true, routeMode: 'ephemeral' },
+  ];
+  let mutationMode = 'normal';
+  let saveAttempts = 0;
+  let bareGetCount = 0;
+  let holdNextScopeAResolve = null;
+  let holdNextScopeA = false;
+  let holdWriteMs = 0;
+
+  const mockSrv = https.createServer({ key: center.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', async () => {
+      if (url.pathname === '/v1/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 2, instanceBootId: 'boot-271' }));
+        return;
+      }
+      if (url.pathname === '/v1/clients/heartbeat') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, proto: 1, runtime: { nodeId: client.nodeId, hostId: 'custom.271', status: 'online' } }));
+        return;
+      }
+      if (url.pathname === '/v1/events') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, proto: 1, resync: false, latestSeq: 1, instanceBootId: 'boot-271', events: [] }));
+        return;
+      }
+      if (url.pathname === '/v1/state') {
+        const sk = url.searchParams.get('scopeKey') || '';
+        if (!sk) {
+          bareGetCount += 1;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 2, saltEpoch: 1, instanceBootId: 'boot-271',
+            directoryHash: currentDirHash, configuredScopeKeys: [SCOPE_A],
+            repos: [{ id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true }],
+            dispatchEnabled: false, pollIntervalSec: 60, channelPollIntervalSec: 3,
+          }));
+          return;
+        }
+        if (holdNextScopeA) {
+          holdNextScopeA = false;
+          await new Promise((resolve) => { holdNextScopeAResolve = resolve; });
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 2, saltEpoch: 1, instanceBootId: 'boot-271',
+          directoryHash: currentDirHash, configuredScopeKeys: [SCOPE_A],
+          repos: [{ id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true }],
+          scope: { scopeKey: SCOPE_A, subscriptions: currentScopeSubs, tasks: [] },
+        }));
+        return;
+      }
+      if (url.pathname === '/v1/subscriptions/save') {
+        saveAttempts += 1;
+        if (holdWriteMs > 0) {
+          await new Promise((r) => setTimeout(r, holdWriteMs));
+        }
+        if (mutationMode === 'stale_epoch') {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'STALE_CONTROL_EPOCH', error: 'Control epoch mismatch' }));
+          return;
+        }
+        if (mutationMode === 'payload_too_large') {
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'PAYLOAD_TOO_LARGE', error: 'Body exceeds 64KB' }));
+          return;
+        }
+        if (mutationMode === 'role_protected') {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'CONTROL_ROLE_PROTECTED', error: 'Control role is bound to another node' }));
+          return;
+        }
+        if (mutationMode === 'rollback_epoch') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true, proto: 1, controlEpoch: 1, saltEpoch: 1, instanceBootId: 'boot-271',
+            directoryHash: 'dir-hash-rollback',
+            scope: { scopeKey: SCOPE_A, subscriptions: [{ id: 'sub:stale', scopeKey: SCOPE_A, unit: 'Stale' }], tasks: [] },
+          }));
+          return;
+        }
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        assert.equal(parsed.subscription?.workspacePath, undefined, 'localPath/workspacePath must be stripped');
+        assert.equal(parsed.subscription?.localPath, undefined);
+        currentDirHash = 'dir-hash-v2';
+        currentScopeSubs = [
+          ...currentScopeSubs,
+          { id: 'sub:a:w2', scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'Worker-2', role: 'worker', enabled: true, routeMode: 'ephemeral' },
+        ];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true, proto: 1, subscription: currentScopeSubs[1], warnings: [],
+          directoryHash: currentDirHash, controlEpoch: 2, saltEpoch: 1, instanceBootId: 'boot-271',
+          scope: { scopeKey: SCOPE_A, subscriptions: currentScopeSubs, tasks: [] },
+        }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, code: 'NOT_FOUND', error: 'Not found' }));
+    });
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  t.after(() => mockSrv.close());
+  const mockUrl = `https://127.0.0.1:${mockSrv.address().port}`;
+
+  const cc = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.271'),
+    scopeKey: SCOPE_A,
+    eventMode: 'poll',
+    pollTimeoutMs: 60_000,
+    heartbeatIntervalMs: 60_000,
+    requestTimeoutMs: 3000,
+    writeTimeoutMs: 250,
+  });
+  t.after(() => cc.stop());
+  await cc.start();
+  assert.equal(cc.getState().config.subscriptions.length, 1);
+  const bareCountAtStart = bareGetCount;
+
+  // 1. STALE_CONTROL_EPOCH must fail-closed after exactly 1 attempt (zero retry!).
+  mutationMode = 'stale_epoch';
+  saveAttempts = 0;
+  await assert.rejects(
+    () => cc.saveSubscription({ subscription: { scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'W2', role: 'worker' } }),
+    (err) => err?.code === 'STALE_CONTROL_EPOCH' && err?.errorCode === 'STALE_CONTROL_EPOCH'
+  );
+  assert.equal(saveAttempts, 1, 'STALE_CONTROL_EPOCH must never auto-retry on write');
+
+  // 2. Protocol/validation error codes pass through verbatim.
+  mutationMode = 'payload_too_large';
+  await assert.rejects(
+    () => cc.saveSubscription({ subscription: { scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'W2', role: 'worker' } }),
+    (err) => err?.code === 'PAYLOAD_TOO_LARGE' && err?.errorCode === 'PAYLOAD_TOO_LARGE'
+  );
+  mutationMode = 'role_protected';
+  await assert.rejects(
+    () => cc.saveSubscription({ subscription: { scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'Control', role: 'control' } }),
+    (err) => err?.code === 'CONTROL_ROLE_PROTECTED' && err?.errorCode === 'CONTROL_ROLE_PROTECTED'
+  );
+
+  // 3. controlEpoch rollback in mutation response is rejected before committing stale scope.
+  mutationMode = 'rollback_epoch';
+  await assert.rejects(
+    () => cc.saveSubscription({ subscription: { scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'W2', role: 'worker' } }),
+    (err) => err?.code === 'CONTROL_EPOCH_ROLLBACK'
+  );
+  assert.equal(cc.getState().config.subscriptions.length, 1);
+
+  // 4. Independent writeTimeoutMs triggers CONTROL_OFFLINE on slow write.
+  mutationMode = 'normal';
+  holdWriteMs = 400;
+  await assert.rejects(
+    () => cc.saveSubscription({ subscription: { scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'W2', role: 'worker' } }),
+    (err) => err?.code === 'CONTROL_OFFLINE' && err?.errorCode === 'CONTROL_OFFLINE'
+  );
+  holdWriteMs = 0;
+
+  // 5. In-flight GET /v1/state race + bareDirectoryHash invalidation on directoryHash change.
+  holdNextScopeA = true;
+  const staleGetPromise = cc.fetchScopeState(SCOPE_A);
+  await waitForCondition(() => typeof holdNextScopeAResolve === 'function');
+
+  const saveRes = await cc.saveSubscription({
+    subscription: {
+      scopeKey: SCOPE_A,
+      repo: 'acme/alpha',
+      unit: 'Worker-2',
+      role: 'worker',
+      workspacePath: '/should/be/stripped',
+      localPath: '/should/be/stripped',
+    },
+  });
+  assert.equal(saveRes.ok, true);
+  assert.equal(cc.getState().config.subscriptions.length, 2);
+
+  // Now release the old delayed GET /v1/state (which carried only 1 subscription); it MUST NOT roll back Worker-2.
+  const releaseStaleGet = holdNextScopeAResolve;
+  holdNextScopeAResolve = null;
+  releaseStaleGet();
+  const staleGetResult = await staleGetPromise;
+  assert.equal(staleGetResult.config.subscriptions.length, 2, 'in-flight GET must return post-write scope');
+  assert.equal(cc.getState().config.subscriptions.length, 2, 'client state must retain post-write scope');
+
+  // Next fetchScopeState sees invalidated bareDirectoryHash and triggers bare directory refresh.
+  await cc.fetchScopeState(SCOPE_A);
+  assert.ok(bareGetCount > bareCountAtStart, 'directoryHash change during write must trigger bare directory refresh');
+
+  // 6. TLS pin mismatch fails closed with CONTROL_OFFLINE.
+  const wrongPinClient = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: rogue.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: rogue.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.271'),
+    scopeKey: SCOPE_A,
+  });
+  t.after(() => wrongPinClient.stop());
+  await wrongPinClient.start();
+  assert.equal(wrongPinClient.getState().connectionState, 'control_offline');
+  await assert.rejects(
+    () => wrongPinClient.applyPreset({ scopeKey: SCOPE_A, preset: 'simple' }),
+    (err) => err?.code === 'CONTROL_OFFLINE'
+  );
+});
+
+test('Wave 2/2 (#271) ui_wait_handshake SSE & Poll wakeup, handshake_updated zero-resync, ui_get_state({ identifyNonce }) anti-oracle null, listener cleanup & supersede', async (t) => {
+  const mods = await loadClusterModules();
+  const { handleThinClientUiAction } = await import(urlFor('src/server/thin-client-writes.mjs'));
+  const { db, center, client, rogue, clusterId } = await seedPairedServer(t, mods);
+
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  const cfgPath = path.join(makeTmpDir(t, 'gtd-271-wait-cfg-'), 'config.json');
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      version: 3,
+      dispatchEnabled: false,
+      repos: [{ id: 'ra', scopeKey: SCOPE_A, gitHost: 'github.com', accountId: 'default', repo: 'acme/alpha', enabled: true }],
+      subscriptions: [
+        { id: 'sub:a:worker', scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'Worker-A', role: 'worker', enabled: true, routeMode: 'per-role', rules: { itemKinds: ['issue'], allLabels: ['stage:work'], anyLabels: [], excludeLabels: [] } },
+      ],
+    }),
+    'utf8'
+  );
+
+  const srv = await mods.serverMod.createControlServer({
+    db,
+    identity: center,
+    clusterId,
+    host: '127.0.0.1',
+    port: 0,
+    configPath: cfgPath,
+  });
+  t.after(() => srv.close());
+
+  const hostAdapter = makeCustomHostAdapter('custom.wait');
+  const fakeStateRuntime = { extractCallConversationId: (_extra, explicit) => String(explicit || '').trim() };
+
+  for (const eventMode of ['sse', 'poll']) {
+    const nonce = `pane_${eventMode}_wait_01`;
+    const convId = `conv_${eventMode}_matched`;
+    const cc = mods.clientMod.createControlClient({
+      identity: client,
+      centerNodeId: center.nodeId,
+      expectedPubKeyFp: center.pubKeyFp,
+      controlClient: { discoveryMode: 'manual', manualUrl: srv.url, expectedPubKeyFp: center.pubKeyFp },
+      hostAdapter,
+      scopeKey: SCOPE_A,
+      eventMode,
+      pollTimeoutMs: 400,
+      heartbeatIntervalMs: 60_000,
+    });
+    t.after(() => cc.stop());
+    await cc.start();
+    // Allow initial heartbeat host_runtime event on SSE/poll to settle before measuring handshake_updated behavior.
+    await new Promise((r) => setTimeout(r, 120));
+
+    let stateInvalidationsOnHandshake = 0;
+    const ccMonitor = mods.clientMod.createControlClient({
+      identity: rogue,
+      centerNodeId: center.nodeId,
+      expectedPubKeyFp: center.pubKeyFp,
+      controlClient: { discoveryMode: 'manual', manualUrl: srv.url, expectedPubKeyFp: center.pubKeyFp },
+      hostAdapter,
+      scopeKey: SCOPE_A,
+      eventMode,
+      pollTimeoutMs: 400,
+      heartbeatIntervalMs: 60_000,
+      onStateInvalidated: ({ type }) => {
+        if (type === 'handshake_updated') stateInvalidationsOnHandshake += 1;
+      },
+    });
+    t.after(() => ccMonitor.stop());
+
+    const genBeforeHandshake = cc.getCacheGeneration();
+
+    const waitPromise = handleThinClientUiAction({
+      action: 'ui_wait_handshake',
+      args: { action: 'ui_wait_handshake', params: { action: 'identify', nonce, waitTimeoutMs: 5000 } },
+      extra: {},
+      cfg: { controlClient: { manualUrl: srv.url, expectedPubKeyFp: center.pubKeyFp } },
+      hostAdapter,
+      getActiveThinClient: () => cc,
+      stateRuntime: fakeStateRuntime,
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    await cc.identifyHandshake({ conversationId: convId, nonce });
+
+    const waitRes = parseToolPayload({ result: await waitPromise });
+    assert.equal(waitRes.body?.matched, true, `${eventMode}: ui_wait_handshake must wake up`);
+    assert.equal(waitRes.body?.action, 'identify');
+    assert.equal(waitRes.body?.conversationId, convId);
+    assert.equal(waitRes.body?.identifiedSession?.nonce, nonce);
+    assert.equal(waitRes.body?.state?.identifiedSession?.nonce, nonce);
+    assert.equal(waitRes.body?.state?.identifiedSession?.conversationId, convId);
+    assert.equal(cc.getCacheGeneration(), genBeforeHandshake, `${eventMode}: handshake_updated must NOT trigger resyncAndPull`);
+    assert.equal(stateInvalidationsOnHandshake, 0);
+  }
+
+  // Test bind wakeup + timeout + supersede via SSE client
+  const sseCc = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: srv.url, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter,
+    scopeKey: SCOPE_A,
+    eventMode: 'sse',
+    heartbeatIntervalMs: 60_000,
+  });
+  t.after(() => sseCc.stop());
+  await sseCc.start();
+
+  const startedAt = Date.now();
+  const bindWaitPromise = handleThinClientUiAction({
+    action: 'ui_wait_handshake',
+    args: {
+      action: 'ui_wait_handshake',
+      params: { action: 'bind', subscriptionId: 'sub:a:worker', startedAt, waitTimeoutMs: 5000 },
+    },
+    extra: {},
+    cfg: { controlClient: { manualUrl: srv.url, expectedPubKeyFp: center.pubKeyFp } },
+    hostAdapter,
+    getActiveThinClient: () => sseCc,
+    stateRuntime: fakeStateRuntime,
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  await sseCc.bindHandshake({ subscriptionId: 'sub:a:worker', conversationId: 'conv-bound-271', windowMode: 'bound' });
+
+  const bindWaitRes = parseToolPayload({ result: await bindWaitPromise });
+  assert.equal(bindWaitRes.body?.matched, true);
+  assert.equal(bindWaitRes.body?.action, 'bind');
+  assert.equal(bindWaitRes.body?.conversationId, 'conv-bound-271');
+  assert.equal(bindWaitRes.body?.lastBindEvent?.subscriptionId, 'sub:a:worker');
+  assert.equal(bindWaitRes.body?.state?.lastBindEvent?.subscriptionId, 'sub:a:worker');
+  assert.equal(bindWaitRes.body?.state?.lastBindEvent?.conversationId, 'conv-bound-271');
+
+  // Supersede & timeout cleanup: verify second wait supersedes first cleanly and unknown nonce times out cleanly.
+  const firstWait = handleThinClientUiAction({
+    action: 'ui_wait_handshake',
+    args: { action: 'ui_wait_handshake', params: { action: 'identify', nonce: 'pane_sup_01', waitTimeoutMs: 5000 } },
+    extra: {},
+    cfg: { controlClient: { manualUrl: srv.url, expectedPubKeyFp: center.pubKeyFp } },
+    hostAdapter,
+    getActiveThinClient: () => sseCc,
+    stateRuntime: fakeStateRuntime,
+  });
+  const secondWait = handleThinClientUiAction({
+    action: 'ui_wait_handshake',
+    args: { action: 'ui_wait_handshake', params: { action: 'identify', nonce: 'pane_sup_01', waitTimeoutMs: 80 } },
+    extra: {},
+    cfg: { controlClient: { manualUrl: srv.url, expectedPubKeyFp: center.pubKeyFp } },
+    hostAdapter,
+    getActiveThinClient: () => sseCc,
+    stateRuntime: fakeStateRuntime,
+  });
+  const [firstRes, secondRes] = await Promise.all([
+    firstWait.then((r) => parseToolPayload({ result: r })),
+    secondWait.then((r) => parseToolPayload({ result: r })),
+  ]);
+  assert.equal(firstRes.body?.cancelled, true);
+  assert.equal(firstRes.body?.reason, 'superseded');
+  assert.equal(secondRes.body?.timedOut, true);
+  assert.equal(secondRes.body?.matched, false);
+});
+
+test('Wave 2/2 (#271) MCP Thin Client write passthrough: ui_get_state({ identifyNonce }), window_handshake stripping, ui_release_slot, resolveThinClientState GET race & error passthrough', async (t) => {
+  const mods = await loadClusterModules();
+  const { db, center, client, rogue, clusterId } = await seedPairedServer(t, mods);
+
+  // Insert peer directly into trusted_peers so we can test cross-node nonce anti-oracle in ui_get_state({ identifyNonce })
+  const rogueTs = Date.now();
+  db.conn.prepare(
+    `INSERT OR IGNORE INTO trusted_peers (node_id, pub_key_pem, pub_key_fp, display_name, cluster_id, locality, paired_at)
+     VALUES (?, ?, ?, ?, ?, 'local', ?)`
+  ).run(rogue.nodeId, rogue.pubKeyPem, rogue.pubKeyFp, 'Rogue Peer', clusterId, rogueTs);
+
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  const centerCfgDir = makeTmpDir(t, 'gtd-271-mcp-center-');
+  const centerCfgPath = path.join(centerCfgDir, 'config.json');
+  fs.writeFileSync(
+    centerCfgPath,
+    JSON.stringify({
+      version: 3,
+      dispatchEnabled: false,
+      repos: [{ id: 'ra', scopeKey: SCOPE_A, gitHost: 'github.com', accountId: 'default', repo: 'acme/alpha', enabled: true }],
+      subscriptions: [
+        {
+          id: 'sub:a:ctrl', scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'Control', role: 'control',
+          enabled: true, routeMode: 'per-role', nodeId: '', hostId: 'antigravity', conversationId: 'conv-center-ctrl',
+          rules: { itemKinds: ['issue'], allLabels: [], anyLabels: [], excludeLabels: [] },
+        },
+        {
+          id: 'sub:a:pool', scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'Worker', role: 'worker',
+          enabled: true, routeMode: 'pool',
+          poolMembers: [{ memberId: 'w-a', unit: 'Worker-A', windowMode: 'bound', enabled: true }],
+          rules: { itemKinds: ['issue'], allLabels: ['stage:work'], anyLabels: [], excludeLabels: [] },
+        },
+      ],
+    }),
+    'utf8'
+  );
+  // Seed an active occupancy so ui_release_slot can release it
+  db.acquireOccupancy({ memberId: 'w-a', subscriptionId: 'sub:a:pool', scopeKey: SCOPE_A, number: 101, unit: 'Worker-A', slot: 'default' });
+
+  const srv = await mods.serverMod.createControlServer({
+    db,
+    identity: center,
+    clusterId,
+    host: '127.0.0.1',
+    port: 0,
+    configPath: centerCfgPath,
+  });
+  t.after(() => srv.close());
+
+  // Record a rogue-owned nonce on Center directly
+  const { recordIdentifyNonce } = await import(urlFor('src/shared/operations/handshake-store.mjs'));
+  recordIdentifyNonce(db, 'pane_rogue_other_01', { conversationId: 'conv-rogue-secret', hostId: 'codex', nodeId: rogue.nodeId }, { ownerNodeId: rogue.nodeId, omitWorkspaceFields: true });
+
+  const thinDir = makeTmpDir(t, 'gtd-271-mcp-thin-');
+  const idDir = path.join(thinDir, 'identity');
+  fs.mkdirSync(idDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(idDir, 'node.key'), client.privKeyPem, { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(path.join(idDir, 'node.pub'), client.pubKeyPem, { encoding: 'utf8', mode: 0o644 });
+  const thinCfgPath = path.join(thinDir, 'config.json');
+  fs.writeFileSync(
+    thinCfgPath,
+    JSON.stringify({
+      version: 3,
+      controlClient: { discoveryMode: 'manual', manualUrl: srv.url, expectedPubKeyFp: center.pubKeyFp, registryUrl: '' },
+    }),
+    'utf8'
+  );
+
+  const cleanConvEnv = {
+    CLAUDE_CODE_SESSION_ID: '',
+    GTD_CONVERSATION_ID: '',
+    MCP_CONVERSATION_ID: '',
+  };
+  for (const a of listHostAdapters()) {
+    const k = getHostAdapter(a.id)?.getConversationEnvVar?.() || '';
+    if (k) cleanConvEnv[k] = '';
+  }
+  const mcp = startMcpStdioClient(t, { dataDir: thinDir, extraEnv: cleanConvEnv });
+  await mcp.init();
+
+  // 1. window_handshake identify strips local workspace/project fields and attaches hostId.
+  const idRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'window_handshake',
+      arguments: {
+        action: 'identify',
+        nonce: 'pane_thin_271_01',
+        conversationId: 'conv-thin-271',
+        workspacePath: '/secret/thin/ws',
+        projectId: 'proj-secret',
+      },
+    })
+  );
+  assert.equal(idRes.body?.ok, true);
+  assert.ok(idRes.body?.hostId);
+  const storedIdentify = db.getKv('identify_nonces', {})['pane_thin_271_01'];
+  assert.equal(storedIdentify?.conversationId, 'conv-thin-271');
+  assert.equal(storedIdentify?.localPath, undefined);
+  assert.equal(storedIdentify?.factoryConfigPath, undefined);
+
+  // 2. ui_get_state({ identifyNonce }) returns own session, silently returns null for unknown/rogue nonce.
+  const ownGet = parseToolPayload(
+    await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: { scopeKey: SCOPE_A, identifyNonce: 'pane_thin_271_01' } })
+  );
+  assert.equal(ownGet.body?.identifiedSession?.nonce, 'pane_thin_271_01');
+  assert.equal(ownGet.body?.identifiedSession?.conversationId, 'conv-thin-271');
+
+  const unknownGet = parseToolPayload(
+    await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: { scopeKey: SCOPE_A, identifyNonce: 'pane_missing_99' } })
+  );
+  assert.equal(unknownGet.body?.identifiedSession, null);
+  assert.equal(unknownGet.body?.controlOnline, true);
+
+  const rogueGet = parseToolPayload(
+    await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: { scopeKey: SCOPE_A, identifyNonce: 'pane_rogue_other_01' } })
+  );
+  assert.equal(rogueGet.body?.identifiedSession, null);
+  assert.equal(rogueGet.body?.controlOnline, true);
+
+  // 3. Protocol error passthrough: CONTROL_ROLE_PROTECTED, MEMBER_ID_REQUIRED, MISSING_RELEASE_SELECTOR.
+  const protectedRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_bind_conversation', params: { subscriptionId: 'sub:a:ctrl', conversationId: 'conv-steal' } },
+    })
+  );
+  assert.equal(protectedRes.body?.ok, false);
+  assert.equal(protectedRes.body?.code, 'CONTROL_ROLE_PROTECTED');
+  assert.equal(protectedRes.body?.errorCode, 'CONTROL_ROLE_PROTECTED');
+
+  const memberReqRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_bind_conversation', params: { subscriptionId: 'sub:a:pool', conversationId: 'conv-pool' } },
+    })
+  );
+  assert.equal(memberReqRes.body?.ok, false);
+  assert.equal(memberReqRes.body?.code, 'MEMBER_ID_REQUIRED');
+
+  const missingRelRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_release_slot', params: { scopeKey: SCOPE_A } },
+    })
+  );
+  assert.equal(missingRelRes.body?.ok, false);
+  assert.equal(missingRelRes.body?.code, 'MISSING_RELEASE_SELECTOR');
+
+  // 4. Positive ui_bind_conversation (bound -> ephemeral -> unbind) & ui_release_slot.
+  const poolBindRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_bind_conversation',
+        params: { subscriptionId: 'sub:a:pool', memberId: 'w-a', windowMode: 'bound', conversationId: 'conv-pool-1' },
+      },
+    })
+  );
+  assert.equal(poolBindRes.body?.ok, true);
+  assert.equal(poolBindRes.body?.boundConversationId, 'conv-pool-1');
+
+  const poolEphRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_bind_conversation',
+        params: { subscriptionId: 'sub:a:pool', memberId: 'w-a', windowMode: 'ephemeral' },
+      },
+    })
+  );
+  assert.equal(poolEphRes.body?.ok, true);
+  assert.equal(poolEphRes.body?.boundConversationId, '');
+
+  const poolUnbindRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_bind_conversation',
+        params: { subscriptionId: 'sub:a:pool', memberId: 'w-a', windowMode: 'unbind' },
+      },
+    })
+  );
+  assert.equal(poolUnbindRes.body?.ok, true);
+
+  const releaseRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_release_slot', params: { scopeKey: SCOPE_A, number: 101 } },
+    })
+  );
+  assert.equal(releaseRes.body?.ok, true);
+  assert.ok(releaseRes.body?.released >= 1);
+  assert.equal(releaseRes.body?.state?.occupancies?.length, 0);
+
+  // 5. Center offline fails closed with CONTROL_OFFLINE and zero local dispatch.db.
+  await srv.close();
+  const offlineRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_delete_subscription', params: { subscriptionId: 'sub:a:pool' } },
+    })
+  );
+  assert.equal(offlineRes.body?.ok, false);
+  assert.equal(offlineRes.body?.code, 'CONTROL_OFFLINE');
+  assert.equal(offlineRes.body?.errorCode, 'CONTROL_OFFLINE');
+  assert.equal(fs.existsSync(path.join(thinDir, 'dispatch.db')), false);
+});
+
+
+test('Wave 2/2 (#271) boundary: thin-client-runtime resolveThinClientState in-flight GET /v1/state never rolls back concurrent write result', async (t) => {
+  const mods = await loadClusterModules();
+  const { resolveThinClientState, getActiveThinClient, detachActiveThinClient } = await import(
+    urlFor('src/server/thin-client-runtime.mjs')
+  );
+  const { handleThinClientUiAction } = await import(urlFor('src/server/thin-client-writes.mjs'));
+
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-271-race-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-271-race-client-'));
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center.privKeyPem,
+    pubKeyPem: center.pubKeyPem,
+    nodeId: center.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  let currentSubs = [
+    { id: 'sub:v1', scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'V1', role: 'worker', enabled: true, routeMode: 'ephemeral' },
+  ];
+  let holdScopeGet = false;
+  let releaseScopeGet = null;
+
+  const mockSrv = https.createServer({ key: center.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', async () => {
+      if (url.pathname === '/v1/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 1, instanceBootId: 'boot-race' }));
+        return;
+      }
+      if (url.pathname === '/v1/clients/heartbeat') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, proto: 1, runtime: { nodeId: client.nodeId, hostId: 'custom.race', status: 'online' } }));
+        return;
+      }
+      if (url.pathname === '/v1/events') {
+        if (url.searchParams.get('mode') === 'sse') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'INVALID_MODE', error: 'Use poll mode in mock' }));
+          return;
+        }
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, proto: 1, resync: false, latestSeq: 1, instanceBootId: 'boot-race', events: [] }));
+          }
+        }, 120);
+        return;
+      }
+      if (url.pathname === '/v1/state') {
+        const sk = url.searchParams.get('scopeKey') || '';
+        if (!sk) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 1, saltEpoch: 1, instanceBootId: 'boot-race',
+            directoryHash: 'h1', configuredScopeKeys: [SCOPE_A], repos: [{ id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true }],
+          }));
+          return;
+        }
+        const snapSubs = currentSubs.map((s) => ({ ...s }));
+        if (holdScopeGet) {
+          holdScopeGet = false;
+          await new Promise((r) => { releaseScopeGet = r; });
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 1, saltEpoch: 1, instanceBootId: 'boot-race',
+          directoryHash: 'h1', configuredScopeKeys: [SCOPE_A], repos: [{ id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true }],
+          scope: { scopeKey: SCOPE_A, subscriptions: snapSubs, tasks: [] },
+        }));
+        return;
+      }
+      if (url.pathname === '/v1/subscriptions/save') {
+        currentSubs = [
+          ...currentSubs,
+          { id: 'sub:v2', scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'V2', role: 'worker', enabled: true, routeMode: 'ephemeral' },
+        ];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true, proto: 1, subscription: currentSubs[1], warnings: [], directoryHash: 'h1',
+          controlEpoch: 1, saltEpoch: 1, instanceBootId: 'boot-race',
+          scope: { scopeKey: SCOPE_A, subscriptions: currentSubs, tasks: [] },
+        }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, code: 'NOT_FOUND', error: 'Not found' }));
+    });
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  t.after(() => mockSrv.close());
+  const mockUrl = `https://127.0.0.1:${mockSrv.address().port}`;
+
+  const thinDir = makeTmpDir(t, 'gtd-271-race-thin-');
+  const idDir = path.join(thinDir, 'identity');
+  fs.mkdirSync(idDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(idDir, 'node.key'), client.privKeyPem, { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(path.join(idDir, 'node.pub'), client.pubKeyPem, { encoding: 'utf8', mode: 0o644 });
+
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = thinDir;
+  t.after(async () => {
+    await detachActiveThinClient();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+  });
+
+  const cfg = {
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+  };
+  const hostAdapter = makeCustomHostAdapter('custom.race');
+  const initialState = await resolveThinClientState(cfg, { scopeKey: SCOPE_A, hostAdapter });
+  assert.equal(initialState.config.subscriptions.length, 1);
+
+  // Start a delayed GET /v1/state via resolveThinClientState, which captures V1 on server before pausing.
+  holdScopeGet = true;
+  const inFlightGet = resolveThinClientState(cfg, { scopeKey: SCOPE_A, hostAdapter });
+  await waitForCondition(() => typeof releaseScopeGet === 'function');
+
+  // Complete a write while the old GET /v1/state is still in-flight.
+  const writePayload = parseToolPayload({
+    result: await handleThinClientUiAction({
+      action: 'ui_save_subscription',
+      args: {
+        action: 'ui_save_subscription',
+        params: { subscription: { scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'V2', role: 'worker' } },
+      },
+      extra: {},
+      cfg,
+      hostAdapter,
+      getActiveThinClient,
+      stateRuntime: { extractCallConversationId: () => '' },
+    }),
+  });
+  assert.equal(writePayload.body?.ok, true);
+  assert.equal(writePayload.body?.state?.config?.subscriptions?.length, 2);
+
+  // Release the stale V1 GET /v1/state response; resolveThinClientState must NOT roll back V2!
+  const release = releaseScopeGet;
+  releaseScopeGet = null;
+  release();
+  const afterStaleGet = await inFlightGet;
+  assert.equal(afterStaleGet.config.subscriptions.length, 2, 'stale GET must not roll back post-write snapshot');
+
+  const subsequentGet = await resolveThinClientState(cfg, { scopeKey: SCOPE_A, hostAdapter });
+  assert.equal(subsequentGet.config.subscriptions.length, 2, 'subsequent resolveThinClientState must keep V2');
 });
