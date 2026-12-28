@@ -245,16 +245,32 @@ function setsEqual(a, b) {
   return true;
 }
 
-function diffBusyScopes(nextMap, prevMap) {
+function diffBusyScopes(nextMap, prevMap, available = true) {
   const keys = new Set([...nextMap.keys(), ...prevMap.keys()]);
   const changed = [];
+  const idle = [];
   for (const k of keys) {
-    if (!setsEqual(nextMap.get(k), prevMap.get(k))) {
+    const prevSet = prevMap.get(k);
+    const nextSet = nextMap.get(k);
+    if (!setsEqual(nextSet, prevSet)) {
       const normalized = parseScopeKey(k)?.scopeKey || '';
-      if (normalized) changed.push(normalized);
+      if (normalized) {
+        changed.push(normalized);
+        if (available && prevSet && prevSet.size > 0) {
+          for (const convId of prevSet) {
+            if (!nextSet || !nextSet.has(convId)) {
+              idle.push(normalized);
+              break;
+            }
+          }
+        }
+      }
     }
   }
-  return [...new Set(changed)].sort();
+  return {
+    changed: [...new Set(changed)].sort(),
+    idle: [...new Set(idle)].sort(),
+  };
 }
 
 /**
@@ -270,6 +286,7 @@ export function createSessionLivenessCache({
   env = process.env,
   fetchFn = globalThis.fetch,
   onTransition = null,
+  onRawIdleTransition = null,
   ttlMs = DEFAULT_TTL_MS,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxStaleMs = DEFAULT_MAX_STALE_MS,
@@ -307,6 +324,8 @@ export function createSessionLivenessCache({
   let lastListWarnAt = -Infinity;
   let lastPublishedBusy = new Map();
   let latestObservedBusy = new Map();
+  let prevObservedAvailable = false;
+  let prevObservedBusy = new Map();
 
   const warnRateLimited = (kind, msg) => {
     const now = nowFn();
@@ -320,14 +339,18 @@ export function createSessionLivenessCache({
     console.warn(msg);
   };
 
-  const publishChangedScopes = (scopeKeys) => {
+  const publishChangedScopes = (scopeKeys, idleScopeKeys = []) => {
     if (closed || scopeKeys.length === 0) return;
     lastPublishedBusy = cloneBusyMap(latestObservedBusy);
     lastPublishAt = nowFn();
     hasPublished = true;
     if (typeof onTransition === 'function') {
       try {
-        onTransition({ scopeKeys });
+        onTransition({
+          scopeKeys,
+          idleScopeKeys: cachedAvailable ? idleScopeKeys : [],
+          cachedAvailable,
+        });
       } catch (err) {
         console.warn('[session-liveness] onTransition error:', err?.message || err);
       }
@@ -336,7 +359,11 @@ export function createSessionLivenessCache({
 
   const scheduleOrEmitTransitions = () => {
     if (closed) return;
-    const changedScopes = diffBusyScopes(latestObservedBusy, lastPublishedBusy);
+    const { changed: changedScopes, idle: idleScopes } = diffBusyScopes(
+      latestObservedBusy,
+      lastPublishedBusy,
+      cachedAvailable
+    );
     if (changedScopes.length === 0) {
       if (throttleTimer) {
         clearTimeout(throttleTimer);
@@ -352,7 +379,7 @@ export function createSessionLivenessCache({
         clearTimeout(throttleTimer);
         throttleTimer = null;
       }
-      publishChangedScopes(changedScopes);
+      publishChangedScopes(changedScopes, idleScopes);
       return;
     }
 
@@ -361,9 +388,9 @@ export function createSessionLivenessCache({
       throttleTimer = setTimeout(() => {
         throttleTimer = null;
         if (closed) return;
-        const pendingScopes = diffBusyScopes(latestObservedBusy, lastPublishedBusy);
-        if (pendingScopes.length > 0) {
-          publishChangedScopes(pendingScopes);
+        const pending = diffBusyScopes(latestObservedBusy, lastPublishedBusy, cachedAvailable);
+        if (pending.changed.length > 0) {
+          publishChangedScopes(pending.changed, pending.idle);
         }
       }, waitMs);
       throttleTimer.unref?.();
@@ -384,6 +411,8 @@ export function createSessionLivenessCache({
   const evaluateTransitions = () => {
     if (closed) return;
     if (!cachedAvailable) {
+      prevObservedAvailable = false;
+      prevObservedBusy = new Map();
       latestObservedBusy = new Map();
       scheduleOrEmitTransitions();
       return;
@@ -434,7 +463,21 @@ export function createSessionLivenessCache({
       }
     }
 
+    const wasAvailable = prevObservedAvailable;
+    const prevObs = prevObservedBusy;
+    prevObservedAvailable = cachedAvailable;
+    prevObservedBusy = cloneBusyMap(nextBusy);
     latestObservedBusy = nextBusy;
+    if (wasAvailable && cachedAvailable && typeof onRawIdleTransition === 'function') {
+      const { idle: rawIdle } = diffBusyScopes(nextBusy, prevObs, true);
+      if (rawIdle.length > 0) {
+        try {
+          onRawIdleTransition({ scopeKeys: rawIdle, cachedAvailable: true });
+        } catch (err) {
+          console.warn('[session-liveness] onRawIdleTransition error:', err?.message || err);
+        }
+      }
+    }
     scheduleOrEmitTransitions();
   };
 
@@ -586,6 +629,7 @@ export function setupControlSessionLiveness({
   livenessPollIntervalMs = 0,
   env = process.env,
   fetchFn = globalThis.fetch,
+  onIdleTransition = null,
 } = {}) {
   if (sessionLiveness && typeof sessionLiveness.getSnapshot === 'function') {
     return {
@@ -616,6 +660,16 @@ export function setupControlSessionLiveness({
     onTransition: ({ scopeKeys }) => {
       if (Array.isArray(scopeKeys) && scopeKeys.length > 0) {
         events?.publish?.({ type: 'agent_liveness', data: { scopeKeys } });
+      }
+    },
+    onRawIdleTransition: ({ scopeKeys, cachedAvailable }) => {
+      if (
+        cachedAvailable &&
+        Array.isArray(scopeKeys) &&
+        scopeKeys.length > 0 &&
+        typeof onIdleTransition === 'function'
+      ) {
+        onIdleTransition({ scopeKeys, cachedAvailable });
       }
     },
   });

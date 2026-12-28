@@ -18,6 +18,7 @@ import { DEFAULT_SSE_KEEPALIVE_MS, createControlEventBus, deriveLocalityFromRemo
 import { createScopesCheckHandler } from './scopes-check.mjs';
 import { registerControlChannelRoutes } from './channel-routes.mjs';
 import { registerControlMutationRoutes } from './mutations.mjs';
+import { createControlAutoPromoter } from './pending-rebind-routes.mjs';
 import { setupControlSessionLiveness } from './session-liveness.mjs';
 import { buildSanitizedDirectoryProjection, buildSanitizedScopeProjection, readControlConfig, sanitizeProjectionText } from './state-projection.mjs';
 import { CONTROL_ENVELOPE_HEADER } from './tls-pin.mjs';
@@ -31,30 +32,17 @@ export const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 5_000;
 const ALLOWED_AUTH_MODES = new Set(['public', 'pairing', 'envelope']);
 const ALLOWED_ACK_STATUSES = new Set(['sent', 'queued', 'started', 'unconfirmed', 'failed']);
 
-const PairAcceptBodySchema = z
-  .object({
-    voucherId: z.string().trim().min(1),
-    pairingToken: z.string().trim().min(1),
-    nodeId: z.string().trim().min(1),
-    pubKeyPem: z.string().min(1),
-    displayName: z.string().optional().default(''),
-    locality: z.string().optional(),
-    tsMs: z.number().finite(),
-    nonce: z.string().trim().min(1),
-    signature: z.string().min(1),
-  })
-  .strict();
+const PairAcceptBodySchema = z.object({
+  voucherId: z.string().trim().min(1), pairingToken: z.string().trim().min(1), nodeId: z.string().trim().min(1),
+  pubKeyPem: z.string().min(1), displayName: z.string().optional().default(''), locality: z.string().optional(),
+  tsMs: z.number().finite(), nonce: z.string().trim().min(1), signature: z.string().min(1),
+}).strict();
 
 const EnvelopeSchema = z.object({
-  proto: z.literal(1),
-  senderNodeId: z.string().trim().min(1),
-  targetNodeId: z.string().trim().min(1),
-  centerNodeId: z.string().trim().min(1),
-  controlEpoch: z.number().int().nonnegative(),
-  tsMs: z.number().finite(),
-  nonce: z.string().trim().min(1),
-  bodySha256: z.string().regex(/^[0-9a-f]{64}$/i),
-  signature: z.string().min(1),
+  proto: z.literal(1), senderNodeId: z.string().trim().min(1), targetNodeId: z.string().trim().min(1),
+  centerNodeId: z.string().trim().min(1), controlEpoch: z.number().int().nonnegative(),
+  tsMs: z.number().finite(), nonce: z.string().trim().min(1),
+  bodySha256: z.string().regex(/^[0-9a-f]{64}$/i), signature: z.string().min(1),
 });
 
 function sendJson(res, status, payload, extraHeaders = {}) {
@@ -203,7 +191,7 @@ function resolveClusterStateOrInit(db, conn, identity, clusterId) {
   return existing;
 }
 
-function buildRouteTable(conn, instanceBootId, routes, { db = null, events, configPath, keepaliveIntervalMs, centerHostId = '', liveness = null, centerLivenessProbe = 'none' }) {
+function buildRouteTable(conn, instanceBootId, routes, { db = null, events, configPath, keepaliveIntervalMs, centerHostId = '', liveness = null, centerLivenessProbe = 'none', autoPromoter = null, onRebindSettled = null }) {
   const routeTable = new Map();
 
   routeTable.set('GET /v1/health', {
@@ -474,6 +462,9 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
         }
         events.publish({ type: 'dispatch_acked', data: { eventKey: settled.event_key, scopeKey: settled.scope_key, status: settled.status, nodeId: ctx.senderNodeId, hostId } });
       }
+      if (settled.status === 'failed' && autoPromoter) {
+        await autoPromoter.promote({ scopeKeys: [settled.scope_key], useLiveSnapshot: true });
+      }
       return { status: 200, body: { ok: true, proto: 1, eventKey: settled.event_key, status: settled.status, detail: settled.detail } };
     },
   });
@@ -558,7 +549,10 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
 
   const getLivenessSnapshot = liveness ? () => liveness.getCachedSnapshot() : null;
   const routeDeps = { conn, db, events, configPath, instanceBootId, centerHostId, getLivenessSnapshot };
-  registerControlMutationRoutes(routeTable, { ...routeDeps, getLiveLivenessSnapshot: liveness ? () => liveness.getSnapshot() : null, centerLivenessProbe });
+  registerControlMutationRoutes(routeTable, {
+    ...routeDeps, getLiveLivenessSnapshot: liveness ? () => liveness.getSnapshot() : null,
+    centerLivenessProbe, autoPromoter, onRebindSettled,
+  });
   registerControlChannelRoutes(routeTable, { ...routeDeps, getLivenessSnapshotFresh: liveness ? () => liveness.refresh({ force: true }) : null });
 
   const extraEntries = routes instanceof Map ? [...routes.entries()] : Object.entries(routes || {});
@@ -604,6 +598,7 @@ export async function createControlServer({
   hostAdapter = null,
   sessionLiveness = null,
   livenessPollIntervalMs = 0,
+  onRebindSettled = null,
 } = {}) {
   const cleanCenterHostId = normalizeCenterHostId(centerHostId);
   const conn = db?.conn || db;
@@ -628,26 +623,25 @@ export async function createControlServer({
     maxBufferSize: maxEventsBuffer,
     onPeerRevoked,
   });
+  let autoPromoter = null;
   const liveness = setupControlSessionLiveness({
-    sessionLiveness,
-    hostAdapter,
-    configPath: String(configPath || '').trim(),
-    db,
-    conn,
-    centerNodeId: identity.nodeId,
-    centerHostId: cleanCenterHostId,
-    events,
-    livenessPollIntervalMs,
+    sessionLiveness, hostAdapter, configPath: String(configPath || '').trim(), db, conn,
+    centerNodeId: identity.nodeId, centerHostId: cleanCenterHostId, events, livenessPollIntervalMs,
+    onIdleTransition: (evt) => void autoPromoter?.promote({ scopeKeys: evt.scopeKeys }),
+  });
+  const dbWithKv = db && typeof db.getKv === 'function' ? db : null;
+  const centerLivenessProbe = hostAdapter?.capabilities?.livenessProbe || 'none';
+  autoPromoter = createControlAutoPromoter({
+    db: dbWithKv, conn, events, configPath: String(configPath || '').trim(),
+    centerNodeId: identity.nodeId, centerHostId: cleanCenterHostId,
+    getLivenessSnapshot: () => liveness.getCachedSnapshot(),
+    getLiveLivenessSnapshot: () => liveness.getSnapshot(),
+    centerLivenessProbe, onRebindSettled,
   });
   const allowedHostEntries = normalizeAllowedHostEntries(allowedHosts);
   const routeTable = buildRouteTable(conn, instanceBootId, routes, {
-    db: db && typeof db.getKv === 'function' ? db : null,
-    events,
-    configPath: String(configPath || '').trim(),
-    keepaliveIntervalMs,
-    centerHostId: cleanCenterHostId,
-    liveness,
-    centerLivenessProbe: hostAdapter?.capabilities?.livenessProbe || 'none',
+    db: dbWithKv, events, configPath: String(configPath || '').trim(), keepaliveIntervalMs,
+    centerHostId: cleanCenterHostId, liveness, centerLivenessProbe, autoPromoter, onRebindSettled,
   });
 
   let boundPort = 0;
@@ -784,6 +778,7 @@ export async function createControlServer({
     url, host: boundHost, port: boundPort, instanceBootId, pubKeyFp: identity.pubKeyFp,
     events: {
       publish: events.publish,
+      subscribe: events.subscribe,
       getLatestSeq: events.getLatestSeq,
       getEventsSince: events.getEventsSince,
       closePeer: events.closePeer,

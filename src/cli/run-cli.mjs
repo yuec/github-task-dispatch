@@ -24,6 +24,7 @@ import {
   verifyGithubAccount,
 } from '../shared/github-accounts.mjs';
 import { getConfigPath, getGhResolution, getGitResolution } from '../shared/paths.mjs';
+import { resolveActiveHostAdapter } from '../shared/hosts/index.mjs';
 import { assertValidScopeKey, normalizeScopeGitHost, resolveRepoClearTarget } from '../shared/scope-key.mjs';
 import { syncEphemeralDeleteBaseline } from '../shared/orchestrator.mjs';
 import { COMMAND_HELP } from './help.mjs';
@@ -863,6 +864,7 @@ export async function runCli(
     }
 
     case 'task release-slot': {
+      const hostAdapter = resolveActiveHostAdapter(env);
       data = opReleaseSlot(db, {
         repo: getStrFlag(flags, 'repo') || '',
         scopeKey: getStrFlag(flags, 'scope-key') || '',
@@ -872,7 +874,13 @@ export async function runCli(
         slot: getStrFlag(flags, 'slot') || '',
         resetRework: Boolean(flags['reset-rework']),
         cfg,
+        configPath: targetConfigPath,
+        hostAdapter,
+        env,
       });
+      if (data?.promotionPromise) {
+        await data.promotionPromise;
+      }
       break;
     }
 

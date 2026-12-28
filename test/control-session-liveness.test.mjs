@@ -344,7 +344,7 @@ test('createSessionLivenessCache: short-circuit, single-flight, TTL, force refre
   const s4 = await cache.refresh({ force: true });
   assert.equal(listCalls.length, 2);
   assert.equal(s4.localConversations.find((c) => c.id === 'conv-a').runState, 'RUN_STATE_RUNNING');
-  assert.deepEqual(transitions, [{ scopeKeys: [scopeA] }]);
+  assert.deepEqual(transitions, [{ scopeKeys: [scopeA], idleScopeKeys: [], cachedAvailable: true }]);
 
   // Cooldown window coalescing + jitter suppression:
   // Inside 80ms cooldown: scopeB becomes busy, then returns idle -> suppressed
@@ -361,7 +361,7 @@ test('createSessionLivenessCache: short-circuit, single-flight, TTL, force refre
   mode = 'busy-ab';
   await cache.refresh({ force: true }); // scopeB -> busy (immediate since >80ms elapsed)
   assert.equal(transitions.length, 2);
-  assert.deepEqual(transitions[1], { scopeKeys: [scopeB] });
+  assert.deepEqual(transitions[1], { scopeKeys: [scopeB], idleScopeKeys: [], cachedAvailable: true });
 
   now += 10;
   mode = 'idle';
@@ -369,7 +369,7 @@ test('createSessionLivenessCache: short-circuit, single-flight, TTL, force refre
   assert.equal(transitions.length, 2); // still in cooldown
   await new Promise((r) => setTimeout(r, 110));
   assert.equal(transitions.length, 3);
-  assert.deepEqual(transitions[2], { scopeKeys: [scopeA, scopeB] });
+  assert.deepEqual(transitions[2], { scopeKeys: [scopeA, scopeB], idleScopeKeys: [scopeA, scopeB], cachedAvailable: true });
 
   // Timeout fallback clears stale busy state & emits agent_liveness; late resolution does NOT overwrite
   now += 3000;
@@ -388,7 +388,7 @@ test('createSessionLivenessCache: short-circuit, single-flight, TTL, force refre
   }
   assert.deepEqual(timedOutSnap, { livenessProbe: 'none', localConversations: [] });
   assert.equal(transitions.length, 5); // busy -> unknown triggered agent_liveness
-  assert.deepEqual(transitions[4], { scopeKeys: [scopeA] });
+  assert.deepEqual(transitions[4], { scopeKeys: [scopeA], idleScopeKeys: [], cachedAvailable: false });
 
   // Recover to idle while slowResolver from timed-out call resolves later with busy -> ignored
   now += 3000;
@@ -479,7 +479,7 @@ test('createSessionLivenessCache: watcher gating, CONFIG_READ_ERROR resilience, 
     'utf8'
   );
   await waitForCondition(() => events.length >= 1);
-  assert.deepEqual(events[0], { scopeKeys: [scopeA] });
+  assert.deepEqual(events[0], { scopeKeys: [scopeA], idleScopeKeys: [], cachedAvailable: true });
 
   // stop() while a refresh is in flight prevents late return from emitting events
   allowPoll = false;
@@ -932,7 +932,7 @@ test('regression: cache-hit new occupancy & sync write-back emit busy-end agent_
   const hitSnap = await cache.getSnapshot();
   assert.equal(calls, 1);
   assert.equal(hitSnap.livenessProbe, 'api');
-  assert.deepEqual(transitions, [{ scopeKeys: [scopeA] }]);
+  assert.deepEqual(transitions, [{ scopeKeys: [scopeA], idleScopeKeys: [], cachedAvailable: true }]);
 
   // 3. Within 80ms cooldown: insert & immediately delete scopeB occupancy via getCachedSnapshot -> jitter suppressed
   now += 20;
@@ -953,7 +953,10 @@ test('regression: cache-hit new occupancy & sync write-back emit busy-end agent_
   convARunning = false;
   await cache.getSnapshot();
   assert.equal(calls, 2);
-  assert.deepEqual(transitions, [{ scopeKeys: [scopeA] }, { scopeKeys: [scopeA] }]);
+  assert.deepEqual(transitions, [
+    { scopeKeys: [scopeA], idleScopeKeys: [], cachedAvailable: true },
+    { scopeKeys: [scopeA], idleScopeKeys: [scopeA], cachedAvailable: true },
+  ]);
 });
 
 test('regression: cache-hit new Control binding (scoped GET & POST /v1/roles/bind) emits agent_liveness on IDLE and available=false', async (t) => {

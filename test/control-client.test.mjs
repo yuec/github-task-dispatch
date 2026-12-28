@@ -3572,8 +3572,6 @@ test('Wave 2/2 (#271) MCP Thin Client write passthrough: ui_get_state({ identify
     }),
     'utf8'
   );
-  // Seed an active occupancy so ui_release_slot can release it
-  db.acquireOccupancy({ memberId: 'w-a', subscriptionId: 'sub:a:pool', scopeKey: SCOPE_A, number: 101, unit: 'Worker-A', slot: 'default' });
 
   const srv = await mods.serverMod.createControlServer({
     db,
@@ -3719,6 +3717,9 @@ test('Wave 2/2 (#271) MCP Thin Client write passthrough: ui_get_state({ identify
     })
   );
   assert.equal(poolUnbindRes.body?.ok, true);
+
+  // Seed an active occupancy so ui_release_slot can release it
+  db.acquireOccupancy({ memberId: 'w-a', subscriptionId: 'sub:a:pool', scopeKey: SCOPE_A, number: 101, unit: 'Worker-A', slot: 'default' });
 
   const releaseRes = parseToolPayload(
     await mcp.rpc('tools/call', {

@@ -106,8 +106,9 @@ export async function handleThinClientWaitHandshake({
 
   const resolveBindScopeKey = async (statusRes = null) => {
     if (resolvedScopeKey) return resolvedScopeKey;
-    if (statusRes?.scopeKey) {
-      resolvedScopeKey = resolveRequestedScopeKey(client.getState(), { scopeKey: statusRes.scopeKey });
+    const hintScope = statusRes?.scopeKey || statusRes?.pendingRebind?.scopeKey || '';
+    if (hintScope) {
+      resolvedScopeKey = resolveRequestedScopeKey(client.getState(), { scopeKey: hintScope });
       if (resolvedScopeKey) return resolvedScopeKey;
     }
     if (typeof client.findSubscriptionScopeKey === 'function') {
@@ -167,6 +168,23 @@ export async function handleThinClientWaitHandshake({
       subscriptionId,
       ...(memberId ? { memberId } : {}),
     });
+    const pendingRebind = statusRes?.pendingRebind || null;
+    if (
+      pendingRebind &&
+      pendingRebind.subscriptionId === subscriptionId &&
+      (pendingRebind.memberId || '') === memberId &&
+      Number(pendingRebind.requestedAtMs || 0) >= startedAt
+    ) {
+      const pendingScopeHint = await resolveBindScopeKey(statusRes);
+      return {
+        action: 'bind',
+        pending: true,
+        pendingRebind,
+        conversationId: normalizeConversationId(pendingRebind.targetConversationId || ''),
+        scopeHint: pendingScopeHint || pendingRebind.scopeKey || '',
+        needsScopeRefresh: Boolean(pendingScopeHint || pendingRebind.scopeKey),
+      };
+    }
     const bindEvent = statusRes?.lastBindEvent || statusRes?.bindEvent || null;
     const scopeHint = await resolveBindScopeKey(statusRes);
     if (scopeHint) {
@@ -185,7 +203,9 @@ export async function handleThinClientWaitHandshake({
         bindEvent.subscriptionId === subscriptionId &&
         (bindEvent.memberId || '') === memberId &&
         Number(bindEvent.boundAt || 0) >= startedAt &&
-        (Boolean(bindEvent.conversationId) || (statusRes?.windowBound && bindEvent.windowMode === 'bound'))
+        (Boolean(bindEvent.conversationId) ||
+          (statusRes?.windowBound && bindEvent.windowMode === 'bound') ||
+          bindEvent.noop === true)
     );
     if (!((currentConvId && currentConvId !== prevConvId) || matchedBindEvent)) {
       return null;
@@ -222,11 +242,26 @@ export async function handleThinClientWaitHandshake({
       forceRefresh: Boolean(match.needsScopeRefresh),
       allowOfflineFallback: true,
     });
+    if (match.pending) {
+      const state = buildState(scopeHint);
+      return {
+        matched: true,
+        timedOut: false,
+        cancelled: false,
+        pending: true,
+        pendingRebind: match.pendingRebind,
+        action: 'bind',
+        conversationId: match.conversationId,
+        state,
+      };
+    }
     const state = buildState(scopeHint, { lastBindEvent: match.lastBindEvent });
     return {
       matched: true,
       timedOut: false,
       cancelled: false,
+      pending: false,
+      ...(match.lastBindEvent?.noop ? { noop: true } : {}),
       action: 'bind',
       conversationId: match.conversationId,
       lastBindEvent: match.lastBindEvent,

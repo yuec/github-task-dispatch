@@ -328,6 +328,7 @@ export function buildClientUiState({
     tasks: pickArray(scope.tasks, cs.tasks, snapshot.tasks) || [],
     occupancies: pickArray(scope.occupancies, cs.occupancies, snapshot.occupancies) || [],
     dispatchLogs: pickArray(scope.dispatchLogs, cs.dispatchLogs, snapshot.dispatchLogs) || [],
+    pendingRebinds: pickArray(scope.pendingRebinds, directory.pendingRebinds, cs.pendingRebinds, snapshot.pendingRebinds) || [],
     pendingPaneCount: Number(cs.pendingPaneCount ?? snapshot.pendingPaneCount ?? 0),
     agentStates: pickPlainObject(scope.agentStates, cs.agentStates, snapshot.agentStates) || {},
     syncSummary: pickPlainObject(scope.syncSummary, cs.syncSummary, snapshot.syncSummary) || {},

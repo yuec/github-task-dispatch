@@ -35,6 +35,10 @@ import { runTickOnce } from '../shared/orchestrator.mjs';
 import { getConfigPath, getDataDir } from '../shared/paths.mjs';
 import { publishDispatchQueued } from '../control/events.mjs';
 import { createControlHost, updatePollingRuntimeStatus } from './control-host.mjs';
+import {
+  createSidecarPendingRebindsWatcher,
+  fetchDaemonConversationsSnapshot,
+} from './pending-rebinds-watch.mjs';
 
 export function getSidecarLockPath(dataDirOverride = '') {
   return path.join(dataDirOverride || getDataDir(), 'sidecar.lock');
@@ -177,6 +181,23 @@ export function createSidecarRunner({
     createChannelDispatchCoordinator({
       onBusyReleased: scheduleBusyReleaseDrain,
     });
+  const readEffectiveConfig = () =>
+    loadConfigFn === loadConfig ? loadConfig(effectiveConfigPath) : loadConfigFn();
+  const pendingWatcher = createSidecarPendingRebindsWatcher({
+    getDbFn,
+    loadConfigFn: readEffectiveConfig,
+    configPath: effectiveConfigPath,
+    hostAdapter: activeHostAdapter,
+    listLocalConversationsFn,
+    localConversations,
+    fetchFn,
+    controlHost,
+    nowFn,
+    onControlSettled: () => scheduleBusyReleaseDrain(),
+  });
+  controlHost?.setOnRebindSettled?.((evt) => {
+    if (evt?.role === 'control') scheduleBusyReleaseDrain();
+  });
   let catchUpSignalSeq = 0;
   let lastSleepWatchAt = nowFn();
   let lastFactoryRefreshAt = 0;
@@ -630,48 +651,25 @@ export function createSidecarRunner({
         const cfg = loadConfigFn();
         nextDelayMs = getGithubDelayMs(cfg);
         await refreshHostDeliveries(db, activeHostAdapter, nowFn()).catch(() => {});
-        let conversationsSnapshot = Array.isArray(localConversations) ? localConversations : null;
-        let conversationsFetched = Array.isArray(localConversations);
-        if (!conversationsSnapshot) {
-          if (typeof listLocalConversationsFn === 'function') {
-            conversationsFetched = true;
-            try {
-              const convRes = await listLocalConversationsFn({ fetchFn, pageSize: 100 });
-              conversationsSnapshot = Array.isArray(convRes)
-                ? convRes
-                : Array.isArray(convRes?.conversations)
-                  ? convRes.conversations
-                  : Array.isArray(convRes?.sessions)
-                    ? convRes.sessions
-                    : [];
-            } catch {
-              conversationsSnapshot = [];
-            }
-          } else if (
-            activeHostAdapter?.capabilities?.livenessProbe === 'api' &&
-            typeof activeHostAdapter.listSessions === 'function'
-          ) {
-            conversationsFetched = true;
-            try {
-              const sessionRes = await activeHostAdapter.listSessions({
-                background: true,
-                fetchFn,
-                pageSize: 100,
-                env: process.env,
-              });
-              conversationsSnapshot =
-                sessionRes?.available && Array.isArray(sessionRes.sessions)
-                  ? sessionRes.sessions
-                  : [];
-            } catch {
-              conversationsSnapshot = [];
-            }
-          } else {
-            conversationsSnapshot = [];
-          }
-        }
+        const {
+          conversationsSnapshot,
+          conversationsFetched,
+          livenessAvailable,
+        } = await fetchDaemonConversationsSnapshot({
+          localConversations,
+          listLocalConversationsFn,
+          activeHostAdapter,
+          fetchFn,
+        });
         const tickNowMs = nowFn();
-        await runTickFn(db, cfg, {
+        await pendingWatcher.promoteWithSnapshot({
+          nowMs: tickNowMs,
+          livenessAvailable,
+          localConversations: conversationsSnapshot || [],
+        });
+        const activeCfg = readEffectiveConfig();
+        nextDelayMs = getGithubDelayMs(activeCfg);
+        await runTickFn(db, activeCfg, {
           includeChannels: false,
           nowMs: tickNowMs,
           fetchFn,
@@ -748,6 +746,7 @@ export function createSidecarRunner({
         console.error('[sidecar] control-host config sync failed:', syncErr?.message || syncErr);
       });
     }
+    void pendingWatcher.checkWatchTick();
   }
 
   function checkSleepDrift() {
@@ -784,6 +783,7 @@ export function createSidecarRunner({
     }
     lastConfigMtimeMs = readMtimeMs(effectiveConfigPath);
     lastSleepWatchAt = nowFn();
+    pendingWatcher.init();
     ensureSocketManager();
 
     const initialCfg = loadConfigFn();
@@ -830,9 +830,12 @@ export function createSidecarRunner({
 
     activeSocketManager?.stop?.();
 
-    const pending = [githubTickInFlight, channelTickInFlight, busyReleaseDrainPromise].filter(
-      Boolean
-    );
+    const pending = [
+      githubTickInFlight,
+      channelTickInFlight,
+      busyReleaseDrainPromise,
+      pendingWatcher.waitForIdle(),
+    ].filter(Boolean);
     if (pending.length > 0) {
       await Promise.allSettled(pending);
     }

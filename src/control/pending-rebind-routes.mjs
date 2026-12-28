@@ -1,7 +1,7 @@
 import { normalizeCenterHostId } from '../shared/cluster/target-binding.mjs';
 import { reclaimStalePaneDispatchClaimsWithRows } from '../shared/db/pane-dispatch.mjs';
 import { checkBodyNodeId } from '../shared/dispatch-routing.mjs';
-import { applyPendingRebind, cancelPendingRebind } from '../shared/operations/pending-rebinds.mjs';
+import { applyPendingRebind, cancelPendingRebind, promoteReadyPendingRebinds } from '../shared/operations/pending-rebinds.mjs';
 import { publishDispatchQueued } from './events.mjs';
 import {
   assertConfigPath,
@@ -13,6 +13,62 @@ import {
   parseOptionalExpectedRevision,
 } from './mutation-helpers.mjs';
 import { collectProjectionPathPrefixes, sanitizeProjectionText } from './state-projection.mjs';
+
+/**
+ * Create a serialized auto-promotion trigger for Control Server transition, ack, and release hooks.
+ */
+export function createControlAutoPromoter({
+  db = null,
+  conn = null,
+  events = null,
+  configPath = '',
+  centerNodeId = '',
+  centerHostId = '',
+  getLivenessSnapshot = null,
+  getLiveLivenessSnapshot = null,
+  centerLivenessProbe = 'none',
+  onRebindSettled = null,
+} = {}) {
+  const cleanCenterHostId = normalizeCenterHostId(centerHostId);
+  const effectiveProbe = String(centerLivenessProbe || '').trim().toLowerCase() === 'api' ? 'api' : 'none';
+  let inFlight = Promise.resolve();
+
+  const runPromote = ({ scopeKeys = null, useLiveSnapshot = false } = {}) => {
+    const task = inFlight.then(async () => {
+      let livenessAvailable = true;
+      let localConversations = [];
+      if (effectiveProbe === 'api') {
+        const readSnap = useLiveSnapshot ? getLiveLivenessSnapshot : getLivenessSnapshot;
+        if (typeof readSnap === 'function') {
+          const snap = await readSnap();
+          livenessAvailable = snap?.livenessProbe === 'api';
+          localConversations = Array.isArray(snap?.localConversations) ? snap.localConversations : [];
+        } else {
+          livenessAvailable = false;
+        }
+      }
+      return await promoteReadyPendingRebinds({
+        db,
+        conn,
+        configPath,
+        centerNodeId,
+        centerHostId: cleanCenterHostId,
+        livenessProbe: effectiveProbe,
+        livenessAvailable,
+        localConversations,
+        scopeKeys,
+        events,
+        onControlSettled: onRebindSettled,
+      });
+    });
+    inFlight = task.catch((err) => {
+      console.warn('[control-auto-promote] promotion pass failed:', err?.message || err);
+    });
+    return task;
+  };
+
+  return { promote: runPromote };
+}
 
 /**
  * Register `POST /v1/roles/pending-rebind` onto the Control Server route table.
@@ -29,6 +85,7 @@ export function registerPendingRebindRoutes(
     getLivenessSnapshot = null,
     getLiveLivenessSnapshot = null,
     centerLivenessProbe = 'none',
+    onRebindSettled = null,
   }
 ) {
   const cleanCenterHostId = normalizeCenterHostId(centerHostId);
@@ -64,8 +121,9 @@ export function registerPendingRebindRoutes(
 
         const centerNodeId = ctx.clusterState.centerNodeId;
         let result;
+        let settledControlEvt = null;
         if (action === 'cancel') {
-          result = await cancelPendingRebind({
+          const cancelledRes = await cancelPendingRebind({
             db,
             conn,
             configPath,
@@ -77,6 +135,17 @@ export function registerPendingRebindRoutes(
             expectedRevision,
             events,
           });
+          const { role: cancelledRole, ...publicCancel } = cancelledRes;
+          result = publicCancel;
+          if (cancelledRes.cancelled && cancelledRole === 'control') {
+            settledControlEvt = {
+              action: 'cancel',
+              subscriptionId,
+              memberId: cancelledRes.memberId || '',
+              scopeKey: cancelledRes.scopeKey,
+              role: 'control',
+            };
+          }
         } else {
           let livenessAvailable = true;
           let localConversations = [];
@@ -103,6 +172,15 @@ export function registerPendingRebindRoutes(
               reclaimStalePaneDispatchClaimsWithRows(conn, nowMs, { scopeKey }),
             events,
           });
+          if (applied.subscription?.role === 'control') {
+            settledControlEvt = {
+              action: 'apply',
+              subscriptionId,
+              memberId: applied.memberId || '',
+              scopeKey: applied.scopeKey,
+              role: 'control',
+            };
+          }
           for (const row of applied.beforeBusyCheckResult?.rows || []) {
             if (row.status === 'pending_pane') {
               publishDispatchQueued(events, row, centerNodeId);
@@ -135,6 +213,10 @@ export function registerPendingRebindRoutes(
             lastBindEvent: safeLastBindEvent,
             displaced: safeDisplaced,
           };
+        }
+
+        if (settledControlEvt && typeof onRebindSettled === 'function') {
+          await onRebindSettled(settledControlEvt);
         }
 
         const nowMs = Date.now();

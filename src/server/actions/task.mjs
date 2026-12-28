@@ -5,11 +5,13 @@ import { getSharedDb } from '../../shared/db.mjs';
 import { resolveScopedGithubAccountStrict } from '../../shared/github-accounts.mjs';
 import { postGitHubComment, syncRepo, syncSingleTask } from '../../shared/github-sync.mjs';
 import { performManualTrigger } from '../../shared/operations.mjs';
+import { promoteReadyPendingRebinds } from '../../shared/operations/pending-rebinds.mjs';
 import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
 import { runTickOnce } from '../../shared/orchestrator.mjs';
+import { getConfigPath } from '../../shared/paths.mjs';
 import { APP_ONLY_META, jsonToolResponse } from '../mcp-utils.mjs';
 
-export function registerTaskActions(registerUiAction, { stateRuntime }) {
+export function registerTaskActions(registerUiAction, { hostAdapter = null, stateRuntime }) {
   registerUiAction(
     'ui_read_task',
     {
@@ -150,9 +152,44 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
         memberId: args?.memberId || '',
         slot: args?.slot || '',
       });
+      const livenessProbe = hostAdapter?.capabilities?.livenessProbe || 'none';
+      let livenessAvailable = true;
+      let localConversations = [];
+      if (livenessProbe === 'api') {
+        if (typeof stateRuntime?.resolveHostSessionsSnapshot === 'function') {
+          const snap = await stateRuntime.resolveHostSessionsSnapshot(db, { forceRefresh: true });
+          livenessAvailable = snap?.available === true;
+          localConversations = Array.isArray(snap?.sessions) ? snap.sessions : [];
+        } else if (typeof hostAdapter?.listSessions === 'function') {
+          try {
+            const snap = await hostAdapter.listSessions({
+              background: true,
+              pageSize: 100,
+              env: process.env,
+            });
+            livenessAvailable = snap?.available === true;
+            localConversations = livenessAvailable && Array.isArray(snap?.sessions) ? snap.sessions : [];
+          } catch {
+            livenessAvailable = false;
+          }
+        } else {
+          livenessAvailable = false;
+        }
+      }
+      await promoteReadyPendingRebinds({
+        db,
+        configPath: getConfigPath(),
+        centerNodeId: String(db?.getClusterState?.()?.centerNodeId || '').trim(),
+        centerHostId: hostAdapter?.id || '',
+        livenessProbe,
+        livenessAvailable,
+        localConversations,
+        ...(scopeKey ? { scopeKeys: [scopeKey] } : {}),
+      });
+      const latestCfg = loadConfig();
       return jsonToolResponse({
         released,
-        state: await stateRuntime.buildStateForCall(db, cfg, extra),
+        state: await stateRuntime.buildStateForCall(db, latestCfg, extra),
       });
     }
   );

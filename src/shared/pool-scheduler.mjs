@@ -1,4 +1,25 @@
 import { normalizeLabels } from './factory-protocol.mjs';
+import { getPendingRebind } from './pending-rebinds-store.mjs';
+
+function hasPendingRebind(db, subscriptionId, memberId = '') {
+  if (typeof db?.getKv !== 'function') return false;
+  return Boolean(getPendingRebind(db, { subscriptionId, memberId }));
+}
+
+function buildPendingRebindDrainingResult(db, subscription, slot, routeMode, force) {
+  if (force || !hasPendingRebind(db, subscription.id, '')) return null;
+  return {
+    targets: [
+      {
+        status: 'queued_busy',
+        slot,
+        routeMode,
+        unit: subscription.unit,
+        reason: 'pending_rebind_draining',
+      },
+    ],
+  };
+}
 
 function hasRequiredCapabilities(member, requiredCaps = []) {
   if (!Array.isArray(requiredCaps) || requiredCaps.length === 0) return true;
@@ -25,33 +46,16 @@ export function selectDispatchTargets(
   const subHostId = String(subscription.hostId || '').trim();
 
   // Non-pool single-target modes
-  if (mode === 'notify-only') {
+  if (mode === 'notify-only' || mode === 'active-pane') {
+    const slot = slotOverride || 'default';
+    const draining = buildPendingRebindDrainingResult(db, subscription, slot, mode, force);
+    if (draining) return draining;
     return {
       targets: [
         {
           status: 'ready',
-          slot: slotOverride || 'default',
-          routeMode: 'notify-only',
-          unit: subscription.unit,
-          conversationId: '',
-          memberId: '',
-          nodeId: subNodeId,
-          hostId: subHostId,
-          model: subscription.model || 'inherit',
-          fallbackModels: subscription.fallbackModels || [],
-          isEphemeral: false,
-        },
-      ],
-    };
-  }
-
-  if (mode === 'active-pane') {
-    return {
-      targets: [
-        {
-          status: 'ready',
-          slot: slotOverride || 'default',
-          routeMode: 'active-pane',
+          slot,
+          routeMode: mode,
           unit: subscription.unit,
           conversationId: '',
           memberId: '',
@@ -102,6 +106,8 @@ export function selectDispatchTargets(
         ],
       };
     }
+    const ephemeralDraining = buildPendingRebindDrainingResult(db, subscription, slot, 'ephemeral', force);
+    if (ephemeralDraining) return ephemeralDraining;
     const busyCount = db.countActiveOccupancyForSubscription(subscription.id, nowMs);
     const limit = Math.max(1, Number(subscription.maxConcurrent) || 1);
     if (!force && busyCount >= limit) {
@@ -172,6 +178,8 @@ export function selectDispatchTargets(
         ],
       };
     }
+    const perRoleDraining = buildPendingRebindDrainingResult(db, subscription, slot, 'per-role', force);
+    if (perRoleDraining) return perRoleDraining;
     if (!subscription.conversationId) {
       return {
         targets: [
@@ -331,6 +339,9 @@ export function selectDispatchTargets(
           return false;
         }
         if (!force) {
+          if (hasPendingRebind(db, subscription.id, m.memberId)) {
+            return false;
+          }
           const busy = db.countActiveOccupancyForMember(m.memberId, nowMs, {
             subscriptionId: subscription.id,
           });

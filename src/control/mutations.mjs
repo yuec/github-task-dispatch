@@ -31,7 +31,7 @@ import {
 } from '../shared/operations/pending-rebinds.mjs';
 import { parseScopeKey, resolveSubscriptionScopeKey } from '../shared/scope-key.mjs';
 import { publishDispatchQueued } from './events.mjs';
-import { registerPendingRebindRoutes } from './pending-rebind-routes.mjs';
+import { createControlAutoPromoter, registerPendingRebindRoutes } from './pending-rebind-routes.mjs';
 import { collectProjectionPathPrefixes, sanitizeProjectionText } from './state-projection.mjs';
 import {
   assertConfigPath,
@@ -60,6 +60,7 @@ async function executeRoleBind({
   getLivenessSnapshot = null,
   getLiveLivenessSnapshot = null,
   centerLivenessProbe = 'none',
+  onRebindSettled = null,
 }) {
   const payload = ctx.json;
   if (!isPlainObject(payload)) throw makeHttpError(400, 'INVALID_BIND_PAYLOAD', 'Bind payload must be a JSON object');
@@ -160,6 +161,16 @@ async function executeRoleBind({
     }
   }
 
+  if (result.clearedPending && result.subscription?.role === 'control' && typeof onRebindSettled === 'function') {
+    await onRebindSettled({
+      action: result.noop ? 'noop_clear' : 'direct_bind_clear',
+      subscriptionId: result.subscription.id,
+      memberId: result.resolvedMemberId || '',
+      scopeKey: result.targetScopeKey,
+      role: 'control',
+    });
+  }
+
   const { directoryHash, scope } = buildScopeAndDirectory(conn, db, configPath, result.targetScopeKey, {
     senderNodeId: ctx.senderNodeId,
     centerNodeId,
@@ -254,6 +265,8 @@ export function registerControlMutationRoutes(
     getLivenessSnapshot = null,
     getLiveLivenessSnapshot = null,
     centerLivenessProbe = 'none',
+    onRebindSettled = null,
+    autoPromoter = null,
   }
 ) {
   const cleanCenterHostId = normalizeCenterHostId(centerHostId);
@@ -267,6 +280,7 @@ export function registerControlMutationRoutes(
     getLivenessSnapshot,
     getLiveLivenessSnapshot,
     centerLivenessProbe,
+    onRebindSettled,
   });
   routeTable.set('POST /v1/handshakes/identify', {
     authMode: 'envelope',
@@ -323,7 +337,7 @@ export function registerControlMutationRoutes(
         return await executeRoleBind({
           ctx, conn, db, events, configPath, instanceBootId,
           centerHostId: cleanCenterHostId, allowNonce: true,
-          getLivenessSnapshot, getLiveLivenessSnapshot, centerLivenessProbe,
+          getLivenessSnapshot, getLiveLivenessSnapshot, centerLivenessProbe, onRebindSettled,
         });
       } catch (err) {
         return failRoute(err, configPath);
@@ -416,7 +430,7 @@ export function registerControlMutationRoutes(
         return await executeRoleBind({
           ctx, conn, db, events, configPath, instanceBootId,
           centerHostId: cleanCenterHostId, allowNonce: false,
-          getLivenessSnapshot, getLiveLivenessSnapshot, centerLivenessProbe,
+          getLivenessSnapshot, getLiveLivenessSnapshot, centerLivenessProbe, onRebindSettled,
         });
       } catch (err) {
         return failRoute(err, configPath);
@@ -685,6 +699,21 @@ export function registerControlMutationRoutes(
           slot,
         });
         const nowMs = Date.now();
+        const promoter =
+          autoPromoter ||
+          createControlAutoPromoter({
+            db,
+            conn,
+            events,
+            configPath,
+            centerNodeId: ctx.clusterState.centerNodeId,
+            centerHostId: cleanCenterHostId,
+            getLivenessSnapshot,
+            getLiveLivenessSnapshot,
+            centerLivenessProbe,
+            onRebindSettled,
+          });
+        await promoter.promote({ scopeKeys: [targetScopeKey], useLiveSnapshot: true });
         events.publish({ type: 'scope_updated', data: { scopeKey: targetScopeKey, released } });
         const { directoryHash, scope } = buildScopeAndDirectory(conn, db, configPath, targetScopeKey, {
           senderNodeId: ctx.senderNodeId,
