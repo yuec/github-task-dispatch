@@ -868,23 +868,31 @@ test('AC-4: early MCP exit refuses unverified lock PIDs (1s skew) while still cl
     }
     return realProcessKill.call(process, pid, sig);
   };
+  let aliveRes;
   let unverifiedRes;
   let reuseRes;
   try {
     await mcpA.close();
     await mcpABeforeLock.close();
+    // Test stopSidecarFromLock while mcpAlive is still running, then clear the spoofed lock before
+    // mcpAlive.close() so mcp-server's own handleExit() does not signal sidecarB during shutdown.
+    aliveRes = await stopSidecarFromLock(dirAAlive);
+    fs.rmSync(path.join(dirAAlive, 'sidecar.lock'), { force: true });
     await mcpAlive.close();
     unverifiedRes = await stopSidecarFromLock(dirUnverified);
     reuseRes = await stopSidecarFromLock(dirVerifiedReuse);
   } finally {
     process.kill = realProcessKill;
   }
+  assert.equal(aliveRes.stopped, false);
+  assert.equal(aliveRes.reason, 'pid_not_owned_by_client');
   assert.equal(unverifiedRes.stopped, false);
   assert.equal(unverifiedRes.reason, 'pid_not_owned_by_client');
   assert.equal(reuseRes.stopped, false);
   assert.equal(reuseRes.reason, 'process_start_mismatch');
   assert.equal(signalsToB.length, 0, 'Must send zero non-zero signals to unowned Sidecar B when MCP exited or remained alive');
   assert.equal(isPidAlive(lockB.pid), true, 'Sidecar B must remain untouched');
+  assert.equal(inspectSidecarProcess(lockB.pid, { daemonScriptPath: DAEMON_SCRIPT_PATH }).verified, true, 'Sidecar B must still be live and verified');
 
   // Positive control: a verified child Sidecar created by this test's MCP must still be cleaned up if MCP exits early.
   const dirC = makeTmpDir(t, 'gtd-early-verified-c-');
