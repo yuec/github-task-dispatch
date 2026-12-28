@@ -133,7 +133,7 @@ export function renderControlPlaybook(repo, cliCommand) {
      - 若收到循环依赖（\`cycle\`）或在途任务被补加前置边告警，核查并调整 GitHub \`blocked_by\` 依赖边；
      - 若因 \`rework_limit_exceeded\`（触发 \`maxRework\` 默认 \`3\` 轮返工上限熔断）转入 \`stage:blocked\`，严禁未经排查直接移除 \`stage:blocked\`、跳过 Judge 或强制合并；须汇总历次 \`rc:*\` 归因与阻断摘要，向人类提交简洁决策卡片，待人类明确确认根因与修复路径并执行 \`${cliCommand} task release-slot --repo "${repo}" --number <N> --reset-rework\`（再移除 \`stage:blocked\`）后，流转回对应上游 stage（\`stage:spec\` / \`stage:plan\` / \`stage:work\`）；
      - 其余情况可自动解除则清理阻碍并流转回对应 stage，否则向人类提交决策卡片等待指示。
-   - \`stage:human-gate\`：处理完人工审批拍板（含方案审批、合并放行或非合并类拍板）后，**必须立即在 GitHub 摘除 \`stage:human-gate\` 并流转至下一阶段（\`stage:plan\` / \`stage:work\` / \`stage:merge-queue\` / \`stage:done\`）**，严禁处理完毕后仍残留 \`stage:human-gate\`。
+   - \`stage:human-gate\`：处理完人工审批拍板（含方案审批、合并放行或非合并类拍板）后，**必须立即在 GitHub 摘除 \`stage:human-gate\` 并流转至下一阶段（\`stage:plan\` / \`stage:work\` / \`stage:merge-queue\` / \`stage:done\`）**，严禁处理完毕后仍残留 \`stage:human-gate\`；**凡人工已明确批准（或关联 PR 已全合并）的事项，补建追踪单或推进合入时严禁再挂 \`stage:human-gate\`**，直接流转 \`stage:judge\` / \`stage:merge-queue\`；确需在 GitHub 留痕以配合通知抑制时，可使用标准 \`<!-- gtd:approved -->\` / \`<!-- gtd:approved {"by":"reviewer"} -->\` 注释标记（撤销时用 \`{"status":"revoked"}\`），但讨论或引用示例时严禁把字面量放到反引号外误用。
    - \`stage:merge-queue\`：核验 CI 与 Judge 意见均绿灯后，推进合入并标记 \`stage:done\`；**父跟踪单收口与下游解锁**：合入某父跟踪单的全部子单（核对全部子单编号与依赖末节点均已合入）后，须立即汇总关闭该父跟踪单并标记 \`stage:done\`，确保依赖该父单的下游阶段及时解锁（再按 Rolling-Wave 放行下一波次 \`stage:plan\`）。
 
 ${renderSpecContractSection('control')}
@@ -263,7 +263,7 @@ export function renderJudgePlaybook(repo) {
      - Diff 规模明显超出根因所需（如未拆分导致超阈值大文件净膨胀且无说明）；
      - 擅自弱化/跳过断言以凑绿灯。
 3. 输出结构化评审意见与 **\`rc:*\` 上游分流**：
-   - **全部通过**：签批意见并将关联 Issue 推进到 \`stage:merge-queue\`（高风险或 UI 变更可先交 \`stage:human-gate\`）。
+   - **全部通过**：签批意见并将关联 Issue 推进到 \`stage:merge-queue\`（高风险或 UI 变更可先交 \`stage:human-gate\`；**但凡人工已明确批准或关联 PR 已合并的事项严禁再挂 \`stage:human-gate\`**，直接流转 \`stage:judge\` / \`stage:merge-queue\`；确需留痕配合通知抑制时使用标准 \`<!-- gtd:approved ... -->\` 注释标记，且评审讨论引用字面量时严禁放到反引号外误用）。
    - **存在缺陷（精准归因并上游分流）**：明确列出阻断项，将主因 \`rc:*\` 标签、目标 \`stage:*\` 标签与唤醒注释打在**关联 Issue** 上（并同步清理 PR 上误贴的 \`stage:*\`）：
      - \`rc:code\` / \`rc:ui\` / \`rc:ci-ops\` -> 在关联 Issue 上打回 \`stage:work\`（在关联 Issue 评论附上 \`<!-- wake:worker:rework from=Judge -->\` 方便精确唤醒；PR 评审正文严禁粘贴或反引号引用 \`wake:*\` 注释字面量，统一以「返工标记」说明）
      - \`rc:spec\` -> 在关联 Issue 上打回 \`stage:spec\`（交由 Control 澄清需求口径，不直接打回 Worker）
