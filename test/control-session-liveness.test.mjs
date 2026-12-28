@@ -378,7 +378,14 @@ test('createSessionLivenessCache: short-circuit, single-flight, TTL, force refre
   assert.equal(transitions.length, 4);
   now += 3000;
   mode = 'hang';
-  const timedOutSnap = await cache.getSnapshot();
+  let timedOutSnap;
+  // Keep Node's event loop alive (especially on Node 22) while the cache's unref'd timeoutMs guard fires.
+  const keepAlive = setTimeout(() => {}, 1000);
+  try {
+    timedOutSnap = await cache.getSnapshot();
+  } finally {
+    clearTimeout(keepAlive);
+  }
   assert.deepEqual(timedOutSnap, { livenessProbe: 'none', localConversations: [] });
   assert.equal(transitions.length, 5); // busy -> unknown triggered agent_liveness
   assert.deepEqual(transitions[4], { scopeKeys: [scopeA] });
