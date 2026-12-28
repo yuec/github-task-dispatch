@@ -198,6 +198,7 @@ export async function stopSidecarFromLock(
   const lockPath = path.join(resolvedDataDir, 'sidecar.lock');
   if (!fs.existsSync(lockPath)) {
     // daemon.mjs deletes sidecar.lock just before process.exit(0); drain any tracked child PID still exiting.
+    let lastResult = { stopped: false, reason: 'no_lock' };
     if (owned) {
       const trackedPids = [...new Set([...owned.spawnedPids, ...owned.verifiedPids])];
       for (const trackedPid of trackedPids) {
@@ -205,23 +206,36 @@ export async function stopSidecarFromLock(
         const proc = inspectProcessFn(trackedPid, {
           daemonScriptPath: owned.daemonScriptPath || daemonScriptPath,
         });
-        if (!proc?.verified || !Number.isFinite(proc.startedAtMs) || proc.startedAtMs < owned.createdAtMs - 2000) {
+        const exitingUnverified =
+          !proc?.verified &&
+          (!proc?.command ||
+            proc?.reason === 'unverified_process_identity' ||
+            proc?.reason === 'unverified_process_start');
+        if (!proc?.verified && !exitingUnverified) {
           continue;
         }
-        const verifiedRecord = owned.verifiedInstances?.get(trackedPid);
-        if (verifiedRecord && Math.abs(proc.startedAtMs - verifiedRecord.startedAtMs) > 2000) {
-          continue;
+        if (proc?.verified) {
+          if (!Number.isFinite(proc.startedAtMs) || proc.startedAtMs < owned.createdAtMs - 2000) {
+            continue;
+          }
+          const verifiedRecord = owned.verifiedInstances?.get(trackedPid);
+          if (verifiedRecord && Math.abs(proc.startedAtMs - verifiedRecord.startedAtMs) > 2000) {
+            continue;
+          }
         }
-        const exitWaitDeadline = Date.now() + 1500;
+        const exitWaitDeadline = Date.now() + 2500;
         while (Date.now() < exitWaitDeadline && isPidAliveFn(trackedPid)) {
           await new Promise((r) => setTimeout(r, 25));
         }
-        if (isPidAliveFn(trackedPid)) {
-          return terminateVerifiedSidecarPid(trackedPid, dataDir, { killFn, isPidAliveFn });
+        if (proc?.verified && isPidAliveFn(trackedPid)) {
+          lastResult = await terminateVerifiedSidecarPid(trackedPid, dataDir, {
+            killFn,
+            isPidAliveFn,
+          });
         }
       }
     }
-    return { stopped: false, reason: 'no_lock' };
+    return lastResult;
   }
 
   let lockMeta = null;

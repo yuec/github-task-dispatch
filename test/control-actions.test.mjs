@@ -15,7 +15,13 @@ import { decodePairingCode } from '../src/shared/cluster/pairing.mjs';
 import { loadConfig, saveConfig } from '../src/shared/config.mjs';
 import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import { getHostAdapter } from '../src/shared/hosts/index.mjs';
-import { acquireManagedSidecarLock, releaseManagedSidecarLock } from '../src/shared/hosts/sidecar-launcher.mjs';
+import {
+  acquireManagedSidecarLock,
+  inspectManagedSidecarProcess,
+  releaseManagedSidecarLock,
+  stopManagedSidecar,
+  waitForManagedSidecarStopped,
+} from '../src/shared/hosts/sidecar-launcher.mjs';
 import {
   DAEMON_SCRIPT_PATH,
   WORKTREE_ROOT,
@@ -784,16 +790,58 @@ test('AC-4: stopSidecarFromLock verifies ownership against reused PIDs and exter
   assert.equal(isPidAlive(extDaemon.pid), true, 'External same-name daemon.mjs must remain untouched');
 });
 
+function createChildSignalRecorder(t, prefix = 'gtd-sig-hook-') {
+  const hookDir = makeTmpDir(t, prefix);
+  const hookPath = path.join(hookDir, 'signal-hook.mjs');
+  const logPath = path.join(hookDir, 'signals.ndjson');
+  fs.writeFileSync(
+    hookPath,
+    [
+      "import fs from 'node:fs';",
+      'const logPath = process.env.GTD_TEST_SIGNAL_LOG;',
+      'const realKill = process.kill;',
+      "process.kill = (pid, sig = 'SIGTERM') => {",
+      '  if (sig !== 0 && logPath) {',
+      '    const entry = { mcpPid: process.pid, pid: Number(pid), sig: String(sig), stack: new Error().stack };',
+      "    fs.appendFileSync(logPath, `${JSON.stringify(entry)}\\n`, 'utf8');",
+      '  }',
+      '  return realKill.call(process, pid, sig);',
+      '};',
+    ].join('\n'),
+    'utf8'
+  );
+  const hookUrl = pathToFileURL(hookPath).href;
+  const readSignals = () => {
+    if (!fs.existsSync(logPath)) return [];
+    return fs
+      .readFileSync(logPath, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  };
+  return {
+    extraEnv: {
+      NODE_OPTIONS: `--import=${hookUrl}`,
+      GTD_TEST_SIGNAL_LOG: logPath,
+    },
+    readSignals,
+  };
+}
+
 test('AC-4: early MCP exit refuses unverified lock PIDs (1s skew) while still cleaning up verified child Sidecar', async (t) => {
+  const sigRecorder = createChildSignalRecorder(t);
   const dirA = makeTmpDir(t, 'gtd-early-unverified-a-');
   const dirABeforeLock = makeTmpDir(t, 'gtd-early-before-lock-a-');
   const dirAAlive = makeTmpDir(t, 'gtd-alive-unverified-a-');
-  const mcpA = startMcpStdioClient(t, { dataDir: dirA, hostId: 'codex' });
-  const mcpABeforeLock = startMcpStdioClient(t, { dataDir: dirABeforeLock, hostId: 'codex' });
-  const mcpAlive = startMcpStdioClient(t, { dataDir: dirAAlive, hostId: 'codex' });
+  const dirASigterm = makeTmpDir(t, 'gtd-sigterm-unverified-a-');
+  const mcpA = startMcpStdioClient(t, { dataDir: dirA, hostId: 'codex', extraEnv: sigRecorder.extraEnv });
+  const mcpABeforeLock = startMcpStdioClient(t, { dataDir: dirABeforeLock, hostId: 'codex', extraEnv: sigRecorder.extraEnv });
+  const mcpAlive = startMcpStdioClient(t, { dataDir: dirAAlive, hostId: 'codex', extraEnv: sigRecorder.extraEnv });
+  const mcpASigterm = startMcpStdioClient(t, { dataDir: dirASigterm, hostId: 'codex', extraEnv: sigRecorder.extraEnv });
   await mcpA.init();
   await mcpABeforeLock.init();
   await mcpAlive.init();
+  await mcpASigterm.init();
 
   // Wait >1s so B's daemon.mjs starts strictly after A's MCP initialization,
   // allowing a spoofed lock in A with startedAt = B.startedAt - 1000 to still be >= A.createdAtMs.
@@ -821,6 +869,7 @@ test('AC-4: early MCP exit refuses unverified lock PIDs (1s skew) while still cl
   assert.notEqual(procB.ppid, mcpA.pid);
   assert.notEqual(procB.ppid, mcpABeforeLock.pid);
   assert.notEqual(procB.ppid, mcpAlive.pid);
+  assert.notEqual(procB.ppid, mcpASigterm.pid);
 
   const spoofedLock = (targetDir) => ({
     pid: lockB.pid,
@@ -830,6 +879,7 @@ test('AC-4: early MCP exit refuses unverified lock PIDs (1s skew) while still cl
   });
   fs.writeFileSync(path.join(dirA, 'sidecar.lock'), JSON.stringify(spoofedLock(dirA)));
   fs.writeFileSync(path.join(dirAAlive, 'sidecar.lock'), JSON.stringify(spoofedLock(dirAAlive)));
+  fs.writeFileSync(path.join(dirASigterm, 'sidecar.lock'), JSON.stringify(spoofedLock(dirASigterm)));
 
   // Kill mcpA and mcpABeforeLock BEFORE close() so mcpAliveCheck() is false and both spawnedPids & verifiedPids are empty.
   // mcpABeforeLock also exits before sidecar.lock is written so blockedPids remains completely empty.
@@ -874,27 +924,39 @@ test('AC-4: early MCP exit refuses unverified lock PIDs (1s skew) while still cl
   try {
     await mcpA.close();
     await mcpABeforeLock.close();
-    // Test stopSidecarFromLock while mcpAlive is still running, then clear the spoofed lock before
-    // mcpAlive.close() so mcp-server's own handleExit() does not signal sidecarB during shutdown.
+    // Keep the spoofed lock in dirAAlive and dirASigterm intact throughout both normal close()
+    // and early SIGTERM shutdown so MCP's own handleExit -> releaseManagedSidecarLifecycle path is exercised.
     aliveRes = await stopSidecarFromLock(dirAAlive);
-    fs.rmSync(path.join(dirAAlive, 'sidecar.lock'), { force: true });
     await mcpAlive.close();
+    assert.equal(fs.existsSync(path.join(dirAAlive, 'sidecar.lock')), true, 'Spoofed lock in dirAAlive must stay until close() completes');
+
+    realProcessKill.call(process, mcpASigterm.pid, 'SIGTERM');
+    const sigtermDeadline = Date.now() + 3000;
+    while (isPidAlive(mcpASigterm.pid) && Date.now() < sigtermDeadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(isPidAlive(mcpASigterm.pid), false, 'mcpASigterm must exit after SIGTERM');
+    await mcpASigterm.close();
+    assert.equal(fs.existsSync(path.join(dirASigterm, 'sidecar.lock')), true, 'Spoofed lock in dirASigterm must stay until close() completes');
+
     unverifiedRes = await stopSidecarFromLock(dirUnverified);
     reuseRes = await stopSidecarFromLock(dirVerifiedReuse);
   } finally {
     process.kill = realProcessKill;
   }
+  const childSignalsToB = sigRecorder.readSignals().filter((ev) => ev.pid === lockB.pid);
   assert.equal(aliveRes.stopped, false);
   assert.equal(aliveRes.reason, 'pid_not_owned_by_client');
   assert.equal(unverifiedRes.stopped, false);
   assert.equal(unverifiedRes.reason, 'pid_not_owned_by_client');
   assert.equal(reuseRes.stopped, false);
   assert.equal(reuseRes.reason, 'process_start_mismatch');
-  assert.equal(signalsToB.length, 0, 'Must send zero non-zero signals to unowned Sidecar B when MCP exited or remained alive');
+  assert.equal(signalsToB.length, 0, 'Parent must send zero non-zero signals to unowned Sidecar B');
+  assert.deepEqual(childSignalsToB, [], 'MCP child processes must send zero non-zero signals to unowned Sidecar B');
   assert.equal(isPidAlive(lockB.pid), true, 'Sidecar B must remain untouched');
   assert.equal(inspectSidecarProcess(lockB.pid, { daemonScriptPath: DAEMON_SCRIPT_PATH }).verified, true, 'Sidecar B must still be live and verified');
 
-  // Positive control: a verified child Sidecar created by this test's MCP must still be cleaned up if MCP exits early.
+  // Positive control: a verified child Sidecar created by this test's MCP must still be cleaned up if MCP exits early or normally.
   const dirC = makeTmpDir(t, 'gtd-early-verified-c-');
   const mcpC = startMcpStdioClient(t, { dataDir: dirC, hostId: 'codex' });
   await mcpC.init();
@@ -916,4 +978,148 @@ test('AC-4: early MCP exit refuses unverified lock PIDs (1s skew) while still cl
 
   await mcpC.close();
   assert.equal(isPidAlive(lockC.pid), false, 'Verified Sidecar C must still be terminated even when MCP exited early');
+
+  const dirD = makeTmpDir(t, 'gtd-normal-verified-d-');
+  const mcpD = startMcpStdioClient(t, { dataDir: dirD, hostId: 'codex' });
+  await mcpD.init();
+  const toggleD = parseToolPayload(await mcpD.rpc('tools/call', {
+    name: 'ui_action',
+    arguments: { action: 'ui_control_server_toggle', params: { enabled: true, scope: 'local' } },
+  }, 15_000));
+  assert.equal(toggleD.body?.ok, true);
+  const lockD = JSON.parse(fs.readFileSync(path.join(dirD, 'sidecar.lock'), 'utf8'));
+  assert.ok(Number.isInteger(lockD.pid) && isPidAlive(lockD.pid));
+  await mcpD.close();
+  const dDeadline = Date.now() + 3000;
+  while (isPidAlive(lockD.pid) && Date.now() < dDeadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(isPidAlive(lockD.pid), false, 'Verified Sidecar D must be terminated on normal close()');
+});
+
+test('AC-6: stopManagedSidecar enforces OS dataDir ownership and waitForManagedSidecarStopped waits after lock removal', async (t) => {
+  const sigRecorder = createChildSignalRecorder(t, 'gtd-ac6-hook-');
+  const dirB = makeTmpDir(t, 'gtd-ac6-sidecar-b-');
+  saveConfig({ version: 1, dispatchEnabled: false, repos: [], subscriptions: [] }, path.join(dirB, 'config.json'));
+  const sidecarB = spawn(process.execPath, [DAEMON_SCRIPT_PATH], {
+    cwd: WORKTREE_ROOT,
+    detached: true,
+    stdio: 'ignore',
+    env: { ...process.env, GTD_HOST_ID: 'codex', GITHUB_TASK_DISPATCH_DATA_DIR: dirB },
+  });
+  registerOwnedSidecar(t, { dataDir: dirB, pid: sidecarB.pid, createdAtMs: Date.now() - 2000 });
+  const lockBPath = path.join(dirB, 'sidecar.lock');
+  const lockBDeadline = Date.now() + 5000;
+  while (!fs.existsSync(lockBPath) && Date.now() < lockBDeadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(fs.existsSync(lockBPath), true, 'Sidecar B must create sidecar.lock');
+  const lockB = JSON.parse(fs.readFileSync(lockBPath, 'utf8'));
+  assert.equal(inspectManagedSidecarProcess(sidecarB.pid, { dataDir: dirB }).verified, true);
+  const mismatchInspect = inspectManagedSidecarProcess(sidecarB.pid, { dataDir: makeTmpDir(t, 'gtd-ac6-other-') });
+  assert.equal(mismatchInspect.verified, false);
+  assert.equal(mismatchInspect.reason, 'data_dir_mismatch');
+
+  const extHostDir = makeTmpDir(t, 'gtd-ac6-ext-');
+  const extDaemonScript = path.join(extHostDir, 'daemon.mjs');
+  fs.writeFileSync(extDaemonScript, 'setInterval(() => {}, 1000);\n', 'utf8');
+  const extDaemon = spawn(process.execPath, [extDaemonScript], { stdio: 'ignore' });
+  onCleanup(t, () => {
+    if (isPidAlive(extDaemon.pid)) {
+      try { extDaemon.kill('SIGKILL'); } catch (err) { if (err?.code !== 'ESRCH') throw err; }
+    }
+  });
+  assert.ok(Number.isInteger(extDaemon.pid) && isPidAlive(extDaemon.pid));
+
+  const dirA = makeTmpDir(t, 'gtd-ac6-spoof-a-');
+  const lockAPath = path.join(dirA, 'sidecar.lock');
+  fs.writeFileSync(
+    lockAPath,
+    JSON.stringify({ pid: lockB.pid, dataDir: dirA, startedAt: Number(lockB.startedAt) - 1000, mode: 'host-managed' })
+  );
+
+  const killedCalls = [];
+  const resSpoofedB = stopManagedSidecar({
+    dataDir: dirA,
+    killFn: (pid, sig) => killedCalls.push({ pid, sig }),
+  });
+  assert.equal(resSpoofedB.stopped, false);
+  assert.equal(resSpoofedB.reason, 'data_dir_mismatch');
+  assert.deepEqual(killedCalls, []);
+
+  // Pre-existing spoofed lock in dirA must not crash MCP startup (prepareManagedSidecarLifecycle) or signal Sidecar B.
+  const mcpA = startMcpStdioClient(t, { dataDir: dirA, hostId: 'codex', extraEnv: sigRecorder.extraEnv });
+  await mcpA.init();
+  await mcpA.close();
+  assert.deepEqual(sigRecorder.readSignals().filter((ev) => ev.pid === lockB.pid), []);
+
+  fs.writeFileSync(
+    lockAPath,
+    JSON.stringify({ pid: extDaemon.pid, dataDir: dirA, startedAt: Date.now(), mode: 'host-managed' })
+  );
+  const resExt = stopManagedSidecar({
+    dataDir: dirA,
+    killFn: (pid, sig) => killedCalls.push({ pid, sig }),
+  });
+  assert.equal(resExt.stopped, false);
+  assert.equal(resExt.reason, 'not_sidecar_process');
+  assert.deepEqual(killedCalls, []);
+
+  const resUnverified = stopManagedSidecar({
+    dataDir: dirB,
+    inspectProcessFn: () => ({ verified: false, reason: 'unverified_process_ownership' }),
+    killFn: (pid, sig) => killedCalls.push({ pid, sig }),
+  });
+  assert.equal(resUnverified.stopped, false);
+  assert.equal(resUnverified.reason, 'unverified_process_ownership');
+  assert.deepEqual(killedCalls, []);
+
+  const resMismatchInstance = stopManagedSidecar({
+    dataDir: dirB,
+    expectedInstance: { pid: sidecarB.pid, startedAt: Number(lockB.startedAt) - 500, dataDir: dirB },
+    killFn: (pid, sig) => killedCalls.push({ pid, sig }),
+  });
+  assert.equal(resMismatchInstance.stopped, false);
+  assert.equal(resMismatchInstance.reason, 'started_at_mismatch');
+  assert.deepEqual(killedCalls, []);
+
+  // waitForManagedSidecarStopped must continue waiting when sidecar.lock is unlinked before the PID finishes exiting.
+  const waitDir = makeTmpDir(t, 'gtd-ac6-wait-');
+  const waitLockPath = path.join(waitDir, 'sidecar.lock');
+  fs.writeFileSync(waitLockPath, JSON.stringify({ pid: 99123, dataDir: waitDir, startedAt: Date.now() }));
+  let pollStep = 0;
+  let simAlive = true;
+  const waitedAfterUnlink = await waitForManagedSidecarStopped({
+    dataDir: waitDir,
+    timeoutMs: 500,
+    intervalMs: 10,
+    isPidAliveFn: (pid) => (pid === 99123 ? simAlive : false),
+    sleepFn: async () => {
+      pollStep += 1;
+      if (pollStep === 1) fs.rmSync(waitLockPath, { force: true });
+      if (pollStep >= 3) simAlive = false;
+    },
+  });
+  assert.equal(waitedAfterUnlink, true);
+  assert.equal(pollStep, 3, 'Must keep polling after sidecar.lock disappears until tracked PID exits');
+
+  const waitTimeoutRes = await waitForManagedSidecarStopped({
+    dataDir: waitDir,
+    pid: 99124,
+    timeoutMs: 40,
+    intervalMs: 10,
+    isPidAliveFn: (pid) => pid === 99124,
+    sleepFn: async () => new Promise((r) => setTimeout(r, 15)),
+  });
+  assert.equal(waitTimeoutRes, false, 'Must return false when pre-known PID stays alive after lock removal');
+
+  // Positive control: legitimate Sidecar B is verified and stopped cleanly.
+  assert.equal(isPidAlive(sidecarB.pid), true);
+  assert.equal(isPidAlive(extDaemon.pid), true);
+  const resStopB = stopManagedSidecar({ dataDir: dirB });
+  assert.equal(resStopB.stopped, true);
+  assert.equal(resStopB.pid, sidecarB.pid);
+  const waitedB = await waitForManagedSidecarStopped({ dataDir: dirB, pid: sidecarB.pid, timeoutMs: 5000, intervalMs: 25 });
+  assert.equal(waitedB, true);
+  assert.equal(isPidAlive(sidecarB.pid), false);
 });
