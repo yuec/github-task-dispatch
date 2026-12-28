@@ -19,6 +19,7 @@ import {
   stopManagedSidecar,
   waitForManagedSidecarStopped,
 } from '../shared/hosts/sidecar-launcher.mjs';
+import { getPendingRebindsMap, promoteReadyPendingRebinds } from '../shared/operations/pending-rebinds.mjs';
 import { getDataDir } from '../shared/paths.mjs';
 import {
   collectLanCandidateUrls,
@@ -339,7 +340,7 @@ async function handlePeersList({ flags, env }) {
   }
 }
 
-async function handlePeersRevoke({ flags, extraPos, env }) {
+async function handlePeersRevoke({ flags, extraPos, env, configPath = '' }) {
   const nodeId = String(getStrFlag(flags, 'node-id', 'node') || extraPos[0] || '').trim();
   if (!nodeId) {
     throw new Error('--node-id <nodeId> is required');
@@ -351,6 +352,27 @@ async function handlePeersRevoke({ flags, extraPos, env }) {
     if (res.status === 'not_found') {
       throw new Error(`Trusted peer not found: ${nodeId}`);
     }
+    let promotedRebindCount = 0;
+    const resolvedConfigPath = configPath
+      ? path.resolve(configPath)
+      : path.join(dataDir, 'config.json');
+    if (
+      res.status === 'revoked' &&
+      fs.existsSync(resolvedConfigPath) &&
+      Object.keys(getPendingRebindsMap(db)).length > 0
+    ) {
+      const centerNodeId = String(getClusterState(db.conn)?.centerNodeId || '').trim();
+      const promoRes = await promoteReadyPendingRebinds({
+        db,
+        configPath: resolvedConfigPath,
+        centerNodeId,
+        livenessProbe: 'api',
+        livenessAvailable: false,
+        nowMs: res.revokedAt || Date.now(),
+        dataDir,
+      });
+      promotedRebindCount = Array.isArray(promoRes?.promoted) ? promoRes.promoted.length : 0;
+    }
     return {
       ok: true,
       exitCode: 0,
@@ -360,6 +382,8 @@ async function handlePeersRevoke({ flags, extraPos, env }) {
         nodeId,
         ...(res.revokedAt !== undefined ? { revokedAt: res.revokedAt } : {}),
         ...(res.saltEpoch !== undefined ? { saltEpoch: res.saltEpoch } : {}),
+        ...(res.reconciledDispatchCount !== undefined ? { reconciledDispatchCount: res.reconciledDispatchCount } : {}),
+        ...(promotedRebindCount > 0 ? { promotedRebindCount } : {}),
       },
       text: '',
     };

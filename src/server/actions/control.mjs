@@ -15,7 +15,8 @@ import { applyGlobalConfigPatch, loadConfig, saveConfig, withConfigLock } from '
 import { getSharedDb } from '../../shared/db.mjs';
 import { isProcessAlive, readSidecarLockMetadata } from '../../shared/hosts/sidecar-launcher.mjs';
 import { getSidecarHealth } from '../../shared/operations.mjs';
-import { getDataDir } from '../../shared/paths.mjs';
+import { getPendingRebindsMap, promoteReadyPendingRebinds } from '../../shared/operations/pending-rebinds.mjs';
+import { getConfigPath, getDataDir } from '../../shared/paths.mjs';
 import { parseScopeKey, resolveScopeComponents } from '../../shared/scope-key.mjs';
 import { collectLanCandidateUrls, parseExplicitControlHost, parseExplicitControlPort, resolveDefaultControlDisplayName } from '../../sidecar/control-host.mjs';
 import { isThinClientConfig } from '../client-state.mjs';
@@ -426,10 +427,42 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
       if (localNodeId && nodeId === localNodeId) throw new Error('Self-revocation is forbidden');
       const res = db.revokePeerAndRotateSalt(nodeId);
       if (res.status === 'not_found') throw new Error(`Trusted peer not found: ${nodeId}`);
+      let promotedRebindCount = 0;
+      if (res.status === 'revoked' && Object.keys(getPendingRebindsMap(db)).length > 0) {
+        let livenessProbe = hostAdapter?.capabilities?.livenessProbe === 'api' ? 'api' : 'none';
+        let livenessAvailable = true;
+        let localConversations = [];
+        if (livenessProbe === 'api' && typeof stateRuntime?.resolveHostSessionsSnapshot === 'function') {
+          try {
+            const snap = await stateRuntime.resolveHostSessionsSnapshot(db, { forceRefresh: true });
+            livenessAvailable = snap?.available === true;
+            localConversations = Array.isArray(snap?.sessions) ? snap.sessions : [];
+          } catch (err) {
+            console.error('[control] resolveHostSessionsSnapshot failed after peer revoke:', err?.message || err);
+            livenessAvailable = false;
+          }
+        } else if (livenessProbe === 'api') {
+          livenessAvailable = false;
+        }
+        const promoRes = await promoteReadyPendingRebinds({
+          db,
+          configPath: getConfigPath(),
+          centerNodeId: localNodeId,
+          centerHostId: hostAdapter?.id || '',
+          livenessProbe,
+          livenessAvailable,
+          localConversations,
+          nowMs: res.revokedAt || Date.now(),
+          dataDir,
+        });
+        promotedRebindCount = Array.isArray(promoRes?.promoted) ? promoRes.promoted.length : 0;
+      }
       return jsonToolResponse({
         ok: true, status: res.status, nodeId,
         ...(res.revokedAt !== undefined ? { revokedAt: res.revokedAt } : {}),
         ...(res.saltEpoch !== undefined ? { saltEpoch: res.saltEpoch } : {}),
+        ...(res.reconciledDispatchCount !== undefined ? { reconciledDispatchCount: res.reconciledDispatchCount } : {}),
+        ...(promotedRebindCount > 0 ? { promotedRebindCount } : {}),
         state: await stateRuntime.buildStateForCall(db, loadConfig(), extra),
       });
     }
