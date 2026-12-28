@@ -1499,3 +1499,208 @@ test('AC-1/AC-3 Judge Round-3 regressions: implicit Center empty hostId probes a
   assert.equal(diskAfterIdleNew.hostId, 'codex');
   assert.equal(diskAfterIdleNew.conversationId, 'conv-codex-idle-new');
 });
+
+test('AC-3 r3 CLI explicit --conversation anti-pollution regression matrix', async (t) => {
+  const { centerDir, cfgPath, db } = seedFixture(t);
+  useIsolatedDataDir(t, centerDir);
+  const { upsertSubscription, saveConfig } = await import('../src/shared/config.mjs');
+
+  let lsMode = 'idle';
+  let lsProbeCount = 0;
+  const lsSrv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      let body = {};
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      } catch {
+        body = {};
+      }
+      if (body.pageSize === 50) {
+        lsProbeCount += 1;
+      }
+      const runState = lsMode === 'running' ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        conversations: [
+          { id: 'conv-plan-center-1', state: { runState } },
+          { id: 'conv-plan-new-2', state: { runState } },
+        ],
+      }));
+    });
+  });
+  await new Promise((resolve) => lsSrv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => lsSrv.close(resolve)));
+
+  const buildCleanCliEnv = (overrides = {}) => {
+    const env = {
+      ...process.env,
+      GITHUB_TASK_DISPATCH_DATA_DIR: centerDir,
+      GITHUB_TASK_DISPATCH_CODEX_BIN: '/nonexistent/codex',
+      ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsSrv.address().port}`,
+      ANTIGRAVITY_CSRF_TOKEN: 'r3-mock-csrf',
+    };
+    for (const k of [
+      'GTD_HOST_ID',
+      'GTD_HOST',
+      'ANTIGRAVITY_CONVERSATION_ID',
+      'ANTIGRAVITY_PROJECT_ID',
+      'CLAUDE_CODE_SESSION_ID',
+      'GTD_CONVERSATION_ID',
+      'MCP_CONVERSATION_ID',
+      'CODEX_THREAD_ID',
+    ]) {
+      delete env[k];
+    }
+    return { ...env, ...overrides };
+  };
+
+  const reseedPlanner = () => {
+    let cfg = readDiskConfig(cfgPath);
+    cfg = upsertSubscription(cfg, {
+      id: 'sub:alpha:planner',
+      scopeKey: SCOPE_ALPHA,
+      repo: 'acme/alpha',
+      name: 'Planner',
+      unit: 'Planner',
+      role: 'planner',
+      routeMode: 'per-role',
+      nodeId: '',
+      hostId: 'antigravity',
+      conversationId: 'conv-plan-center-1',
+      model: 'pro',
+      fallbackModels: ['flash', 'pro'],
+      enabled: true,
+    }).config;
+    saveConfig(cfg, cfgPath);
+    db.setKv('pending_rebinds', {}, Date.now());
+  };
+
+  // 1. window bind same-value collision (CODEX_THREAD_ID === --conversation, no --host, no GTD_HOST_ID)
+  reseedPlanner();
+  lsMode = 'idle';
+  lsProbeCount = 0;
+  const sameConvIdle = await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--conversation', 'conv-plan-center-1'],
+    { env: buildCleanCliEnv({ CODEX_THREAD_ID: 'conv-plan-center-1' }), configPath: cfgPath }
+  );
+  assert.equal(lsProbeCount, 1);
+  assert.equal(sameConvIdle.data.pending, false);
+  assert.equal(sameConvIdle.data.noop, true, 'same-value explicit --conversation must remain noop on antigravity');
+  assert.equal(sameConvIdle.data.host, undefined);
+  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner').hostId, 'antigravity');
+
+  lsMode = 'running';
+  lsProbeCount = 0;
+  const sameConvRunning = await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--conversation', 'conv-plan-center-1'],
+    { env: buildCleanCliEnv({ CODEX_THREAD_ID: 'conv-plan-center-1' }), configPath: cfgPath }
+  );
+  assert.equal(lsProbeCount, 1);
+  assert.equal(sameConvRunning.data.pending, false);
+  assert.equal(sameConvRunning.data.noop, true, 'same-value explicit --conversation while RUNNING must be noop without pendingRebind');
+  assert.equal(db.getKv('pending_rebinds', {})['sub:alpha:planner:'], undefined);
+
+  // 2. window bind different-value control (CODEX_THREAD_ID !== --conversation, no --host, no GTD_HOST_ID)
+  reseedPlanner();
+  lsMode = 'idle';
+  lsProbeCount = 0;
+  const diffConvIdle = await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--conversation', 'conv-plan-new-2'],
+    { env: buildCleanCliEnv({ CODEX_THREAD_ID: 'cx-other-999' }), configPath: cfgPath }
+  );
+  assert.equal(lsProbeCount, 1);
+  assert.equal(diffConvIdle.data.pending, false);
+  assert.equal(diffConvIdle.data.noop, false);
+  const diskAfterDiff = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner');
+  assert.equal(diskAfterDiff.hostId, 'antigravity');
+  assert.equal(diskAfterDiff.conversationId, 'conv-plan-new-2');
+
+  // 3. window identify same-value collision & different-value control (valid --nonce, no --host, no GTD_HOST_ID)
+  for (const [label, codexThreadId, nonce] of [
+    ['same-value', 'conv-plan-center-1', 'nonce-r3-id-same-1'],
+    ['diff-value', 'cx-other-999', 'nonce-r3-id-diff-1'],
+  ]) {
+    const idRes = await runCli(
+      ['window', 'identify', '--conversation', 'conv-plan-center-1', '--nonce', nonce],
+      { env: buildCleanCliEnv({ CODEX_THREAD_ID: codexThreadId }), configPath: cfgPath }
+    );
+    assert.equal(idRes.data.host, undefined, `${label}: window identify response must omit host`);
+    assert.equal(db.getKv('identified_window', {}).host, undefined, `${label}: identified_window KV must omit host`);
+    assert.equal(getIdentifyNonceResult(db, nonce)?.host, undefined, `${label}: identify_nonces KV must omit host`);
+  }
+
+  // 4. Clearing mode isolation (--mode ephemeral / unbind and whitespace-padded variants, LS idle)
+  lsMode = 'idle';
+  for (const rawMode of ['ephemeral', 'unbind', ' ephemeral ', ' unbind ']) {
+    const trimmedMode = rawMode.trim();
+    for (const extraConvArgs of [[], ['--conversation', 'cx-clear-1']]) {
+      reseedPlanner();
+      const clearRes = await runCli(
+        ['window', 'bind', '--sub', 'sub:alpha:planner', '--mode', rawMode, ...extraConvArgs],
+        { env: buildCleanCliEnv({ CODEX_THREAD_ID: 'cx-clear-1' }), configPath: cfgPath }
+      );
+      assert.equal(clearRes.data.pending, false, `mode=${JSON.stringify(rawMode)} must not queue pendingRebind`);
+      assert.equal(clearRes.data.host, undefined, `mode=${JSON.stringify(rawMode)} must not leak env host`);
+      const diskSub = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner');
+      assert.equal(diskSub.hostId, 'antigravity', `mode=${JSON.stringify(rawMode)} must preserve antigravity hostId`);
+      assert.equal(diskSub.conversationId, '', `mode=${JSON.stringify(rawMode)} must clear conversationId`);
+      if (trimmedMode === 'ephemeral') {
+        assert.equal(diskSub.routeMode, 'ephemeral');
+      } else {
+        assert.equal(diskSub.routeMode, 'per-role');
+      }
+    }
+  }
+
+  // 5. Positive preservation controls
+  // 5a. Explicit --host codex --conversation conv-plan-center-1 (no GTD_HOST_ID, no CODEX_THREAD_ID, LS idle)
+  reseedPlanner();
+  lsMode = 'idle';
+  lsProbeCount = 0;
+  const explicitCodex = await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--host', 'codex', '--conversation', 'conv-plan-center-1'],
+    { env: buildCleanCliEnv(), configPath: cfgPath }
+  );
+  assert.equal(lsProbeCount, 1);
+  assert.equal(explicitCodex.data.pending, false);
+  assert.equal(explicitCodex.data.noop, false);
+  assert.equal(explicitCodex.data.host, 'codex');
+  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner').hostId, 'codex');
+
+  // 5b. Omit --conversation with CODEX_THREAD_ID='cx-auto-1' (no --host, no GTD_HOST_ID, LS idle)
+  reseedPlanner();
+  const autoIdentify = await runCli(
+    ['window', 'identify', '--nonce', 'nonce-r3-auto-1'],
+    { env: buildCleanCliEnv({ CODEX_THREAD_ID: 'cx-auto-1' }), configPath: cfgPath }
+  );
+  assert.equal(autoIdentify.data.conversationId, 'cx-auto-1');
+  assert.equal(autoIdentify.data.host, 'codex');
+  assert.equal(db.getKv('identified_window', {}).host, 'codex');
+  assert.equal(getIdentifyNonceResult(db, 'nonce-r3-auto-1')?.host, 'codex');
+
+  const autoBind = await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner'],
+    { env: buildCleanCliEnv({ CODEX_THREAD_ID: 'cx-auto-1' }), configPath: cfgPath }
+  );
+  assert.equal(autoBind.data.pending, false);
+  assert.equal(autoBind.data.noop, false);
+  assert.equal(autoBind.data.conversationId, 'cx-auto-1');
+  assert.equal(autoBind.data.host, 'codex');
+  const diskAfterAuto = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner');
+  assert.equal(diskAfterAuto.hostId, 'codex');
+  assert.equal(diskAfterAuto.conversationId, 'cx-auto-1');
+
+  // 5c. GTD_HOST_ID=codex + --conversation cx-same (no --host) resolves hostId='codex' via centerAdapter
+  reseedPlanner();
+  const envHostBind = await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--conversation', 'cx-same'],
+    { env: buildCleanCliEnv({ GTD_HOST_ID: 'codex' }), configPath: cfgPath }
+  );
+  assert.equal(envHostBind.data.pending, false);
+  assert.equal(envHostBind.data.noop, false);
+  const diskAfterEnvHost = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner');
+  assert.equal(diskAfterEnvHost.hostId, 'codex');
+  assert.equal(diskAfterEnvHost.conversationId, 'cx-same');
+});

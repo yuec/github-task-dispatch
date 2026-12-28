@@ -367,12 +367,9 @@ export async function runCli(
         if (!convId) {
           throw new Error(`Invalid conversationId: ${explicitConv}`);
         }
-        if (detectedEnv.conversationId && convId === detectedEnv.conversationId) {
-          inferredEnvHost = detectedEnv.host;
-        }
       } else {
         convId = detectedEnv.conversationId;
-        inferredEnvHost = detectedEnv.host;
+        inferredEnvHost = detectedEnv.conversationId ? detectedEnv.host : '';
       }
       data = await opIdentifyWindow(db, {
         conversationId: convId,
@@ -391,7 +388,7 @@ export async function runCli(
       if (!subscriptionId) {
         throw new Error('--sub <subscriptionId> is required');
       }
-      const windowMode = getStrFlag(flags, 'mode', 'window-mode') || '';
+      const windowMode = (getStrFlag(flags, 'mode', 'window-mode') || '').trim();
       const isClearingMode = windowMode === 'ephemeral' || windowMode === 'unbind';
       const explicitHost = getStrFlag(flags, 'host');
       const explicitConv = getStrFlag(flags, 'conversation', 'conversation-id');
@@ -404,12 +401,9 @@ export async function runCli(
           if (!convId) {
             throw new Error(`Invalid conversationId: ${explicitConv}`);
           }
-          if (detectedEnv.conversationId && convId === detectedEnv.conversationId) {
-            inferredEnvHost = detectedEnv.host;
-          }
         } else {
           convId = detectedEnv.conversationId;
-          inferredEnvHost = detectedEnv.host;
+          inferredEnvHost = detectedEnv.conversationId ? detectedEnv.host : '';
         }
       }
       data = await opBindConversation(db, cfg, {
