@@ -1,10 +1,12 @@
 import { normalizeConversationId, normalizeRepoSlug } from '../config.mjs';
 import { getKv, setKv } from '../db/coordination.mjs';
 import { runImmediateWithRetry } from '../db/migrations.mjs';
+import { resolveScopeComponents } from '../scope-key.mjs';
 
 export const IDENTIFY_NONCE_TTL_MS = 30 * 60_000;
 export const MAX_IDENTIFY_NONCE_ENTRIES = 50;
 export const MAX_BIND_EVENT_ENTRIES = 100;
+const MAX_CONVERSATION_REPO_BINDINGS = 200;
 
 export function normalizeHostAdapter(raw) {
   const val = String(raw || '').trim().toLowerCase();
@@ -204,6 +206,7 @@ export function recordBindEvent(
     host = '',
     hostId = '',
     nodeId = '',
+    noop = false,
   } = {},
   { nowMs = Date.now() } = {}
 ) {
@@ -224,6 +227,7 @@ export function recordBindEvent(
     ...(cleanHost ? { host: cleanHost } : {}),
     ...(cleanHostId ? { hostId: cleanHostId } : {}),
     ...(cleanNodeId ? { nodeId: cleanNodeId } : {}),
+    ...(noop ? { noop: true } : {}),
     boundAt: nowMs,
   };
   const bucketKey = buildBindEventBucketKey(cleanSubId, cleanMemberId);
@@ -264,4 +268,39 @@ export function getBindEventRecord(dbOrConn, { subscriptionId = '', memberId = '
     return last;
   }
   return null;
+}
+
+/**
+ * Persist a conversationId -> repo/scopeKey binding into `conversation_repo_bindings` KV.
+ */
+export function writeConversationRepoBinding(dbOrConn, conversationId, repoOrSub, { nowMs = Date.now() } = {}) {
+  const convId = normalizeConversationId(conversationId);
+  const scope = resolveScopeComponents(
+    typeof repoOrSub === 'string' ? { repo: repoOrSub } : repoOrSub || {},
+    { allowSubscriptionOverride: true }
+  );
+  if (!dbOrConn || !convId || !scope?.repo || !scope?.scopeKey) return '';
+  try {
+    runImmediateKvTx(dbOrConn, ({ getKv: txGetKv, setKv: txSetKv }) => {
+      const prev = txGetKv('conversation_repo_bindings', {});
+      const map = prev && typeof prev === 'object' ? { ...prev } : {};
+      map[convId] = {
+        scopeKey: scope.scopeKey,
+        gitHost: scope.gitHost,
+        accountId: scope.accountId,
+        repo: scope.repo,
+        updatedAt: nowMs,
+      };
+      txSetKv(
+        'conversation_repo_bindings',
+        trimKvMapByUpdatedAt(map, MAX_CONVERSATION_REPO_BINDINGS, 'updatedAt'),
+        nowMs
+      );
+    });
+  } catch (err) {
+    if (process.env.GTD_DEBUG === '1') {
+      console.error('[handshake-store] writeConversationRepoBinding failed:', err?.message || err);
+    }
+  }
+  return scope.repo;
 }

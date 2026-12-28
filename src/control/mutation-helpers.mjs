@@ -66,7 +66,7 @@ export function createKvTarget(conn, db) {
 export function buildScopeAndDirectory(conn, db, configPath, scopeKey, { senderNodeId, centerNodeId, centerHostId = '', nowMs, getLivenessSnapshot = null }) {
   const connOrDb = db || conn;
   const rawCfg = readControlConfig(configPath);
-  const dir = buildSanitizedDirectoryProjection(connOrDb, configPath, { scopeKey, nowMs, rawCfg });
+  const dir = buildSanitizedDirectoryProjection(connOrDb, configPath, { scopeKey, nowMs, rawCfg, senderNodeId, centerNodeId });
   const livenessSnap = scopeKey && typeof getLivenessSnapshot === 'function' ? getLivenessSnapshot() : null;
   const scope = scopeKey
     ? buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, nowMs, { db, senderNodeId, centerNodeId, centerHostId, rawCfg, ...(livenessSnap || {}) })

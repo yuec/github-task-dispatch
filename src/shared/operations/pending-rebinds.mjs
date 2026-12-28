@@ -1,0 +1,564 @@
+import { normalizeConversationId } from '../config.mjs';
+import { countActiveOccupancyForMember, countActiveOccupancyForSubscription } from '../db/layer2-subscriptions.mjs';
+import { promotePendingRebind } from '../pending-rebinds-promote.mjs';
+import {
+  PENDING_REBINDS_KV_KEY,
+  assertPendingRevisionMatches,
+  buildPendingRebindBucketKey,
+  buildScopePatchForPendingRecord,
+  commitBindConfigAndKv,
+  computeNormalizedBindTarget,
+  deletePendingRebind,
+  emitOutcomeSignalAndEvents,
+  getPendingRebind,
+  getPendingRebindsMap,
+  isBindingTargetBusy,
+  isPlainObject,
+  listPendingRebindsForScope,
+  loadConfigForBind,
+  loadValidatedSubAndMember,
+  makePendingRebindError,
+  projectSanitizedPendingRebinds,
+  pruneOrphanPendingRebindsForSubscription,
+  resolveBindContext,
+  runImmediateKvTx,
+  runWithOptionalConfigLock,
+  sanitizePendingRebindRecord,
+} from '../pending-rebinds-store.mjs';
+import {
+  getIdentifyNonceResult,
+  normalizeHostAdapter,
+  normalizeIdentifyNonce,
+  recordBindEvent,
+  recordIdentifyNonce,
+} from './handshake-store.mjs';
+
+export {
+  PENDING_REBINDS_KV_KEY,
+  buildPendingRebindBucketKey,
+  deletePendingRebind,
+  getPendingRebind,
+  getPendingRebindsMap,
+  isBindingTargetBusy,
+  listPendingRebindsForScope,
+  projectSanitizedPendingRebinds,
+  promotePendingRebind,
+  pruneOrphanPendingRebindsForSubscription,
+  sanitizePendingRebindRecord,
+};
+
+/**
+ * Shared CAS + SQLite BEGIN IMMEDIATE binding entry point used by Control routes,
+ * UI actions, and CLI/MCP `opBindConversation`. Queues into `pending_rebinds` when busy.
+ */
+export async function executeBindWithPendingRebind({
+  db = null,
+  conn = null,
+  cfg = null,
+  configPath = '',
+  strictConfig = false,
+  subscriptionId,
+  memberId = '',
+  conversationId = '',
+  windowMode = '',
+  model,
+  fallbackModels,
+  hostProjectId = '',
+  nodeId,
+  hostId,
+  host = '',
+  senderNodeId = '',
+  centerNodeId = '',
+  centerHostId = '',
+  requestedByNodeId = '',
+  requestedByHostId = '',
+  nonce = '',
+  allowNonce = false,
+  omitWorkspaceFields = true,
+  livenessProbe = 'none',
+  livenessAvailable = true,
+  localConversations = [],
+  expectedRevision = undefined,
+  reason = '',
+  events = null,
+  emitSignal = true,
+  dataDir = '',
+} = {}) {
+  const {
+    dbTarget,
+    sqlConn,
+    kvTarget,
+    cleanSubId,
+    targetConfigPath,
+    cleanCenterNodeId,
+    actorNodeId,
+  } = resolveBindContext({ db, conn, configPath, subscriptionId, centerNodeId, senderNodeId });
+  if (!cleanSubId) {
+    throw makePendingRebindError(400, 'INVALID_SUBSCRIPTION_ID', 'subscriptionId is required');
+  }
+  const cleanNonce = allowNonce ? normalizeIdentifyNonce(nonce) : '';
+  const cleanHost = normalizeHostAdapter(host);
+  const cleanCenterHostId = String(centerHostId || '').trim();
+
+  const lockResult = await runWithOptionalConfigLock(targetConfigPath, () => {
+    const currentCfg = loadConfigForBind(targetConfigPath, cfg, { strictConfig });
+    const {
+      subScopeById,
+      existingSub,
+      existingMember,
+      resolvedMemberId,
+      targetScopeKey,
+    } = loadValidatedSubAndMember(currentCfg, cleanSubId, memberId, actorNodeId, cleanCenterNodeId);
+
+    const norm = computeNormalizedBindTarget({
+      existingSub,
+      existingMember,
+      windowMode,
+      conversationId,
+      nodeId,
+      hostId,
+      senderNodeId: actorNodeId,
+      centerNodeId: cleanCenterNodeId,
+      centerHostId: cleanCenterHostId,
+      model,
+      fallbackModels,
+    });
+
+    const lockNowMs = Date.now();
+    const effectiveActorNode = actorNodeId || norm.targetNodeId || cleanCenterNodeId;
+
+    if (cleanNonce) {
+      if (norm.effectiveWindowMode === 'bound') {
+        recordIdentifyNonce(
+          kvTarget,
+          cleanNonce,
+          { conversationId: norm.cleanConvId, hostId: norm.targetHostId, nodeId: effectiveActorNode },
+          { nowMs: lockNowMs, ownerNodeId: effectiveActorNode, enforceOwnership: true, omitWorkspaceFields }
+        );
+      } else {
+        const existingNonce = getIdentifyNonceResult(kvTarget, cleanNonce, { nowMs: lockNowMs });
+        if (existingNonce && String(existingNonce.nodeId || '').trim() !== effectiveActorNode) {
+          throw makePendingRebindError(409, 'NONCE_OWNERSHIP_CONFLICT', 'Identify nonce is already owned by another node');
+        }
+      }
+    }
+
+    const bucketKey = buildPendingRebindBucketKey(existingSub.id, resolvedMemberId);
+
+    if (norm.isNoop) {
+      const { clearedPending, lastBindEvent } = runImmediateKvTx(dbTarget, ({ getKv: txGetKv, setKv: txSetKv }) => {
+        const prevMap = txGetKv(PENDING_REBINDS_KV_KEY, {});
+        const map = isPlainObject(prevMap) ? prevMap : {};
+        const existingPending = isPlainObject(map[bucketKey]) ? map[bucketKey] : null;
+        assertPendingRevisionMatches(existingPending, expectedRevision);
+        let cleared = false;
+        if (existingPending) {
+          const nextMap = { ...map };
+          delete nextMap[bucketKey];
+          txSetKv(PENDING_REBINDS_KV_KEY, nextMap, lockNowMs);
+          cleared = true;
+        }
+        const bindEvt = recordBindEvent(
+          kvTarget,
+          {
+            subscriptionId: existingSub.id,
+            memberId: resolvedMemberId,
+            conversationId: norm.cleanConvId,
+            windowMode: norm.effectiveWindowMode,
+            host: cleanHost || normalizeHostAdapter(norm.targetHostId),
+            hostId: norm.targetHostId,
+            nodeId: effectiveActorNode,
+            noop: true,
+          },
+          { nowMs: lockNowMs }
+        );
+        return { clearedPending: cleared, lastBindEvent: bindEvt };
+      });
+      return {
+        pending: false,
+        noop: true,
+        clearedPending,
+        pendingRebind: null,
+        subscription: existingSub,
+        member: existingMember,
+        resolvedMemberId,
+        targetScopeKey,
+        subScopeById,
+        displaced: [],
+        lastBindEvent,
+        nowMs: lockNowMs,
+        effectiveHostId: norm.targetHostId,
+        effectiveNodeId: norm.targetNodeId,
+        effectiveWindowMode: norm.effectiveWindowMode,
+        cleanConvId: norm.cleanConvId,
+        config: currentCfg,
+      };
+    }
+
+    const busy = isBindingTargetBusy({
+      conn: sqlConn,
+      subscription: existingSub,
+      member: existingMember,
+      centerNodeId: cleanCenterNodeId,
+      nowMs: lockNowMs,
+      livenessProbe,
+      livenessAvailable,
+      localConversations,
+    });
+
+    if (busy) {
+      const pendingRecord = runImmediateKvTx(dbTarget, ({ getKv: txGetKv, setKv: txSetKv }) => {
+        const prevMap = txGetKv(PENDING_REBINDS_KV_KEY, {});
+        const map = isPlainObject(prevMap) ? prevMap : {};
+        const existingPending = isPlainObject(map[bucketKey]) ? map[bucketKey] : null;
+        assertPendingRevisionMatches(existingPending, expectedRevision);
+        const rec = {
+          subscriptionId: existingSub.id,
+          memberId: resolvedMemberId,
+          scopeKey: targetScopeKey,
+          targetNodeId: norm.targetNodeId,
+          targetHostId: norm.targetHostId,
+          targetConversationId: norm.cleanConvId,
+          windowMode: norm.effectiveWindowMode,
+          ...(norm.hasModel ? { model: norm.cleanModel } : {}),
+          ...(norm.hasFallbackModels ? { fallbackModels: norm.cleanFallbackModels } : {}),
+          requestedByNodeId: String(requestedByNodeId || effectiveActorNode || '').trim(),
+          requestedByHostId: String(requestedByHostId || norm.targetHostId || '').trim(),
+          requestedAtMs: lockNowMs,
+          revision: (existingPending ? Number(existingPending.revision || 0) : 0) + 1,
+          reason: String(reason || '').trim(),
+        };
+        txSetKv(PENDING_REBINDS_KV_KEY, { ...map, [bucketKey]: rec }, lockNowMs);
+        return rec;
+      });
+      return {
+        pending: true,
+        noop: false,
+        clearedPending: false,
+        pendingRebind: pendingRecord,
+        subscription: existingSub,
+        member: existingMember,
+        resolvedMemberId,
+        targetScopeKey,
+        subScopeById,
+        displaced: [],
+        lastBindEvent: null,
+        nowMs: lockNowMs,
+        effectiveHostId: norm.targetHostId,
+        effectiveNodeId: norm.targetNodeId,
+        effectiveWindowMode: norm.effectiveWindowMode,
+        cleanConvId: norm.cleanConvId,
+        config: currentCfg,
+      };
+    }
+
+    if (expectedRevision !== undefined && expectedRevision !== null) {
+      assertPendingRevisionMatches(
+        getPendingRebind(dbTarget, { subscriptionId: existingSub.id, memberId: resolvedMemberId }),
+        expectedRevision
+      );
+    }
+
+    const committed = commitBindConfigAndKv({
+      dbTarget,
+      kvTarget,
+      currentCfg,
+      targetConfigPath,
+      subscriptionId: existingSub.id,
+      memberId: resolvedMemberId,
+      conversationId: norm.cleanConvId,
+      windowMode: norm.effectiveWindowMode,
+      model: norm.hasModel ? norm.cleanModel : undefined,
+      fallbackModels: norm.hasFallbackModels ? norm.cleanFallbackModels : undefined,
+      hostProjectId,
+      scopePatch: norm.bindScopePatch,
+      cleanHost,
+      fallbackNodeId: norm.targetNodeId,
+      fallbackHostId: norm.targetHostId,
+      actorNodeId: effectiveActorNode,
+      cleanCenterNodeId,
+      cleanCenterHostId,
+      lockNowMs,
+    });
+
+    return {
+      pending: false,
+      noop: false,
+      clearedPending: false,
+      pendingRebind: null,
+      subscription: committed.nextBound.subscription,
+      member: committed.nextBound.member || null,
+      resolvedMemberId: committed.resolvedMemberId,
+      targetScopeKey,
+      subScopeById,
+      displaced: committed.nextBound.displaced || [],
+      lastBindEvent: committed.lastBindEvent,
+      nowMs: lockNowMs,
+      effectiveHostId: committed.effectiveHostId,
+      effectiveNodeId: committed.effectiveNodeId,
+      effectiveWindowMode: committed.effectiveWindowMode,
+      cleanConvId: committed.cleanConvId,
+      config: committed.savedCfg,
+    };
+  });
+
+  if (lockResult.pending || !lockResult.noop || lockResult.clearedPending) {
+    emitOutcomeSignalAndEvents({
+      kvTarget,
+      events,
+      emitSignal,
+      dataDir,
+      targetConfigPath,
+      scopeKey: lockResult.targetScopeKey,
+      subscriptionId: lockResult.subscription.id,
+      memberId: lockResult.resolvedMemberId,
+      conversationId: lockResult.cleanConvId,
+      nonce: cleanNonce,
+      windowMode: lockResult.effectiveWindowMode,
+      nodeId: lockResult.effectiveNodeId,
+      hostId: lockResult.effectiveHostId,
+      extra: lockResult.pending
+        ? { pending: true, revision: lockResult.pendingRebind.revision }
+        : lockResult.noop
+          ? { noop: true }
+          : {},
+      displaced: lockResult.pending || lockResult.noop ? [] : lockResult.displaced,
+      subScopeById: lockResult.subScopeById,
+    });
+  }
+
+  return { ok: true, ...lockResult };
+}
+
+export async function cancelPendingRebind({
+  db = null,
+  conn = null,
+  cfg = null,
+  configPath = '',
+  strictConfig = false,
+  subscriptionId,
+  memberId = '',
+  senderNodeId = '',
+  centerNodeId = '',
+  expectedRevision = undefined,
+  events = null,
+  emitSignal = true,
+  dataDir = '',
+} = {}) {
+  const {
+    dbTarget,
+    kvTarget,
+    cleanSubId,
+    targetConfigPath,
+    cleanCenterNodeId,
+    actorNodeId,
+  } = resolveBindContext({ db, conn, configPath, subscriptionId, centerNodeId, senderNodeId });
+  if (!cleanSubId) {
+    throw makePendingRebindError(400, 'INVALID_SUBSCRIPTION_ID', 'subscriptionId is required');
+  }
+
+  const res = await runWithOptionalConfigLock(targetConfigPath, () => {
+    const currentCfg = loadConfigForBind(targetConfigPath, cfg, { strictConfig });
+    const { existingSub, existingMember, resolvedMemberId, targetScopeKey } = loadValidatedSubAndMember(
+      currentCfg,
+      cleanSubId,
+      memberId,
+      actorNodeId,
+      cleanCenterNodeId
+    );
+    const del = deletePendingRebind(dbTarget, {
+      subscriptionId: existingSub.id,
+      memberId: resolvedMemberId,
+      expectedRevision,
+      nowMs: Date.now(),
+    });
+    if (del.conflict) {
+      throw makePendingRebindError(409, 'PENDING_REBIND_CONFLICT', 'Pending rebind revision conflict');
+    }
+    return {
+      subscription: existingSub,
+      member: existingMember,
+      resolvedMemberId,
+      scopeKey: targetScopeKey,
+      cancelled: del.deleted,
+      previous: del.previous,
+    };
+  });
+
+  if (res.cancelled) {
+    emitOutcomeSignalAndEvents({
+      kvTarget,
+      events,
+      emitSignal,
+      dataDir,
+      targetConfigPath,
+      scopeKey: res.scopeKey,
+      subscriptionId: res.subscription.id,
+      memberId: res.resolvedMemberId,
+      conversationId: '',
+      windowMode: res.member?.windowMode || res.subscription.routeMode,
+      nodeId: res.previous?.targetNodeId || cleanCenterNodeId,
+      hostId: res.previous?.targetHostId || '',
+      extra: { cancelled: true },
+    });
+  }
+
+  return {
+    ok: true,
+    proto: 1,
+    action: 'cancel',
+    cancelled: res.cancelled,
+    subscriptionId: res.subscription.id,
+    memberId: res.resolvedMemberId,
+    scopeKey: res.scopeKey,
+    pendingRebind: null,
+  };
+}
+
+export async function applyPendingRebind({
+  db = null,
+  conn = null,
+  cfg = null,
+  configPath = '',
+  strictConfig = false,
+  subscriptionId,
+  memberId = '',
+  senderNodeId = '',
+  centerNodeId = '',
+  centerHostId = '',
+  expectedRevision = undefined,
+  livenessProbe = 'none',
+  livenessAvailable = true,
+  localConversations = [],
+  events = null,
+  nowMs = Date.now(),
+  emitSignal = true,
+  dataDir = '',
+} = {}) {
+  const {
+    dbTarget,
+    sqlConn,
+    kvTarget,
+    cleanSubId,
+    targetConfigPath,
+    cleanCenterNodeId,
+    actorNodeId,
+  } = resolveBindContext({ db, conn, configPath, subscriptionId, centerNodeId, senderNodeId });
+  if (!cleanSubId) {
+    throw makePendingRebindError(400, 'INVALID_SUBSCRIPTION_ID', 'subscriptionId is required');
+  }
+  const cleanCenterHostId = String(centerHostId || '').trim();
+
+  const lockRes = await runWithOptionalConfigLock(targetConfigPath, () => {
+    const currentCfg = loadConfigForBind(targetConfigPath, cfg, { strictConfig });
+    const {
+      subScopeById,
+      existingSub,
+      existingMember,
+      resolvedMemberId,
+      targetScopeKey,
+    } = loadValidatedSubAndMember(currentCfg, cleanSubId, memberId, actorNodeId, cleanCenterNodeId);
+    const pendingRebind = getPendingRebind(dbTarget, {
+      subscriptionId: existingSub.id,
+      memberId: resolvedMemberId,
+    });
+    if (!pendingRebind) {
+      if (expectedRevision !== undefined && expectedRevision !== null) {
+        throw makePendingRebindError(409, 'PENDING_REBIND_CONFLICT', 'Pending rebind revision conflict');
+      }
+      throw makePendingRebindError(404, 'PENDING_REBIND_NOT_FOUND', 'No pending rebind found for target');
+    }
+    assertPendingRevisionMatches(pendingRebind, expectedRevision);
+
+    const lockNowMs = Number(nowMs) || Date.now();
+    const activeOccupancyCount = sqlConn
+      ? existingSub.routeMode === 'pool'
+        ? countActiveOccupancyForMember(sqlConn, resolvedMemberId, lockNowMs, {
+            subscriptionId: existingSub.id,
+          })
+        : countActiveOccupancyForSubscription(sqlConn, existingSub.id, lockNowMs)
+      : 0;
+    const stillBusy =
+      activeOccupancyCount > 0 ||
+      isBindingTargetBusy({
+        conn: sqlConn,
+        subscription: existingSub,
+        member: existingMember,
+        centerNodeId: cleanCenterNodeId,
+        nowMs: lockNowMs,
+        livenessProbe,
+        livenessAvailable,
+        localConversations,
+      });
+
+    const isClearing = pendingRebind.windowMode === 'ephemeral' || pendingRebind.windowMode === 'unbind';
+    const cleanConvId = isClearing ? '' : normalizeConversationId(pendingRebind.targetConversationId);
+    const committed = commitBindConfigAndKv({
+      dbTarget,
+      kvTarget,
+      currentCfg,
+      targetConfigPath,
+      subscriptionId: existingSub.id,
+      memberId: resolvedMemberId,
+      conversationId: cleanConvId,
+      windowMode: pendingRebind.windowMode || 'bound',
+      model: pendingRebind.model,
+      fallbackModels: Array.isArray(pendingRebind.fallbackModels) ? pendingRebind.fallbackModels : undefined,
+      scopePatch: buildScopePatchForPendingRecord(pendingRebind, existingSub, existingMember, cleanCenterNodeId),
+      fallbackNodeId: String(pendingRebind.targetNodeId || '').trim(),
+      fallbackHostId: String(pendingRebind.targetHostId || '').trim(),
+      actorNodeId,
+      cleanCenterNodeId,
+      cleanCenterHostId,
+      expectedPendingRevision: pendingRebind.revision,
+      lockNowMs,
+    });
+
+    return {
+      ...committed,
+      activeOccupancyCount,
+      stillBusy,
+      targetScopeKey,
+      subScopeById,
+    };
+  });
+
+  emitOutcomeSignalAndEvents({
+    kvTarget,
+    events,
+    emitSignal,
+    dataDir,
+    targetConfigPath,
+    scopeKey: lockRes.targetScopeKey,
+    subscriptionId: lockRes.nextBound.subscription.id,
+    memberId: lockRes.resolvedMemberId,
+    conversationId: lockRes.cleanConvId,
+    windowMode: lockRes.effectiveWindowMode,
+    nodeId: lockRes.effectiveNodeId,
+    hostId: lockRes.effectiveHostId,
+    extra: { applied: true },
+    displaced: lockRes.nextBound.displaced || [],
+    subScopeById: lockRes.subScopeById,
+  });
+
+  return {
+    ok: true,
+    proto: 1,
+    action: 'apply',
+    applied: true,
+    activeOccupancyCount: lockRes.activeOccupancyCount,
+    stillBusy: lockRes.stillBusy,
+    displaced: lockRes.nextBound.displaced || [],
+    lastBindEvent: lockRes.lastBindEvent,
+    pendingRebind: null,
+    subscriptionId: lockRes.nextBound.subscription.id,
+    memberId: lockRes.resolvedMemberId,
+    unit: lockRes.nextBound.member?.unit || lockRes.nextBound.subscription.unit,
+    windowMode: lockRes.effectiveWindowMode,
+    conversationId: lockRes.cleanConvId,
+    hostId: lockRes.effectiveHostId,
+    scopeKey: lockRes.targetScopeKey,
+    subscription: lockRes.nextBound.subscription,
+    config: lockRes.savedCfg,
+  };
+}

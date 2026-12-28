@@ -2,7 +2,6 @@ import { z } from 'zod';
 import { drainChannelInbox } from '../../shared/channels/index.mjs';
 import { collectTargetBindingWarnings } from '../../shared/cluster/target-binding.mjs';
 import {
-  bindConversation,
   loadConfig,
   normalizeRepoSlug,
   removeSubscription,
@@ -11,7 +10,6 @@ import {
   withConfigLock,
 } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
-import { emitHandshakeSignal } from '../../shared/handshake-events.mjs';
 import { applyRepoPreset } from '../../shared/factory-init.mjs';
 import { resolveScopedGithubAccountStrict } from '../../shared/github-accounts.mjs';
 import { listRepoLabels } from '../../shared/github-sync.mjs';
@@ -19,11 +17,16 @@ import {
   ensureSubscriptionLabelsSynced,
   opFactoryLabelWorkflowTemplate,
   opSyncLabels,
-  setConversationRepoBinding,
 } from '../../shared/operations.mjs';
+import {
+  applyPendingRebind,
+  cancelPendingRebind,
+  executeBindWithPendingRebind,
+  pruneOrphanPendingRebindsForSubscription,
+} from '../../shared/operations/pending-rebinds.mjs';
 import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
+import { getConfigPath } from '../../shared/paths.mjs';
 import { resolveSubscriptionScopeKey } from '../../shared/scope-key.mjs';
-import { recordBindEvent } from '../../shared/operations/handshake-store.mjs';
 import { resolveHostProjectId } from '../../shared/operations/session.mjs';
 import { APP_ONLY_META, jsonToolResponse, resolveAuthLogin } from '../mcp-utils.mjs';
 import { createHandshakeWaitCoordinator } from './handshake-wait.mjs';
@@ -120,7 +123,9 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
             });
           }
         }
-        return { saved: saveConfig(nextCfg), subscription: nextSub };
+        const savedCfg = saveConfig(nextCfg);
+        pruneOrphanPendingRebindsForSubscription(db, nextSub);
+        return { saved: savedCfg, subscription: nextSub };
       });
       let labelSyncResult = null;
       let labelSyncWarning = '';
@@ -312,62 +317,160 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
         !isClearingMode && convId
           ? await resolveHostProjectId({ hostAdapter, conversationId: convId, env: process.env })
           : '';
-      const { saved, res } = await withConfigLock(async () => {
-        const cfg = loadConfig();
-        const bound = bindConversation(cfg, {
-          subscriptionId: args.subscriptionId,
-          memberId: args.memberId || '',
-          conversationId: convId,
-          windowMode,
-          model: args.model,
-          fallbackModels: args.fallbackModels,
-          ...(args.nodeId !== undefined ? { nodeId: args.nodeId } : {}),
-          ...(args.hostId !== undefined ? { hostId: args.hostId } : {}),
-          ...(detectedProjectId ? { hostProjectId: detectedProjectId } : {}),
-        });
-        return { saved: saveConfig(bound.config), res: bound };
-      });
-      const boundAt = Date.now();
-      const effectiveWindowMode = windowMode || res.member?.windowMode || res.subscription.routeMode;
       const centerNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
-      recordBindEvent(
-        db,
-        {
-          subscriptionId: res.subscription.id,
-          memberId: res.member?.memberId || '',
-          conversationId: convId,
-          windowMode: effectiveWindowMode,
-          hostId: res.member?.hostId || res.subscription.hostId || '',
-          nodeId: res.member?.nodeId || res.subscription.nodeId || centerNodeId,
-        },
-        { nowMs: boundAt }
-      );
-      if (!isClearingMode && convId) {
-        setConversationRepoBinding(db, convId, res.subscription, { nowMs: boundAt });
-        if (!args?.conversationId) {
-          db.setKv('identified_window', { conversationId: convId, identifiedAt: boundAt }, boundAt);
+      let effectiveHostId = args.hostId;
+      if ((effectiveHostId === undefined || effectiveHostId === '') && hostAdapter?.id) {
+        const cleanNodeArg = args.nodeId !== undefined ? String(args.nodeId || '').trim() : '';
+        const isLocalNodeArg =
+          args.nodeId !== undefined
+            ? !cleanNodeArg || (Boolean(centerNodeId) && cleanNodeArg === centerNodeId)
+            : true;
+        if (!isClearingMode && isLocalNodeArg) {
+          effectiveHostId = hostAdapter.id;
+        } else if (isClearingMode && isLocalNodeArg) {
+          const curCfg = loadConfig();
+          const sub = (curCfg.subscriptions || []).find((s) => s.id === args.subscriptionId);
+          const mem = args.memberId && sub?.poolMembers ? sub.poolMembers.find((m) => m.memberId === args.memberId) : null;
+          const curOwner = String(mem?.nodeId || sub?.nodeId || '').trim();
+          if (!curOwner || (centerNodeId && curOwner === centerNodeId)) {
+            effectiveHostId = hostAdapter.id;
+          }
         }
       }
-      emitHandshakeSignal({
+      let livenessProbe = hostAdapter?.capabilities?.livenessProbe || 'none';
+      let livenessAvailable = true;
+      let localConversations = [];
+      if (livenessProbe === 'api' && typeof stateRuntime?.resolveHostSessionsSnapshot === 'function') {
+        const snap = await stateRuntime.resolveHostSessionsSnapshot(db);
+        livenessAvailable = snap?.available === true;
+        localConversations = Array.isArray(snap?.sessions) ? snap.sessions : [];
+      } else if (livenessProbe === 'api') {
+        livenessProbe = 'none';
+      }
+
+      const res = await executeBindWithPendingRebind({
         db,
-        kind: 'bind',
-        action: 'bind',
-        subscriptionId: res.subscription.id,
-        memberId: res.member?.memberId || '',
+        configPath: getConfigPath(),
+        subscriptionId: args.subscriptionId,
+        memberId: args.memberId || '',
         conversationId: convId,
+        windowMode,
+        model: args.model,
+        fallbackModels: args.fallbackModels,
+        hostProjectId: detectedProjectId,
+        ...(args.nodeId !== undefined ? { nodeId: args.nodeId } : {}),
+        ...(effectiveHostId !== undefined ? { hostId: effectiveHostId } : {}),
+        centerNodeId,
+        centerHostId: hostAdapter?.id || '',
+        requestedByNodeId: String(args.nodeId || centerNodeId || '').trim(),
+        requestedByHostId: String(effectiveHostId || hostAdapter?.id || '').trim(),
+        livenessProbe,
+        livenessAvailable,
+        localConversations,
       });
+
+      if (!res.pending && !res.noop && !isClearingMode && convId && !args?.conversationId) {
+        db.setKv('identified_window', { conversationId: convId, identifiedAt: res.nowMs }, res.nowMs);
+      }
+      const latestCfg = res.config || loadConfig();
       if (
-        saved.dispatchEnabled === true &&
+        !res.pending &&
+        !res.noop &&
+        latestCfg.dispatchEnabled === true &&
         res.subscription.role === 'control' &&
         (windowMode === 'ephemeral' || Boolean(convId))
       ) {
-        await drainChannelInbox(db, saved, { subscriptionId: res.subscription.id }).catch(() => {});
+        await drainChannelInbox(db, latestCfg, { subscriptionId: res.subscription.id }).catch(() => {});
+      }
+      const conversationTitles = await stateRuntime.resolveConversationTitles(db);
+      return jsonToolResponse({
+        pending: Boolean(res.pending),
+        noop: Boolean(res.noop),
+        pendingRebind: res.pendingRebind || null,
+        boundConversationId: res.pending ? '' : convId,
+        displaced: res.displaced || [],
+        state: await stateRuntime.buildStateForCall(db, latestCfg, extra, {
+          currentConversationId: callerConvId,
+          workspaceContext,
+          conversationTitles,
+        }),
+      });
+    }
+  );
+
+  registerUiAction(
+    'ui_pending_rebind',
+    {
+      title: 'UI Pending Rebind',
+      description: 'App-only apply or cancel for a queued pending rebind.',
+      inputSchema: {
+        subscriptionId: z.string(),
+        memberId: z.string().optional(),
+        action: z.enum(['apply', 'cancel', 'applyNow']),
+        expectedRevision: z.number().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args, extra) => {
+      const db = getSharedDb();
+      const { convId: callerConvId } = stateRuntime.resolveCallConversationIdentity(db, extra);
+      const workspaceContext = await stateRuntime.detectWorkspaceContext(db, {
+        extra,
+        conversationId: callerConvId,
+        allowGlobalFallback: false,
+      });
+      const centerNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
+      const action = args.action === 'applyNow' ? 'apply' : args.action;
+      let result;
+      if (action === 'cancel') {
+        result = await cancelPendingRebind({
+          db,
+          configPath: getConfigPath(),
+          subscriptionId: args.subscriptionId,
+          memberId: args.memberId || '',
+          senderNodeId: centerNodeId,
+          centerNodeId,
+          expectedRevision: args.expectedRevision,
+        });
+      } else {
+        let livenessProbe = hostAdapter?.capabilities?.livenessProbe || 'none';
+        let livenessAvailable = true;
+        let localConversations = [];
+        if (livenessProbe === 'api' && typeof stateRuntime?.resolveHostSessionsSnapshot === 'function') {
+          const snap = await stateRuntime.resolveHostSessionsSnapshot(db);
+          livenessAvailable = snap?.available === true;
+          localConversations = Array.isArray(snap?.sessions) ? snap.sessions : [];
+        } else if (livenessProbe === 'api') {
+          livenessProbe = 'none';
+        }
+        const applied = await applyPendingRebind({
+          db,
+          configPath: getConfigPath(),
+          subscriptionId: args.subscriptionId,
+          memberId: args.memberId || '',
+          senderNodeId: centerNodeId,
+          centerNodeId,
+          centerHostId: hostAdapter?.id || '',
+          expectedRevision: args.expectedRevision,
+          livenessProbe,
+          livenessAvailable,
+          localConversations,
+        });
+        const savedCfg = applied.config || loadConfig();
+        if (
+          savedCfg.dispatchEnabled === true &&
+          applied.subscription?.role === 'control' &&
+          (applied.windowMode === 'ephemeral' || Boolean(applied.conversationId))
+        ) {
+          await drainChannelInbox(db, savedCfg, { subscriptionId: applied.subscription.id }).catch(() => {});
+        }
+        const { subscription: _sub, config: _cfg, ...publicFields } = applied;
+        result = publicFields;
       }
       const latestCfg = loadConfig();
       const conversationTitles = await stateRuntime.resolveConversationTitles(db);
       return jsonToolResponse({
-        boundConversationId: convId,
-        displaced: res.displaced || [],
+        ...result,
         state: await stateRuntime.buildStateForCall(db, latestCfg, extra, {
           currentConversationId: callerConvId,
           workspaceContext,

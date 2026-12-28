@@ -394,6 +394,7 @@ test('control-server: health, pairing, signed state, cluster salt, and extensibl
     auth: { ok: false, login: '', error: '' },
     githubAccountsAuth: {},
     pairedPeersCount: 1,
+    pendingRebinds: [],
     scope: null,
   });
 

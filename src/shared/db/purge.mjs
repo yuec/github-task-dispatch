@@ -109,6 +109,18 @@ export function deleteRepoData(conn, scopeInput, { subscriptionIds = [], nowMs =
       ts
     );
 
+    cleanObjectKvByScope(
+      conn,
+      'pending_rebinds',
+      (_k, v) =>
+        Boolean(
+          v &&
+            typeof v === 'object' &&
+            (v.scopeKey === scopeKey || subIdSet.has(String(v.subscriptionId || '').trim()))
+        ),
+      ts
+    );
+
     const pendingAnchors = getKv(conn, 'pending_thread_anchors', null);
     if (Array.isArray(pendingAnchors)) {
       const nextAnchors = pendingAnchors.filter(
@@ -169,6 +181,12 @@ export function deleteSubscriptionData(conn, subscriptionId) {
       const res = conn.prepare(`DELETE FROM ${table} WHERE subscription_id = ?`).run(subId);
       total += Number(res?.changes || 0);
     }
+    cleanObjectKvByScope(
+      conn,
+      'pending_rebinds',
+      (k, v) => k.startsWith(`${subId}:`) || v?.subscriptionId === subId,
+      Date.now()
+    );
     conn.exec('COMMIT');
     return total;
   } catch (err) {
@@ -374,6 +392,18 @@ export function rescopeRepoData(conn, oldScopeInput, newScopeInput, { nowMs = Da
             ...(v.accountId !== undefined ? { accountId: newParts.accountId } : {}),
           },
         };
+      }
+    );
+
+    migrateObjectKvKey(
+      conn,
+      'pending_rebinds',
+      oldParts.scopeKey,
+      newParts.scopeKey,
+      ts,
+      (k, v) => {
+        if (!v || typeof v !== 'object' || v.scopeKey !== oldParts.scopeKey) return null;
+        return { key: k, value: { ...v, scopeKey: newParts.scopeKey } };
       }
     );
 

@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { collectTargetBindingWarnings, normalizeCenterHostId } from '../shared/cluster/target-binding.mjs';
 import {
-  bindConversation,
   normalizeConversationId,
   normalizeModelDeclaration,
   removeSubscription,
@@ -12,6 +11,7 @@ import {
 } from '../shared/config.mjs';
 import { listHostRuntimes } from '../shared/db/host-runtimes.mjs';
 import { releaseOccupancy } from '../shared/db/layer2-subscriptions.mjs';
+import { reclaimStalePaneDispatchClaimsWithRows } from '../shared/db/pane-dispatch.mjs';
 import { deleteSubscriptionData } from '../shared/db/purge.mjs';
 import { checkBodyNodeId, isValidControlHostId } from '../shared/dispatch-routing.mjs';
 import { applyRepoPreset } from '../shared/factory-init.mjs';
@@ -20,13 +20,19 @@ import { emitHandshakeSignal } from '../shared/handshake-events.mjs';
 import {
   getBindEventRecord,
   getIdentifyNonceResult,
-  normalizeHostAdapter,
   normalizeIdentifyNonce,
-  recordBindEvent,
   recordIdentifyNonce,
 } from '../shared/operations/handshake-store.mjs';
-import { setConversationRepoBinding } from '../shared/operations/session.mjs';
+import {
+  executeBindWithPendingRebind,
+  getPendingRebind,
+  pruneOrphanPendingRebindsForSubscription,
+  sanitizePendingRebindRecord,
+} from '../shared/operations/pending-rebinds.mjs';
 import { parseScopeKey, resolveSubscriptionScopeKey } from '../shared/scope-key.mjs';
+import { publishDispatchQueued } from './events.mjs';
+import { registerPendingRebindRoutes } from './pending-rebind-routes.mjs';
+import { collectProjectionPathPrefixes, sanitizeProjectionText } from './state-projection.mjs';
 import {
   assertConfigPath,
   buildScopeAndDirectory,
@@ -41,7 +47,19 @@ import {
   resolveCachedAuthLogin,
 } from './mutation-helpers.mjs';
 
-async function executeRoleBind({ ctx, conn, db, events, configPath, instanceBootId, centerHostId = '', allowNonce = false, getLivenessSnapshot = null }) {
+async function executeRoleBind({
+  ctx,
+  conn,
+  db,
+  events,
+  configPath,
+  instanceBootId,
+  centerHostId = '',
+  allowNonce = false,
+  getLivenessSnapshot = null,
+  getLiveLivenessSnapshot = null,
+  centerLivenessProbe = 'none',
+}) {
   const payload = ctx.json;
   if (!isPlainObject(payload)) throw makeHttpError(400, 'INVALID_BIND_PAYLOAD', 'Bind payload must be a JSON object');
   const nodeErr = checkBodyNodeId(payload, ctx.senderNodeId);
@@ -93,155 +111,104 @@ async function executeRoleBind({ ctx, conn, db, events, configPath, instanceBoot
   }
 
   const centerNodeId = ctx.clusterState.centerNodeId;
-  const kvTarget = createKvTarget(conn, db);
-  const { bound, subScopeById, lastBindEvent, nowMs, effectiveHostId, effectiveWindowMode } = await withConfigLock(
-    () => {
-      const currentCfg = loadControlConfigStrict(configPath);
-      const scopeMap = new Map((currentCfg.subscriptions || []).map((s) => [s.id, resolveSubscriptionScopeKey(s)]));
-      const existingSub = (currentCfg.subscriptions || []).find((s) => s.id === subscriptionId) || null;
-      if (!existingSub) throw makeHttpError(404, 'SUBSCRIPTION_NOT_FOUND', `Subscription not found: ${subscriptionId}`);
-      if (isControlBoundToOtherNode(existingSub, ctx.senderNodeId, centerNodeId)) {
-        throw makeHttpError(403, 'CONTROL_ROLE_PROTECTED', 'Control role is bound to another node');
-      }
-      if (existingSub.routeMode === 'pool' && !memberId) {
-        throw makeHttpError(400, 'MEMBER_ID_REQUIRED', `memberId is required when binding pool subscription ${existingSub.id}`);
-      }
-      let nextBound;
-      try {
-        nextBound = bindConversation(currentCfg, {
-          subscriptionId,
-          memberId,
-          conversationId,
-          windowMode,
-          model: payload.model,
-          fallbackModels: payload.fallbackModels,
-          ...(windowMode === 'bound'
-            ? { nodeId: ctx.senderNodeId, hostId }
-            : { ...(hostId ? { hostId } : {}), ...(payload.nodeId !== undefined ? { nodeId: ctx.senderNodeId } : {}) }),
-        });
-      } catch (err) {
-        if (err?.code === 'MEMBER_ID_REQUIRED') throw makeHttpError(400, 'MEMBER_ID_REQUIRED', err.message);
-        if (/Pool member not found/i.test(String(err?.message || ''))) {
-          throw makeHttpError(404, 'POOL_MEMBER_NOT_FOUND', err.message);
-        }
-        throw makeHttpError(400, 'INVALID_BIND_PAYLOAD', String(err?.message || err));
-      }
+  const reclaimed = reclaimStalePaneDispatchClaimsWithRows(conn, Date.now());
+  for (const row of reclaimed.rows || []) {
+    if (row.status === 'pending_pane') {
+      publishDispatchQueued(events, row, centerNodeId);
+    }
+  }
 
-      const lockNowMs = Date.now();
-      const lockHostId = nextBound.member?.hostId || nextBound.subscription.hostId || hostId || '';
-      const lockWindowMode =
-        windowMode === 'unbind' ? 'unbind' : nextBound.member?.windowMode || nextBound.subscription.routeMode;
+  const effectiveProbe = String(centerLivenessProbe || '').trim().toLowerCase() === 'api' ? 'api' : 'none';
+  let livenessAvailable = true;
+  let localConversations = [];
+  if (effectiveProbe === 'api' && typeof getLiveLivenessSnapshot === 'function') {
+    const liveSnap = await getLiveLivenessSnapshot();
+    livenessAvailable = liveSnap?.livenessProbe === 'api';
+    localConversations = Array.isArray(liveSnap?.localConversations) ? liveSnap.localConversations : [];
+  }
 
-      // Claim or verify identify nonce BEFORE persisting config/bind_events so conflicts fail with zero writes.
-      if (cleanNonce) {
-        if (windowMode === 'bound') {
-          recordIdentifyNonce(
-            kvTarget,
-            cleanNonce,
-            { conversationId, hostId: lockHostId, nodeId: ctx.senderNodeId },
-            { nowMs: lockNowMs, ownerNodeId: ctx.senderNodeId, enforceOwnership: true, omitWorkspaceFields: true }
-          );
-        } else {
-          const existingNonce = getIdentifyNonceResult(kvTarget, cleanNonce, { nowMs: lockNowMs });
-          if (existingNonce && String(existingNonce.nodeId || '').trim() !== ctx.senderNodeId) {
-            throw makeHttpError(409, 'NONCE_OWNERSHIP_CONFLICT', 'Identify nonce is already owned by another node');
-          }
-        }
-      }
-
-      saveConfig(nextBound.config, configPath);
-      const lockBindEvent = recordBindEvent(
-        kvTarget,
-        {
-          subscriptionId: nextBound.subscription.id,
-          memberId: nextBound.member?.memberId || '',
-          conversationId,
-          windowMode: lockWindowMode,
-          host: normalizeHostAdapter(lockHostId),
-          hostId: lockHostId,
-          nodeId: ctx.senderNodeId,
-        },
-        { nowMs: lockNowMs }
-      );
-      if (windowMode === 'bound' && conversationId && ctx.senderNodeId === centerNodeId) {
-        setConversationRepoBinding(kvTarget, conversationId, nextBound.subscription, { nowMs: lockNowMs });
-      }
-      return {
-        bound: nextBound,
-        subScopeById: scopeMap,
-        lastBindEvent: lockBindEvent,
-        nowMs: lockNowMs,
-        effectiveHostId: lockHostId,
-        effectiveWindowMode: lockWindowMode,
-      };
-    },
-    { configPath }
-  );
-
-  const targetScopeKey = resolveSubscriptionScopeKey(bound.subscription);
-
-  emitHandshakeSignal({
-    db: kvTarget,
-    dataDir: path.dirname(path.resolve(configPath)),
-    kind: 'bind',
-    action: 'bind',
-    subscriptionId: bound.subscription.id,
-    memberId: bound.member?.memberId || '',
+  const result = await executeBindWithPendingRebind({
+    db,
+    conn,
+    configPath,
+    strictConfig: true,
+    subscriptionId,
+    memberId,
     conversationId,
-    nonce: cleanNonce,
-  });
-
-  if (targetScopeKey) {
-    events.publish({
-      type: 'binding_updated',
-      data: {
-        scopeKey: targetScopeKey,
-        subscriptionId: bound.subscription.id,
-        memberId: bound.member?.memberId || '',
-        windowMode: effectiveWindowMode,
-        nodeId: ctx.senderNodeId,
-        hostId: effectiveHostId,
-      },
-    });
-  }
-  for (const d of bound.displaced || []) {
-    const dScope = subScopeById.get(d.subscriptionId);
-    if (!dScope) continue;
-    events.publish({
-      type: 'binding_updated',
-      data: {
-        scopeKey: dScope,
-        subscriptionId: d.subscriptionId,
-        memberId: d.memberId || '',
-        windowMode: 'unbind',
-        displaced: true,
-        nodeId: ctx.senderNodeId,
-        hostId: effectiveHostId,
-      },
-    });
-  }
-
-  const { directoryHash, scope } = buildScopeAndDirectory(conn, db, configPath, targetScopeKey, {
+    windowMode,
+    model: payload.model,
+    fallbackModels: payload.fallbackModels,
+    nodeId: windowMode === 'bound' || payload.nodeId !== undefined ? ctx.senderNodeId : undefined,
+    hostId: windowMode === 'bound' || hostId ? hostId : undefined,
     senderNodeId: ctx.senderNodeId,
     centerNodeId,
     centerHostId,
-    nowMs,
+    requestedByNodeId: ctx.senderNodeId,
+    requestedByHostId: hostId,
+    nonce: cleanNonce,
+    allowNonce,
+    omitWorkspaceFields: true,
+    livenessProbe: effectiveProbe,
+    livenessAvailable,
+    localConversations,
+    reason: typeof payload.reason === 'string' ? payload.reason : '',
+    events,
+  });
+
+  const { directoryHash, scope } = buildScopeAndDirectory(conn, db, configPath, result.targetScopeKey, {
+    senderNodeId: ctx.senderNodeId,
+    centerNodeId,
+    centerHostId,
+    nowMs: result.nowMs,
     getLivenessSnapshot,
   });
+
+  if (result.pending) {
+    const rawCfg = loadControlConfigStrict(configPath);
+    const extraPrefixes = collectProjectionPathPrefixes(conn, configPath, rawCfg);
+    const safePending = sanitizePendingRebindRecord(result.pendingRebind, {
+      senderNodeId: ctx.senderNodeId,
+      centerNodeId,
+      sanitizeReasonFn: (text) => sanitizeProjectionText(text, { extraPrefixes }),
+    });
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        proto: 1,
+        pending: true,
+        noop: false,
+        pendingRebind: safePending,
+        subscriptionId: result.subscription.id,
+        memberId: result.resolvedMemberId,
+        unit: result.member?.unit || result.subscription.unit,
+        windowMode: result.effectiveWindowMode,
+        hostId: result.effectiveHostId,
+        controlEpoch: ctx.clusterState.controlEpoch,
+        saltEpoch: ctx.clusterState.saltEpoch,
+        instanceBootId,
+        directoryHash,
+        scope,
+      },
+    };
+  }
 
   return {
     status: 200,
     body: {
       ok: true,
       proto: 1,
-      subscriptionId: bound.subscription.id,
-      memberId: bound.member?.memberId || '',
-      unit: bound.member?.unit || bound.subscription.unit,
-      windowMode: effectiveWindowMode,
-      conversationId,
-      hostId: effectiveHostId,
-      displaced: bound.displaced || [],
-      lastBindEvent,
+      pending: false,
+      noop: Boolean(result.noop),
+      pendingRebind: null,
+      subscriptionId: result.subscription.id,
+      memberId: result.resolvedMemberId,
+      unit: result.member?.unit || result.subscription.unit,
+      windowMode: result.effectiveWindowMode,
+      conversationId: result.cleanConvId,
+      hostId: result.effectiveHostId,
+      displaced: result.displaced || [],
+      lastBindEvent: result.lastBindEvent,
       controlEpoch: ctx.clusterState.controlEpoch,
       saltEpoch: ctx.clusterState.saltEpoch,
       instanceBootId,
@@ -255,8 +222,32 @@ async function executeRoleBind({ ctx, conn, db, events, configPath, instanceBoot
  * Register Center `proto: 1` envelope-authenticated handshake, role/subscription, preset,
  * and slot-release mutation routes onto the Control server route table.
  */
-export function registerControlMutationRoutes(routeTable, { conn, db = null, events, configPath = '', instanceBootId = '', centerHostId = '', getLivenessSnapshot = null }) {
+export function registerControlMutationRoutes(
+  routeTable,
+  {
+    conn,
+    db = null,
+    events,
+    configPath = '',
+    instanceBootId = '',
+    centerHostId = '',
+    getLivenessSnapshot = null,
+    getLiveLivenessSnapshot = null,
+    centerLivenessProbe = 'none',
+  }
+) {
   const cleanCenterHostId = normalizeCenterHostId(centerHostId);
+  registerPendingRebindRoutes(routeTable, {
+    conn,
+    db,
+    events,
+    configPath,
+    instanceBootId,
+    centerHostId: cleanCenterHostId,
+    getLivenessSnapshot,
+    getLiveLivenessSnapshot,
+    centerLivenessProbe,
+  });
   routeTable.set('POST /v1/handshakes/identify', {
     authMode: 'envelope',
     handler: async (ctx) => {
@@ -309,7 +300,11 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
     handler: async (ctx) => {
       try {
         assertConfigPath(configPath);
-        return await executeRoleBind({ ctx, conn, db, events, configPath, instanceBootId, centerHostId: cleanCenterHostId, allowNonce: true, getLivenessSnapshot });
+        return await executeRoleBind({
+          ctx, conn, db, events, configPath, instanceBootId,
+          centerHostId: cleanCenterHostId, allowNonce: true,
+          getLivenessSnapshot, getLiveLivenessSnapshot, centerLivenessProbe,
+        });
       } catch (err) {
         return failRoute(err, configPath);
       }
@@ -349,13 +344,25 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
           const rawEvent =
             getBindEventRecord(db || conn, { subscriptionId, memberId: resolvedMemberId }) ||
             (resolvedMemberId !== memberId ? getBindEventRecord(db || conn, { subscriptionId, memberId }) : null);
+          const effectiveCenterNodeId = ctx.clusterState.centerNodeId;
           const sanitizedEvent = rawEvent
             ? {
                 ...rawEvent,
                 conversationId:
-                  String(rawEvent.nodeId || '').trim() === ctx.senderNodeId ? String(rawEvent.conversationId || '') : '',
+                  String(rawEvent.nodeId || effectiveCenterNodeId || '').trim() === ctx.senderNodeId
+                    ? String(rawEvent.conversationId || '')
+                    : '',
               }
             : null;
+          const rawPending =
+            getPendingRebind(db || conn, { subscriptionId, memberId: resolvedMemberId }) ||
+            (resolvedMemberId !== memberId ? getPendingRebind(db || conn, { subscriptionId, memberId }) : null);
+          const extraPrefixes = collectProjectionPathPrefixes(conn, configPath, cfg);
+          const pendingRebind = sanitizePendingRebindRecord(rawPending, {
+            senderNodeId: ctx.senderNodeId,
+            centerNodeId: effectiveCenterNodeId,
+            sanitizeReasonFn: (text) => sanitizeProjectionText(text, { extraPrefixes }),
+          });
           return {
             status: 200,
             body: {
@@ -370,6 +377,7 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
               boundHostId,
               bindEvent: sanitizedEvent,
               lastBindEvent: sanitizedEvent,
+              pendingRebind,
             },
           };
         }
@@ -385,7 +393,11 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
     handler: async (ctx) => {
       try {
         assertConfigPath(configPath);
-        return await executeRoleBind({ ctx, conn, db, events, configPath, instanceBootId, centerHostId: cleanCenterHostId, allowNonce: false, getLivenessSnapshot });
+        return await executeRoleBind({
+          ctx, conn, db, events, configPath, instanceBootId,
+          centerHostId: cleanCenterHostId, allowNonce: false,
+          getLivenessSnapshot, getLiveLivenessSnapshot, centerLivenessProbe,
+        });
       } catch (err) {
         return failRoute(err, configPath);
       }
@@ -434,6 +446,7 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
               throw makeHttpError(400, 'INVALID_GITHUB_ACCOUNT', String(err?.message || err));
             }
             saveConfig(nextCfg, configPath);
+            pruneOrphanPendingRebindsForSubscription(conn, nextSub, { nowMs: Date.now() });
             return { savedSub: nextSub, targetScopeKey: sk };
           },
           { configPath }

@@ -397,6 +397,11 @@ server.registerTool(
         hostAdapter,
         env: process.env,
       });
+      const summaryText = res.pending
+        ? `Pending rebind queued for ${res.unit || subscriptionId} -> ${res.pendingRebind?.targetConversationId || convId} (revision ${res.pendingRebind?.revision || 1}) via ${detectedHost}; active binding remains unchanged until idle. Reply briefly and do not post to GitHub.`
+        : res.noop
+          ? `Window already matched ${res.unit || subscriptionId} (${res.conversationId}) via ${detectedHost} (no-op). Reply briefly and do not post to GitHub.`
+          : `Window bound to ${res.unit || subscriptionId} (${res.conversationId}) via ${detectedHost}. Reply briefly and do not post to GitHub.`;
       return jsonToolResponse(
         {
           ok: true,
@@ -405,7 +410,7 @@ server.registerTool(
           host: detectedHost,
           identitySource,
         },
-        `Window bound to ${res.unit || subscriptionId} (${res.conversationId}) via ${detectedHost}. Reply briefly and do not post to GitHub.`
+        summaryText
       );
     }
 
