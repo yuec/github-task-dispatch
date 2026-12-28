@@ -19,7 +19,7 @@ import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import { deleteRepoData, deleteSubscriptionData, rescopeRepoData } from '../src/shared/db/purge.mjs';
 import { HANDSHAKE_SIGNAL_FILENAME } from '../src/shared/handshake-events.mjs';
 import { getHostAdapter } from '../src/shared/hosts/index.mjs';
-import { getBindEventRecord, recordIdentifyNonce } from '../src/shared/operations/handshake-store.mjs';
+import { getBindEventRecord, getIdentifyNonceResult, recordIdentifyNonce } from '../src/shared/operations/handshake-store.mjs';
 import { opBindConversation } from '../src/shared/operations/session.mjs';
 import { runStaticHygiene } from '../scripts/static-hygiene.mjs';
 
@@ -1135,4 +1135,219 @@ test('AC-1/AC-2/AC-3 Judge regressions: CLI probe, cross-node redaction, local p
   kvAfterShortDel = db.getKv('pending_rebinds', {});
   assert.equal(kvAfterShortDel['sub:alpha:'], undefined);
   assert.ok(kvAfterShortDel['sub:alpha:worker:w-a'], 'disabling sub:alpha must NOT prune sub:alpha:worker pending_rebind');
+});
+
+test('AC-1/AC-2/AC-3 Judge Round-2 regressions: mixed-host CLI liveness, tx displaced recheck, HTTP expectedRevision CAS, and Center redaction', async (t) => {
+  const { centerDir, dbPath, cfgPath, db, center, nodeA } = seedFixture(t);
+  useIsolatedDataDir(t, centerDir);
+
+  // 1. Mixed-host CLI: GTD_HOST_ID=antigravity + CODEX_THREAD_ID present without --host must NOT skip Antigravity LS probe;
+  //    explicit --host codex still probes the currently bound Antigravity session before switching hostId.
+  let lsMode = 'running';
+  let lsProbeCount = 0;
+  const lsSrv = http.createServer((req, res) => {
+    req.resume();
+    lsProbeCount += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      conversations: [{ id: 'conv-plan-center-1', state: { runState: lsMode === 'running' ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE' } }],
+    }));
+  });
+  await new Promise((resolve) => lsSrv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => lsSrv.close(resolve)));
+  const mixedCliEnv = {
+    ...process.env,
+    GITHUB_TASK_DISPATCH_DATA_DIR: centerDir,
+    GTD_HOST_ID: 'antigravity',
+    CODEX_THREAD_ID: 'cx-mixed-env-leak',
+    ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsSrv.address().port}`,
+    ANTIGRAVITY_CSRF_TOKEN: 'cli-mixed-csrf',
+  };
+
+  lsProbeCount = 0;
+  const mixedQueue = await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--conversation', 'conv-mixed-agy-1'],
+    { env: mixedCliEnv, configPath: cfgPath }
+  );
+  assert.ok(lsProbeCount >= 1, 'mixed env without --host must still probe Antigravity LS');
+  assert.equal(mixedQueue.data.pending, true);
+  assert.equal(mixedQueue.data.pendingRebind?.targetHostId, 'antigravity');
+  const plannerAfterMixed = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner');
+  assert.equal(plannerAfterMixed.hostId, 'antigravity');
+  assert.equal(plannerAfterMixed.conversationId, 'conv-plan-center-1');
+
+  lsProbeCount = 0;
+  const crossHostQueue = await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--host', 'codex', '--conversation', 'conv-mixed-codex-1'],
+    { env: mixedCliEnv, configPath: cfgPath }
+  );
+  assert.ok(lsProbeCount >= 1, 'explicit --host codex must still probe currently bound Antigravity session');
+  assert.equal(crossHostQueue.data.pending, true);
+  assert.equal(crossHostQueue.data.pendingRebind?.targetHostId, 'codex');
+  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner').hostId, 'antigravity');
+
+  lsMode = 'idle';
+  const crossHostIdle = await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--host', 'codex', '--conversation', 'conv-mixed-codex-idle'],
+    { env: mixedCliEnv, configPath: cfgPath }
+  );
+  assert.equal(crossHostIdle.data.pending, false);
+  const plannerAfterCodex = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner');
+  assert.equal(plannerAfterCodex.hostId, 'codex');
+  assert.equal(plannerAfterCodex.conversationId, 'conv-mixed-codex-idle');
+
+  // Restore planner back to antigravity for subsequent assertions
+  await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--host', 'antigravity', '--conversation', 'conv-plan-center-1'],
+    { env: mixedCliEnv, configPath: cfgPath }
+  );
+
+  // 2. Auto-promote rechecks displaced targets inside BEGIN IMMEDIATE when a 2nd SQLite connection races in
+  const { promotePendingRebind } = await loadPendingRebindsModule();
+  db.setKv('pending_rebinds', {
+    'sub:alpha:worker:w-a': {
+      subscriptionId: 'sub:alpha:worker', memberId: 'w-a', scopeKey: SCOPE_ALPHA,
+      targetNodeId: nodeA.nodeId, targetHostId: 'codex', targetConversationId: 'conv-wb-keep',
+      windowMode: 'bound', requestedByNodeId: nodeA.nodeId, requestedByHostId: 'codex',
+      requestedAtMs: Date.now(), revision: 2, reason: 'displace-race',
+    },
+  }, Date.now());
+  const origExec = db.conn.exec.bind(db.conn);
+  let raceInjected = false;
+  db.conn.exec = (sql, ...rest) => {
+    if (!raceInjected && typeof sql === 'string' && sql.toUpperCase().includes('BEGIN IMMEDIATE')) {
+      raceInjected = true;
+      const racingDb = new DispatchDb(dbPath);
+      try {
+        racingDb.acquireOccupancy({
+          memberId: 'w-b', subscriptionId: 'sub:alpha:worker', scopeKey: SCOPE_ALPHA, repo: 'acme/alpha',
+          number: 399, slot: 'default', unit: 'Worker-2', conversationId: 'conv-wb-keep',
+        });
+      } finally {
+        racingDb.close();
+      }
+    }
+    return origExec(sql, ...rest);
+  };
+  const racePromo = await promotePendingRebind({
+    db, cfg: readDiskConfig(cfgPath), configPath: cfgPath, subscriptionId: 'sub:alpha:worker', memberId: 'w-a',
+    expectedRevision: 2, centerNodeId: center.nodeId,
+  });
+  db.conn.exec = origExec;
+  assert.equal(raceInjected, true);
+  assert.equal(racePromo.promoted, false);
+  assert.equal(racePromo.deferred, true);
+  assert.equal(racePromo.reason, 'displaced_target_busy');
+  const cfgAfterRace = readDiskConfig(cfgPath);
+  const membersAfterRace = cfgAfterRace.subscriptions.find((s) => s.id === 'sub:alpha:worker').poolMembers;
+  assert.equal(membersAfterRace.find((m) => m.memberId === 'w-b').conversationId, 'conv-wb-keep');
+  assert.equal(membersAfterRace.find((m) => m.memberId === 'w-a').conversationId, 'conv-wa-old');
+  assert.ok(db.getKv('pending_rebinds', {})['sub:alpha:worker:w-a'], 'raced promote must retain pending_rebind');
+  db.releaseOccupancy({ scopeKey: SCOPE_ALPHA, repo: 'acme/alpha', number: 399, slot: 'default', memberId: 'w-b' });
+  db.setKv('pending_rebinds', {}, Date.now());
+
+  // 3. HTTP /v1/roles/bind and /v1/handshakes/bind enforce expectedRevision CAS with zero side effects
+  const srv = await createControlServer({ db, identity: center, configPath: cfgPath, centerHostId: 'antigravity', livenessPollIntervalMs: 0 });
+  t.after(() => srv.close());
+
+  db.acquireOccupancy({
+    memberId: 'w-a', subscriptionId: 'sub:alpha:worker', scopeKey: SCOPE_ALPHA, repo: 'acme/alpha',
+    number: 302, slot: 'default', unit: 'Worker-1', conversationId: 'conv-wa-old',
+  });
+  const qRev1 = await signedPost(srv, center, nodeA, '/v1/roles/bind', {
+    nodeId: nodeA.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', hostId: 'codex', conversationId: 'conv-wa-rev1',
+  });
+  assert.equal(qRev1.status, 200);
+  assert.equal(qRev1.body.pendingRebind?.revision, 1);
+
+  const qRev2 = await signedPost(srv, center, nodeA, '/v1/roles/bind', {
+    nodeId: nodeA.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', hostId: 'codex', conversationId: 'conv-wa-rev2',
+  });
+  assert.equal(qRev2.status, 200);
+  assert.equal(qRev2.body.pendingRebind?.revision, 2);
+
+  seedDispatchRow(db, {
+    eventKey: 'ev:cas-http-stale', subscriptionId: 'sub:beta:control', scopeKey: SCOPE_BETA, repo: 'acme/beta',
+    unit: 'Control', routeMode: 'per-role', status: 'pane_claimed', nowMs: Date.now() - 120_000,
+  });
+  const seqBeforeHttpCas = srv.events.getLatestSeq();
+
+  for (const [routePath, payload] of [
+    ['/v1/roles/bind', { nodeId: nodeA.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', hostId: 'codex', conversationId: 'conv-stale-role', expectedRevision: 1 }],
+    ['/v1/roles/bind', { nodeId: nodeA.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', hostId: 'codex', conversationId: 'conv-wa-old', expectedRevision: 1 }],
+    ['/v1/handshakes/bind', { nodeId: nodeA.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', hostId: 'codex', conversationId: 'conv-stale-hs', expectedRevision: 1, nonce: 'nonce-http-cas-never-write' }],
+  ]) {
+    const staleRes = await signedPost(srv, center, nodeA, routePath, payload);
+    assert.equal(staleRes.status, 409, `${routePath} stale expectedRevision must return 409`);
+    assert.equal(staleRes.body.code, 'PENDING_REBIND_CONFLICT');
+  }
+
+  const badRevRes = await signedPost(srv, center, nodeA, '/v1/roles/bind', {
+    nodeId: nodeA.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', hostId: 'codex', conversationId: 'conv-bad-rev', expectedRevision: '1',
+  });
+  assert.equal(badRevRes.status, 400);
+  assert.equal(badRevRes.body.code, 'INVALID_REVISION');
+
+  assert.equal(getIdentifyNonceResult(db, 'nonce-http-cas-never-write'), null);
+  assert.equal(db.getKv('pending_rebinds', {})['sub:alpha:worker:w-a']?.revision, 2);
+  assert.equal(db.getKv('pending_rebinds', {})['sub:alpha:worker:w-a']?.targetConversationId, 'conv-wa-rev2');
+  assert.equal(db.conn.prepare('SELECT status FROM dispatch_log WHERE event_key = ?').get('ev:cas-http-stale').status, 'pane_claimed');
+  assert.equal(srv.events.getEventsSince({ sinceSeq: seqBeforeHttpCas }).events.length, 0);
+
+  // Matching expectedRevision succeeds cleanly
+  const matchRevRes = await signedPost(srv, center, nodeA, '/v1/roles/bind', {
+    nodeId: nodeA.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', hostId: 'codex', conversationId: 'conv-wa-rev3', expectedRevision: 2,
+  });
+  assert.equal(matchRevRes.status, 200);
+  assert.equal(matchRevRes.body.pendingRebind?.revision, 3);
+
+  // 4. Center local buildUiState, ui_wait_handshake, and ui_pending_rebind redact remote targetConversationId while preserving Center local
+  db.setKv('pending_rebinds', {
+    ...db.getKv('pending_rebinds', {}),
+    'sub:alpha:planner:': {
+      subscriptionId: 'sub:alpha:planner', memberId: '', scopeKey: SCOPE_ALPHA,
+      targetNodeId: center.nodeId, targetHostId: 'antigravity', targetConversationId: 'conv-center-visible',
+      windowMode: 'bound', requestedByNodeId: center.nodeId, requestedByHostId: 'antigravity',
+      requestedAtMs: Date.now(), revision: 9, reason: 'local-center',
+    },
+  }, Date.now());
+  const mockAdapter = {
+    ...getHostAdapter('antigravity'),
+    listSessions: async () => ({ available: false, sessions: [] }),
+  };
+  const stateRuntime = createStateRuntime({
+    hostAdapter: mockAdapter,
+    sidecarWatch: { health: () => ({ running: true, status: 'ok', lastTickAt: Date.now(), lastError: '', updatedAt: Date.now(), stale: false }), close: () => {} },
+    slackOAuthManager: { getStatus: () => ({ active: false }) },
+    server: {},
+  });
+  const localUi = stateRuntime.buildUiState(db, readDiskConfig(cfgPath), { sessionScopeKey: SCOPE_ALPHA });
+  const remoteUiPending = localUi.pendingRebinds.find((r) => r.subscriptionId === 'sub:alpha:worker' && r.memberId === 'w-a');
+  const localUiPending = localUi.pendingRebinds.find((r) => r.subscriptionId === 'sub:alpha:planner');
+  assert.equal(remoteUiPending?.targetConversationId, '', 'Center buildUiState must redact remote targetConversationId');
+  assert.equal(localUiPending?.targetConversationId, 'conv-center-visible', 'Center buildUiState must keep local targetConversationId');
+
+  const coordinator = createHandshakeWaitCoordinator({ stateRuntime });
+  const waitRemote = await coordinator.waitForHandshake({
+    action: 'bind', subscriptionId: 'sub:alpha:worker', memberId: 'w-a', prevConvId: 'conv-wa-old', startedAt: 0, waitTimeoutMs: 500,
+  }, {});
+  assert.equal(waitRemote.structuredContent.pending, true);
+  assert.equal(waitRemote.structuredContent.pendingRebind?.targetConversationId, '');
+  assert.equal(waitRemote.structuredContent.conversationId, '');
+
+  const waitLocal = await coordinator.waitForHandshake({
+    action: 'bind', subscriptionId: 'sub:alpha:planner', prevConvId: 'conv-plan-center-1', startedAt: 0, waitTimeoutMs: 500,
+  }, {});
+  assert.equal(waitLocal.structuredContent.pending, true);
+  assert.equal(waitLocal.structuredContent.pendingRebind?.targetConversationId, 'conv-center-visible');
+  assert.equal(waitLocal.structuredContent.conversationId, 'conv-center-visible');
+
+  const roleHandlers = new Map();
+  registerRoleActions((name, def, handler) => roleHandlers.set(name, { def, handler }), { hostAdapter: mockAdapter, stateRuntime });
+  const uiApplyRemote = await roleHandlers.get('ui_pending_rebind').handler({
+    subscriptionId: 'sub:alpha:worker', memberId: 'w-a', action: 'apply', expectedRevision: 3,
+  }, {});
+  assert.equal(uiApplyRemote.structuredContent.applied, true);
+  assert.equal(uiApplyRemote.structuredContent.conversationId, '', 'Center ui_pending_rebind apply must redact remote conversationId');
+  assert.equal(uiApplyRemote.structuredContent.lastBindEvent?.conversationId, '');
 });

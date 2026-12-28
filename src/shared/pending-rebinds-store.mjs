@@ -133,13 +133,22 @@ export function listPendingRebindsForScope(dbOrConn, scopeKey = '') {
 
 export function sanitizePendingRebindRecord(
   record,
-  { senderNodeId = '', centerNodeId = '', redactRemote = true, sanitizeReasonFn = null } = {}
+  {
+    senderNodeId = '',
+    centerNodeId = '',
+    redactRemote = true,
+    allowStandaloneLocal = false,
+    sanitizeReasonFn = null,
+  } = {}
 ) {
   if (!isPlainObject(record)) return null;
   const cleanCenter = String(centerNodeId || '').trim();
   const cleanSender = String(senderNodeId || '').trim();
   const targetOwner = String(record.targetNodeId || cleanCenter || '').trim();
-  const keepConv = !redactRemote || (Boolean(cleanSender) && targetOwner === cleanSender);
+  const keepConv =
+    !redactRemote ||
+    (Boolean(cleanSender) && targetOwner === cleanSender) ||
+    (allowStandaloneLocal && !cleanCenter && !targetOwner);
   const rawReason = String(record.reason || '');
   const safeReason = typeof sanitizeReasonFn === 'function' ? sanitizeReasonFn(rawReason) : rawReason;
   return {
@@ -168,6 +177,7 @@ export function projectSanitizedPendingRebinds(
     senderNodeId = '',
     centerNodeId = '',
     redactRemote = true,
+    allowStandaloneLocal = false,
     sanitizeReasonFn = null,
   } = {}
 ) {
@@ -189,6 +199,7 @@ export function projectSanitizedPendingRebinds(
       senderNodeId,
       centerNodeId,
       redactRemote,
+      allowStandaloneLocal,
       sanitizeReasonFn,
     });
     if (sanitized) out.push(sanitized);
@@ -564,6 +575,7 @@ export function commitBindConfigAndKv({
   expectedPendingRevision = undefined,
   recheckBusyInTx = false,
   busyCheckArgs = null,
+  displacedBusyChecks = [],
   cleanNonce = '',
   nonceOwnerNodeId = '',
   omitWorkspaceFields = true,
@@ -600,7 +612,19 @@ export function commitBindConfigAndKv({
         assertPendingRevisionMatches(existing, expectedPendingRevision);
       }
       if (recheckBusyInTx && busyCheckArgs && isBindingTargetBusy(busyCheckArgs)) {
-        return { busyInTx: true, existingPending: existing };
+        return { busyInTx: true, busyReason: 'target_busy', existingPending: existing };
+      }
+      if (recheckBusyInTx && Array.isArray(displacedBusyChecks)) {
+        for (const item of displacedBusyChecks) {
+          if (item?.busyCheckArgs && isBindingTargetBusy(item.busyCheckArgs)) {
+            return {
+              busyInTx: true,
+              busyReason: 'displaced_target_busy',
+              displacedTarget: item.target,
+              existingPending: existing,
+            };
+          }
+        }
       }
       if (existing) {
         const nextMap = { ...map };
@@ -645,7 +669,12 @@ export function commitBindConfigAndKv({
     });
 
     if (txOut.busyInTx) {
-      return { busyInTx: true, existingPending: txOut.existingPending };
+      return {
+        busyInTx: true,
+        busyReason: txOut.busyReason || 'target_busy',
+        ...(txOut.displacedTarget ? { displacedTarget: txOut.displacedTarget } : {}),
+        existingPending: txOut.existingPending,
+      };
     }
     return {
       busyInTx: false,

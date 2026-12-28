@@ -52,6 +52,7 @@ function listConversationEnvCandidates() {
 
 export function detectHostConversationFromEnv(env = process.env) {
   const source = env && typeof env === 'object' ? env : {};
+  const hasExplicitHostId = Boolean(String(source.GTD_HOST_ID || '').trim());
   let activeHost = null;
   try {
     activeHost = resolveActiveHostAdapter(source);
@@ -68,20 +69,24 @@ export function detectHostConversationFromEnv(env = process.env) {
       };
     }
   }
-  for (const adapter of getHostAdapters()) {
-    if (activeHost && adapter.id === activeHost.id) continue;
-    const adapterConvId = normalizeConversationId(adapter.detectSessionId(source) || '');
-    if (adapterConvId) {
-      return {
-        conversationId: adapterConvId,
-        host: adapter.id,
-        envVar: adapter.getConversationEnvVar(),
-      };
+  const activeHostPinned = Boolean(activeHost && hasExplicitHostId);
+  if (!activeHostPinned) {
+    for (const adapter of getHostAdapters()) {
+      if (activeHost && adapter.id === activeHost.id) continue;
+      const adapterConvId = normalizeConversationId(adapter.detectSessionId(source) || '');
+      if (adapterConvId) {
+        return {
+          conversationId: adapterConvId,
+          host: adapter.id,
+          envVar: adapter.getConversationEnvVar(),
+        };
+      }
     }
   }
-  const fallbackHost = normalizeHostAdapter(source.GTD_HOST || '') || 'mcp';
+  const fallbackHost =
+    normalizeHostAdapter(source.GTD_HOST || '') || (activeHostPinned ? activeHost.id : '') || 'mcp';
   const fallbackCandidates = [
-    ['CLAUDE_CODE_SESSION_ID', 'claude-code'],
+    ...(!activeHostPinned ? [['CLAUDE_CODE_SESSION_ID', 'claude-code']] : []),
     ['GTD_CONVERSATION_ID', fallbackHost],
     ['MCP_CONVERSATION_ID', fallbackHost],
   ];
@@ -436,9 +441,10 @@ export async function opBindConversation(
   const mode = windowMode || '';
   const isClearingMode = mode === 'ephemeral' || mode === 'unbind';
   const cleanHost = normalizeHostAdapter(host);
-  const resolvedAdapter =
-    hostAdapter || (cleanHost ? getHostAdapter(cleanHost) : resolveProjectHostAdapter(null, '', env));
-  const resolvedHostId = resolvedAdapter?.id || '';
+  const targetAdapter = cleanHost
+    ? (hostAdapter && hostAdapter.id === cleanHost ? hostAdapter : getHostAdapter(cleanHost))
+    : (hostAdapter || resolveProjectHostAdapter(null, '', env));
+  const resolvedHostId = targetAdapter?.id || cleanHost || '';
   const convId = isClearingMode ? '' : normalizeConversationId(conversationId || '');
   if (!isClearingMode && !convId) {
     throw new Error(
@@ -449,7 +455,7 @@ export async function opBindConversation(
   const detectedProjectId =
     !isClearingMode && convId && !skipFsProbe
       ? explicitProjectId ||
-        (await resolveHostProjectId({ hostAdapter: resolvedAdapter, host: cleanHost, conversationId: convId, env }))
+        (await resolveHostProjectId({ hostAdapter: targetAdapter, host: cleanHost, conversationId: convId, env }))
       : '';
   const targetConfigPath = configPath || getConfigPath();
   const centerNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
@@ -463,6 +469,13 @@ export async function opBindConversation(
         )
       : null;
   const curHostId = String(curMem?.hostId || curSub?.hostId || '').trim();
+  const curOwner = String(curMem?.nodeId || curSub?.nodeId || '').trim();
+  const isCurrentCenterOwned = !curOwner || (Boolean(centerNodeId) && curOwner === centerNodeId);
+  const curConvId = normalizeConversationId(curMem?.conversationId || curSub?.conversationId || '');
+  const curIsEphemeral = curMem ? curMem.windowMode === 'ephemeral' : curSub?.routeMode === 'ephemeral';
+  const livenessAdapter = curHostId
+    ? (hostAdapter && hostAdapter.id === curHostId ? hostAdapter : getHostAdapter(curHostId))
+    : targetAdapter;
 
   let effectiveHostId = hostId;
   if (effectiveHostId === undefined && resolvedHostId) {
@@ -473,11 +486,8 @@ export async function opBindConversation(
         : true;
     if (!isClearingMode && isLocalNodeArg) {
       effectiveHostId = resolvedHostId;
-    } else if (isClearingMode && isLocalNodeArg) {
-      const curOwner = String(curMem?.nodeId || curSub?.nodeId || '').trim();
-      if (!curOwner || (centerNodeId && curOwner === centerNodeId)) {
-        effectiveHostId = resolvedHostId;
-      }
+    } else if (isClearingMode && isLocalNodeArg && isCurrentCenterOwned) {
+      effectiveHostId = resolvedHostId;
     }
   }
 
@@ -485,15 +495,16 @@ export async function opBindConversation(
   let resolvedAvailable = livenessAvailable;
   let resolvedConvs = localConversations;
   if (resolvedProbe === undefined) {
-    const targetMatchesAdapter = !curHostId || !resolvedHostId || curHostId === resolvedHostId;
     if (
-      targetMatchesAdapter &&
-      resolvedAdapter?.capabilities?.livenessProbe === 'api' &&
-      typeof resolvedAdapter?.listSessions === 'function'
+      isCurrentCenterOwned &&
+      !curIsEphemeral &&
+      curConvId &&
+      livenessAdapter?.capabilities?.livenessProbe === 'api' &&
+      typeof livenessAdapter?.listSessions === 'function'
     ) {
       resolvedProbe = 'api';
       try {
-        const snap = await resolvedAdapter.listSessions({ pageSize: 50, timeoutMs: 800, env });
+        const snap = await livenessAdapter.listSessions({ pageSize: 50, timeoutMs: 800, env });
         resolvedAvailable = snap?.available === true;
         resolvedConvs = Array.isArray(snap?.sessions) ? snap.sessions : [];
       } catch {

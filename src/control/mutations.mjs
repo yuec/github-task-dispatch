@@ -43,6 +43,7 @@ import {
   isPlainObject,
   loadControlConfigStrict,
   makeHttpError,
+  parseOptionalExpectedRevision,
   prepareSubscriptionForSave,
   resolveCachedAuthLogin,
 } from './mutation-helpers.mjs';
@@ -110,6 +111,8 @@ async function executeRoleBind({
     }
   }
 
+  const expectedRevision = parseOptionalExpectedRevision(payload.expectedRevision);
+
   const centerNodeId = ctx.clusterState.centerNodeId;
   const effectiveProbe = String(centerLivenessProbe || '').trim().toLowerCase() === 'api' ? 'api' : 'none';
   let livenessAvailable = true;
@@ -144,6 +147,7 @@ async function executeRoleBind({
     livenessProbe: effectiveProbe,
     livenessAvailable,
     localConversations,
+    expectedRevision,
     beforeBusyCheck: ({ scopeKey, nowMs }) =>
       reclaimStalePaneDispatchClaimsWithRows(conn, nowMs, { scopeKey }),
     reason: typeof payload.reason === 'string' ? payload.reason : '',
@@ -427,7 +431,9 @@ export function registerControlMutationRoutes(
         assertConfigPath(configPath);
         const payload = ctx.json;
         if (!isPlainObject(payload)) throw makeHttpError(400, 'INVALID_SUBSCRIPTION', 'Payload must be a JSON object');
-        const centerNodeId = ctx.clusterState.centerNodeId;
+        const expectedRevision = parseOptionalExpectedRevision(payload.expectedRevision);
+
+  const centerNodeId = ctx.clusterState.centerNodeId;
         const { savedSub, targetScopeKey } = await withConfigLock(
           () => {
             const currentCfg = loadControlConfigStrict(configPath);
@@ -516,7 +522,9 @@ export function registerControlMutationRoutes(
         const subscriptionId = typeof payload.subscriptionId === 'string' ? payload.subscriptionId.trim() : '';
         if (!subscriptionId) throw makeHttpError(400, 'INVALID_SUBSCRIPTION_ID', 'subscriptionId is required');
 
-        const centerNodeId = ctx.clusterState.centerNodeId;
+        const expectedRevision = parseOptionalExpectedRevision(payload.expectedRevision);
+
+  const centerNodeId = ctx.clusterState.centerNodeId;
         const { targetScopeKey } = await withConfigLock(
           () => {
             const currentCfg = loadControlConfigStrict(configPath);
@@ -579,7 +587,9 @@ export function registerControlMutationRoutes(
         if (!parsedScope) throw makeHttpError(400, 'INVALID_SCOPE_KEY', 'Valid scopeKey is required');
         const targetScopeKey = parsedScope.scopeKey;
         const replaceExisting = Boolean(payload.replaceExisting);
-        const centerNodeId = ctx.clusterState.centerNodeId;
+        const expectedRevision = parseOptionalExpectedRevision(payload.expectedRevision);
+
+  const centerNodeId = ctx.clusterState.centerNodeId;
 
         await withConfigLock(
           () => {

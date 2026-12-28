@@ -414,7 +414,7 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       allowedScopeKeys: configuredScopeKeys,
       centerNodeId: controlNodeId,
       senderNodeId: controlNodeId,
-      redactRemote: false,
+      allowStandaloneLocal: !controlNodeId,
       sanitizeReasonFn: (text) => sanitizeProjectionText(text, { extraPrefixes }),
     });
 

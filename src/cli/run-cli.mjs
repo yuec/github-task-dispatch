@@ -357,23 +357,29 @@ export async function runCli(
     }
 
     case 'window identify': {
+      const explicitHost = getStrFlag(flags, 'host');
       const explicitConv = getStrFlag(flags, 'conversation', 'conversation-id');
       const detectedEnv = detectHostConversationFromEnv(env);
       let convId = '';
+      let inferredEnvHost = '';
       if (explicitConv !== undefined) {
         convId = normalizeConversationId(explicitConv);
         if (!convId) {
           throw new Error(`Invalid conversationId: ${explicitConv}`);
         }
+        if (detectedEnv.conversationId && convId === detectedEnv.conversationId) {
+          inferredEnvHost = detectedEnv.host;
+        }
       } else {
         convId = detectedEnv.conversationId;
+        inferredEnvHost = detectedEnv.host;
       }
       data = await opIdentifyWindow(db, {
         conversationId: convId,
         nonce: getStrFlag(flags, 'nonce') || '',
         workspacePath: getStrFlag(flags, 'workspace') || '',
         hostPaths: [cwd],
-        host: getStrFlag(flags, 'host') || detectedEnv.host,
+        host: explicitHost || inferredEnvHost,
         env,
         configPath: targetConfigPath,
       });
@@ -386,17 +392,24 @@ export async function runCli(
         throw new Error('--sub <subscriptionId> is required');
       }
       const windowMode = getStrFlag(flags, 'mode', 'window-mode') || '';
+      const isClearingMode = windowMode === 'ephemeral' || windowMode === 'unbind';
+      const explicitHost = getStrFlag(flags, 'host');
       const explicitConv = getStrFlag(flags, 'conversation', 'conversation-id');
       const detectedEnv = detectHostConversationFromEnv(env);
       let convId = '';
-      if (windowMode !== 'ephemeral') {
+      let inferredEnvHost = '';
+      if (!isClearingMode) {
         if (explicitConv !== undefined) {
           convId = normalizeConversationId(explicitConv);
           if (!convId) {
             throw new Error(`Invalid conversationId: ${explicitConv}`);
           }
+          if (detectedEnv.conversationId && convId === detectedEnv.conversationId) {
+            inferredEnvHost = detectedEnv.host;
+          }
         } else {
           convId = detectedEnv.conversationId;
+          inferredEnvHost = detectedEnv.host;
         }
       }
       data = await opBindConversation(db, cfg, {
@@ -409,7 +422,7 @@ export async function runCli(
         nonce: getStrFlag(flags, 'nonce') || '',
         workspacePath: getStrFlag(flags, 'workspace') || '',
         hostPaths: [cwd],
-        host: getStrFlag(flags, 'host') || detectedEnv.host,
+        host: explicitHost || inferredEnvHost,
         env,
         configPath: targetConfigPath,
       });

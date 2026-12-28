@@ -30,6 +30,14 @@ function pickDefinedFields(obj) {
 export const makeHttpError = (status, code, message, extra = {}) =>
   Object.assign(new Error(message), { status, code, ...extra });
 
+export function parseOptionalExpectedRevision(rawValue) {
+  if (rawValue === undefined || rawValue === null) return undefined;
+  if (typeof rawValue !== 'number' || !Number.isInteger(rawValue) || rawValue < 0) {
+    throw makeHttpError(400, 'INVALID_REVISION', 'expectedRevision must be a non-negative integer');
+  }
+  return rawValue;
+}
+
 export function failRoute(err, configPath) {
   const extraPrefixes = configPath ? [configPath, path.dirname(path.resolve(configPath))] : [];
   const safeMsg =

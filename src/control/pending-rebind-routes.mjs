@@ -10,6 +10,7 @@ import {
   isPlainObject,
   loadControlConfigStrict,
   makeHttpError,
+  parseOptionalExpectedRevision,
 } from './mutation-helpers.mjs';
 import { collectProjectionPathPrefixes, sanitizeProjectionText } from './state-projection.mjs';
 
@@ -59,14 +60,7 @@ export function registerPendingRebindRoutes(
           throw makeHttpError(400, 'INVALID_PENDING_REBIND_ACTION', 'action must be "apply" or "cancel"');
         }
 
-        let expectedRevision;
-        if (payload.expectedRevision !== undefined && payload.expectedRevision !== null) {
-          const rev = Number(payload.expectedRevision);
-          if (!Number.isInteger(rev) || rev < 0) {
-            throw makeHttpError(400, 'INVALID_REVISION', 'expectedRevision must be a non-negative integer');
-          }
-          expectedRevision = rev;
-        }
+        const expectedRevision = parseOptionalExpectedRevision(payload.expectedRevision);
 
         const centerNodeId = ctx.clusterState.centerNodeId;
         let result;

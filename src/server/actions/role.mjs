@@ -295,6 +295,7 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
         fallbackModels: z.array(z.string()).optional(),
         nodeId: z.string().optional(),
         hostId: z.string().optional(),
+        expectedRevision: z.number().int().nonnegative().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -369,6 +370,7 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
         livenessProbe,
         livenessAvailable,
         localConversations,
+        expectedRevision: args.expectedRevision,
       });
 
       if (!res.pending && !res.noop && !isClearingMode && convId && !args?.conversationId) {
@@ -388,16 +390,25 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
       const extraPrefixes = collectProjectionPathPrefixes(db?.conn || db, getConfigPath(), latestCfg);
       const safePendingRebind = res.pendingRebind
         ? sanitizePendingRebindRecord(res.pendingRebind, {
-            redactRemote: false,
+            senderNodeId: centerNodeId,
+            centerNodeId,
+            allowStandaloneLocal: !centerNodeId,
             sanitizeReasonFn: (text) => sanitizeProjectionText(text, { extraPrefixes }),
           })
         : null;
+      const effectiveOwnerNode = String(res.effectiveNodeId || centerNodeId || '').trim();
+      const isLocalOwner =
+        (Boolean(centerNodeId) && effectiveOwnerNode === centerNodeId) ||
+        (!centerNodeId && !effectiveOwnerNode);
       return jsonToolResponse({
         pending: Boolean(res.pending),
         noop: Boolean(res.noop),
         pendingRebind: safePendingRebind,
-        boundConversationId: res.pending ? '' : convId,
-        displaced: res.displaced || [],
+        boundConversationId: res.pending ? '' : (isLocalOwner ? convId : ''),
+        displaced: (res.displaced || []).map((d) => ({
+          ...d,
+          ...(d?.label !== undefined ? { label: sanitizeProjectionText(d.label, { extraPrefixes }) } : {}),
+        })),
         state: await stateRuntime.buildStateForCall(db, latestCfg, extra, {
           currentConversationId: callerConvId,
           workspaceContext,
@@ -474,7 +485,27 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
           await drainChannelInbox(db, savedCfg, { subscriptionId: applied.subscription.id }).catch(() => {});
         }
         const { subscription: _sub, config: _cfg, ...publicFields } = applied;
-        result = publicFields;
+        const effectiveOwnerNode = String(applied.nodeId || centerNodeId || '').trim();
+        const isLocalOwner =
+          (Boolean(centerNodeId) && effectiveOwnerNode === centerNodeId) ||
+          (!centerNodeId && !effectiveOwnerNode);
+        const extraPrefixes = collectProjectionPathPrefixes(db?.conn || db, getConfigPath(), savedCfg);
+        const safeLastBindEvent = applied.lastBindEvent
+          ? {
+              ...applied.lastBindEvent,
+              conversationId: isLocalOwner ? String(applied.lastBindEvent.conversationId || '') : '',
+            }
+          : null;
+        const safeDisplaced = (Array.isArray(applied.displaced) ? applied.displaced : []).map((d) => ({
+          ...d,
+          ...(d?.label !== undefined ? { label: sanitizeProjectionText(d.label, { extraPrefixes }) } : {}),
+        }));
+        result = {
+          ...publicFields,
+          conversationId: isLocalOwner ? String(applied.conversationId || '') : '',
+          lastBindEvent: safeLastBindEvent,
+          displaced: safeDisplaced,
+        };
       }
       const latestCfg = loadConfig();
       const conversationTitles = await stateRuntime.resolveConversationTitles(db);

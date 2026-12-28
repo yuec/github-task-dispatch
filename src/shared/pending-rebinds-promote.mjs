@@ -153,6 +153,7 @@ export async function promotePendingRebind({
       ...norm.bindScopePatch,
     });
 
+    const displacedBusyChecks = [];
     if (pendingRebind.windowMode === 'bound' && (dryBound.displaced || []).length > 0) {
       for (const d of dryBound.displaced) {
         const dSub = (currentCfg.subscriptions || []).find((s) => s.id === d.subscriptionId) || null;
@@ -160,18 +161,17 @@ export async function promotePendingRebind({
         const dMember = d.memberId
           ? (dSub.poolMembers || []).find((m) => m.memberId === d.memberId) || null
           : null;
-        if (
-          isBindingTargetBusy({
-            conn: sqlConn,
-            subscription: dSub,
-            member: dMember,
-            centerNodeId: cleanCenterNodeId,
-            nowMs: lockNowMs,
-            livenessProbe,
-            livenessAvailable,
-            localConversations,
-          })
-        ) {
+        const dBusyArgs = {
+          conn: sqlConn,
+          subscription: dSub,
+          member: dMember,
+          centerNodeId: cleanCenterNodeId,
+          nowMs: lockNowMs,
+          livenessProbe,
+          livenessAvailable,
+          localConversations,
+        };
+        if (isBindingTargetBusy(dBusyArgs)) {
           return {
             promoted: false,
             deferred: true,
@@ -180,6 +180,7 @@ export async function promotePendingRebind({
             pendingRebind,
           };
         }
+        displacedBusyChecks.push({ target: d, busyCheckArgs: dBusyArgs });
       }
     }
 
@@ -202,11 +203,18 @@ export async function promotePendingRebind({
       expectedPendingRevision: pendingRebind.revision,
       recheckBusyInTx: true,
       busyCheckArgs,
+      displacedBusyChecks,
       lockNowMs,
     });
 
     if (committed.busyInTx) {
-      return { promoted: false, deferred: true, reason: 'target_busy', pendingRebind: committed.existingPending || pendingRebind };
+      return {
+        promoted: false,
+        deferred: true,
+        reason: committed.busyReason || 'target_busy',
+        ...(committed.displacedTarget ? { displacedTarget: committed.displacedTarget } : {}),
+        pendingRebind: committed.existingPending || pendingRebind,
+      };
     }
 
     return {

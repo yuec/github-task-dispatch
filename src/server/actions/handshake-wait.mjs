@@ -123,27 +123,35 @@ export function createHandshakeWaitCoordinator({
         }
 
         const cfg = getConfig();
+        const centerNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
         const pendingRebind = getPendingRebind(db, { subscriptionId, memberId });
         if (pendingRebind && Number(pendingRebind.requestedAtMs || 0) >= startedAt) {
           const extraPrefixes = collectProjectionPathPrefixes(db?.conn || db, getConfigPath(), cfg);
           const safePending = sanitizePendingRebindRecord(pendingRebind, {
-            redactRemote: false,
+            senderNodeId: centerNodeId,
+            centerNodeId,
+            allowStandaloneLocal: !centerNodeId,
             sanitizeReasonFn: (text) => sanitizeProjectionText(text, { extraPrefixes }),
           });
           return {
             action: 'bind',
             pending: true,
             pendingRebind: safePending,
-            conversationId: normalizeConversationId(pendingRebind.targetConversationId || ''),
+            conversationId: normalizeConversationId(safePending?.targetConversationId || ''),
             cfg,
           };
         }
 
         const bindEvt = getBindEventRecord(db, { subscriptionId, memberId });
         const targetSub = (cfg.subscriptions || []).find((s) => s.id === subscriptionId);
-        const currentConvId = memberId
-          ? (targetSub?.poolMembers || []).find((m) => m.memberId === memberId)?.conversationId || ''
-          : targetSub?.conversationId || '';
+        const targetMember = memberId
+          ? (targetSub?.poolMembers || []).find((m) => m.memberId === memberId)
+          : null;
+        const currentConvId = targetMember
+          ? targetMember.conversationId || ''
+          : memberId
+            ? ''
+            : targetSub?.conversationId || '';
         const matchedBindEvent = Boolean(
           bindEvt &&
             bindEvt.subscriptionId === subscriptionId &&
@@ -154,14 +162,26 @@ export function createHandshakeWaitCoordinator({
         if (!((currentConvId && currentConvId !== prevConvId) || matchedBindEvent)) {
           return null;
         }
-        const finalId = normalizeConversationId(
-          currentConvId || bindEvt?.conversationId || ''
-        );
+        const targetOwner = String(
+          targetMember?.nodeId || targetSub?.nodeId || bindEvt?.nodeId || centerNodeId || ''
+        ).trim();
+        const isLocalOwner =
+          (Boolean(centerNodeId) && targetOwner === centerNodeId) ||
+          (!centerNodeId && !targetOwner);
+        const finalId = isLocalOwner
+          ? normalizeConversationId(currentConvId || bindEvt?.conversationId || '')
+          : '';
+        const safeBindEvent = bindEvt
+          ? {
+              ...bindEvt,
+              conversationId: isLocalOwner ? String(bindEvt.conversationId || '') : '',
+            }
+          : null;
         return {
           action: 'bind',
           pending: false,
           conversationId: finalId,
-          lastBindEvent: bindEvt,
+          lastBindEvent: safeBindEvent,
           cfg,
         };
       };
