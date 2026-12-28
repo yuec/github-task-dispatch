@@ -922,4 +922,122 @@ test('Issue #308 AC-1..AC-3: control_offline / PEER_REVOKED keeps recovery actio
   );
 });
 
+test('Issue #324 AC-1..AC-3: ThinClientScopePlaceholder renders revoked state without retry button, preserves ordinary offline, loading, and ModeSetupView', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react';
+     export { ThinClientScopePlaceholder } from '@/components/ThinClientScopePlaceholder';`
+  );
+
+  const placeholderSrc = readSrc('src/ui/components/ThinClientScopePlaceholder.tsx');
+  assert.match(
+    placeholderSrc,
+    /import\s*\{\s*isControlRevokedOfflineReason\s*\}\s*from\s*'@\/components\/ControlStatusBanner'/,
+    'ThinClientScopePlaceholder must reuse isControlRevokedOfflineReason from ControlStatusBanner'
+  );
+
+  const baseProps = {
+    isThinClient: true,
+    isReadonlyOffline: true,
+    hasScope: false,
+    activeRepo: 'acme/app',
+    busy: true,
+    checkingHealth: false,
+    onRetryHealth: () => {},
+    onOpenConnectionSettings: () => {},
+    onApplySimple: () => {},
+    onOpenFactoryInit: () => {},
+    onOpenCreateCustom: () => {},
+  };
+
+  // AC-1: All revoked offline codes render revoked card with unique primary 前往连接诊断 button and NO 重试连接
+  for (const code of ['PEER_REVOKED', 'NODE_NOT_PAIRED', 'FORBIDDEN', 'SALT_EPOCH_MISMATCH', ' peer_revoked ']) {
+    let retryClicks = 0;
+    let diagClicks = 0;
+    const m = ui.__mount(
+      (p) => ui.createElement(ui.ThinClientScopePlaceholder, p),
+      {
+        ...baseProps,
+        offlineReason: code,
+        onRetryHealth: () => {
+          retryClicks += 1;
+        },
+        onOpenConnectionSettings: () => {
+          diagClicks += 1;
+        },
+      }
+    );
+    const text = m.textOf();
+    const expectedCode = code.trim();
+    assert.match(text, /当前设备已被原 Control 撤销或移除/);
+    assert.ok(text.includes(expectedCode), `Expected offlineReason ${expectedCode} in description`);
+    assert.match(text, /已保留本地绑定配置/);
+    assert.equal(/重试连接|重连中/.test(text), false, `Revoked state (${code}) must NOT render 重试连接`);
+    assert.equal(/Control 离线，暂无可用本地缓存/.test(text), false, `Revoked state (${code}) must NOT render ordinary offline title`);
+    assert.equal(/选择协作模式/.test(text), false, `Revoked state (${code}) must NOT render ModeSetupView`);
+
+    const allButtons = m.findAll((n) => n.tag === 'button');
+    assert.equal(allButtons.length, 1, `Revoked state (${code}) must render exactly one button`);
+    assert.match(m.textOf(allButtons[0]), /^前往连接诊断$/);
+    assert.match(String(allButtons[0].props?.className || ''), /\bbg-primary\b/, '前往连接诊断 must use default primary button variant');
+
+    m.clickElement(allButtons[0]);
+    assert.equal(diagClicks, 1);
+    assert.equal(retryClicks, 0);
+    m.unmount();
+  }
+
+  // AC-2: Ordinary offline reasons preserve Control 离线，暂无可用本地缓存 + 重试连接 + 连接诊断
+  for (const code of [undefined, '', 'CONTROL_UNREACHABLE', 'ECONNREFUSED', 'ETIMEDOUT']) {
+    let retryClicks = 0;
+    let diagClicks = 0;
+    const m = ui.__mount(
+      (p) => ui.createElement(ui.ThinClientScopePlaceholder, p),
+      {
+        ...baseProps,
+        offlineReason: code,
+        onRetryHealth: () => {
+          retryClicks += 1;
+        },
+        onOpenConnectionSettings: () => {
+          diagClicks += 1;
+        },
+      }
+    );
+    const text = m.textOf();
+    assert.match(text, /Control 离线，暂无可用本地缓存/);
+    assert.equal(/当前设备已被原 Control 撤销或移除/.test(text), false);
+    assert.equal(/前往连接诊断/.test(text), false);
+
+    const buttons = m.findAll((n) => n.tag === 'button');
+    assert.equal(buttons.length, 2, 'Ordinary offline must preserve both 重试连接 and 连接诊断 buttons');
+    assert.match(m.textOf(buttons[0]), /^重试连接$/);
+    assert.match(m.textOf(buttons[1]), /^连接诊断$/);
+    m.clickElement(buttons[0]);
+    m.clickElement(buttons[1]);
+    assert.equal(retryClicks, 1);
+    assert.equal(diagClicks, 1);
+    m.unmount();
+  }
+
+  // AC-3: Loading skeleton and ModeSetupView boundaries remain unchanged even if stale offlineReason is present
+  const loadingMount = ui.__mount(
+    (p) => ui.createElement(ui.ThinClientScopePlaceholder, p),
+    { ...baseProps, isReadonlyOffline: false, hasScope: false, offlineReason: 'PEER_REVOKED' }
+  );
+  assert.match(loadingMount.textOf(), /正在同步\s+acme\/app\s+工作区状态/);
+  assert.equal(/当前设备已被原 Control 撤销或移除/.test(loadingMount.textOf()), false);
+  assert.equal(/重试连接/.test(loadingMount.textOf()), false);
+  loadingMount.unmount();
+
+  const setupMount = ui.__mount(
+    (p) => ui.createElement(ui.ThinClientScopePlaceholder, p),
+    { ...baseProps, isReadonlyOffline: false, hasScope: true, busy: false, offlineReason: '' }
+  );
+  assert.match(setupMount.textOf(), /为\s+acme\/app\s+选择协作模式/);
+  assert.equal(/当前设备已被原 Control 撤销或移除/.test(setupMount.textOf()), false);
+  setupMount.unmount();
+});
+
+
 

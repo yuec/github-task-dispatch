@@ -2032,3 +2032,94 @@ test('issue #302 round-2: initial scoped fetch deduplicates concurrent polling, 
   assert.match(emptyConfirmedMount.textOf(), /为\s+acme\/alpha\s+选择协作模式/);
   assert.match(emptyConfirmedMount.textOf(), /极简模式/);
 });
+
+test('Issue #324 App integration: PEER_REVOKED thin_client_offline renders revoked placeholder without 重试连接 and opens connection diagnostics tab', async (t) => {
+  const ui = await bundleFullAppAndBoundary(t);
+  const codexAdapter = getHostAdapter('codex');
+
+  const revokedOfflineState = {
+    controlMode: 'thin-client',
+    connectionState: 'control_offline',
+    readonlySnapshot: true,
+    controlOnline: false,
+    offlineReason: 'PEER_REVOKED',
+    lastSyncedAt: Date.now() - 60_000,
+    hostInfo: { id: 'codex', label: 'Codex' },
+    workspaceContext: { repo: 'acme/app', scopeKey: 'github.com|default|acme/app', localPath: '/tmp/app' },
+    activeScopeKey: 'github.com|default|acme/app',
+    sessionRepo: 'acme/app',
+    sessionScopeKey: 'github.com|default|acme/app',
+    currentConversationId: 'conv-324-revoked',
+    conversationTitles: { 'conv-324-revoked': 'Revoked Client' },
+    scope: null,
+    config: {
+      repos: [{ repo: 'acme/app', scopeKey: 'github.com|default|acme/app', gitHost: 'github.com', accountId: 'default', localPath: '/tmp/app' }],
+      subscriptions: [],
+      dispatchEnabled: false,
+      channelAccounts: [],
+      controlClient: { discoveryMode: 'manual', manualUrl: 'https://192.168.1.5:49889', expectedPubKeyFp: 'a1b2c3d4'.repeat(8), registryUrl: '' },
+    },
+    tasks: [],
+    occupancies: [],
+    dispatchLogs: [],
+    identityMismatches: {},
+    pendingRebinds: [],
+    channelCursors: [],
+    channelRuntimeStatus: {},
+  };
+
+  ui.__mockAppControl.hostContext = { conversationId: 'conv-324-revoked', theme: 'dark' };
+  ui.__mockAppControl.hostCapabilities = codexAdapter.capabilities;
+  ui.__mockAppControl.toolHandler = async ({ name }) => {
+    if (name === 'ui_get_state') {
+      return { content: [{ type: 'text', text: JSON.stringify(revokedOfflineState) }] };
+    }
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+
+  const appMount = ui.__mount(
+    () =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+      ),
+    {}
+  );
+  t.after(() => appMount.unmount());
+
+  await new Promise((r) => setTimeout(r, 40));
+  appMount.settle();
+
+  const revokedText = appMount.textOf();
+  assert.match(revokedText, /当前设备已被原 Control 撤销或移除/);
+  assert.match(revokedText, /PEER_REVOKED/);
+  assert.equal(/Control 离线，暂无可用本地缓存/.test(revokedText), false);
+  assert.equal(
+    appMount.findAll((n) => n.tag === 'button' && /重试/.test(appMount.textOf(n))).length,
+    0,
+    'PEER_REVOKED thin_client_offline must render zero retry buttons across banner and placeholder'
+  );
+  const diagButtons = appMount.findAll((n) => n.tag === 'button' && /前往连接诊断/.test(appMount.textOf(n)));
+  assert.equal(diagButtons.length, 1, 'PEER_REVOKED thin_client_offline must render exactly one 前往连接诊断 button');
+
+  // Clicking 前往连接诊断 opens SettingsDialog directly on the connection tab with recovery actions enabled
+  appMount.clickElement(diagButtons[0]);
+  appMount.settle();
+  const dialogText = appMount.textOf();
+  assert.match(dialogText, /一键配对并接入/);
+  assert.match(dialogText, /断开并返回单机/);
+
+  // Switching to ordinary offline restores Control 离线，暂无可用本地缓存 + 重试连接 + 连接诊断
+  ui.__mockAppControl.latestApp.ontoolresult({
+    content: [{ type: 'text', text: JSON.stringify({ ...revokedOfflineState, offlineReason: 'CONTROL_UNREACHABLE' }) }],
+  });
+  appMount.settle();
+  const ordinaryText = appMount.textOf();
+  assert.match(ordinaryText, /Control 离线，暂无可用本地缓存/);
+  assert.match(ordinaryText, /重试连接/);
+  assert.equal(
+    appMount.findAll((n) => n.tag === 'button' && /前往连接诊断/.test(appMount.textOf(n))).length,
+    0
+  );
+});
