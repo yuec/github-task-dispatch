@@ -86,11 +86,12 @@ export function createControlClient({
   const captureInvalidationToken = (sk) => ({
     globalGen: globalInvalidationGen,
     scopeGen: sk ? scopeInvalidationGen.get(sk) || 0 : 0,
-    bareGen: sk ? 0 : bareInvalidationGen,
+    bareGen: bareInvalidationGen,
   });
   const isInvalidatedSince = (sk, token) =>
-    globalInvalidationGen !== token.globalGen ||
-    (sk ? (scopeInvalidationGen.get(sk) || 0) !== token.scopeGen : bareInvalidationGen !== token.bareGen);
+    sk
+      ? globalInvalidationGen !== token.globalGen || (scopeInvalidationGen.get(sk) || 0) !== token.scopeGen
+      : bareInvalidationGen !== token.bareGen;
 
   const isLifecycleAlive = (myEpoch) => running && !stopped && myEpoch === lifecycleEpoch;
   const isConnAlive = (myEpoch, myConnEpoch) =>
@@ -319,9 +320,10 @@ export function createControlClient({
       requestedScopeKey: reqScope, isBare, updateActiveScope: reqScope === activeScopeKey,
       markOnline: isOnlineMarkAllowed(markOnline), validatedHeader,
     });
-    const callerInvalidated = () => isInvalidatedSince(reqScope, startGen);
-    if (!isBare && !isDead() && !callerInvalidated()) {
-      await ensureBareDirectory(targetUrl, body.directoryHash, { markOnline, myEpoch, myConnEpoch, callerInvalidated });
+    if (!isBare && !isDead() && !isInvalidatedSince(reqScope, startGen)) {
+      await ensureBareDirectory(targetUrl, body.directoryHash, {
+        markOnline, myEpoch, myConnEpoch, callerInvalidated: () => isInvalidatedSince('', startGen),
+      });
     }
   }
 
@@ -408,7 +410,7 @@ export function createControlClient({
     });
     await ensureBareDirectory(targetUrl, body?.directoryHash, {
       markOnline: state.connectionState === 'online',
-      callerInvalidated: () => isInvalidatedSince(targetScopeKey, startGen),
+      callerInvalidated: () => isInvalidatedSince('', startGen),
     });
 
     const postInvalidated = isInvalidatedSince(targetScopeKey, startGen);

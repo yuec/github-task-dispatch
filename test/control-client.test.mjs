@@ -4800,3 +4800,231 @@ test('issue #288: agent_liveness helper normalizes scopeKeys, control-client inv
   assert.deepEqual(afterSingleScopeOffA.agentStates, {}, 'SCOPE_A snapshot must be invalidated by scope_updated');
   assert.equal(afterSingleScopeOffB.agentStates['sub:ctrl']?.status, 'idle', 'single-repo scope_updated must NOT clear SCOPE_B snapshot');
 });
+
+test('regression(#288): in-flight bare directory GET survives concurrent agent_liveness without duplicate bare pulls, while preserving resync/stop guards', async (t) => {
+  const mods = await loadClusterModules();
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-288r-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-288r-client-'));
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center.privKeyPem,
+    pubKeyPem: center.pubKeyPem,
+    nodeId: center.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  const SCOPE_B = 'github.com|default|acme/beta';
+
+  let healthCalls = 0;
+  let bareStateCalls = 0;
+  const scopedCalls = new Map();
+  let currentDirHash = 'hash-init';
+  let currentRepos = [
+    { id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true },
+    { id: 'rb', scopeKey: SCOPE_B, repo: 'acme/beta', enabled: true },
+  ];
+  let statusByScope = { [SCOPE_A]: 'busy', [SCOPE_B]: 'idle' };
+  let holdNextBare = false;
+  let heldBareResolve = null;
+  let sseRes = null;
+  let sseSeq = 10;
+
+  const resetCounters = () => {
+    healthCalls = 0;
+    bareStateCalls = 0;
+    scopedCalls.clear();
+  };
+
+  const emitSse = (eventType, dataObj) => {
+    assert.ok(sseRes && !sseRes.destroyed, 'SSE stream must be connected');
+    sseSeq += 1;
+    const payload = { ...dataObj, seq: sseSeq, type: eventType, tsMs: Date.now() };
+    sseRes.write(`id: ${sseSeq}\nevent: ${eventType}\ndata: ${JSON.stringify(payload)}\n\n`);
+    return sseSeq;
+  };
+
+  const mockSrv = https.createServer({ key: center.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    if (url.pathname === '/v1/health') {
+      healthCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 1 }));
+      return;
+    }
+    if (url.pathname === '/v1/clients/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, runtime: { nodeId: client.nodeId, hostId: 'custom.288r' } }));
+      return;
+    }
+    if (url.pathname === '/v1/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(': ok\n\n');
+      sseRes = res;
+      req.on('close', () => {
+        if (sseRes === res) sseRes = null;
+      });
+      return;
+    }
+    if (url.pathname === '/v1/state') {
+      const sk = url.searchParams.get('scopeKey') || '';
+      const buildStateBody = () => JSON.stringify({
+        ok: true,
+        proto: 1,
+        centerNodeId: center.nodeId,
+        controlEpoch: 1,
+        saltEpoch: 1,
+        instanceBootId: 'boot-288r',
+        hostRuntimes: [],
+        directoryHash: currentDirHash,
+        configuredScopeKeys: currentRepos.map((r) => r.scopeKey),
+        repos: currentRepos,
+        scope: sk
+          ? {
+              scopeKey: sk,
+              subscriptions: [],
+              tasks: [{ scope_key: sk, number: 1, title: `Task ${sk}` }],
+              occupancies: [],
+              agentStates: {
+                'sub:ctrl': {
+                  subscriptionId: 'sub:ctrl',
+                  role: 'control',
+                  status: statusByScope[sk] || 'idle',
+                  isConversationActive: (statusByScope[sk] || 'idle') === 'busy',
+                  conversationRunState: (statusByScope[sk] || 'idle') === 'busy' ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE',
+                },
+              },
+            }
+          : null,
+      });
+      if (!sk) {
+        bareStateCalls += 1;
+        if (holdNextBare) {
+          holdNextBare = false;
+          const captured = buildStateBody();
+          heldBareResolve = () => {
+            if (res.writableEnded || res.destroyed) return;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(captured);
+          };
+          return;
+        }
+      } else {
+        scopedCalls.set(sk, (scopedCalls.get(sk) || 0) + 1);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(buildStateBody());
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `https://127.0.0.1:${mockSrv.address().port}`;
+  t.after(() => {
+    heldBareResolve?.();
+    mockSrv.closeAllConnections?.();
+    return new Promise((resolve) => mockSrv.close(() => resolve()));
+  });
+
+  const invalidatedEvents = [];
+  const cc = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.288r'),
+    scopeKey: SCOPE_A,
+    eventMode: 'sse',
+    heartbeatIntervalMs: 60_000,
+    onStateInvalidated: (info) => invalidatedEvents.push(info),
+  });
+  t.after(() => cc.stop());
+
+  await cc.start();
+  await waitForCondition(() => Boolean(sseRes));
+
+  const cases = [
+    { label: 'unrelated [B]', payload: { scopeKeys: [SCOPE_B] }, expectsActiveRefresh: false },
+    { label: 'active [A]', payload: { scopeKeys: [SCOPE_A] }, expectsActiveRefresh: true },
+    { label: "all-malformed ['malformed']", payload: { scopeKeys: ['malformed'] }, expectsActiveRefresh: true },
+    { label: 'omitted scopeKeys {}', payload: {}, expectsActiveRefresh: true },
+  ];
+
+  for (let i = 0; i < cases.length; i += 1) {
+    const tc = cases[i];
+    statusByScope[SCOPE_A] = 'busy';
+    await cc.setScopeKey(SCOPE_A);
+    await cc.fetchScopeState(SCOPE_B);
+    assert.equal(cc.getState().scope?.agentStates?.['sub:ctrl']?.status, 'busy');
+
+    resetCounters();
+    invalidatedEvents.length = 0;
+    const nextHash = `hash-h2-${i}`;
+    currentDirHash = nextHash;
+    holdNextBare = true;
+    heldBareResolve = null;
+
+    const pFetch = cc.fetchScopeState(SCOPE_A);
+    await waitForCondition(() => bareStateCalls === 1 && typeof heldBareResolve === 'function');
+
+    statusByScope[SCOPE_A] = 'idle';
+    emitSse('agent_liveness', tc.payload);
+    if (tc.expectsActiveRefresh) {
+      await waitForCondition(() => cc.getState().scope?.agentStates?.['sub:ctrl']?.status === 'idle');
+    } else {
+      await waitForCondition(() => invalidatedEvents.some((e) => e.type === 'agent_liveness'));
+    }
+
+    const release = heldBareResolve;
+    heldBareResolve = null;
+    release();
+    await pFetch;
+    await cc.fetchScopeState(SCOPE_A);
+
+    assert.equal(bareStateCalls, 1, `${tc.label}: agent_liveness must NOT discard same-hash in-flight bare GET (expected 1 bare GET, got ${bareStateCalls})`);
+    assert.equal(healthCalls, 0, `${tc.label}: agent_liveness must NOT trigger /v1/health`);
+    assert.equal(cc.getState().directoryHash, nextHash, `${tc.label}: directoryHash must commit to ${nextHash}`);
+    if (tc.expectsActiveRefresh) {
+      assert.equal(cc.getState().scope?.agentStates?.['sub:ctrl']?.status, 'idle', `${tc.label}: active scope must keep refreshed idle state`);
+    } else {
+      assert.equal(cc.getScopeSnapshot(SCOPE_B).scope, null, `${tc.label}: unrelated SCOPE_B must still be evicted`);
+    }
+  }
+
+  // Negative/boundary: real directory invalidation (resync) during held bare GET MUST discard stale bare response and re-pull.
+  resetCounters();
+  currentDirHash = 'hash-before-resync';
+  holdNextBare = true;
+  heldBareResolve = null;
+  const pResyncRace = cc.fetchScopeState(SCOPE_A);
+  await waitForCondition(() => bareStateCalls === 1 && typeof heldBareResolve === 'function');
+
+  currentDirHash = 'hash-after-resync';
+  currentRepos = [
+    { id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true },
+    { id: 'rb', scopeKey: SCOPE_B, repo: 'acme/beta', enabled: true },
+    { id: 'rc', scopeKey: 'github.com|default|acme/gamma', repo: 'acme/gamma', enabled: true },
+  ];
+  emitSse('resync', { latestSeq: sseSeq + 1, controlEpoch: 1 });
+  await waitForCondition(() => cc.getState().directoryHash === 'hash-after-resync' && bareStateCalls === 2);
+
+  const releaseStaleBare = heldBareResolve;
+  heldBareResolve = null;
+  releaseStaleBare();
+  await pResyncRace;
+  assert.equal(cc.getState().directoryHash, 'hash-after-resync', 'late pre-resync bare response must NOT roll back directoryHash');
+  assert.equal(cc.getState().directory.repos.length, 3, 'late pre-resync bare response must NOT roll back repos');
+
+  // Negative/boundary: stop() during held bare GET must ignore late bare response.
+  currentDirHash = 'hash-during-stop';
+  holdNextBare = true;
+  heldBareResolve = null;
+  const pStopRace = cc.fetchScopeState(SCOPE_A);
+  await waitForCondition(() => typeof heldBareResolve === 'function');
+  cc.stop();
+  const releaseStoppedBare = heldBareResolve;
+  heldBareResolve = null;
+  releaseStoppedBare();
+  await pStopRace;
+  assert.equal(cc.getState().directoryHash, 'hash-after-resync', 'late post-stop bare response must NOT mutate directoryHash');
+});

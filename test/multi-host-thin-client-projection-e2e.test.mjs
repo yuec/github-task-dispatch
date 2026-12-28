@@ -10,6 +10,7 @@ import { applyControlBindingProjection } from '../src/server/control-binding-pro
 import {
   detachActiveThinClient,
   getActiveThinClient,
+  hasCachedScopeSnapshot,
   resolveThinClientState,
 } from '../src/server/thin-client-runtime.mjs';
 import { signEnvelope } from '../src/shared/cluster/envelope.mjs';
@@ -1278,37 +1279,82 @@ test('E2E: Center (livenessProbe=api) agent_liveness SSE -> dual-mode Thin Clien
   });
 
   // Switch Center Antigravity session to RUN_STATE_IDLE and wait for real throttled agent_liveness SSE
+  const parseLivenessFrames = () =>
+    rawSseFrames
+      .join('')
+      .split(/\r?\n\r?\n/)
+      .filter((b) => b.includes('event: agent_liveness'))
+      .map((block) => {
+        const dataLine = block.split(/\r?\n/).find((line) => line.startsWith('data: ')) || '';
+        return {
+          block,
+          dataLine,
+          payload: dataLine ? JSON.parse(dataLine.slice('data: '.length)) : null,
+        };
+      });
+
   const rtClient = getActiveThinClient();
-  const rtGenBeforeIdle = rtClient.getCacheGeneration();
   const rtIdleEvents = [];
   const unsubRt = rtClient.subscribeEvents((evt) => {
     if (evt?.type === 'agent_liveness') rtIdleEvents.push(evt);
   });
   t.after(unsubRt);
+  assert.equal(hasCachedScopeSnapshot(SCOPE_ALPHA), true, 'thin-client-runtime snapshot cache must be warm before idle transition');
+  assert.ok(rtClient.getScopeSnapshot(SCOPE_ALPHA).scope, 'thin-client-runtime control-client scopeCache must be warm before idle transition');
+
+  const livenessFramesBeforeIdle = parseLivenessFrames().length;
+  const directEventsBeforeIdle = directEvents.length;
+  const directInvalidationsBeforeIdle = directInvalidations.length;
+  const rtGenBeforeIdle = rtClient.getCacheGeneration();
+  const rtIdleEventsBeforeIdle = rtIdleEvents.length;
 
   currentRunState = 'RUN_STATE_IDLE';
+
+  const findMatchedIdleDelivery = () => {
+    const newFrames = parseLivenessFrames().slice(livenessFramesBeforeIdle);
+    const matchingFrames = newFrames.filter(
+      (f) => Array.isArray(f.payload?.scopeKeys) && f.payload.scopeKeys.includes(SCOPE_ALPHA)
+    );
+    const newDirectEvents = directEvents
+      .slice(directEventsBeforeIdle)
+      .filter((e) => e.type === 'agent_liveness');
+    const newRtEvents = rtIdleEvents.slice(rtIdleEventsBeforeIdle);
+    const matchedFrame = matchingFrames.find((f) => {
+      const seq = f.payload?.seq;
+      return (
+        Number.isInteger(seq) &&
+        seq > 0 &&
+        newDirectEvents.some((e) => e.seq === seq) &&
+        newRtEvents.some((e) => e.seq === seq)
+      );
+    });
+    return { newFrames, matchingFrames, matchedFrame, newDirectEvents, newRtEvents };
+  };
 
   const deadline = Date.now() + 6_000;
   while (
     Date.now() < deadline &&
-    (findCtrlAgent(directClient.getState().agentStates)?.status !== 'idle' ||
+    (!findMatchedIdleDelivery().matchedFrame ||
+      findCtrlAgent(directClient.getState().agentStates)?.status !== 'idle' ||
       rtClient.getCacheGeneration() <= rtGenBeforeIdle ||
-      rtIdleEvents.length === 0)
+      rtClient.getScopeSnapshot(SCOPE_ALPHA).scope !== null ||
+      hasCachedScopeSnapshot(SCOPE_ALPHA))
   ) {
     await new Promise((r) => setTimeout(r, 25));
   }
 
-  // Assert SSE frame strictly contains only { scopeKeys, seq, type, tsMs } without sensitive session fields
-  const livenessFrameBlocks = rawSseFrames
-    .join('')
-    .split(/\r?\n\r?\n/)
-    .filter((b) => b.includes('event: agent_liveness'));
-  assert.ok(livenessFrameBlocks.length >= 1, 'SSE stream must emit real agent_liveness frame');
-  const lastLivenessDataLine = livenessFrameBlocks
-    .at(-1)
-    .split(/\r?\n/)
-    .find((line) => line.startsWith('data: '));
-  const parsedLivenessPayload = JSON.parse(lastLivenessDataLine.slice('data: '.length));
+  // Assert BEFORE any subsequent active resolveThinClientState() pull so missed SSE / cache invalidation cannot be masked!
+  const delivery = findMatchedIdleDelivery();
+  assert.ok(
+    delivery.matchingFrames.length >= 1,
+    `SSE stream must emit a new target-scope agent_liveness frame after switching to RUN_STATE_IDLE (newFrames=${delivery.newFrames.length})`
+  );
+  assert.ok(
+    delivery.matchedFrame,
+    `Both directClient and thin-client-runtime must receive the new agent_liveness seq before timeout (direct=${JSON.stringify(delivery.newDirectEvents)}, rt=${JSON.stringify(delivery.newRtEvents)})`
+  );
+  const { dataLine: lastLivenessDataLine, payload: parsedLivenessPayload } = delivery.matchedFrame;
+  const idleSeq = parsedLivenessPayload.seq;
   assert.deepEqual(
     Object.keys(parsedLivenessPayload).sort(),
     ['scopeKeys', 'seq', 'tsMs', 'type'],
@@ -1319,18 +1365,39 @@ test('E2E: Center (livenessProbe=api) agent_liveness SSE -> dual-mode Thin Clien
     assert.equal(lastLivenessDataLine.includes(forbidden), false, `agent_liveness SSE leaked ${forbidden}`);
   }
 
+  assert.ok(
+    rtClient.getCacheGeneration() > rtGenBeforeIdle,
+    `thin-client-runtime cacheGeneration must advance on idle SSE (before=${rtGenBeforeIdle}, after=${rtClient.getCacheGeneration()})`
+  );
+  assert.equal(
+    rtClient.getScopeSnapshot(SCOPE_ALPHA).scope,
+    null,
+    'thin-client-runtime control-client scopeCache for SCOPE_ALPHA must be evicted before next active read'
+  );
+  assert.equal(
+    hasCachedScopeSnapshot(SCOPE_ALPHA),
+    false,
+    'thin-client-runtime snapshot cache for SCOPE_ALPHA must be evicted before next active read'
+  );
+
   // Verify direct client refreshed to idle
   const directCtrlIdle = findCtrlAgent(directClient.getState().agentStates);
   assert.equal(directCtrlIdle?.status, 'idle');
   assert.equal(directCtrlIdle?.isConversationActive, false);
   assert.equal(directCtrlIdle?.conversationRunState, 'RUN_STATE_IDLE');
   assert.ok(
-    directInvalidations.some((inv) => inv.type === 'agent_liveness' && inv.scopeKey === SCOPE_ALPHA),
-    'directClient must emit targeted onStateInvalidated for agent_liveness'
+    directInvalidations
+      .slice(directInvalidationsBeforeIdle)
+      .some((inv) => inv.type === 'agent_liveness' && inv.scopeKey === SCOPE_ALPHA),
+    'directClient must emit targeted onStateInvalidated for agent_liveness after idle switch'
   );
   assert.ok(
-    directEvents.some((e) => e.type === 'agent_liveness'),
-    'directClient subscribeEvents must receive agent_liveness'
+    delivery.newDirectEvents.some((e) => e.seq === idleSeq),
+    `directClient subscribeEvents must receive agent_liveness seq=${idleSeq}`
+  );
+  assert.ok(
+    delivery.newRtEvents.some((e) => e.seq === idleSeq),
+    `thin-client-runtime subscribeEvents must receive agent_liveness seq=${idleSeq}`
   );
 
   // Verify thin-client-runtime refreshed to idle & UI reflects idle

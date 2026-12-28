@@ -46,6 +46,11 @@ function setBoundedScopeSnapshot(scopeKey, snapshot, seq) {
   }
 }
 
+export function hasCachedScopeSnapshot(scopeKey = '') {
+  const clean = typeof scopeKey === 'string' ? scopeKey.trim() : '';
+  return Boolean(clean && scopeSnapshotCache.has(clean));
+}
+
 export function invalidateScopeSnapshotCache(scopeKey = '') {
   const clean = typeof scopeKey === 'string' ? scopeKey.trim() : '';
   if (clean) {
