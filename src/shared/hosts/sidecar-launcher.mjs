@@ -3,6 +3,9 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { canonicalizePath, inspectManagedSidecarProcess } from './sidecar-process-inspect.mjs';
+
+export { inspectManagedSidecarProcess };
 
 const MANAGED_SIDECAR_OWNER_DIR = 'sidecar.owners';
 
@@ -389,7 +392,7 @@ export async function ensureManagedSidecarRunning({
     childEnv.ELECTRON_RUN_AS_NODE = '1';
   }
 
-  const child = spawnFn(nodeBin, [daemonScript], {
+  const child = spawnFn(nodeBin, [daemonScript, '--data-dir', resolvedDataDir], {
     detached: true,
     stdio: 'ignore',
     env: childEnv,
@@ -414,51 +417,99 @@ export async function ensureManagedSidecarRunning({
 }
 
 /**
- * Safely stop a managed-child sidecar using PID + startedAt verification against PID reuse.
+ * Safely stop a managed-child sidecar using PID + startedAt + OS ownership verification.
  */
 export function stopManagedSidecar({
   dataDir,
   expectedStartedAt = undefined,
+  expectedInstance = undefined,
   signal = 'SIGTERM',
   killFn = (p, sig) => process.kill(p, sig),
   isPidAliveFn = isProcessAlive,
+  inspectProcessFn = undefined,
 } = {}) {
-  if (!dataDir || !String(dataDir).trim()) {
-    return { stopped: false, reason: 'missing_data_dir' };
-  }
+  if (!dataDir || !String(dataDir).trim()) return { stopped: false, reason: 'missing_data_dir' };
   const resolvedDataDir = path.resolve(dataDir);
-  const lockPath = path.join(resolvedDataDir, 'sidecar.lock');
-  const holder = readSidecarLockMetadata(lockPath);
-  if (!holder?.pid) {
-    return { stopped: false, reason: 'no_lock', dataDir: resolvedDataDir };
-  }
-  if (
-    expectedStartedAt !== undefined &&
-    expectedStartedAt !== null &&
-    Number(holder.startedAt) !== Number(expectedStartedAt)
-  ) {
-    return {
-      stopped: false,
-      reason: 'started_at_mismatch',
-      pid: holder.pid,
-      dataDir: resolvedDataDir,
-    };
-  }
-  if (!isPidAliveFn(holder.pid)) {
-    return { stopped: false, reason: 'not_alive', pid: holder.pid, dataDir: resolvedDataDir };
+  const canonicalDataDir = canonicalizePath(resolvedDataDir);
+  const hasExpectedInstance = expectedInstance !== undefined && expectedInstance !== null;
+  if (hasExpectedInstance) {
+    if (
+      typeof expectedInstance !== 'object' ||
+      typeof expectedInstance.dataDir !== 'string' ||
+      !expectedInstance.dataDir.trim() ||
+      canonicalizePath(expectedInstance.dataDir) !== canonicalDataDir
+    ) {
+      return { stopped: false, reason: 'data_dir_mismatch', dataDir: resolvedDataDir };
+    }
   }
 
-  killFn(holder.pid, signal);
-  return {
-    stopped: true,
-    pid: holder.pid,
-    signal,
-    dataDir: resolvedDataDir,
-  };
+  const lockPath = path.join(resolvedDataDir, 'sidecar.lock');
+  const holder = readSidecarLockMetadata(lockPath);
+  if (!holder?.pid) return { stopped: false, reason: 'no_lock', dataDir: resolvedDataDir };
+  const pid = Number(holder.pid);
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+    return { stopped: false, reason: 'invalid_pid', dataDir: resolvedDataDir };
+  }
+  if (typeof holder.dataDir !== 'string' || !holder.dataDir.trim()) {
+    return { stopped: false, reason: 'missing_lock_data_dir', pid, dataDir: resolvedDataDir };
+  }
+  if (canonicalizePath(holder.dataDir) !== canonicalDataDir) {
+    return { stopped: false, reason: 'data_dir_mismatch', pid, dataDir: resolvedDataDir };
+  }
+  const holderStartedAt = Number(holder.startedAt);
+  if (!Number.isFinite(holderStartedAt) || holderStartedAt <= 0) {
+    return { stopped: false, reason: 'missing_started_at', pid, dataDir: resolvedDataDir };
+  }
+  if (expectedStartedAt !== undefined && expectedStartedAt !== null && holderStartedAt !== Number(expectedStartedAt)) {
+    return { stopped: false, reason: 'started_at_mismatch', pid, dataDir: resolvedDataDir };
+  }
+  if (hasExpectedInstance) {
+    const expectedPid = Number(expectedInstance.pid);
+    if (!Number.isInteger(expectedPid) || expectedPid <= 0 || expectedPid !== pid) {
+      return { stopped: false, reason: 'pid_mismatch', pid, dataDir: resolvedDataDir };
+    }
+    const expectedInstStartedAt = Number(expectedInstance.startedAt);
+    if (
+      !Number.isFinite(expectedInstStartedAt) ||
+      expectedInstStartedAt <= 0 ||
+      holderStartedAt !== expectedInstStartedAt
+    ) {
+      return { stopped: false, reason: 'started_at_mismatch', pid, dataDir: resolvedDataDir };
+    }
+  }
+  if (!isPidAliveFn(pid)) {
+    return { stopped: false, reason: 'not_alive', pid, dataDir: resolvedDataDir };
+  }
+
+  if (typeof inspectProcessFn === 'function' || isPidAliveFn === isProcessAlive) {
+    const proc = (inspectProcessFn || inspectManagedSidecarProcess)(pid, { dataDir: resolvedDataDir });
+    if (!proc?.verified) {
+      return {
+        stopped: false,
+        reason: proc?.reason || 'unverified_process_identity',
+        pid,
+        dataDir: resolvedDataDir,
+      };
+    }
+    if (Number.isFinite(proc.startedAtMs) && proc.startedAtMs > 0) {
+      if (proc.startedAtMs > holderStartedAt + 2000 || holderStartedAt - proc.startedAtMs > 15_000) {
+        return { stopped: false, reason: 'process_start_mismatch', pid, dataDir: resolvedDataDir };
+      }
+    }
+  }
+
+  try {
+    killFn(pid, signal);
+  } catch (err) {
+    if (err?.code === 'ESRCH') return { stopped: false, reason: 'not_alive', pid, dataDir: resolvedDataDir };
+    throw err;
+  }
+  return { stopped: true, pid, startedAt: holderStartedAt, signal, dataDir: resolvedDataDir };
 }
 
 export async function waitForManagedSidecarStopped({
   dataDir,
+  pid: expectedPid = undefined,
   timeoutMs = 5000,
   intervalMs = 50,
   isPidAliveFn = isProcessAlive,
@@ -468,9 +519,16 @@ export async function waitForManagedSidecarStopped({
   const lockPath = path.join(path.resolve(dataDir), 'sidecar.lock');
   const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
   const pollMs = Math.max(10, Number(intervalMs) || 50);
+  const parsedExpectedPid = Number(expectedPid);
+  let trackedPid = Number.isInteger(parsedExpectedPid) && parsedExpectedPid > 0 ? parsedExpectedPid : 0;
   while (true) {
-    const holder = readSidecarLockMetadata(lockPath);
-    if (!holder?.pid || !isPidAliveFn(holder.pid)) return true;
+    // Pin to the caller-supplied or first-observed PID so a subsequent lock overwrite cannot hijack the wait.
+    if (!trackedPid) {
+      const holder = readSidecarLockMetadata(lockPath);
+      const holderPid = Number(holder?.pid);
+      if (Number.isInteger(holderPid) && holderPid > 0) trackedPid = holderPid;
+    }
+    if (!trackedPid || !isPidAliveFn(trackedPid)) return true;
     if (Date.now() >= deadline) return false;
     await sleepFn(Math.min(pollMs, Math.max(1, deadline - Date.now())));
   }

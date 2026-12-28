@@ -507,6 +507,7 @@ async function handleDaemonStop({ flags, env }) {
   }
   const exited = await waitForManagedSidecarStopped({
     dataDir,
+    pid: stopRes.pid ?? holder.pid,
     timeoutMs: 10_000,
     intervalMs: 30,
   });

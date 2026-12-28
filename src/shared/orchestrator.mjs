@@ -91,6 +91,62 @@ const LIVENESS_OBSERVATIONS_KV = 'lease_liveness_observations';
 const DAG_ALERT_DEDUP_KV = 'dag_alert_dedup';
 const PR_MISPLACED_WORK_ALERT_DEDUP_KV = 'pr_misplaced_work_alert_dedup';
 
+function resolveStageRuleEnterWatermarkMs(db, subscriptionId, scopeKey, number) {
+  const enterRow = db.getLabelEpoch(
+    subscriptionId,
+    scopeKey,
+    number,
+    'stage_rule_enter'
+  );
+  const enterTs = Number(enterRow?.last_transition_at || 0);
+  const stageRuleRow = db.getLabelEpoch(
+    subscriptionId,
+    scopeKey,
+    number,
+    'stage_rule'
+  );
+  // Active stage_rule.last_transition_at reflects enter/reentry/watchdog; exited stage_rule
+  // reflects stage_exit and must never suppress wake markers posted after leaving the stage.
+  const activeStageTs = stageRuleRow?.is_active
+    ? Number(stageRuleRow?.last_transition_at || 0)
+    : 0;
+  let watermark = Math.max(enterTs, activeStageTs);
+  if (
+    watermark <= 0 &&
+    !stageRuleRow?.is_active &&
+    Number(stageRuleRow?.epoch || 0) > 0 &&
+    typeof db.listDispatchLogs === 'function'
+  ) {
+    const epochPrefix = `rule:${subscriptionId}:${scopeKey}#${number}:e${Number(stageRuleRow.epoch)}`;
+    const logs = db.listDispatchLogs({
+      subscriptionId,
+      scopeKey,
+      number,
+      eventKeyPrefix: epochPrefix,
+      limit: 1000,
+    });
+    for (const log of logs) {
+      const key = String(log?.event_key || '');
+      if (key !== epochPrefix && !key.startsWith(`${epochPrefix}:`)) continue;
+      if (
+        [
+          'sent',
+          'notified',
+          'pending_pane',
+          'pane_claimed',
+          'queued_busy',
+          'queued',
+          'started',
+          'unconfirmed',
+        ].includes(log?.status)
+      ) {
+        watermark = Math.max(watermark, Number(log?.created_at || 0));
+      }
+    }
+  }
+  return watermark;
+}
+
 function buildSlotEventKey(baseEventKey, slot, multiSlot = false) {
   if (!multiSlot && (!slot || slot === 'default')) {
     return baseEventKey;
@@ -595,6 +651,14 @@ async function handleWatchdogRecovery(
         itemScope,
         item.number,
         'stage_rule',
+        { isActive: true, epoch: nextEpoch },
+        nowMs
+      );
+      db.setLabelEpoch(
+        sub.id,
+        itemScope,
+        item.number,
+        'stage_rule_enter',
         { isActive: true, epoch: nextEpoch },
         nowMs
       );
@@ -1947,11 +2011,21 @@ export async function evaluateAndDispatchRepo(
         item.number,
         'stage_rule_rework_base'
       );
+      const wakeWatermarkMs = resolveStageRuleEnterWatermarkMs(
+        db,
+        subForEval.id,
+        scopeKey,
+        item.number
+      );
       const evTriggers = evaluateEventTriggers(subForEval, item, events, {
         selfLogin: Array.from(selfLogins),
         minCreatedAtMs: Number(reworkBaseRow?.last_transition_at || 0),
+        wakeMinCreatedAtMs: wakeWatermarkMs,
       });
       for (const trig of evTriggers) {
+        if (transition.triggered && trig.kind === 'wake_marker') {
+          continue;
+        }
         if (db.hasProcessedDispatchForPrefix(trig.eventKey)) {
           continue;
         }
@@ -2177,6 +2251,14 @@ export async function evaluateAndDispatchRepo(
         scopeKey,
         cand.item.number,
         'stage_rule',
+        { isActive: true, epoch: cand.transitionEpoch },
+        nowMs
+      );
+      db.setLabelEpoch(
+        cand.subscription.id,
+        scopeKey,
+        cand.item.number,
+        'stage_rule_enter',
         { isActive: true, epoch: cand.transitionEpoch },
         nowMs
       );

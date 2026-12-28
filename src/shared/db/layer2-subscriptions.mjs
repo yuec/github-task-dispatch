@@ -730,7 +730,7 @@ export function countUnconfirmedDeliveries(conn, opts = {}) {
 }
 
 export function listDispatchLogs(conn, opts = {}) {
-  const { subscriptionId = '', number = null, limit = 80 } = opts || {};
+  const { subscriptionId = '', number = null, eventKeyPrefix = '', limit = 80 } = opts || {};
   const scopeKey = optionalScopeKey(opts, 'listDispatchLogs');
   const where = [];
   const params = [];
@@ -745,6 +745,10 @@ export function listDispatchLogs(conn, opts = {}) {
   if (number !== null && number !== undefined) {
     where.push('number = ?');
     params.push(Number(number));
+  }
+  if (eventKeyPrefix) {
+    where.push("(event_key = ? OR substr(event_key, 1, length(?) + 1) = ? || ':')");
+    params.push(eventKeyPrefix, eventKeyPrefix, eventKeyPrefix);
   }
   const sql = `SELECT * FROM dispatch_log ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
     ORDER BY updated_at DESC, id DESC LIMIT ?`;

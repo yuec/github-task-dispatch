@@ -22,6 +22,7 @@ export function createManagedSidecarLifecycle({ hostAdapter, pluginRoot }) {
   const sidecarLifecycleDataDir = panelManagedSidecar ? getDataDir() : '';
   let sidecarOwner = null;
   let sidecarLifecycleReleased = false;
+  let verifiedManagedInstance = null;
 
   async function startManagedSidecar(db, manual = false) {
     if (
@@ -43,7 +44,14 @@ export function createManagedSidecarLifecycle({ hostAdapter, pluginRoot }) {
       if (sidecarLifecycleReleased) return;
       const owner = readSidecarLockMetadata(lockPath);
       const health = getSidecarHealth(db, { cfg });
-      if (owner?.pid && health.running && health.pid === owner.pid) return;
+      if (owner?.pid && health.running && health.pid === owner.pid) {
+        verifiedManagedInstance = {
+          pid: Number(owner.pid),
+          startedAt: Number(owner.startedAt),
+          dataDir: path.resolve(owner.dataDir || sidecarLifecycleDataDir),
+        };
+        return;
+      }
       await delay(50);
     } while (Date.now() < deadline);
     throw new Error('未收到 Sidecar 启动心跳，请检查当前宿主的 Sidecar 状态。');
@@ -57,19 +65,38 @@ export function createManagedSidecarLifecycle({ hostAdapter, pluginRoot }) {
     if (sidecarOwner.hadActiveOwners) return;
 
     setSidecarLifecyclePaused(sidecarLifecycleDataDir, true);
+    let stopRes = null;
     try {
-      stopManagedSidecar({ dataDir: sidecarLifecycleDataDir });
+      stopRes = stopManagedSidecar({ dataDir: sidecarLifecycleDataDir });
     } catch {
       // A concurrent shutdown can remove the lock before the signal is sent.
     }
-    let stopped = await waitForManagedSidecarStopped({ dataDir: sidecarLifecycleDataDir });
+    if (!stopRes?.stopped) {
+      sidecarWatch.resetBackoff();
+      return;
+    }
+    let stopped = await waitForManagedSidecarStopped({
+      dataDir: sidecarLifecycleDataDir,
+      pid: stopRes.pid,
+    });
     if (!stopped) {
       try {
-        stopManagedSidecar({ dataDir: sidecarLifecycleDataDir, signal: 'SIGKILL' });
+        stopManagedSidecar({
+          dataDir: sidecarLifecycleDataDir,
+          signal: 'SIGKILL',
+          expectedInstance: {
+            pid: stopRes.pid,
+            startedAt: stopRes.startedAt,
+            dataDir: sidecarLifecycleDataDir,
+          },
+        });
       } catch {
         // The follow-up wait below reports whether the process actually exited.
       }
-      stopped = await waitForManagedSidecarStopped({ dataDir: sidecarLifecycleDataDir });
+      stopped = await waitForManagedSidecarStopped({
+        dataDir: sidecarLifecycleDataDir,
+        pid: stopRes.pid,
+      });
     }
     if (!stopped) {
       throw new Error('旧 Sidecar 未能退出，已保留生命周期暂停状态');
@@ -84,7 +111,10 @@ export function createManagedSidecarLifecycle({ hostAdapter, pluginRoot }) {
     if (!result.lastOwner) return;
     setSidecarLifecyclePaused(sidecarLifecycleDataDir, true);
     try {
-      stopManagedSidecar({ dataDir: sidecarLifecycleDataDir });
+      stopManagedSidecar({
+        dataDir: sidecarLifecycleDataDir,
+        ...(verifiedManagedInstance ? { expectedInstance: verifiedManagedInstance } : {}),
+      });
     } catch {
       // Process teardown remains best effort. A later plugin start retries cleanup.
     }
