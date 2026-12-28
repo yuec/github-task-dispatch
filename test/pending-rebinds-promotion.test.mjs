@@ -1380,7 +1380,11 @@ test('AC-2: CLI batch task release-slot promotes all roles before DB closes with
       timeout: 15000,
     }
   );
-  assert.equal(stderr.trim(), '', `CLI stderr must be empty, got: ${stderr}`);
+  const cleanStderr = stderr
+    .replace(/^\(node:\d+\) ExperimentalWarning: SQLite is an experimental feature and might change at any time\r?\n?/gm, '')
+    .replace(/^\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\r?\n?/gm, '')
+    .trim();
+  assert.equal(cleanStderr, '', `CLI stderr must be empty, got: ${stderr}`);
   const parsed = JSON.parse(stdout);
   assert.equal(parsed.released, 2);
 
