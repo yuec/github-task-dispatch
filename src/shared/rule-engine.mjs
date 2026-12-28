@@ -128,6 +128,14 @@ export function resetReworkCounter(
     subscriptionId,
     scope,
     number,
+    'stage_rule_enter',
+    { isActive: false, epoch: currentEpoch },
+    nowMs
+  );
+  db.setLabelEpoch(
+    subscriptionId,
+    scope,
+    number,
     'stage_rule_rework_base',
     { isActive: false, epoch: currentEpoch },
     nowMs
@@ -318,6 +326,14 @@ export function evaluateLabelTransition(
         scope,
         item.number,
         'stage_rule',
+        { isActive: true, epoch: nextEpoch },
+        nowMs
+      );
+      db.setLabelEpoch(
+        subscription.id,
+        scope,
+        item.number,
+        'stage_rule_enter',
         { isActive: true, epoch: nextEpoch },
         nowMs
       );

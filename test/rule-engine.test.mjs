@@ -525,3 +525,52 @@ test('evaluateEventTriggers suppresses stale wake_marker via wakeMinCreatedAtMs 
     ['wake_marker:ev-ctrl:clarify']
   );
 });
+
+test('evaluateLabelTransition preserves stage_rule_enter across stage_exit and resets it on resetReworkCounter', () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const scopeKey = 'github.com|default|acme/repo';
+    const sub = {
+      id: 'sub:control',
+      repo: 'acme/repo',
+      unit: 'Control',
+      role: 'control',
+      rules: { itemKinds: ['issue'], allLabels: ['stage:spec'], excludeLabels: ['叫停'] },
+    };
+
+    const tEnter = 1_798_427_000_000;
+    const enterRes = evaluateLabelTransition(
+      db,
+      sub,
+      { scope_key: scopeKey, repo: 'acme/repo', number: 291, kind: 'issue', state: 'open', labels: ['stage:spec'] },
+      tEnter
+    );
+    assert.equal(enterRes.triggered, true);
+    assert.equal(db.getLabelEpoch(sub.id, scopeKey, 291, 'stage_rule').last_transition_at, tEnter);
+    assert.equal(db.getLabelEpoch(sub.id, scopeKey, 291, 'stage_rule_enter').last_transition_at, tEnter);
+
+    // Exiting stage:spec updates stage_rule (is_active=0, last_transition_at=tExit) WITHOUT overwriting stage_rule_enter
+    const tExit = tEnter + 20_000;
+    const exitRes = evaluateLabelTransition(
+      db,
+      sub,
+      { scope_key: scopeKey, repo: 'acme/repo', number: 291, kind: 'issue', state: 'open', labels: ['stage:work'] },
+      tExit
+    );
+    assert.equal(exitRes.exited, true);
+    const stageRuleAfterExit = db.getLabelEpoch(sub.id, scopeKey, 291, 'stage_rule');
+    const stageEnterAfterExit = db.getLabelEpoch(sub.id, scopeKey, 291, 'stage_rule_enter');
+    assert.equal(stageRuleAfterExit.is_active, 0);
+    assert.equal(stageRuleAfterExit.last_transition_at, tExit);
+    assert.equal(stageEnterAfterExit.is_active, 1);
+    assert.equal(stageEnterAfterExit.last_transition_at, tEnter);
+
+    // Resetting rework counter resets stage_rule_enter alongside stage_rule
+    const tReset = tExit + 5_000;
+    resetReworkCounter(db, { subscriptionId: sub.id, scopeKey, repo: 'acme/repo', number: 291, nowMs: tReset });
+    assert.equal(db.getLabelEpoch(sub.id, scopeKey, 291, 'stage_rule_enter').is_active, 0);
+    assert.equal(db.getLabelEpoch(sub.id, scopeKey, 291, 'stage_rule_enter').last_transition_at, tReset);
+  } finally {
+    cleanup();
+  }
+});

@@ -735,3 +735,123 @@ test('orchestrator suppresses stale wake:worker on stage_reentry and subsequent 
     cleanup();
   }
 });
+
+test('AC-3: Control exiting stage:spec to stage:work still delivers post-enter cross-stage wake:control in both comment sync orders', async () => {
+  for (const commentSyncTiming of ['at_first_work_poll', 'on_subsequent_poll']) {
+    const { db, cleanup } = createTempDb();
+    const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    try {
+      const scopeKey = 'github.com|default|acme/app';
+      const controlSub = {
+        id: 'sub:control',
+        repo: 'acme/app',
+        name: 'Control',
+        unit: 'Control',
+        role: 'control',
+        enabled: true,
+        routeMode: 'per-role',
+        conversationId: 'conv-ctrl-spec',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue', 'pr'],
+          allLabels: ['stage:spec'],
+          anyLabels: [],
+          excludeLabels: ['叫停'],
+          wakeAgentIds: ['control'],
+          respectLeases: false,
+        },
+      };
+      const cfg = normalizeConfig({
+        dispatchEnabled: true,
+        notifyDesktop: false,
+        repos: [{ repo: 'acme/app', enabled: true }],
+        subscriptions: [controlSub],
+      });
+
+      const execCalls = [];
+      const execFn = async (_bin, args) => {
+        execCalls.push(args);
+        return { stdout: JSON.stringify({ conversationId: 'conv-ctrl-spec' }), stderr: '' };
+      };
+
+      const t0 = 1_798_427_000_000;
+      const setItem = (labels, ts) => {
+        const stage = labels.find((l) => l.startsWith('stage:')) || '';
+        db.upsertRepoItem(
+          {
+            scopeKey,
+            repo: 'acme/app',
+            number: 291,
+            kind: 'issue',
+            title: 'Cross-stage Control wake after stage exit',
+            state: 'open',
+            labels,
+            stage,
+            priority: 'P2',
+            priority_rank: 2,
+            updated_at_ms: ts,
+          },
+          ts
+        );
+      };
+
+      const syncCommentAt12s = () => {
+        const tComment = t0 + 12_000;
+        db.upsertRepoEvents(scopeKey, 291, [
+          {
+            event_uid: 'comment:ctrl-clarify',
+            event_type: 'comment',
+            author_login: 'worker-user',
+            body: '<!-- wake:control:clarify from=Worker-A -->\nclarification needed after moving to stage:work',
+            created_at_iso: new Date(tComment).toISOString(),
+            created_at_ms: tComment,
+          },
+        ]);
+      };
+
+      // T+0: Control enters stage:spec and dispatches once
+      setItem(['stage:spec', 'P2'], t0);
+      const tick0 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0, execFn });
+      assert.equal(tick0.dispatched.length, 1);
+      assert.equal(tick0.dispatched[0].status, 'sent');
+
+      // T+10s: Issue switches to stage:work; T+12s: wake:control:clarify posted
+      setItem(['stage:work', 'P2'], t0 + 10_000);
+      if (commentSyncTiming === 'at_first_work_poll') {
+        syncCommentAt12s();
+      }
+
+      // T+20s: First poll sees stage:work -> Control exits stage:spec (stage_exit must NOT raise wake watermark to T+20s)
+      const tick20 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 20_000, execFn });
+      assert.equal(tick20.dispatched.length, 0);
+      assert.equal(db.getLabelEpoch(controlSub.id, scopeKey, 291, 'stage_rule').is_active, 0);
+      assert.equal(db.getLabelEpoch(controlSub.id, scopeKey, 291, 'stage_rule_enter').last_transition_at, t0);
+
+      if (commentSyncTiming === 'on_subsequent_poll') {
+        syncCommentAt12s();
+      }
+
+      // T+30s: Poll sees wake:control:clarify (T+12s > T+0) -> delivered exactly once
+      const tick30 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 30_000, execFn });
+      assert.equal(
+        tick30.dispatched.length,
+        1,
+        `Expected wake:control:clarify delivery at T+30s (${commentSyncTiming})`
+      );
+      assert.equal(tick30.dispatched[0].status, 'sent');
+      assert.equal(
+        db.getDispatchByEventKey('wake:sub:control:github.com|default|acme/app#291:comment:ctrl-clarify:control:clarify')?.status,
+        'sent'
+      );
+
+      // T+40s: Subsequent poll must not duplicate delivery
+      const tick40 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 40_000, execFn });
+      assert.equal(tick40.dispatched.length, 0);
+      assert.equal(execCalls.length, 2, `Expected 1 stage_enter + 1 wake:control (${commentSyncTiming})`);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+      else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+      cleanup();
+    }
+  }
+});

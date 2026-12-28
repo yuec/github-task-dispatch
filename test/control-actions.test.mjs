@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
@@ -38,26 +38,52 @@ function isPidAlive(pid) {
   }
 }
 
+function isSidecarDaemonPid(pid) {
+  if (process.platform === 'win32') return true;
+  try {
+    const cmd = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).trim();
+    if (!cmd) return false;
+    return cmd.includes('daemon.mjs');
+  } catch {
+    return false;
+  }
+}
+
 async function stopSidecarFromLock(dataDir) {
-  if (!dataDir) return;
+  if (!dataDir) return { stopped: false, reason: 'missing_data_dir' };
   const lockPath = path.join(dataDir, 'sidecar.lock');
-  if (!fs.existsSync(lockPath)) return;
+  if (!fs.existsSync(lockPath)) return { stopped: false, reason: 'no_lock' };
   let lockMeta = null;
   try {
     lockMeta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
   } catch {
-    return;
+    return { stopped: false, reason: 'invalid_json' };
   }
-  const pid = Number(lockMeta?.pid);
-  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
-  if (lockMeta?.dataDir && path.resolve(String(lockMeta.dataDir)) !== path.resolve(dataDir)) {
-    return;
+  if (!lockMeta || typeof lockMeta !== 'object') {
+    return { stopped: false, reason: 'invalid_lock' };
   }
-  if (!isPidAlive(pid)) return;
+  const pid = Number(lockMeta.pid);
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+    return { stopped: false, reason: 'invalid_pid' };
+  }
+  if (typeof lockMeta.dataDir !== 'string' || !lockMeta.dataDir.trim()) {
+    return { stopped: false, reason: 'missing_lock_data_dir' };
+  }
+  if (path.resolve(lockMeta.dataDir) !== path.resolve(dataDir)) {
+    return { stopped: false, reason: 'data_dir_mismatch' };
+  }
+  const startedAt = Number(lockMeta.startedAt);
+  if (!Number.isFinite(startedAt) || startedAt <= 0) {
+    return { stopped: false, reason: 'missing_started_at' };
+  }
+  if (!isPidAlive(pid)) return { stopped: false, reason: 'not_alive', pid };
+  if (!isSidecarDaemonPid(pid)) {
+    return { stopped: false, reason: 'not_sidecar_process', pid };
+  }
   try {
     process.kill(pid, 'SIGTERM');
   } catch (err) {
-    if (err?.code === 'ESRCH') return;
+    if (err?.code === 'ESRCH') return { stopped: false, reason: 'not_alive', pid };
     throw err;
   }
   const deadline = Date.now() + 2000;
@@ -75,11 +101,35 @@ async function stopSidecarFromLock(dataDir) {
       await new Promise((r) => setTimeout(r, 25));
     }
   }
+  assert.equal(isPidAlive(pid), false, `Managed daemon.mjs PID ${pid} for ${dataDir} must exit on cleanup`);
+  return { stopped: true, pid };
+}
+
+const cleanupStacks = new WeakMap();
+
+function onCleanup(t, fn) {
+  let stack = cleanupStacks.get(t);
+  if (!stack) {
+    stack = [];
+    cleanupStacks.set(t, stack);
+    // Node's t.after runs in FIFO registration order; drain a per-test stack in LIFO
+    // order so MCP clients and Sidecar locks stop before temporary directories are removed.
+    t.after(async () => {
+      while (stack.length > 0) {
+        const cb = stack.pop();
+        await cb();
+      }
+    });
+  }
+  stack.push(fn);
 }
 
 function makeTmpDir(t, prefix = 'gtd-ctrl-act-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  onCleanup(t, async () => {
+    await stopSidecarFromLock(dir);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   return dir;
 }
 
@@ -148,7 +198,7 @@ function startMcpStdioClient(t, { dataDir, hostId = 'antigravity', extraEnv = {}
     }
     return closePromise;
   };
-  t.after(close);
+  onCleanup(t, close);
 
   const rpc = (method, params = {}, timeoutMs = 15_000) =>
     new Promise((resolve, reject) => {
@@ -178,7 +228,7 @@ function createInProcessControlRegistry(t, { dataDir, hostId = 'codex', startMan
   closeSharedDb();
   const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
   process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dataDir;
-  t.after(() => {
+  onCleanup(t, () => {
     closeSharedDb();
     if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
     else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
@@ -204,7 +254,7 @@ function createInProcessControlRegistry(t, { dataDir, hostId = 'codex', startMan
 async function createCenterServer(t, { repos = [], clusterId = 'cluster-act-01', epoch = 1 } = {}) {
   const centerDir = makeTmpDir(t, 'gtd-center-');
   const db = new DispatchDb(path.join(centerDir, 'dispatch.db'));
-  t.after(() => db.close());
+  onCleanup(t, () => db.close());
   const center = loadOrCreateNodeIdentity(centerDir);
   db.initOrGetClusterState({ clusterId, centerNodeId: center.nodeId, nowMs: Date.now() });
   if (epoch > 1) {
@@ -213,14 +263,14 @@ async function createCenterServer(t, { repos = [], clusterId = 'cluster-act-01',
   const configPath = path.join(centerDir, 'config.json');
   saveConfig({ version: 1, repos, subscriptions: [] }, configPath);
   const srv = await createControlServer({ db, identity: center, clusterId, host: '127.0.0.1', port: 0, configPath });
-  t.after(() => srv.close());
+  onCleanup(t, () => srv.close());
   return { centerDir, db, center, configPath, srv };
 }
 
 test('AC-1 & AC-5: ui_control_server_toggle validates inputs, rejects standalone/native conflicts, handles EADDRINUSE, and prevents Thin Client lock-in', async (t) => {
   const dataDir = makeTmpDir(t, 'gtd-toggle-');
   const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
-  t.after(() => db.close());
+  onCleanup(t, () => db.close());
   const { callAction } = createInProcessControlRegistry(t, { dataDir, hostId: 'antigravity' });
 
   // AC-5: invalid parameters fail closed
@@ -268,7 +318,7 @@ test('AC-1 & AC-5: ui_control_server_toggle validates inputs, rejects standalone
   // AC-5: standalone-control lock rejects disable and host/port mismatch immediately
   const lockPath = path.join(dataDir, 'sidecar.lock');
   const lockHandle = acquireManagedSidecarLock(lockPath, { pid: process.pid, dataDir, mode: 'standalone-control' });
-  t.after(() => releaseManagedSidecarLock(lockHandle));
+  onCleanup(t, () => releaseManagedSidecarLock(lockHandle));
   db.setKv('control_runtime', {
     listening: true, url: 'https://127.0.0.1:4444', host: '127.0.0.1', port: 4444,
     pid: process.pid, mode: 'standalone-control', displayName: 'Standalone', updatedAt: Date.now(), lastError: '',
@@ -329,7 +379,7 @@ test('AC-1 & AC-5: ui_control_server_toggle validates inputs, rejects standalone
   const blocker = net.createServer();
   await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
   const occupiedPort = blocker.address().port;
-  t.after(() => new Promise((resolve) => blocker.close(() => resolve())));
+  onCleanup(t, () => new Promise((resolve) => blocker.close(() => resolve())));
   const conflictRes = parseToolPayload(await mcp.rpc('tools/call', {
     name: 'ui_action',
     arguments: { action: 'ui_control_server_toggle', params: { enabled: true, scope: 'local', port: occupiedPort } },
@@ -349,9 +399,9 @@ test('AC-1 & AC-5: ui_control_server_toggle validates inputs, rejects standalone
   // AC-1: stale control_runtime (updatedAt < toggleStartedAt) is ignored until fresh updatedAt >= toggleStartedAt
   const staleDir = makeTmpDir(t, 'gtd-stale-rt-');
   const staleDb = new DispatchDb(path.join(staleDir, 'dispatch.db'));
-  t.after(() => staleDb.close());
+  onCleanup(t, () => staleDb.close());
   const staleLock = acquireManagedSidecarLock(path.join(staleDir, 'sidecar.lock'), { pid: process.pid, dataDir: staleDir, mode: 'host-managed' });
-  t.after(() => releaseManagedSidecarLock(staleLock));
+  onCleanup(t, () => releaseManagedSidecarLock(staleLock));
   const staleAt = Date.now() - 5000;
   staleDb.setKv('control_runtime', {
     listening: true, url: 'https://0.0.0.0:9999', host: '0.0.0.0', port: 9999,
@@ -377,7 +427,7 @@ test('AC-1: managed-sidecar.mjs allows panel-managed auto-start when dispatchEna
   const prevNoAuto = process.env.GTD_NO_SIDECAR_AUTOSTART;
   process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dataDir;
   delete process.env.GTD_NO_SIDECAR_AUTOSTART;
-  t.after(() => {
+  onCleanup(t, () => {
     if (prevDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
     else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDir;
     if (prevNoAuto === undefined) delete process.env.GTD_NO_SIDECAR_AUTOSTART;
@@ -385,10 +435,10 @@ test('AC-1: managed-sidecar.mjs allows panel-managed auto-start when dispatchEna
   });
 
   const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
-  t.after(() => db.close());
+  onCleanup(t, () => db.close());
   let startCount = 0;
   const watch = watchManagedSidecar(getHostAdapter('codex'), async () => { startCount += 1; });
-  t.after(() => watch.close());
+  onCleanup(t, () => watch.close());
 
   saveConfig({ version: 1, dispatchEnabled: false, controlServer: { enabled: false }, repos: [], subscriptions: [] }, path.join(dataDir, 'config.json'));
   await watch.check();
@@ -403,7 +453,7 @@ test('AC-1: managed-sidecar.mjs allows panel-managed auto-start when dispatchEna
 test('AC-2 & AC-6: ui_control_pair_create handles non-wildcard, wildcard LAN candidates, NO_LAN_CANDIDATE_URL, and explicit URL validation', async (t) => {
   const dataDir = makeTmpDir(t, 'gtd-pair-create-');
   const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
-  t.after(() => db.close());
+  onCleanup(t, () => db.close());
   let mockIfaces = {};
   const { callAction } = createInProcessControlRegistry(t, { dataDir, hostId: 'codex', listInterfacesFn: () => mockIfaces });
 
@@ -562,7 +612,7 @@ test('AC-3, AC-6 & AC-8: ui_control_pair_accept covers fresh host, >100 repos ch
   saveConfig({ version: 1, dispatchEnabled: false, repos: [], subscriptions: [] }, path.join(zeroDir, 'config.json'));
   const voucher2 = await createCode();
   const zeroLock = acquireManagedSidecarLock(path.join(zeroDir, 'sidecar.lock'), { pid: process.pid, dataDir: zeroDir, mode: 'standalone-control' });
-  t.after(() => releaseManagedSidecarLock(zeroLock));
+  onCleanup(t, () => releaseManagedSidecarLock(zeroLock));
   const zeroCall = createInProcessControlRegistry(t, { dataDir: zeroDir, hostId: 'codex' }).callAction;
   const zeroRes = await zeroCall('ui_control_pair_accept', { pairingCode: voucher2.body.pairingCode });
   assert.equal(zeroRes.body?.ok, true);
@@ -584,7 +634,7 @@ test('AC-3, AC-6 & AC-8: ui_control_pair_accept covers fresh host, >100 repos ch
 test('AC-4, AC-6 & AC-8: peers list/revoke, state.mjs secret-free projection, CONTROL_OFFLINE gate, and 5-tool stdio MCP smoke', async (t) => {
   const dataDir = makeTmpDir(t, 'gtd-peers-state-');
   const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
-  t.after(() => db.close());
+  onCleanup(t, () => db.close());
   const localId = loadOrCreateNodeIdentity(dataDir);
   const cluster = db.initOrGetClusterState({ clusterId: 'cluster-peers-1', centerNodeId: localId.nodeId });
   const peerA = loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-peer-a-'));
@@ -661,7 +711,7 @@ test('BLCK-2 & BLCK-4: discoveryMode=lan switch detaches UDP discovery & module 
   // BLCK-4: startManagedSidecar race must cancel its 10s Timeout handle immediately
   const raceDir = makeTmpDir(t, 'gtd-race-timer-');
   const raceDb = new DispatchDb(path.join(raceDir, 'dispatch.db'));
-  t.after(() => raceDb.close());
+  onCleanup(t, () => raceDb.close());
   let detachedCount = 0;
   const { callAction } = createInProcessControlRegistry(t, {
     dataDir: raceDir, hostId: 'codex',
@@ -732,4 +782,102 @@ test('BLCK-2 & BLCK-4: discoveryMode=lan switch detaches UDP discovery & module 
   assert.equal(isPidAlive(lanSidecarPid), true);
   await mcp.close();
   assert.equal(isPidAlive(lanSidecarPid), false, 'Managed daemon.mjs from gtd-lan-detach-* must be terminated on close');
+});
+
+test('AC-4: stopSidecarFromLock guards incomplete/foreign locks and onCleanup stops MCP + daemon.mjs before removing tmpDir on abnormal exit', async (t) => {
+  const externalChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    stdio: 'ignore',
+  });
+  onCleanup(t, () => {
+    if (isPidAlive(externalChild.pid)) {
+      try {
+        externalChild.kill('SIGKILL');
+      } catch (err) {
+        if (err?.code !== 'ESRCH') throw err;
+      }
+    }
+  });
+  assert.ok(Number.isInteger(externalChild.pid) && isPidAlive(externalChild.pid));
+
+  // 1. Incomplete or foreign lock metadata must never signal an unrelated PID
+  const guardDir = makeTmpDir(t, 'gtd-lock-guard-');
+  const lockPath = path.join(guardDir, 'sidecar.lock');
+  for (const [label, meta, expectedReason] of [
+    ['missing dataDir', { pid: externalChild.pid, startedAt: Date.now() }, 'missing_lock_data_dir'],
+    ['missing startedAt', { pid: externalChild.pid, dataDir: guardDir }, 'missing_started_at'],
+    ['mismatched dataDir', { pid: externalChild.pid, dataDir: path.join(guardDir, 'other'), startedAt: Date.now() }, 'data_dir_mismatch'],
+    ['non-daemon process', { pid: externalChild.pid, dataDir: guardDir, startedAt: Date.now() }, 'not_sidecar_process'],
+  ]) {
+    fs.writeFileSync(lockPath, JSON.stringify(meta));
+    const res = await stopSidecarFromLock(guardDir);
+    assert.equal(res.stopped, false, `Expected stopSidecarFromLock to reject ${label}`);
+    assert.equal(res.reason, expectedReason);
+    assert.equal(isPidAlive(externalChild.pid), true, `External PID must remain alive for ${label}`);
+  }
+  fs.rmSync(lockPath, { force: true });
+
+  // 2. LIFO cleanup stops MCP & managed daemon.mjs before deleting dataDir even when a test fails before mcp.close()
+  const scriptDir = makeTmpDir(t, 'gtd-lifo-fault-');
+  const pidRecordFile = path.join(scriptDir, 'daemon-pid.txt');
+  const workDir = path.join(scriptDir, 'work-data');
+  const faultScript = `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import test from 'node:test';
+    import { spawn } from 'node:child_process';
+    const workDir = ${JSON.stringify(workDir)};
+    const pidRecordFile = ${JSON.stringify(pidRecordFile)};
+    const mcpPath = ${JSON.stringify(MCP_SERVER_PATH)};
+    const daemonPath = ${JSON.stringify(path.join(WORKTREE_ROOT, 'src/sidecar/daemon.mjs'))};
+    const isAlive = (p) => { try { process.kill(p, 0); return true; } catch { return false; } };
+    const stack = [];
+    const addCleanup = (t, fn) => {
+      if (stack.length === 0) t.after(async () => { while (stack.length) await stack.pop()(); });
+      stack.push(fn);
+    };
+    test('fault before close', async (t) => {
+      fs.mkdirSync(workDir, { recursive: true });
+      addCleanup(t, async () => { fs.rmSync(workDir, { recursive: true, force: true }); });
+      const mcp = spawn(process.execPath, [mcpPath], {
+        env: { ...process.env, GTD_HOST_ID: 'codex', GITHUB_TASK_DISPATCH_DATA_DIR: workDir, GTD_NO_SIDECAR_AUTOSTART: '1' },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const daemon = spawn(process.execPath, [daemonPath], {
+        detached: true,
+        stdio: 'ignore',
+        env: { ...process.env, GTD_HOST_ID: 'codex', GITHUB_TASK_DISPATCH_DATA_DIR: workDir },
+      });
+      daemon.unref();
+      const lockPath = path.join(workDir, 'sidecar.lock');
+      const deadline = Date.now() + 5000;
+      while (!fs.existsSync(lockPath) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+      assert.equal(fs.existsSync(lockPath), true);
+      const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      fs.writeFileSync(pidRecordFile, String(lock.pid));
+      addCleanup(t, async () => {
+        try { mcp.kill('SIGTERM'); } catch (err) { if (err?.code !== 'ESRCH') throw err; }
+        const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        assert.equal(path.resolve(meta.dataDir), path.resolve(workDir));
+        process.kill(meta.pid, 'SIGTERM');
+        const d = Date.now() + 2000;
+        while (Date.now() < d && isAlive(meta.pid)) await new Promise((r) => setTimeout(r, 25));
+      });
+      assert.fail('Simulated assertion failure before explicit close');
+    });
+  `;
+  const faultFile = path.join(scriptDir, 'fault.test.mjs');
+  fs.writeFileSync(faultFile, faultScript, 'utf8');
+  const childEnv = { ...process.env };
+  delete childEnv.NODE_TEST_CONTEXT;
+  const childRun = await new Promise((resolve) => {
+    const p = spawn(process.execPath, ['--test', faultFile], { cwd: WORKTREE_ROOT, env: childEnv, stdio: 'ignore' });
+    p.once('exit', (code) => resolve(code));
+  });
+  assert.notEqual(childRun, 0, 'Fault-injected subtest must exit non-zero');
+  const leakedPid = Number(fs.readFileSync(pidRecordFile, 'utf8').trim());
+  assert.ok(Number.isInteger(leakedPid) && leakedPid > 0);
+  assert.equal(isPidAlive(leakedPid), false, 'daemon.mjs must be dead after LIFO cleanup on abnormal exit');
+  assert.equal(fs.existsSync(workDir), false, 'workDir must be deleted after stopping daemon.mjs');
+  assert.equal(isPidAlive(externalChild.pid), true, 'External unrelated process must remain untouched');
 });
