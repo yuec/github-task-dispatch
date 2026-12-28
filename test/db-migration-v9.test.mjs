@@ -582,3 +582,331 @@ test('structural boundaries: line budgets, untouched schema.mjs, and new module 
     assert.ok(lineCount(rel) <= 800, `${rel} must be <= 800 lines`);
   }
 });
+
+test('Issue #316 AC-1: revokePeerAndRotateSalt atomically converges peer dispatches, channel_inbox, and matching occupancy without harming healthy/newer rows', () => {
+  const { dir, cleanup } = makeTmpDir('gtd-revoke-reconcile-');
+  try {
+    const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+    try {
+      const baseMs = 1_760_000_000_000;
+      const scopeKey = 'github.com|default|acme/app';
+      const peerA = 'node:aaaa1111bbbb2222';
+      const peerB = 'node:cccc3333dddd4444';
+
+      db.initOrGetClusterState({
+        clusterId: 'cluster-316',
+        centerNodeId: 'node:0000111122223333',
+        nowMs: baseMs,
+      });
+      for (const [idx, nid] of [peerA, peerB].entries()) {
+        db.conn
+          .prepare(
+            `INSERT INTO trusted_peers (node_id, pub_key_pem, pub_key_fp, display_name, cluster_id, locality, paired_at, revoked_at)
+             VALUES (?, ?, ?, ?, 'cluster-316', 'lan', ?, NULL)`
+          )
+          .run(nid, `pem-${idx}`, `fp-${idx}`, `Peer-${idx}`, baseMs);
+      }
+
+      const seedLog = ({
+        eventKey,
+        subId = 'sub:acme__app:worker',
+        number,
+        unit = 'Worker-A',
+        slot = 'default',
+        routeMode = 'per-role',
+        status,
+        targetNodeId = '',
+        claimedNodeId = '',
+        claimedHostId = '',
+        deliveryId = '',
+        targetConvId = '',
+        ts = baseMs + 1000,
+      }) => {
+        db.claimDispatchEvent({
+          eventKey,
+          subscriptionId: subId,
+          scopeKey,
+          repo: 'acme/app',
+          number,
+          unit,
+          slot,
+          routeMode,
+          targetNodeId,
+          targetHostId: 'codex',
+          nowMs: ts,
+        });
+        db.updateDispatchStatus(
+          eventKey,
+          status,
+          { deliveryId, detail: status, targetConversationId: targetConvId },
+          ts
+        );
+        if (claimedNodeId || claimedHostId) {
+          db.conn
+            .prepare('UPDATE dispatch_log SET claimed_node_id = ?, claimed_host_id = ? WHERE event_key = ?')
+            .run(claimedNodeId, claimedHostId, eventKey);
+        }
+      };
+
+      // 1. peerA pending_pane (per-role) + matching pre-ack occupancy
+      seedLog({
+        eventKey: 'evt:316:pend-a',
+        number: 101,
+        status: 'pending_pane',
+        targetNodeId: peerA,
+        targetConvId: 'conv-a-101',
+        ts: baseMs + 1000,
+      });
+      db.acquireOccupancy({
+        memberId: 'sub:acme__app:worker',
+        subscriptionId: 'sub:acme__app:worker',
+        scopeKey,
+        repo: 'acme/app',
+        number: 101,
+        slot: 'default',
+        conversationId: 'conv-a-101',
+        deliveryId: '',
+        unit: 'Worker-A',
+        targetNodeId: peerA,
+        targetHostId: 'codex',
+        nowMs: baseMs + 1000,
+      });
+
+      // 2. peerA pending_pane (ephemeral, empty conversationId) + matching pre-ack occupancy
+      seedLog({
+        eventKey: 'evt:316:pend-eph-a',
+        subId: 'sub:acme__app:judge',
+        number: 102,
+        unit: 'Judge',
+        routeMode: 'ephemeral',
+        status: 'pending_pane',
+        targetNodeId: peerA,
+        targetConvId: '',
+        ts: baseMs + 1100,
+      });
+      db.acquireOccupancy({
+        memberId: 'sub:acme__app:judge',
+        subscriptionId: 'sub:acme__app:judge',
+        scopeKey,
+        repo: 'acme/app',
+        number: 102,
+        slot: 'default',
+        conversationId: '',
+        deliveryId: '',
+        unit: 'Judge',
+        targetNodeId: peerA,
+        targetHostId: 'codex',
+        nowMs: baseMs + 1100,
+      });
+
+      // 3. peerA pane_claimed + matching delivery_id occupancy
+      seedLog({
+        eventKey: 'evt:316:claim-a',
+        number: 103,
+        status: 'pane_claimed',
+        targetNodeId: peerA,
+        claimedNodeId: peerA,
+        claimedHostId: 'codex',
+        deliveryId: 'pane-103-a',
+        targetConvId: 'conv-a-103',
+        ts: baseMs + 1200,
+      });
+      db.acquireOccupancy({
+        memberId: 'sub:acme__app:worker',
+        subscriptionId: 'sub:acme__app:worker',
+        scopeKey,
+        repo: 'acme/app',
+        number: 103,
+        slot: 'default',
+        conversationId: 'conv-a-103',
+        deliveryId: 'pane-103-a',
+        unit: 'Worker-A',
+        targetNodeId: peerA,
+        targetHostId: 'codex',
+        nowMs: baseMs + 1200,
+      });
+
+      // 4. peerA queued & started + linked channel_inbox
+      seedLog({
+        eventKey: 'evt:316:q-a',
+        number: 104,
+        status: 'queued',
+        targetNodeId: peerA,
+        claimedNodeId: peerA,
+        claimedHostId: 'codex',
+        deliveryId: 'deliv-q-a',
+        targetConvId: 'conv-a-104',
+        ts: baseMs + 1300,
+      });
+      db.enqueueChannelInbox(
+        {
+          eventKey: 'evt:316:q-a',
+          subscriptionId: 'sub:acme__app:worker',
+          scopeKey,
+          provider: 'slack',
+          channelId: 'C1',
+          messageId: 'm-q-a',
+          prompt: 'q-a',
+          status: 'queued',
+        },
+        baseMs + 1300
+      );
+
+      seedLog({
+        eventKey: 'evt:316:s-a',
+        number: 105,
+        status: 'started',
+        targetNodeId: peerA,
+        claimedNodeId: peerA,
+        claimedHostId: 'codex',
+        deliveryId: 'deliv-s-a',
+        targetConvId: 'conv-a-105',
+        ts: baseMs + 1400,
+      });
+      db.enqueueChannelInbox(
+        {
+          eventKey: 'evt:316:s-a',
+          subscriptionId: 'sub:acme__app:worker',
+          scopeKey,
+          provider: 'slack',
+          channelId: 'C1',
+          messageId: 'm-s-a',
+          prompt: 's-a',
+          status: 'started',
+        },
+        baseMs + 1400
+      );
+
+      // 5. Healthy peerB + Center rows + newer slot occupancy that MUST remain untouched
+      seedLog({
+        eventKey: 'evt:316:pend-b',
+        number: 201,
+        status: 'pending_pane',
+        targetNodeId: peerB,
+        targetConvId: 'conv-b-201',
+        ts: baseMs + 1500,
+      });
+      db.acquireOccupancy({
+        memberId: 'm-b-201',
+        subscriptionId: 'sub:acme__app:worker',
+        scopeKey,
+        repo: 'acme/app',
+        number: 201,
+        slot: 'default',
+        conversationId: 'conv-b-201',
+        deliveryId: '',
+        unit: 'Worker-B',
+        targetNodeId: peerB,
+        targetHostId: 'codex',
+        nowMs: baseMs + 1500,
+      });
+      seedLog({
+        eventKey: 'evt:316:pend-local',
+        number: 202,
+        status: 'pending_pane',
+        targetNodeId: '',
+        targetConvId: 'conv-local-202',
+        ts: baseMs + 1500,
+      });
+      // Newer occupancy on issue 101 owned by peerB (acquired AFTER peerA's row updated_at)
+      db.acquireOccupancy({
+        memberId: 'm-b-newer-101',
+        subscriptionId: 'sub:acme__app:worker',
+        scopeKey,
+        repo: 'acme/app',
+        number: 101,
+        slot: 'slot-newer',
+        conversationId: 'conv-b-newer',
+        deliveryId: '',
+        unit: 'Worker-B',
+        targetNodeId: peerB,
+        targetHostId: 'codex',
+        nowMs: baseMs + 2000,
+      });
+      // Newer occupancy on same (sub, scope, 103, other slot) with different target_node_id at same ts
+      db.acquireOccupancy({
+        memberId: 'm-b-same-ts-101',
+        subscriptionId: 'sub:acme__app:worker',
+        scopeKey,
+        repo: 'acme/app',
+        number: 101,
+        slot: 'default',
+        conversationId: 'conv-a-101',
+        deliveryId: '',
+        unit: 'Worker-B',
+        targetNodeId: peerB,
+        targetHostId: 'codex',
+        nowMs: baseMs + 1000,
+      });
+      db.enqueueChannelInbox(
+        {
+          eventKey: 'evt:316:unrelated-inbox',
+          subscriptionId: 'sub:acme__app:worker',
+          scopeKey,
+          provider: 'slack',
+          channelId: 'C1',
+          messageId: 'm-unrel',
+          prompt: 'stay queued',
+          status: 'queued',
+        },
+        baseMs + 1500
+      );
+
+      const revokeNow = baseMs + 5000;
+      const res = db.revokePeerAndRotateSalt(peerA, { nowMs: revokeNow });
+      assert.equal(res.status, 'revoked');
+      assert.equal(res.reconciledDispatchCount, 5);
+      assert.equal(res.failedDispatchCount, 3);
+      assert.equal(res.unconfirmedDispatchCount, 2);
+      assert.equal(res.releasedOccupancyCount, 2);
+
+      // Verify peerA pending_pane & pane_claimed converged to failed + cleared claim fields
+      for (const k of ['evt:316:pend-a', 'evt:316:pend-eph-a', 'evt:316:claim-a']) {
+        const row = db.getDispatchByEventKey(k);
+        assert.equal(row.status, 'failed', `${k} must become failed`);
+        assert.equal(row.detail, 'target_node_revoked');
+        assert.equal(row.claimed_node_id, '');
+        assert.equal(row.claimed_host_id, '');
+        assert.equal(row.delivery_id, '');
+        assert.equal(row.next_retry_at, 0);
+        assert.equal(row.updated_at, revokeNow);
+      }
+
+      // Verify peerA queued & started converged to unconfirmed + synced channel_inbox
+      for (const k of ['evt:316:q-a', 'evt:316:s-a']) {
+        const row = db.getDispatchByEventKey(k);
+        assert.equal(row.status, 'unconfirmed', `${k} must become unconfirmed`);
+        assert.equal(row.detail, 'target_node_revoked');
+        assert.equal(row.updated_at, revokeNow);
+        const inbox = db.getChannelInboxByEventKey(k);
+        assert.equal(inbox.status, 'unconfirmed');
+        assert.equal(inbox.last_error, 'target_node_revoked');
+      }
+
+      // Verify peerA occupancies released, while peerB & Center & unrelated rows untouched
+      assert.equal(db.listActiveOccupancy({ scopeKey, number: 102, nowMs: revokeNow }).length, 0);
+      assert.equal(db.listActiveOccupancy({ scopeKey, number: 103, nowMs: revokeNow }).length, 0);
+      assert.equal(
+        db.listActiveOccupancy({ scopeKey, number: 101, nowMs: revokeNow }).some((o) => o.target_node_id === peerA),
+        false
+      );
+      assert.equal(
+        db.listActiveOccupancy({ scopeKey, number: 101, nowMs: revokeNow }).some((o) => o.member_id === 'm-b-same-ts-101'),
+        true,
+        'healthy peerB occupancy on same issue must NOT be deleted'
+      );
+      assert.equal(
+        db.listActiveOccupancy({ scopeKey, number: 101, nowMs: revokeNow }).some((o) => o.member_id === 'm-b-newer-101'),
+        true
+      );
+      assert.equal(db.listActiveOccupancy({ scopeKey, number: 201, nowMs: revokeNow }).length, 1);
+      assert.equal(db.getDispatchByEventKey('evt:316:pend-b').status, 'pending_pane');
+      assert.equal(db.getDispatchByEventKey('evt:316:pend-local').status, 'pending_pane');
+      assert.equal(db.getChannelInboxByEventKey('evt:316:unrelated-inbox').status, 'queued');
+    } finally {
+      db.close();
+    }
+  } finally {
+    cleanup();
+  }
+});

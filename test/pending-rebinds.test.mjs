@@ -10,6 +10,7 @@ import { runCli } from '../src/cli/run-cli.mjs';
 import { createControlServer } from '../src/control/server.mjs';
 import { pinnedHttpsRequest } from '../src/control/tls-pin.mjs';
 import { cancelAllActiveHandshakeWaits, createHandshakeWaitCoordinator } from '../src/server/actions/handshake-wait.mjs';
+import { registerControlActions } from '../src/server/actions/control.mjs';
 import { registerRoleActions } from '../src/server/actions/role.mjs';
 import { createStateRuntime } from '../src/server/state.mjs';
 import { signEnvelope } from '../src/shared/cluster/envelope.mjs';
@@ -2142,4 +2143,180 @@ test('Issue #311 AC-4: isBindingTargetBusy expires stale queued/started dispatch
     assert.equal(check({ subscription: poolSub, member: memberA }), true, `old ${preStatus} must still block`);
     db.conn.prepare('UPDATE dispatch_log SET status = ? WHERE event_key = ?').run('sent', key);
   }
+});
+
+test('Issue #316 AC-3/AC-4: isBindingTargetBusy ignores revoked-peer orphans while protecting active peers, and peer revoke immediately promotes queued pendingRebind', async (t) => {
+  const { cfgPath, centerDir, db, center, nodeA, nodeB, initialCfg } = seedFixture(t);
+  useIsolatedDataDir(t, centerDir);
+  const { isBindingTargetBusy, executeBindWithPendingRebind } = await loadPendingRebindsModule();
+  const plannerSub = initialCfg.subscriptions.find((s) => s.id === 'sub:alpha:planner');
+  const poolSub = initialCfg.subscriptions.find((s) => s.id === 'sub:alpha:worker');
+  const memberA = poolSub.poolMembers.find((m) => m.memberId === 'w-a');
+  const baseMs = Date.now();
+
+  const check = (opts) =>
+    isBindingTargetBusy({
+      conn: db.conn,
+      centerNodeId: center.nodeId,
+      nowMs: baseMs,
+      livenessProbe: 'none',
+      livenessAvailable: true,
+      localConversations: [],
+      ...opts,
+    });
+
+  // 1. Active peer pending_pane MUST still block isBindingTargetBusy
+  seedDispatchRow(db, {
+    eventKey: 'ev:316:active-nodeb',
+    subscriptionId: plannerSub.id,
+    unit: 'Planner',
+    routeMode: 'per-role',
+    status: 'pending_pane',
+    nowMs: baseMs - 60_000,
+  });
+  db.conn.prepare('UPDATE dispatch_log SET target_node_id = ? WHERE event_key = ?').run(nodeB.nodeId, 'ev:316:active-nodeb');
+  assert.equal(check({ subscription: plannerSub, member: null }), true, 'active peer pending_pane must block');
+
+  // Revoke nodeB directly via SQL (simulating un-reconciled historical orphan with created_at <= revoked_at)
+  db.conn.prepare('UPDATE trusted_peers SET revoked_at = ? WHERE node_id = ?').run(baseMs - 10_000, nodeB.nodeId);
+  assert.equal(check({ subscription: plannerSub, member: null }), false, 'revoked peer orphan with created_at <= revoked_at must not block');
+
+  // Row created AFTER revoked_at MUST still block!
+  seedDispatchRow(db, {
+    eventKey: 'ev:316:after-rev-nodeb',
+    subscriptionId: plannerSub.id,
+    unit: 'Planner',
+    routeMode: 'per-role',
+    status: 'pending_pane',
+    nowMs: baseMs - 5_000,
+  });
+  db.conn.prepare('UPDATE dispatch_log SET target_node_id = ? WHERE event_key = ?').run(nodeB.nodeId, 'ev:316:after-rev-nodeb');
+  assert.equal(check({ subscription: plannerSub, member: null }), true, 'row with created_at > revoked_at must still block');
+  db.conn.prepare('UPDATE dispatch_log SET status = ? WHERE event_key = ?').run('sent', 'ev:316:after-rev-nodeb');
+
+  // Re-pair nodeB (revoked_at = NULL) -> pre-existing pending_pane becomes protected again
+  db.conn.prepare('UPDATE trusted_peers SET revoked_at = NULL WHERE node_id = ?').run(nodeB.nodeId);
+  assert.equal(check({ subscription: plannerSub, member: null }), true, 're-paired peer pending_pane must block again');
+
+  // Revoke nodeB again cleanly and switch Planner directly to ephemeral without queuing pendingRebind
+  db.conn.prepare('UPDATE trusted_peers SET revoked_at = ? WHERE node_id = ?').run(baseMs, nodeB.nodeId);
+  const directEphemeral = await executeBindWithPendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: plannerSub.id,
+    conversationId: '',
+    windowMode: 'ephemeral',
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    nowMs: baseMs + 100,
+  });
+  assert.equal(directEphemeral.pending, false, 'ephemeral switch must succeed immediately when only revoked-peer orphan remains');
+  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === plannerSub.id).routeMode, 'ephemeral');
+
+  // 2. End-to-end: nodeA has pending_pane + occupancy, user queues switch to ephemeral into pending_rebinds,
+  //    then ui_control_peers_revoke(nodeA) converges orphan & immediately promotes pendingRebind!
+  seedDispatchRow(db, {
+    eventKey: 'ev:316:nodea-wa',
+    subscriptionId: poolSub.id,
+    number: 316,
+    unit: memberA.unit,
+    routeMode: 'pool',
+    targetConvId: memberA.conversationId,
+    status: 'pending_pane',
+    nowMs: baseMs + 200,
+  });
+  db.conn.prepare('UPDATE dispatch_log SET target_node_id = ? WHERE event_key = ?').run(nodeA.nodeId, 'ev:316:nodea-wa');
+  db.acquireOccupancy({
+    memberId: memberA.memberId,
+    subscriptionId: poolSub.id,
+    scopeKey: SCOPE_ALPHA,
+    repo: 'acme/alpha',
+    number: 316,
+    slot: 'default',
+    conversationId: memberA.conversationId,
+    deliveryId: '',
+    unit: memberA.unit,
+    targetNodeId: nodeA.nodeId,
+    targetHostId: 'codex',
+    nowMs: baseMs + 200,
+  });
+
+  const queuedSwitch = await executeBindWithPendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: poolSub.id,
+    memberId: memberA.memberId,
+    conversationId: '',
+    windowMode: 'ephemeral',
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    nowMs: baseMs + 300,
+  });
+  assert.equal(queuedSwitch.pending, true, 'active nodeA pending_pane must queue ephemeral switch into pending_rebinds');
+
+  const controlHandlers = new Map();
+  const mockAdapter = { ...getHostAdapter('antigravity'), listSessions: async () => ({ available: false, sessions: [] }) };
+  const stateRuntime = createStateRuntime({
+    hostAdapter: mockAdapter,
+    sidecarWatch: { health: () => ({ running: true, status: 'ok', lastTickAt: Date.now(), lastError: '', updatedAt: Date.now(), stale: false }), close: () => {} },
+    slackOAuthManager: { getStatus: () => ({ active: false }) },
+    server: {},
+  });
+  registerControlActions((name, _def, handler) => controlHandlers.set(name, handler), {
+    hostAdapter: mockAdapter,
+    startManagedSidecar: async () => ({}),
+    stateRuntime,
+    detachThinClient: async () => ({}),
+  });
+
+  const revokeToolRes = await controlHandlers.get('ui_control_peers_revoke')({ nodeId: nodeA.nodeId }, {});
+  const revokePayload = JSON.parse(revokeToolRes.content[0].text);
+  assert.equal(revokePayload.status, 'revoked');
+  assert.equal(revokePayload.reconciledDispatchCount, 1);
+  assert.equal(revokePayload.promotedRebindCount, 1);
+  assert.deepEqual(db.getKv('pending_rebinds', {}), {});
+  assert.equal(db.getDispatchByEventKey('ev:316:nodea-wa').status, 'failed');
+  assert.equal(
+    readDiskConfig(cfgPath).subscriptions.find((s) => s.id === poolSub.id).poolMembers.find((m) => m.memberId === memberA.memberId).windowMode,
+    'ephemeral'
+  );
+  assert.equal(revokePayload.state.pendingRebinds.length, 0);
+
+  // 3. CLI `control peers revoke` also converges peer dispatch + occupancy and promotes queued pendingRebind
+  const nodeC = loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-node-c-'));
+  insertPeer(db.conn, nodeC, 'cluster-pending-rebind-test', 'Node C', baseMs + 400);
+  const controlBetaSub = initialCfg.subscriptions.find((s) => s.id === 'sub:beta:control');
+  seedDispatchRow(db, {
+    eventKey: 'ev:316:nodec-ctrl',
+    subscriptionId: controlBetaSub.id,
+    scopeKey: SCOPE_BETA,
+    repo: 'acme/beta',
+    number: 317,
+    unit: 'Control',
+    routeMode: 'per-role',
+    targetConvId: controlBetaSub.conversationId,
+    status: 'pending_pane',
+    nowMs: baseMs + 450,
+  });
+  db.conn.prepare('UPDATE dispatch_log SET target_node_id = ? WHERE event_key = ?').run(nodeC.nodeId, 'ev:316:nodec-ctrl');
+  const queuedBeta = await executeBindWithPendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: controlBetaSub.id,
+    conversationId: '',
+    windowMode: 'unbind',
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    nowMs: baseMs + 500,
+  });
+  assert.equal(queuedBeta.pending, true);
+  const cliRevoke = await runCli(
+    ['control', 'peers', 'revoke', '--node-id', nodeC.nodeId],
+    { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: centerDir }, configPath: cfgPath }
+  );
+  assert.equal(cliRevoke.data.status, 'revoked');
+  assert.equal(cliRevoke.data.reconciledDispatchCount, 1);
+  assert.equal(cliRevoke.data.promotedRebindCount, 1);
+  assert.equal(db.getDispatchByEventKey('ev:316:nodec-ctrl').status, 'failed');
+  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === controlBetaSub.id).conversationId, '');
 });

@@ -10,6 +10,7 @@ import {
   getPendingRebind,
   getPendingRebindsMap,
   isBindingTargetBusy,
+  isPlainObject,
   loadConfigForBind,
   resolveConn,
   runWithOptionalConfigLock,
@@ -359,24 +360,33 @@ export async function promoteReadyPendingRebinds({
     if (scopeFilter && scopeFilter.size > 0 && entryScope && !scopeFilter.has(entryScope)) {
       continue;
     }
-    const res = await promotePendingRebind({
-      db,
-      conn,
-      cfg,
-      configPath,
-      subscriptionId: entry.subscriptionId,
-      memberId: entry.memberId || '',
-      expectedRevision: entry.revision,
-      centerNodeId,
-      centerHostId,
-      livenessProbe,
-      livenessAvailable,
-      localConversations,
-      events,
-      nowMs,
-      emitSignal,
-      dataDir,
-    });
+    let res;
+    try {
+      res = await promotePendingRebind({
+        db,
+        conn,
+        cfg,
+        configPath,
+        subscriptionId: entry.subscriptionId,
+        memberId: entry.memberId || '',
+        expectedRevision: entry.revision,
+        centerNodeId,
+        centerHostId,
+        livenessProbe,
+        livenessAvailable,
+        localConversations,
+        events,
+        nowMs,
+        emitSignal,
+        dataDir,
+      });
+    } catch (err) {
+      console.warn(
+        `[pending-rebinds] promotePendingRebind failed for ${entry.subscriptionId}:${entry.memberId || ''}:`,
+        err?.message || err
+      );
+      continue;
+    }
     if (res?.promoted) {
       promoted.push(res);
       if (res.role === 'control') {

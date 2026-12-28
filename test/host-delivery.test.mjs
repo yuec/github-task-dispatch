@@ -344,3 +344,93 @@ test('AC-3: refreshHostDeliveries reconciles expired remote & non-api queued/sta
   assert.equal(db.getDispatchByEventKey('evt:local-fresh').status, 'unconfirmed');
   assert.deepEqual(db.listPendingDeliveries(), []);
 });
+
+test('Issue #316 AC-2/AC-3: refreshHostDeliveries reconciles pre-existing revoked peer orphans without touching active, re-paired, or post-revocation rows', async (t) => {
+  const db = new DispatchDb(':memory:');
+  t.after(() => db.close());
+  const baseMs = 1_760_000_000_000;
+  const revokedAt = baseMs + 10_000;
+  const scopeKey = 'github.com|default|acme/app';
+  const revokedPeer = 'node:1111222233334444';
+  const activePeer = 'node:5555666677778888';
+  const repairedPeer = 'node:9999aaaabbbbcccc';
+
+  db.initOrGetClusterState({ clusterId: 'cluster-316-hd', centerNodeId: 'node:0000000000000001', nowMs: baseMs });
+  db.conn
+    .prepare(
+      `INSERT INTO trusted_peers (node_id, pub_key_pem, pub_key_fp, display_name, cluster_id, locality, paired_at, revoked_at)
+       VALUES (?, 'p1', 'fp1', 'Revoked', 'cluster-316-hd', 'remote', ?, ?),
+              (?, 'p2', 'fp2', 'Active', 'cluster-316-hd', 'lan', ?, NULL),
+              (?, 'p3', 'fp3', 'Repaired', 'cluster-316-hd', 'lan', ?, NULL)`
+    )
+    .run(revokedPeer, baseMs, revokedAt, activePeer, baseMs, repairedPeer, revokedAt + 1000);
+
+  const seed = (eventKey, { number, status, targetNodeId, claimedNodeId = '', deliveryId = '', targetConvId = '', createdAt }) => {
+    db.claimDispatchEvent({
+      eventKey,
+      subscriptionId: 'sub:acme__app:judge',
+      scopeKey,
+      repo: 'acme/app',
+      number,
+      unit: 'Judge',
+      routeMode: 'per-role',
+      targetNodeId,
+      targetHostId: 'codex',
+      nowMs: createdAt,
+    });
+    db.updateDispatchStatus(eventKey, status, { deliveryId, detail: status, targetConversationId: targetConvId }, createdAt);
+    if (claimedNodeId) {
+      db.conn
+        .prepare('UPDATE dispatch_log SET claimed_node_id = ?, claimed_host_id = ? WHERE event_key = ?')
+        .run(claimedNodeId, 'codex', eventKey);
+    }
+  };
+
+  // Historical orphans on already-revoked peer (created_at <= revoked_at), with NO healthy pending deliveries
+  seed('evt:316-hd:pend', { number: 298, status: 'pending_pane', targetNodeId: revokedPeer, targetConvId: 'conv-j', createdAt: revokedAt - 5000 });
+  db.acquireOccupancy({
+    memberId: 'sub:acme__app:judge',
+    subscriptionId: 'sub:acme__app:judge',
+    scopeKey,
+    repo: 'acme/app',
+    number: 298,
+    slot: 'default',
+    conversationId: 'conv-j',
+    deliveryId: '',
+    unit: 'Judge',
+    targetNodeId: revokedPeer,
+    targetHostId: 'codex',
+    nowMs: revokedAt - 5000,
+  });
+  seed('evt:316-hd:claim', { number: 302, status: 'pane_claimed', targetNodeId: revokedPeer, claimedNodeId: revokedPeer, deliveryId: 'pane-302', targetConvId: 'conv-j', createdAt: revokedAt - 3000 });
+  seed('evt:316-hd:started', { number: 303, status: 'started', targetNodeId: revokedPeer, claimedNodeId: revokedPeer, deliveryId: '', createdAt: revokedAt });
+  db.enqueueChannelInbox({
+    eventKey: 'evt:316-hd:started',
+    subscriptionId: 'sub:acme__app:judge',
+    scopeKey,
+    provider: 'slack',
+    channelId: 'C1',
+    messageId: 'm-hd-s',
+    prompt: 'hi',
+    status: 'started',
+  }, revokedAt);
+
+  // Boundary rows that MUST NOT be reconciled
+  seed('evt:316-hd:after-revoke', { number: 304, status: 'pending_pane', targetNodeId: revokedPeer, createdAt: revokedAt + 1 });
+  seed('evt:316-hd:active-peer', { number: 305, status: 'pending_pane', targetNodeId: activePeer, createdAt: revokedAt - 1000 });
+  seed('evt:316-hd:repaired-peer', { number: 306, status: 'pending_pane', targetNodeId: repairedPeer, createdAt: revokedAt - 1000 });
+
+  await refreshHostDeliveries(db, antigravityAdapter, revokedAt + 20_000);
+
+  assert.equal(db.getDispatchByEventKey('evt:316-hd:pend').status, 'failed');
+  assert.equal(db.getDispatchByEventKey('evt:316-hd:pend').detail, 'target_node_revoked');
+  assert.equal(db.getDispatchByEventKey('evt:316-hd:claim').status, 'failed');
+  assert.equal(db.getDispatchByEventKey('evt:316-hd:claim').detail, 'target_node_revoked');
+  assert.equal(db.getDispatchByEventKey('evt:316-hd:started').status, 'unconfirmed');
+  assert.equal(db.getChannelInboxByEventKey('evt:316-hd:started').status, 'unconfirmed');
+  assert.equal(db.listActiveOccupancy({ scopeKey, number: 298, nowMs: revokedAt + 20_000 }).length, 0);
+
+  assert.equal(db.getDispatchByEventKey('evt:316-hd:after-revoke').status, 'pending_pane');
+  assert.equal(db.getDispatchByEventKey('evt:316-hd:active-peer').status, 'pending_pane');
+  assert.equal(db.getDispatchByEventKey('evt:316-hd:repaired-peer').status, 'pending_pane');
+});

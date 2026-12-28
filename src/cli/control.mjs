@@ -19,6 +19,7 @@ import {
   stopManagedSidecar,
   waitForManagedSidecarStopped,
 } from '../shared/hosts/sidecar-launcher.mjs';
+import { getPendingRebindsMap, promoteIdlePendingRebinds } from '../shared/operations/pending-rebinds.mjs';
 import { getDataDir } from '../shared/paths.mjs';
 import {
   collectLanCandidateUrls,
@@ -351,6 +352,23 @@ async function handlePeersRevoke({ flags, extraPos, env }) {
     if (res.status === 'not_found') {
       throw new Error(`Trusted peer not found: ${nodeId}`);
     }
+    let promotedRebindCount = 0;
+    const configPath = path.join(dataDir, 'config.json');
+    if (
+      res.status === 'revoked' &&
+      fs.existsSync(configPath) &&
+      Object.keys(getPendingRebindsMap(db)).length > 0
+    ) {
+      const centerNodeId = String(getClusterState(db.conn)?.centerNodeId || '').trim();
+      const promoRes = await promoteIdlePendingRebinds({
+        db,
+        configPath,
+        centerNodeId,
+        nowMs: res.revokedAt || Date.now(),
+        dataDir,
+      });
+      promotedRebindCount = Number(promoRes?.promotedCount || 0);
+    }
     return {
       ok: true,
       exitCode: 0,
@@ -360,6 +378,8 @@ async function handlePeersRevoke({ flags, extraPos, env }) {
         nodeId,
         ...(res.revokedAt !== undefined ? { revokedAt: res.revokedAt } : {}),
         ...(res.saltEpoch !== undefined ? { saltEpoch: res.saltEpoch } : {}),
+        ...(res.reconciledDispatchCount !== undefined ? { reconciledDispatchCount: res.reconciledDispatchCount } : {}),
+        ...(promotedRebindCount > 0 ? { promotedRebindCount } : {}),
       },
       text: '',
     };

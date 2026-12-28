@@ -3,7 +3,13 @@ import { normalizeConversationId } from './config.mjs';
 import { RECEIPT_TIMEOUT_MS } from './host-delivery.mjs';
 
 const ACTIVE_DISPATCH_FILTER_SQL =
-  "(status IN ('pending_pane', 'pane_claimed', 'claimed') OR (status IN ('queued', 'started') AND updated_at > ?))";
+  "(d.status IN ('pending_pane', 'pane_claimed', 'claimed') OR (d.status IN ('queued', 'started') AND d.updated_at > ?))";
+const NOT_REVOKED_PEER_DISPATCH_SQL = `NOT EXISTS (
+  SELECT 1 FROM trusted_peers tp
+  WHERE tp.revoked_at IS NOT NULL
+    AND d.created_at <= tp.revoked_at
+    AND tp.node_id = CASE WHEN d.claimed_node_id <> '' THEN d.claimed_node_id ELSE d.target_node_id END
+)`;
 const ACTIVE_INBOX_STATUSES = ['claimed', 'queued', 'started'];
 const INBOX_STATUS_SQL = ACTIVE_INBOX_STATUSES.map(() => '?').join(', ');
 
@@ -69,27 +75,30 @@ export function isBindingTargetBusy({
     if (cleanMemberUnit && currentConvId) {
       const hit = dbConn
         .prepare(
-          `SELECT 1 AS hit FROM dispatch_log
-           WHERE subscription_id = ? AND ${ACTIVE_DISPATCH_FILTER_SQL}
-             AND (LOWER(unit) = LOWER(?) OR (target_conversation_id <> '' AND target_conversation_id = ?)) LIMIT 1`
+          `SELECT 1 AS hit FROM dispatch_log d
+           WHERE d.subscription_id = ? AND ${ACTIVE_DISPATCH_FILTER_SQL}
+             AND ${NOT_REVOKED_PEER_DISPATCH_SQL}
+             AND (LOWER(d.unit) = LOWER(?) OR (d.target_conversation_id <> '' AND d.target_conversation_id = ?)) LIMIT 1`
         )
         .get(subId, freshReceiptAfter, cleanMemberUnit, currentConvId);
       if (hit) return true;
     } else if (cleanMemberUnit) {
       const hit = dbConn
         .prepare(
-          `SELECT 1 AS hit FROM dispatch_log
-           WHERE subscription_id = ? AND ${ACTIVE_DISPATCH_FILTER_SQL}
-             AND LOWER(unit) = LOWER(?) LIMIT 1`
+          `SELECT 1 AS hit FROM dispatch_log d
+           WHERE d.subscription_id = ? AND ${ACTIVE_DISPATCH_FILTER_SQL}
+             AND ${NOT_REVOKED_PEER_DISPATCH_SQL}
+             AND LOWER(d.unit) = LOWER(?) LIMIT 1`
         )
         .get(subId, freshReceiptAfter, cleanMemberUnit);
       if (hit) return true;
     } else if (currentConvId) {
       const hit = dbConn
         .prepare(
-          `SELECT 1 AS hit FROM dispatch_log
-           WHERE subscription_id = ? AND ${ACTIVE_DISPATCH_FILTER_SQL}
-             AND target_conversation_id <> '' AND target_conversation_id = ? LIMIT 1`
+          `SELECT 1 AS hit FROM dispatch_log d
+           WHERE d.subscription_id = ? AND ${ACTIVE_DISPATCH_FILTER_SQL}
+             AND ${NOT_REVOKED_PEER_DISPATCH_SQL}
+             AND d.target_conversation_id <> '' AND d.target_conversation_id = ? LIMIT 1`
         )
         .get(subId, freshReceiptAfter, currentConvId);
       if (hit) return true;
@@ -97,7 +106,10 @@ export function isBindingTargetBusy({
   } else {
     const hit = dbConn
       .prepare(
-        `SELECT 1 AS hit FROM dispatch_log WHERE subscription_id = ? AND ${ACTIVE_DISPATCH_FILTER_SQL} LIMIT 1`
+        `SELECT 1 AS hit FROM dispatch_log d
+         WHERE d.subscription_id = ? AND ${ACTIVE_DISPATCH_FILTER_SQL}
+           AND ${NOT_REVOKED_PEER_DISPATCH_SQL}
+         LIMIT 1`
       )
       .get(subId, freshReceiptAfter);
     if (hit) return true;
