@@ -9,6 +9,10 @@ const DEFAULT_SIDECAR_DAEMON_SCRIPT = path.resolve(__dirname, '../../sidecar/dae
 const DEFAULT_CONTROL_DAEMON_SCRIPT = path.resolve(__dirname, '../../control/daemon.mjs');
 const CANONICAL_SIDECAR_DAEMON_SCRIPT = canonicalizePath(DEFAULT_SIDECAR_DAEMON_SCRIPT);
 const CANONICAL_CONTROL_DAEMON_SCRIPT = canonicalizePath(DEFAULT_CONTROL_DAEMON_SCRIPT);
+const DEFAULT_EXPECTED_SCRIPTS = Object.freeze([
+  CANONICAL_SIDECAR_DAEMON_SCRIPT,
+  CANONICAL_CONTROL_DAEMON_SCRIPT,
+]);
 const SCRIPT_EXTENSION_RE = /\.(?:[cm]?js|[cm]?ts|jsx|tsx|py|sh|zsh|bash|rb|pl|php|bak)$/i;
 const NODE_RUNTIME_BASE_RE = /^(?:node(?:js|[-_.]?v?\d+(?:\.\d+)*)?|iojs|electron)$/i;
 const HOST_RUNTIME_BASE_RE = /^(?:antigravity|codex|deepseek(?:-harness)?)(?:[\s_-]+helper.*)?$/i;
@@ -304,31 +308,110 @@ function isLikelyNodeRuntime(exe, { envHasElectronRunAsNode = false } = {}) {
   return false;
 }
 
-export function isExpectedSidecarScriptPath(candidate, expectedScripts = null) {
+function isPlatformAbsolute(targetPath, platform = process.platform) {
+  const raw = String(targetPath || '').trim();
+  if (!raw) return false;
+  return platform === 'win32' ? path.win32.isAbsolute(raw) : path.posix.isAbsolute(raw);
+}
+
+function normalizeScriptPathForComparison(targetPath, { platform = process.platform, processCwd = '' } = {}) {
+  const raw = String(targetPath || '').trim();
+  if (!raw) return '';
+  if (platform === 'win32') {
+    let resolved = raw;
+    if (!isPlatformAbsolute(raw, 'win32')) {
+      const cleanCwd = String(processCwd || '').trim();
+      if (!cleanCwd || !isPlatformAbsolute(cleanCwd, 'win32')) return '';
+      resolved = path.win32.resolve(cleanCwd, raw);
+    } else {
+      resolved = path.win32.resolve(raw);
+    }
+    if (process.platform === 'win32') {
+      return canonicalizePath(resolved).toLowerCase();
+    }
+    return path.win32.normalize(resolved).toLowerCase();
+  }
+
+  let resolved = raw;
+  if (!isPlatformAbsolute(raw, platform)) {
+    const cleanCwd = String(processCwd || '').trim();
+    if (!cleanCwd || !isPlatformAbsolute(cleanCwd, platform)) return '';
+    resolved = path.posix.resolve(cleanCwd, raw);
+  } else {
+    resolved = path.posix.resolve(raw);
+  }
+  return canonicalizePath(resolved);
+}
+
+export function isExpectedSidecarScriptPath(
+  candidate,
+  expectedScripts = null,
+  { platform = process.platform, processCwd = '' } = {}
+) {
   const raw = String(candidate || '').trim();
   if (!raw) return false;
-  const normalized = raw.replace(/\\/g, '/');
-  if (Array.isArray(expectedScripts) && expectedScripts.length > 0) {
-    const canonCandidate = canonicalizePath(raw);
-    for (const target of expectedScripts) {
-      const targetNorm = String(target || '').trim().replace(/\\/g, '/');
-      if (!targetNorm) continue;
-      if (normalized === targetNorm || canonCandidate === canonicalizePath(target)) {
-        return true;
-      }
+  const targets =
+    expectedScripts === null || expectedScripts === undefined ? DEFAULT_EXPECTED_SCRIPTS : expectedScripts;
+  if (!Array.isArray(targets) || targets.length === 0) return false;
+  const normalizedCandidate = normalizeScriptPathForComparison(raw, { platform, processCwd });
+  if (!normalizedCandidate) return false;
+  for (const target of targets) {
+    const normalizedTarget = normalizeScriptPathForComparison(target, { platform });
+    if (normalizedTarget && normalizedCandidate === normalizedTarget) {
+      return true;
     }
-    return false;
   }
-  if (
-    normalized === 'src/sidecar/daemon.mjs' ||
-    normalized === 'src/control/daemon.mjs' ||
-    normalized.endsWith('/src/sidecar/daemon.mjs') ||
-    normalized.endsWith('/src/control/daemon.mjs')
-  ) {
-    return true;
+  return false;
+}
+
+function parseLsofCwdOutput(lsofOut) {
+  let inCwd = false;
+  for (const line of String(lsofOut || '').split(/\r?\n/)) {
+    if (line === 'fcwd') {
+      inCwd = true;
+      continue;
+    }
+    if (inCwd && line.startsWith('n')) {
+      return line.slice(1).trim();
+    }
+    if (line.startsWith('f') || line.startsWith('p')) {
+      inCwd = false;
+    }
   }
-  const canon = canonicalizePath(raw);
-  return canon === CANONICAL_SIDECAR_DAEMON_SCRIPT || canon === CANONICAL_CONTROL_DAEMON_SCRIPT;
+  return '';
+}
+
+export function resolvePosixProcessCwd(
+  pid,
+  {
+    platform = process.platform,
+    execFileSyncFn = execFileSync,
+    readlinkSyncFn = fs.readlinkSync,
+    useProcFs = platform === 'linux' && execFileSyncFn === execFileSync,
+  } = {}
+) {
+  const numericPid = Number(pid);
+  if (!Number.isInteger(numericPid) || numericPid <= 0 || platform === 'win32') return '';
+  if (useProcFs) {
+    let procCwd = '';
+    try {
+      procCwd = String(readlinkSyncFn(`/proc/${numericPid}/cwd`) || '').trim();
+    } catch {
+      procCwd = '';
+    }
+    if (isPlatformAbsolute(procCwd, 'posix')) return procCwd;
+  }
+  try {
+    const lsofOut = runPosixCommand(
+      execFileSyncFn,
+      ['lsof', '/usr/sbin/lsof', '/usr/bin/lsof'],
+      ['-a', '-d', 'cwd', '-Fn', '-p', String(numericPid)]
+    );
+    const cwdPath = parseLsofCwdOutput(lsofOut);
+    return isPlatformAbsolute(cwdPath, 'posix') ? cwdPath : '';
+  } catch {
+    return '';
+  }
 }
 
 function resolveUnquotedPosixRuntime(tokens, { envHasElectronRunAsNode = false, statSyncFn = fs.statSync } = {}) {
@@ -415,6 +498,8 @@ export function resolveExecutedSidecarEntry({
   envHasElectronRunAsNode = false,
   statSyncFn = fs.statSync,
   expectedScripts = null,
+  processCwd = '',
+  resolveProcessCwd = null,
 } = {}) {
   let tokens = null;
   let hasExactArgv = false;
@@ -462,7 +547,16 @@ export function resolveExecutedSidecarEntry({
   const entryScript = hasExactArgv
     ? rest[entryStartIdx]
     : resolveUnquotedPosixEntryScript(rest, entryStartIdx, statSyncFn);
-  if (!isExpectedSidecarScriptPath(entryScript, expectedScripts)) {
+  let effectiveProcessCwd = String(processCwd || '').trim();
+  if (!isPlatformAbsolute(entryScript, platform)) {
+    if (!effectiveProcessCwd && typeof resolveProcessCwd === 'function') {
+      effectiveProcessCwd = String(resolveProcessCwd() || '').trim();
+    }
+    if (!effectiveProcessCwd || !isPlatformAbsolute(effectiveProcessCwd, platform)) {
+      return { verified: false, reason: 'unverified_process_cwd', argv: tokens, entryScript };
+    }
+  }
+  if (!isExpectedSidecarScriptPath(entryScript, expectedScripts, { platform, processCwd: effectiveProcessCwd })) {
     return { verified: false, reason: 'not_sidecar_process', argv: tokens, entryScript };
   }
   return {
@@ -487,6 +581,8 @@ export function inspectManagedSidecarProcess(
     readlinkSyncFn = fs.readlinkSync,
     statSyncFn = fs.statSync,
     platform = process.platform,
+    expectedScripts = null,
+    processCwd = '',
   } = {}
 ) {
   const numericPid = Number(pid);
@@ -508,9 +604,15 @@ export function inspectManagedSidecarProcess(
       const info = JSON.parse(raw);
       const command = String(info?.CommandLine || '').trim();
       const startedAtMs = parseWindowsCreationDateMs(info?.CreationDate);
-      const entryCheck = resolveExecutedSidecarEntry({ command, platform, statSyncFn });
+      const entryCheck = resolveExecutedSidecarEntry({
+        command,
+        platform,
+        statSyncFn,
+        expectedScripts,
+        processCwd,
+      });
       if (!entryCheck.verified) {
-        return { verified: false, reason: 'not_sidecar_process', command, argv: entryCheck.argv };
+        return { verified: false, reason: entryCheck.reason || 'not_sidecar_process', command, argv: entryCheck.argv };
       }
       if (!Number.isFinite(startedAtMs) || startedAtMs <= 0) {
         return { verified: false, reason: 'unverified_process_start', command, argv: entryCheck.argv };
@@ -604,9 +706,18 @@ export function inspectManagedSidecarProcess(
       platform,
       envHasElectronRunAsNode,
       statSyncFn,
+      expectedScripts,
+      processCwd,
+      resolveProcessCwd: () =>
+        resolvePosixProcessCwd(numericPid, {
+          platform,
+          execFileSyncFn,
+          readlinkSyncFn,
+          useProcFs: platform === 'linux' && execFileSyncFn === execFileSync,
+        }),
     });
     if (!entryCheck.verified) {
-      return { verified: false, reason: 'not_sidecar_process', command, argv: entryCheck.argv };
+      return { verified: false, reason: entryCheck.reason || 'not_sidecar_process', command, argv: entryCheck.argv };
     }
     const startedAtMs = Date.parse(
       runPosixCommand(execFileSyncFn, ['ps', '/bin/ps'], ['-p', String(numericPid), '-o', 'lstart=']).trim()

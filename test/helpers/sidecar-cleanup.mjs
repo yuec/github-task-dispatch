@@ -3,7 +3,10 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveExecutedSidecarEntry } from '../../src/shared/hosts/sidecar-process-inspect.mjs';
+import {
+  resolveExecutedSidecarEntry,
+  resolvePosixProcessCwd,
+} from '../../src/shared/hosts/sidecar-process-inspect.mjs';
 
 export const WORKTREE_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
 export const MCP_SERVER_PATH = path.join(WORKTREE_ROOT, 'src/server/mcp-server.mjs');
@@ -38,6 +41,7 @@ export function inspectSidecarProcess(
     daemonScriptPath = DAEMON_SCRIPT_PATH,
     execFileSyncFn = execFileSync,
     platform = process.platform,
+    processCwd = '',
   } = {}
 ) {
   if (!Number.isInteger(pid) || pid <= 0) {
@@ -62,9 +66,10 @@ export function inspectSidecarProcess(
         command,
         platform,
         expectedScripts: [expectedScript],
+        processCwd,
       });
       if (!entryCheck.verified) {
-        return { verified: false, reason: 'not_sidecar_process', command };
+        return { verified: false, reason: entryCheck.reason || 'not_sidecar_process', command };
       }
       if (!Number.isFinite(startedAtMs) || startedAtMs <= 0) {
         return { verified: false, reason: 'unverified_process_start', command };
@@ -84,9 +89,11 @@ export function inspectSidecarProcess(
       command,
       platform,
       expectedScripts: [expectedScript],
+      processCwd,
+      resolveProcessCwd: () => resolvePosixProcessCwd(pid, { platform, execFileSyncFn }),
     });
     if (!entryCheck.verified) {
-      return { verified: false, reason: 'not_sidecar_process', command };
+      return { verified: false, reason: entryCheck.reason || 'not_sidecar_process', command };
     }
     const lstartRaw = execFileSyncFn('ps', ['-p', String(pid), '-o', 'lstart='], {
       encoding: 'utf8',
