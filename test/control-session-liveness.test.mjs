@@ -843,3 +843,382 @@ test('createControlHost wires hostAdapter and livenessPollIntervalMs into create
   assert.equal(ctrl.isConversationActive, true);
   assert.equal(ctrl.conversationId, '');
 });
+
+test('regression: cache-hit new occupancy & sync write-back emit busy-end agent_liveness while preserving throttle & jitter suppression', async (t) => {
+  const tmpDir = makeTmpDir(t);
+  const cfgPath = path.join(tmpDir, 'config.json');
+  const scopeA = 'github.com|default|acme/alpha';
+  const scopeB = 'github.com|default|acme/beta';
+  const centerNodeId = 'node:1111222233334444';
+  const db = new DispatchDb(path.join(tmpDir, 'dispatch.db'));
+  t.after(() => db.close());
+  db.initOrGetClusterState({ clusterId: 'c-reg', centerNodeId });
+
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      version: 3,
+      repos: [
+        { id: `repo:${scopeA}`, scopeKey: scopeA, repo: 'acme/alpha', enabled: true },
+        { id: `repo:${scopeB}`, scopeKey: scopeB, repo: 'acme/beta', enabled: true },
+      ],
+      subscriptions: [
+        {
+          id: 'sub:a:worker',
+          scopeKey: scopeA,
+          repo: 'acme/alpha',
+          role: 'worker',
+          routeMode: 'pool',
+          enabled: true,
+          poolMembers: [{ memberId: 'm-a', unit: 'Worker-A', nodeId: centerNodeId, hostId: 'antigravity', enabled: true }],
+        },
+        {
+          id: 'sub:b:worker',
+          scopeKey: scopeB,
+          repo: 'acme/beta',
+          role: 'worker',
+          routeMode: 'pool',
+          enabled: true,
+          poolMembers: [{ memberId: 'm-b', unit: 'Worker-B', nodeId: centerNodeId, hostId: 'antigravity', enabled: true }],
+        },
+      ],
+    }),
+    'utf8'
+  );
+
+  let now = 20_000;
+  let calls = 0;
+  let convARunning = true;
+  const transitions = [];
+  const cache = createSessionLivenessCache({
+    hostAdapter: {
+      id: 'antigravity',
+      capabilities: { livenessProbe: 'api' },
+      listSessions: async () => {
+        calls += 1;
+        return {
+          available: true,
+          sessions: [
+            { id: 'conv-occ-a', runState: convARunning ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE', updateTime: '1' },
+            { id: 'conv-occ-b', runState: 'RUN_STATE_RUNNING', updateTime: '2' },
+          ],
+        };
+      },
+    },
+    configPath: cfgPath,
+    db,
+    centerNodeId,
+    centerHostId: 'antigravity',
+    ttlMs: 2500,
+    minPublishIntervalMs: 80,
+    nowFn: () => now,
+    onTransition: (evt) => transitions.push(evt),
+  });
+  t.after(() => cache.stop());
+
+  // 1. Initial probe: neither conversation has an active occupancy -> 0 events
+  await cache.getSnapshot();
+  assert.equal(calls, 1);
+  assert.equal(transitions.length, 0);
+
+  // 2. Insert Center occupancy for scopeA within TTL -> cache-hit getSnapshot updates baseline & emits busy start
+  now += 500;
+  db.conn
+    .prepare(
+      `INSERT INTO worker_occupancy (scope_key, subscription_id, member_id, unit, repo, number, slot, conversation_id, target_node_id, target_host_id, status, acquired_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'busy', ?, ?)`
+    )
+    .run(scopeA, 'sub:a:worker', 'm-a', 'Worker-A', 'acme/alpha', 1, 'default', 'conv-occ-a', centerNodeId, 'antigravity', 1000, 999_999);
+  const hitSnap = await cache.getSnapshot();
+  assert.equal(calls, 1);
+  assert.equal(hitSnap.livenessProbe, 'api');
+  assert.deepEqual(transitions, [{ scopeKeys: [scopeA] }]);
+
+  // 3. Within 80ms cooldown: insert & immediately delete scopeB occupancy via getCachedSnapshot -> jitter suppressed
+  now += 20;
+  db.conn
+    .prepare(
+      `INSERT INTO worker_occupancy (scope_key, subscription_id, member_id, unit, repo, number, slot, conversation_id, target_node_id, target_host_id, status, acquired_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'busy', ?, ?)`
+    )
+    .run(scopeB, 'sub:b:worker', 'm-b', 'Worker-B', 'acme/beta', 2, 'default', 'conv-occ-b', centerNodeId, 'antigravity', 1000, 999_999);
+  assert.equal(cache.getCachedSnapshot().livenessProbe, 'api');
+  db.conn.prepare(`DELETE FROM worker_occupancy WHERE scope_key = ?`).run(scopeB);
+  assert.equal(cache.getCachedSnapshot().livenessProbe, 'api');
+  await new Promise((r) => setTimeout(r, 110));
+  assert.equal(transitions.length, 1);
+
+  // 4. Advance past TTL (2650ms) and refresh to IDLE -> emits busy-end agent_liveness for scopeA
+  now += 2650;
+  convARunning = false;
+  await cache.getSnapshot();
+  assert.equal(calls, 2);
+  assert.deepEqual(transitions, [{ scopeKeys: [scopeA] }, { scopeKeys: [scopeA] }]);
+});
+
+test('regression: cache-hit new Control binding (scoped GET & POST /v1/roles/bind) emits agent_liveness on IDLE and available=false', async (t) => {
+  for (const scenario of ['idle-after-get-cache-hit', 'offline-after-bind-writeback']) {
+    await t.test(scenario, async (st) => {
+      const { centerDir, db, center, client, clusterId } = seedCluster(st);
+      const scopeA = 'github.com|default|acme/alpha';
+      const cfgPath = path.join(centerDir, 'config.json');
+      const convId = 'conv-late-bind';
+
+      const writeSubCfg = (boundConvId = '') => {
+        fs.writeFileSync(
+          cfgPath,
+          JSON.stringify({
+            version: 3,
+            repos: [{ id: `repo:${scopeA}`, scopeKey: scopeA, repo: 'acme/alpha', enabled: true }],
+            subscriptions: [
+              {
+                id: 'sub:alpha:control',
+                scopeKey: scopeA,
+                repo: 'acme/alpha',
+                unit: 'Control',
+                role: 'control',
+                routeMode: 'per-role',
+                nodeId: boundConvId ? center.nodeId : '',
+                hostId: boundConvId ? 'antigravity' : '',
+                conversationId: boundConvId,
+                enabled: true,
+              },
+            ],
+          }),
+          'utf8'
+        );
+      };
+      writeSubCfg('');
+
+      let probeMode = 'running';
+      let probeCount = 0;
+      const server = await createControlServer({
+        db,
+        identity: center,
+        clusterId,
+        port: 0,
+        configPath: cfgPath,
+        centerHostId: 'antigravity',
+        hostAdapter: {
+          id: 'antigravity',
+          capabilities: { livenessProbe: 'api' },
+          listSessions: async () => {
+            probeCount += 1;
+            if (probeMode === 'offline') return { available: false, sessions: [] };
+            return {
+              available: true,
+              sessions: [
+                {
+                  id: convId,
+                  runState: probeMode === 'running' ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE',
+                  updateTime: '2026-12-28T00:00:00Z',
+                },
+              ],
+            };
+          },
+        },
+      });
+      st.after(() => server.close());
+
+      const alphaPath = `/v1/state?scopeKey=${encodeURIComponent(scopeA)}`;
+      // 1. Initial Control unbound -> probes RUNNING session, 0 agent_liveness events
+      const r1 = await pinnedHttpsRequest({
+        url: server.url,
+        expectedPubKeyFp: center.pubKeyFp,
+        method: 'GET',
+        path: alphaPath,
+        envelope: signEnvelopeReq('GET', alphaPath, client, center),
+      });
+      assert.equal(r1.status, 200);
+      assert.equal(probeCount, 1);
+      assert.equal(r1.body.scope.agentStates[scopeA][0].status, 'unbound');
+      assert.equal(
+        server.events.getEventsSince({ sinceSeq: 0 }).events.filter((e) => e.type === 'agent_liveness').length,
+        0
+      );
+
+      // 2. Bind within 2500ms TTL via config+GET cache hit or POST /v1/roles/bind synchronous write-back
+      if (scenario === 'idle-after-get-cache-hit') {
+        writeSubCfg(convId);
+      } else {
+        db.conn
+          .prepare(
+            `INSERT INTO trusted_peers (node_id, pub_key_pem, pub_key_fp, display_name, cluster_id, locality, paired_at)
+             VALUES (?, ?, ?, 'Center Self', ?, 'local', ?)`
+          )
+          .run(center.nodeId, center.pubKeyPem, center.pubKeyFp, clusterId, Date.now());
+        const bindBody = Buffer.from(
+          JSON.stringify({
+            subscriptionId: 'sub:alpha:control',
+            nodeId: center.nodeId,
+            hostId: 'antigravity',
+            conversationId: convId,
+            windowMode: 'bound',
+          })
+        );
+        const bindRes = await pinnedHttpsRequest({
+          url: server.url,
+          expectedPubKeyFp: center.pubKeyFp,
+          method: 'POST',
+          path: '/v1/roles/bind',
+          body: bindBody,
+          headers: { 'Content-Type': 'application/json' },
+          envelope: signEnvelopeReq('POST', '/v1/roles/bind', center, center, bindBody),
+        });
+        assert.equal(bindRes.status, 200);
+        assert.equal(bindRes.body.scope.agentStates[scopeA][0].status, 'busy');
+        assert.equal(probeCount, 1);
+      }
+
+      const r2 = await pinnedHttpsRequest({
+        url: server.url,
+        expectedPubKeyFp: center.pubKeyFp,
+        method: 'GET',
+        path: alphaPath,
+        envelope: signEnvelopeReq('GET', alphaPath, client, center),
+      });
+      assert.equal(r2.status, 200);
+      assert.equal(probeCount, 1);
+      assert.equal(r2.body.scope.agentStates[scopeA][0].status, 'busy');
+
+      const seqBeforeStep3 = server.events.getLatestSeq();
+
+      // 3. Wait 2650ms (past TTL & cooldown), then refresh to IDLE or available=false
+      await new Promise((r) => setTimeout(r, 2650));
+      probeMode = scenario === 'idle-after-get-cache-hit' ? 'idle' : 'offline';
+      const r3 = await pinnedHttpsRequest({
+        url: server.url,
+        expectedPubKeyFp: center.pubKeyFp,
+        method: 'GET',
+        path: alphaPath,
+        envelope: signEnvelopeReq('GET', alphaPath, client, center),
+      });
+      assert.equal(r3.status, 200);
+      assert.equal(probeCount, 2);
+      assert.equal(r3.body.scope.agentStates[scopeA][0].status, 'idle');
+
+      const newLivenessEvents = server.events
+        .getEventsSince({ sinceSeq: seqBeforeStep3 })
+        .events.filter((e) => e.type === 'agent_liveness');
+      assert.equal(newLivenessEvents.length, 1);
+      assert.deepEqual(Object.keys(newLivenessEvents[0].data).sort(), ['scopeKeys']);
+      assert.deepEqual(newLivenessEvents[0].data.scopeKeys, [scopeA]);
+    });
+  }
+});
+
+test('regression: scoped GET /v1/state projects consistent directory, directoryHash, and scope across in-flight listSessions config changes', async (t) => {
+  const { centerDir, db, center, client, clusterId } = seedCluster(t);
+  const scopeA = 'github.com|default|acme/alpha';
+  const cfgPath = path.join(centerDir, 'config.json');
+
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      version: 3,
+      repos: [{ id: `repo:${scopeA}`, scopeKey: scopeA, repo: 'acme/alpha', enabled: true }],
+      subscriptions: [
+        {
+          id: 'sub:alpha:control',
+          scopeKey: scopeA,
+          repo: 'acme/alpha',
+          unit: 'Control',
+          role: 'control',
+          routeMode: 'per-role',
+          nodeId: '',
+          hostId: '',
+          conversationId: 'conv-in-flight',
+          enabled: true,
+        },
+      ],
+    }),
+    'utf8'
+  );
+
+  let probeCount = 0;
+  let markEntered = null;
+  let releaseProbe = null;
+  const probeEntered = new Promise((resolve) => { markEntered = resolve; });
+  const server = await createControlServer({
+    db,
+    identity: center,
+    clusterId,
+    port: 0,
+    configPath: cfgPath,
+    centerHostId: 'antigravity',
+    hostAdapter: {
+      id: 'antigravity',
+      capabilities: { livenessProbe: 'api' },
+      listSessions: async () => {
+        probeCount += 1;
+        if (probeCount === 1) {
+          markEntered();
+          return new Promise((resolve) => { releaseProbe = resolve; });
+        }
+        return { available: true, sessions: [] };
+      },
+    },
+  });
+  t.after(() => server.close());
+
+  // Bare GET /v1/state before mutation triggers 0 probes
+  const bareBefore = await pinnedHttpsRequest({
+    url: server.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    method: 'GET',
+    path: '/v1/state',
+    envelope: signEnvelopeReq('GET', '/v1/state', client, center),
+  });
+  assert.equal(bareBefore.status, 200);
+  assert.equal(probeCount, 0);
+  assert.deepEqual(bareBefore.body.configuredScopeKeys, [scopeA]);
+
+  // Start scoped GET and mutate config.json to remove repo & subscription while listSessions is in-flight
+  const alphaPath = `/v1/state?scopeKey=${encodeURIComponent(scopeA)}`;
+  const scopedReqPromise = pinnedHttpsRequest({
+    url: server.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    method: 'GET',
+    path: alphaPath,
+    envelope: signEnvelopeReq('GET', alphaPath, client, center),
+  });
+
+  await probeEntered;
+  fs.writeFileSync(cfgPath, JSON.stringify({ version: 3, repos: [], subscriptions: [] }), 'utf8');
+  releaseProbe({
+    available: true,
+    sessions: [{ id: 'conv-in-flight', runState: 'RUN_STATE_RUNNING', updateTime: '1' }],
+  });
+
+  const scopedRes = await scopedReqPromise;
+  assert.equal(scopedRes.status, 200);
+  assert.equal(probeCount, 1);
+  assert.deepEqual(scopedRes.body.configuredScopeKeys, []);
+  assert.deepEqual(scopedRes.body.repos, []);
+  assert.deepEqual(scopedRes.body.scope.subscriptions, []);
+  assert.deepEqual(scopedRes.body.scope.agentStates[scopeA], []);
+
+  // Bare GET after removal triggers 0 probes and shares identical directoryHash
+  const bareAfter = await pinnedHttpsRequest({
+    url: server.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    method: 'GET',
+    path: '/v1/state',
+    envelope: signEnvelopeReq('GET', '/v1/state', client, center),
+  });
+  assert.equal(bareAfter.status, 200);
+  assert.equal(probeCount, 1);
+  assert.equal(scopedRes.body.directoryHash, bareAfter.body.directoryHash);
+
+  // Corrupt config still fails closed with 500 CONFIG_READ_ERROR
+  fs.writeFileSync(cfgPath, '[]', 'utf8');
+  const corruptRes = await pinnedHttpsRequest({
+    url: server.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    method: 'GET',
+    path: alphaPath,
+    envelope: signEnvelopeReq('GET', alphaPath, client, center),
+  });
+  assert.equal(corruptRes.status, 500);
+  assert.equal(corruptRes.body.code, 'CONFIG_READ_ERROR');
+});

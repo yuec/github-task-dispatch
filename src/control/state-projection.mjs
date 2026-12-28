@@ -230,9 +230,9 @@ function readCachedAvatarSafe(avatarUrl, configPath = '', conn = null) {
  * When `scopeKey` is specified, filters top-level directory collections strictly to that scope
  * while keeping `directoryHash` derived from the full normalized directory.
  */
-export function buildSanitizedDirectoryProjection(connOrDb, configPath = '', { scopeKey = '', nowMs = Date.now() } = {}) {
+export function buildSanitizedDirectoryProjection(connOrDb, configPath = '', { scopeKey = '', nowMs = Date.now(), rawCfg: providedCfg } = {}) {
   const conn = connOrDb?.conn || connOrDb;
-  const rawCfg = readControlConfig(configPath);
+  const rawCfg = providedCfg !== undefined ? providedCfg : readControlConfig(configPath);
   const extraPrefixes = collectProjectionPathPrefixes(conn, configPath, rawCfg);
   const cleanScopeKey = scopeKey ? parseScopeKey(scopeKey)?.scopeKey || String(scopeKey).trim() : '';
 
@@ -660,7 +660,7 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
   const dbFacade = opts.db || (connOrDb && typeof connOrDb.getKv === 'function' ? connOrDb : createConnDbFacade(conn));
   const cleanScopeKey = parseScopeKey(scopeKey)?.scopeKey || String(scopeKey || '').trim();
   const parsedScope = parseScopeKey(cleanScopeKey) || { scopeKey: cleanScopeKey, gitHost: '', accountId: '', repo: '' };
-  const rawCfg = readControlConfig(configPath);
+  const rawCfg = opts.rawCfg !== undefined ? opts.rawCfg : readControlConfig(configPath);
   const extraPrefixes = collectProjectionPathPrefixes(conn, configPath, rawCfg);
   const effectiveCenterNodeId = String(opts.centerNodeId || getClusterState(conn)?.centerNodeId || '').trim();
   const effectiveCenterHostId = normalizeCenterHostId(opts.centerHostId);

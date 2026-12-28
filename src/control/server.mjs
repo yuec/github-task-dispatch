@@ -18,7 +18,7 @@ import { DEFAULT_SSE_KEEPALIVE_MS, createControlEventBus, deriveLocalityFromRemo
 import { createScopesCheckHandler } from './scopes-check.mjs';
 import { registerControlMutationRoutes } from './mutations.mjs';
 import { setupControlSessionLiveness } from './session-liveness.mjs';
-import { buildSanitizedDirectoryProjection, buildSanitizedScopeProjection, sanitizeProjectionText } from './state-projection.mjs';
+import { buildSanitizedDirectoryProjection, buildSanitizedScopeProjection, readControlConfig, sanitizeProjectionText } from './state-projection.mjs';
 import { CONTROL_ENVELOPE_HEADER } from './tls-pin.mjs';
 
 export { deriveLocalityFromRemoteAddress };
@@ -478,7 +478,6 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
   routeTable.set('GET /v1/state', {
     authMode: 'envelope',
     handler: async (ctx) => {
-      const nowMs = Date.now();
       let requestedScopeKey = '';
       if (ctx.query.has('scopeKey')) {
         const scopeKeys = ctx.query.getAll('scopeKey');
@@ -489,17 +488,21 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
       }
       try {
         const connOrDb = db || conn;
+        const livenessSnap = requestedScopeKey && liveness ? await liveness.getSnapshot() : null;
+        const nowMs = Date.now();
+        const rawCfg = readControlConfig(configPath);
         const directory = buildSanitizedDirectoryProjection(connOrDb, configPath, {
           scopeKey: requestedScopeKey,
           nowMs,
+          rawCfg,
         });
-        const livenessSnap = requestedScopeKey && liveness ? await liveness.getSnapshot() : null;
         const scope = requestedScopeKey
           ? buildSanitizedScopeProjection(connOrDb, configPath, requestedScopeKey, nowMs, {
               db,
               senderNodeId: ctx.senderNodeId,
               centerNodeId: ctx.clusterState.centerNodeId,
               centerHostId,
+              rawCfg,
               ...(livenessSnap || {}),
             })
           : null;

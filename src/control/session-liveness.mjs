@@ -438,10 +438,18 @@ export function createSessionLivenessCache({
     scheduleOrEmitTransitions();
   };
 
-  const currentSnapshot = () => {
-    return !isApiProbe || closed || !hasProbed || !cachedAvailable || nowFn() - lastSuccessAt > effectiveMaxStaleMs
-      ? noneSnapshot()
-      : { livenessProbe: 'api', localConversations: cachedSessions };
+  const syncAndReadCachedSnapshot = () => {
+    if (!isApiProbe || closed || !hasProbed || !cachedAvailable) {
+      return noneSnapshot();
+    }
+    if (nowFn() - lastSuccessAt > effectiveMaxStaleMs) {
+      cachedAvailable = false;
+      cachedSessions = [];
+      evaluateTransitions();
+      return noneSnapshot();
+    }
+    evaluateTransitions();
+    return { livenessProbe: 'api', localConversations: cachedSessions };
   };
 
   const applyProbeOutcome = (seq, res) => {
@@ -468,7 +476,7 @@ export function createSessionLivenessCache({
   async function refresh({ force = true } = {}) {
     if (!isApiProbe || closed) return noneSnapshot();
     if (!force && hasProbed && nowFn() - lastProbeAt < effectiveTtlMs) {
-      return currentSnapshot();
+      return syncAndReadCachedSnapshot();
     }
     if (inFlightPromise) return inFlightPromise;
 
@@ -519,11 +527,11 @@ export function createSessionLivenessCache({
     if (!hasProbed || nowFn() - lastProbeAt >= effectiveTtlMs) {
       return refresh({ force: false });
     }
-    return currentSnapshot();
+    return syncAndReadCachedSnapshot();
   }
 
   function getCachedSnapshot() {
-    return currentSnapshot();
+    return syncAndReadCachedSnapshot();
   }
 
   function stop() {
