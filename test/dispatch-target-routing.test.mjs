@@ -184,11 +184,22 @@ test('config.mjs preserves dynamic nodeId/hostId and bindConversation isolates d
     /nodeId/i
   );
 
-  // Same conversationId across different (nodeId, hostId) must NOT displace each other.
+  // Same conversationId across different (nodeId, hostId) must NOT displace each other,
+  // and binding onto an active per-role (sub:b) in the same scope rejects with ROLE_ALREADY_BOUND while pool->pool displaces.
   const cfg = createDefaultConfig();
   cfg.repos = [{ scopeKey: SCOPE_A, repo: 'acme/app' }];
   cfg.subscriptions = [
-    makeSub({ id: 'sub:a', unit: 'Worker-A', nodeId: NODE_A, hostId: 'antigravity', conversationId: CONV_SHARED }),
+    makeSub({
+      id: 'sub:pool-a',
+      unit: 'PoolA',
+      routeMode: 'pool',
+      nodeId: NODE_A,
+      hostId: 'antigravity',
+      conversationId: '',
+      poolMembers: [
+        { memberId: 'a1', unit: 'Worker-A', windowMode: 'bound', nodeId: NODE_A, hostId: 'antigravity', conversationId: CONV_SHARED },
+      ],
+    }),
     makeSub({ id: 'sub:b', unit: 'Worker-B', nodeId: NODE_B, hostId: 'codex', conversationId: CONV_SHARED }),
     makeSub({
       id: 'sub:pool',
@@ -204,22 +215,21 @@ test('config.mjs preserves dynamic nodeId/hostId and bindConversation isolates d
     }),
   ];
 
-  // Re-binding sub:b on (NODE_B, codex) leaves sub:a and m2 untouched.
-  const crossRes = bindConversation(cfg, {
-    subscriptionId: 'sub:b',
-    conversationId: CONV_SHARED,
-    nodeId: NODE_B,
-    hostId: 'codex',
-  });
-  assert.equal(crossRes.displaced.length, 0);
-  assert.equal(crossRes.config.subscriptions.find((s) => s.id === 'sub:a').conversationId, CONV_SHARED);
-  assert.equal(
-    crossRes.config.subscriptions.find((s) => s.id === 'sub:pool').poolMembers.find((m) => m.memberId === 'm2').conversationId,
-    CONV_SHARED
+  // Re-binding m1 on (NODE_B, codex) refuses to displace per-role sub:b with 409 ROLE_ALREADY_BOUND.
+  assert.throws(
+    () =>
+      bindConversation(cfg, {
+        subscriptionId: 'sub:pool',
+        memberId: 'm1',
+        conversationId: CONV_SHARED,
+        nodeId: NODE_B,
+        hostId: 'codex',
+      }),
+    (err) => err?.code === 'ROLE_ALREADY_BOUND' && err?.subscriptionId === 'sub:b'
   );
 
-  // Binding m1 on (NODE_A, antigravity) displaces ONLY sub:a on the same (NODE_A, antigravity) scope.
-  const sameScopeRes = bindConversation(crossRes.config, {
+  // Binding m1 on (NODE_A, antigravity) displaces ONLY pool member a1 on the same (NODE_A, antigravity) scope.
+  const sameScopeRes = bindConversation(cfg, {
     subscriptionId: 'sub:pool',
     memberId: 'm1',
     conversationId: CONV_SHARED,
@@ -227,8 +237,12 @@ test('config.mjs preserves dynamic nodeId/hostId and bindConversation isolates d
     hostId: 'antigravity',
   });
   assert.equal(sameScopeRes.displaced.length, 1);
-  assert.equal(sameScopeRes.displaced[0].subscriptionId, 'sub:a');
-  assert.equal(sameScopeRes.config.subscriptions.find((s) => s.id === 'sub:a').conversationId, '');
+  assert.equal(sameScopeRes.displaced[0].subscriptionId, 'sub:pool-a');
+  assert.equal(sameScopeRes.displaced[0].memberId, 'a1');
+  assert.equal(
+    sameScopeRes.config.subscriptions.find((s) => s.id === 'sub:pool-a').poolMembers.find((m) => m.memberId === 'a1').conversationId,
+    ''
+  );
   assert.equal(sameScopeRes.config.subscriptions.find((s) => s.id === 'sub:b').conversationId, CONV_SHARED);
   assert.equal(
     sameScopeRes.config.subscriptions.find((s) => s.id === 'sub:pool').poolMembers.find((m) => m.memberId === 'm2').conversationId,

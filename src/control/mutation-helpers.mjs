@@ -9,6 +9,7 @@ import {
 import { getTrustedPeer } from '../shared/db/cluster-state.mjs';
 import { getKv, setKv } from '../shared/db/coordination.mjs';
 import { isValidControlHostId } from '../shared/dispatch-routing.mjs';
+import { assertPerRoleSaveAllowed, pickRoleGuardErrorFields } from '../shared/role-bind-guard.mjs';
 import { resolveScopeComponents, resolveSubscriptionScopeKey } from '../shared/scope-key.mjs';
 import {
   buildSanitizedDirectoryProjection,
@@ -44,9 +45,16 @@ export function failRoute(err, configPath) {
     err?.code === 'CONFIG_READ_ERROR' || err?.code === 'CONFIG_NOT_CONFIGURED'
       ? String(err.message || err.code)
       : sanitizeProjectionText(String(err?.message || err || 'Internal error'), { extraPrefixes });
+  const errorCode = err?.code || 'INTERNAL_ERROR';
   return {
     status: Number(err?.status) || 500,
-    body: { ok: false, code: err?.code || 'INTERNAL_ERROR', error: safeMsg },
+    body: {
+      ok: false,
+      code: errorCode,
+      errorCode,
+      error: safeMsg,
+      ...pickRoleGuardErrorFields(err),
+    },
   };
 }
 
@@ -119,7 +127,7 @@ function resolveMemberIdForIncoming(rawMember, idx) {
   return String(rawMember?.memberId || unit.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')).trim() || `worker-${idx + 1}`;
 }
 
-export function prepareSubscriptionForSave(conn, currentCfg, incomingSub, senderNodeId, centerNodeId) {
+export function prepareSubscriptionForSave(conn, currentCfg, incomingSub, senderNodeId, centerNodeId, centerHostId = '') {
   if (!isPlainObject(incomingSub)) throw makeHttpError(400, 'INVALID_SUBSCRIPTION', 'subscription object is required');
   let scopeParts;
   try {
@@ -156,12 +164,11 @@ export function prepareSubscriptionForSave(conn, currentCfg, incomingSub, sender
     const nextRouteMode = incomingSub.routeMode !== undefined ? String(incomingSub.routeMode || '').trim() : existing.routeMode;
     const nextNodeId = incomingSub.nodeId !== undefined ? String(incomingSub.nodeId || '').trim() : existing.nodeId;
     const nextHostId = incomingSub.hostId !== undefined ? String(incomingSub.hostId || '').trim() : existing.hostId;
+    const isPerRole = existing.routeMode === 'per-role';
     if (
       incomingSub.enabled === false ||
       nextRole !== 'control' ||
-      nextRouteMode !== existing.routeMode ||
-      nextNodeId !== existing.nodeId ||
-      nextHostId !== existing.hostId
+      (!isPerRole && (nextRouteMode !== existing.routeMode || nextNodeId !== existing.nodeId || nextHostId !== existing.hostId))
     ) {
       throw makeHttpError(403, 'CONTROL_ROLE_PROTECTED', 'Control role is bound to another node and cannot be modified');
     }
@@ -185,6 +192,15 @@ export function prepareSubscriptionForSave(conn, currentCfg, incomingSub, sender
     if (JSON.stringify(incomingHc) !== JSON.stringify(baselineHc)) {
       throw makeHttpError(403, 'HUMAN_CHANNEL_MUTATION_FORBIDDEN', 'Human channel mutations are forbidden on this endpoint');
     }
+  }
+
+  if (existing) {
+    assertPerRoleSaveAllowed(existing, incomingSub, {
+      callerNodeId: senderNodeId,
+      centerNodeId,
+      centerHostId,
+      allowEmptyConvIdAsPreserve: true,
+    });
   }
 
   const nextSubNodeId =

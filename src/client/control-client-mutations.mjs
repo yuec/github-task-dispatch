@@ -1,3 +1,4 @@
+import { pickRoleGuardErrorFields } from '../shared/role-bind-guard.mjs';
 import {
   extractScopePayload,
   failWithCode,
@@ -186,7 +187,11 @@ export function createControlClientMutations({
         typeof res.body?.error === 'string' && res.body.error.trim()
           ? res.body.error.trim()
           : `Control request failed (${res.status})`;
-      throw buildErrorWithCode(code, message, { status: res.status, body: res.body });
+      throw buildErrorWithCode(code, message, {
+        status: res.status,
+        body: res.body,
+        ...pickRoleGuardErrorFields(res.body),
+      });
     }
     return res.body;
   }

@@ -368,12 +368,11 @@ test('Positive-1: signed identify/bind/roles-bind, handshake.seq wakeup, status 
   livenessAvailable = false;
   const queuedWhenUnavailable = await roleBindEntry.handler({
     subscriptionId: 'sub:alpha:control',
-    conversationId: 'conv-center-ctrl-3',
-    windowMode: 'bound',
+    windowMode: 'unbind',
   }, {});
   assert.equal(queuedWhenUnavailable.structuredContent.pending, true);
   assert.equal(queuedWhenUnavailable.structuredContent.boundConversationId, '');
-  assert.equal(queuedWhenUnavailable.structuredContent.pendingRebind?.targetConversationId, 'conv-center-ctrl-3');
+  assert.equal(queuedWhenUnavailable.structuredContent.pendingRebind?.windowMode, 'unbind');
   assert.equal(
     queuedWhenUnavailable.structuredContent.state.config.subscriptions.find((s) => s.id === 'sub:alpha:control').conversationId,
     'conv-center-ctrl-2'
@@ -389,8 +388,15 @@ test('Positive-1: signed identify/bind/roles-bind, handshake.seq wakeup, status 
   assert.equal(applyAfterAvailable.structuredContent.pendingRebind, null);
   assert.equal(
     applyAfterAvailable.structuredContent.state.config.subscriptions.find((s) => s.id === 'sub:alpha:control').conversationId,
-    'conv-center-ctrl-3'
+    ''
   );
+  const rebindAfterApply = await roleBindEntry.handler({
+    subscriptionId: 'sub:alpha:control',
+    conversationId: 'conv-center-ctrl-3',
+    windowMode: 'bound',
+  }, {});
+  assert.equal(rebindAfterApply.structuredContent.pending, false);
+  assert.equal(rebindAfterApply.structuredContent.boundConversationId, 'conv-center-ctrl-3');
 });
 
 test('Positive-2: non-destructive save, delete, preset, slot release, and Control state.mjs projection alignment', async (t) => {
@@ -609,8 +615,8 @@ test('Negative-1: forged nodeId, CONTROL_ROLE_PROTECTED, nonce conflict, humanCh
   assert.equal(hijackBind.status, 409);
   assert.equal(hijackBind.body.code, 'NONCE_OWNERSHIP_CONFLICT');
 
-  // 3. CONTROL_ROLE_PROTECTED across bind/ephemeral/unbind/save/delete/preset
-  for (const windowMode of ['bound', 'ephemeral', 'unbind']) {
+  // 3. ROLE_ALREADY_BOUND on bound/ephemeral steal vs CONTROL_ROLE_PROTECTED across save/delete/preset
+  for (const windowMode of ['bound', 'ephemeral']) {
     const r = await signedPost(srv, center, nodeA, '/v1/roles/bind', {
       nodeId: nodeA.nodeId,
       hostId: 'codex',
@@ -618,8 +624,8 @@ test('Negative-1: forged nodeId, CONTROL_ROLE_PROTECTED, nonce conflict, humanCh
       conversationId: 'conv-steal-ctrl',
       windowMode,
     });
-    assert.equal(r.status, 403);
-    assert.equal(r.body.code, 'CONTROL_ROLE_PROTECTED');
+    assert.equal(r.status, 409);
+    assert.equal(r.body.code, 'ROLE_ALREADY_BOUND');
   }
   const ctrlDisable = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
     subscription: { id: 'sub:alpha:control', scopeKey: SCOPE_ALPHA, repo: 'acme/alpha', unit: 'Control', role: 'control', enabled: false },
@@ -677,7 +683,7 @@ test('Negative-1: forged nodeId, CONTROL_ROLE_PROTECTED, nonce conflict, humanCh
   assert.equal(hcNewNonDefault.status, 403);
   assert.equal(hcNewNonDefault.body.code, 'HUMAN_CHANNEL_MUTATION_FORBIDDEN');
 
-  // 5. conversationId change via save -> USE_ROLE_BIND_API; create for other node -> UNAUTHORIZED_TARGET_NODE
+  // 5. conversationId change via save on bound per-role -> ROLE_ALREADY_BOUND; create for other node -> UNAUTHORIZED_TARGET_NODE
   const convChange = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
     subscription: {
       id: 'sub:alpha:control',
@@ -689,7 +695,7 @@ test('Negative-1: forged nodeId, CONTROL_ROLE_PROTECTED, nonce conflict, humanCh
     },
   });
   assert.equal(convChange.status, 409);
-  assert.equal(convChange.body.code, 'USE_ROLE_BIND_API');
+  assert.equal(convChange.body.code, 'ROLE_ALREADY_BOUND');
 
   const foreignConvCreate = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
     subscription: {
@@ -837,7 +843,7 @@ test('Negative-1: forged nodeId, CONTROL_ROLE_PROTECTED, nonce conflict, humanCh
     },
   });
   assert.equal(poc1aNodeRewrite.status, 409);
-  assert.equal(poc1aNodeRewrite.body.code, 'USE_ROLE_BIND_API');
+  assert.equal(poc1aNodeRewrite.body.code, 'ROLE_ALREADY_BOUND');
   assert.equal(JSON.stringify(poc1aNodeRewrite.body).includes('secret-conv-node-b'), false);
 
   const poc1aHostRewrite = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
@@ -853,7 +859,7 @@ test('Negative-1: forged nodeId, CONTROL_ROLE_PROTECTED, nonce conflict, humanCh
     },
   });
   assert.equal(poc1aHostRewrite.status, 409);
-  assert.equal(poc1aHostRewrite.body.code, 'USE_ROLE_BIND_API');
+  assert.equal(poc1aHostRewrite.body.code, 'ROLE_ALREADY_BOUND');
 
   const poc1bParentRewriteWithPool = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
     subscription: {

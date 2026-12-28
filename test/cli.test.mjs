@@ -324,26 +324,39 @@ rl.on('line', (line) => {
     assert.equal(bindRes.host, 'antigravity');
     assert.equal(bindRes.windowMode, 'per-role');
 
-    // Unavailable Antigravity LS fails closed and queues pendingRebind without overwriting active binding
+    // Unavailable Antigravity LS fails closed and queues unbind pendingRebind without clearing active binding
     lsAvailable = false;
-    const queuedCodexBindRes = JSON.parse(
-      await runBinAsync(['window', 'bind', '--sub', 'sub:acme__cli-repo:coder'], {
+    const queuedUnbindRes = JSON.parse(
+      await runBinAsync(['window', 'bind', '--sub', 'sub:acme__cli-repo:coder', '--mode', 'unbind'], {
         dataDir,
-        env: { CODEX_THREAD_ID: 'codex-thread-cli-2', ...lsEnv },
+        env: lsEnv,
       })
     );
-    assert.equal(queuedCodexBindRes.pending, true);
-    assert.equal(queuedCodexBindRes.conversationId, '');
-    assert.equal(queuedCodexBindRes.pendingRebind?.targetConversationId, 'codex-thread-cli-2');
-    assert.equal(queuedCodexBindRes.pendingRebind?.targetHostId, 'codex');
+    assert.equal(queuedUnbindRes.pending, true);
+    assert.equal(queuedUnbindRes.conversationId, '');
+    assert.equal(queuedUnbindRes.pendingRebind?.windowMode, 'unbind');
     const coderDuringUnavail = loadConfig(path.join(dataDir, 'config.json')).subscriptions.find(
       (s) => s.id === 'sub:acme__cli-repo:coder'
     );
     assert.equal(coderDuringUnavail?.conversationId, 'conv-cli-auto-1');
     assert.equal(coderDuringUnavail?.hostId, 'antigravity');
 
-    // Idle Antigravity LS allows immediate switch to Codex and clears pendingRebind
+    // Idle Antigravity LS allows explicit unbind (clears 3 fields + pendingRebind) followed by Codex bind
     lsAvailable = true;
+    const unbindRes = JSON.parse(
+      await runBinAsync(['window', 'bind', '--sub', 'sub:acme__cli-repo:coder', '--mode', 'unbind'], {
+        dataDir,
+        env: lsEnv,
+      })
+    );
+    assert.equal(unbindRes.pending, false);
+    assert.equal(unbindRes.conversationId, '');
+    const coderAfterUnbind = loadConfig(path.join(dataDir, 'config.json')).subscriptions.find(
+      (s) => s.id === 'sub:acme__cli-repo:coder'
+    );
+    assert.equal(coderAfterUnbind?.conversationId, '');
+    assert.equal(coderAfterUnbind?.hostId, '');
+
     const codexBindRes = JSON.parse(
       await runBinAsync(['window', 'bind', '--sub', 'sub:acme__cli-repo:coder'], {
         dataDir,
@@ -355,6 +368,12 @@ rl.on('line', (line) => {
     assert.equal(codexBindRes.host, 'codex');
     assert.equal(codexBindRes.windowMode, 'per-role');
 
+    JSON.parse(
+      runBin(['window', 'bind', '--sub', 'sub:acme__cli-repo:coder', '--mode', 'unbind'], {
+        dataDir,
+        env: { GITHUB_TASK_DISPATCH_CODEX_BIN: fakeCodexBin },
+      })
+    );
     const ephRes = JSON.parse(
       runBin(['window', 'bind', '--sub', 'sub:acme__cli-repo:coder', '--mode', 'ephemeral'], {
         dataDir,

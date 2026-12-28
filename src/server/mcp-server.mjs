@@ -5,6 +5,7 @@ import { readAgentRules } from '../shared/channels/control-contract.mjs';
 import { loadConfig, normalizeConversationId } from '../shared/config.mjs';
 import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
 import { getHostAdapters, resolveActiveHostAdapter } from '../shared/hosts/index.mjs';
+import { toRoleGuardErrorPayload } from '../shared/role-bind-guard.mjs';
 import {
   detectHostConversationFromEnv,
   getIdentifyNonceResult,
@@ -395,20 +396,29 @@ server.registerTool(
       if (!subscriptionId) {
         throw new Error('subscriptionId is required when action="bind"');
       }
-      const res = await opBindConversation(db, cfg, {
-        subscriptionId,
-        memberId: String(args?.memberId || '').trim(),
-        conversationId: convId,
-        projectId: String(args?.projectId || '').trim(),
-        nonce: cleanNonce,
-        model: args?.model,
-        fallbackModels: args?.fallbackModels,
-        workspacePath: args?.workspacePath || '',
-        hostPaths,
-        host: detectedHost,
-        hostAdapter,
-        env: process.env,
-      });
+      let res;
+      try {
+        res = await opBindConversation(db, cfg, {
+          subscriptionId,
+          memberId: String(args?.memberId || '').trim(),
+          conversationId: convId,
+          projectId: String(args?.projectId || '').trim(),
+          nonce: cleanNonce,
+          model: args?.model,
+          fallbackModels: args?.fallbackModels,
+          workspacePath: args?.workspacePath || '',
+          hostPaths,
+          host: detectedHost,
+          hostAdapter,
+          env: process.env,
+        });
+      } catch (err) {
+        if (err?.code === 'ROLE_ALREADY_BOUND') {
+          const payload = toRoleGuardErrorPayload(err);
+          return jsonToolResponse(payload, `${payload.code}: ${payload.error}`);
+        }
+        throw err;
+      }
       const summaryText = res.pending
         ? `Pending rebind queued for ${res.unit || subscriptionId} -> ${res.pendingRebind?.targetConversationId || convId} (revision ${res.pendingRebind?.revision || 1}) via ${detectedHost}; active binding remains unchanged until idle. Reply briefly and do not post to GitHub.`
         : res.noop

@@ -950,34 +950,68 @@ test('bindConversation enforces one conversation per role across roles and pool 
       convX
     );
 
-    // Re-bind convX to Planner -> Control must be cleared while keeping per-role
-    const step2 = bindConversation(step1.config, {
+    // Attempting to bind convX onto Planner while Control holds convX must throw 409 ROLE_ALREADY_BOUND
+    assert.throws(
+      () =>
+        bindConversation(step1.config, {
+          subscriptionId: 'sub:acme__exclusive:planner',
+          conversationId: convX,
+        }),
+      (err) => err?.code === 'ROLE_ALREADY_BOUND' && err?.subscriptionId === 'sub:acme__exclusive:control'
+    );
+
+    // Explicit unbind clears Control (conversationId/nodeId/hostId) and allows Planner to bind convX
+    const unboundCtrl = bindConversation(step1.config, {
+      subscriptionId: 'sub:acme__exclusive:control',
+      windowMode: 'unbind',
+    });
+    const ctrlAfterUnbind = unboundCtrl.config.subscriptions.find((s) => s.id === 'sub:acme__exclusive:control');
+    assert.equal(ctrlAfterUnbind?.conversationId, '');
+    assert.equal(ctrlAfterUnbind?.nodeId, '');
+    assert.equal(ctrlAfterUnbind?.hostId, '');
+    assert.equal(ctrlAfterUnbind?.routeMode, 'per-role');
+
+    const step2 = bindConversation(unboundCtrl.config, {
       subscriptionId: 'sub:acme__exclusive:planner',
       conversationId: convX,
     });
-    const ctrlAfter2 = step2.config.subscriptions.find((s) => s.id === 'sub:acme__exclusive:control');
-    const plannerAfter2 = step2.config.subscriptions.find((s) => s.id === 'sub:acme__exclusive:planner');
-    assert.equal(ctrlAfter2?.conversationId, '');
-    assert.equal(ctrlAfter2?.routeMode, 'per-role');
-    assert.equal(plannerAfter2?.conversationId, convX);
-    assert.equal(step2.displaced.length, 1);
-    assert.equal(step2.displaced[0].subscriptionId, 'sub:acme__exclusive:control');
+    assert.equal(
+      step2.config.subscriptions.find((s) => s.id === 'sub:acme__exclusive:planner')?.conversationId,
+      convX
+    );
 
-    // Re-bind convX to Worker-A -> Planner must be cleared cleanly
-    const step3 = bindConversation(step2.config, {
+    // Pool member cannot displace bound per-role Planner until Planner is unbound; pool->pool still displaces
+    assert.throws(
+      () =>
+        bindConversation(step2.config, {
+          subscriptionId: 'sub:acme__exclusive:worker-pool',
+          memberId: 'worker-a',
+          conversationId: convX,
+        }),
+      (err) => err?.code === 'ROLE_ALREADY_BOUND' && err?.subscriptionId === 'sub:acme__exclusive:planner'
+    );
+    const unboundPlanner = bindConversation(step2.config, {
+      subscriptionId: 'sub:acme__exclusive:planner',
+      windowMode: 'unbind',
+    });
+    const step3 = bindConversation(unboundPlanner.config, {
       subscriptionId: 'sub:acme__exclusive:worker-pool',
       memberId: 'worker-a',
       conversationId: convX,
     });
-    const plannerAfter3 = step3.config.subscriptions.find((s) => s.id === 'sub:acme__exclusive:planner');
     const poolAfter3 = step3.config.subscriptions.find((s) => s.id === 'sub:acme__exclusive:worker-pool');
-    const workerA = poolAfter3?.poolMembers.find((m) => m.memberId === 'worker-a');
-    assert.equal(plannerAfter3?.conversationId, '');
-    assert.equal(plannerAfter3?.routeMode, 'per-role');
-    assert.equal(workerA?.conversationId, convX);
-    assert.equal(workerA?.windowMode, 'bound');
-    assert.equal(step3.displaced.length, 1);
-    assert.equal(step3.displaced[0].subscriptionId, 'sub:acme__exclusive:planner');
+    assert.equal(poolAfter3?.poolMembers.find((m) => m.memberId === 'worker-a')?.conversationId, convX);
+
+    const step4 = bindConversation(step3.config, {
+      subscriptionId: 'sub:acme__exclusive:worker-pool',
+      memberId: 'worker-b',
+      conversationId: convX,
+    });
+    const poolAfter4 = step4.config.subscriptions.find((s) => s.id === 'sub:acme__exclusive:worker-pool');
+    assert.equal(poolAfter4?.poolMembers.find((m) => m.memberId === 'worker-a')?.conversationId, '');
+    assert.equal(poolAfter4?.poolMembers.find((m) => m.memberId === 'worker-b')?.conversationId, convX);
+    assert.equal(step4.displaced.length, 1);
+    assert.equal(step4.displaced[0].memberId, 'worker-a');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

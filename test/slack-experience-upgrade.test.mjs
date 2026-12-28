@@ -2037,6 +2037,14 @@ process.stdout.write(JSON.stringify({ ok: true }));
 
     // 3. Switch Control conversationId via CLI window bind -> preserves everything & drains waiting_target
     const binPath = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
+    await execFileAsync(
+      process.execPath,
+      [binPath, 'window', 'bind', '--sub', sub.id, '--mode', 'unbind'],
+      {
+        env: { ...process.env, ...lsEnv, GITHUB_TASK_DISPATCH_DATA_DIR: env.dir },
+        encoding: 'utf8',
+      }
+    );
     const { stdout: bindOut } = await execFileAsync(
       process.execPath,
       [binPath, 'window', 'bind', '--sub', sub.id, '--conversation', 'conv-new-takeover'],
@@ -2111,6 +2119,13 @@ process.stdout.write(JSON.stringify({ ok: true }));
     } finally {
       dbForUiBind.close();
     }
+    await client.rpc(60, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_bind_conversation',
+        params: { subscriptionId: sub.id, windowMode: 'unbind' },
+      },
+    });
     const uiBindRes = await client.rpc(6, 'tools/call', {
       name: 'ui_action',
       arguments: {
@@ -2141,13 +2156,17 @@ process.stdout.write(JSON.stringify({ ok: true }));
       .map((l) => JSON.parse(l));
     assert.ok(finalCalls.some((args) => args.includes('conv-ui-takeover')));
 
-    const switched = bindConversation(loadConfig(env.cfgPath), {
+    const unboundForSwitch = bindConversation(loadConfig(env.cfgPath), {
+      subscriptionId: sub.id,
+      windowMode: 'unbind',
+    });
+    const switched = bindConversation(unboundForSwitch.config, {
       subscriptionId: sub.id,
       conversationId: 'conv-third',
     });
     assert.equal(switched.subscription.humanChannel.channelId, 'C_CTRL_1');
 
-    // 5. Unavailable Antigravity LS queues pendingRebind, and subsequent idle apply activates switch
+    // 5. Unavailable Antigravity LS queues unbind pendingRebind, and subsequent idle apply completes unbind
     lsAvailable = false;
     const queuedRes = await client.rpc(7, 'tools/call', {
       name: 'ui_action',
@@ -2155,7 +2174,7 @@ process.stdout.write(JSON.stringify({ ok: true }));
         action: 'ui_bind_conversation',
         params: {
           subscriptionId: sub.id,
-          conversationId: 'conv-ui-queued-after-unavail',
+          windowMode: 'unbind',
         },
       },
     });
@@ -2181,7 +2200,7 @@ process.stdout.write(JSON.stringify({ ok: true }));
     assert.equal(applyRes.result?.structuredContent?.pendingRebind, null);
     assert.equal(
       loadConfig(env.cfgPath).subscriptions.find((s) => s.id === sub.id)?.conversationId,
-      'conv-ui-queued-after-unavail'
+      ''
     );
   } finally {
     await client.close();

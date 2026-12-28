@@ -23,6 +23,7 @@ import {
   computeFactoryConfigHash,
 } from '../factory-protocol.mjs';
 import { resolveScopedGithubAccountStrict } from '../github-accounts.mjs';
+import { assertPerRoleSaveAllowed } from '../role-bind-guard.mjs';
 import { resolveSubscriptionScopeKey } from '../scope-key.mjs';
 import { checkGhAuth, getGhAuthCacheEntry, listRepoLabels } from '../github-sync.mjs';
 import { getConfigPath } from '../paths.mjs';
@@ -119,6 +120,9 @@ export function opUpsertRole(cfg, args, { configPath = '' } = {}) {
         : null;
       if (!existing && (!parsed.repo || !parsed.unit)) {
         throw new Error('repo and unit are required when creating a new role subscription');
+      }
+      if (existing) {
+        assertPerRoleSaveAllowed(existing, parsed, { allowEmptyConvIdAsPreserve: false });
       }
       const roleInput = existing
         ? {

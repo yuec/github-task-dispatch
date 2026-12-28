@@ -1,5 +1,6 @@
 import { bindConversation } from './config.mjs';
 import { getConfigPath } from './paths.mjs';
+import { assertNoPerRoleDisplacement, checkPerRoleOverwrite } from './role-bind-guard.mjs';
 import { resolveSubscriptionScopeKey } from './scope-key.mjs';
 import {
   commitBindConfigAndKv,
@@ -145,6 +146,58 @@ export async function promotePendingRebind({
       };
     }
 
+    const overwriteCheck = checkPerRoleOverwrite({
+      existingSub,
+      existingMember,
+      windowMode: norm.effectiveWindowMode,
+      conversationId: norm.cleanConvId,
+      targetNodeId: norm.targetNodeId,
+      targetHostId: norm.targetHostId,
+      callerNodeId: cleanCenterNodeId,
+      centerNodeId: cleanCenterNodeId,
+      centerHostId: cleanCenterHostId,
+    });
+    let blockedByPerRoleGuard = overwriteCheck.blocked;
+    if (!blockedByPerRoleGuard && !norm.isClearingMode && norm.cleanConvId) {
+      try {
+        assertNoPerRoleDisplacement(currentCfg.subscriptions, {
+          targetSubId: existingSub.id,
+          targetMemberId: resolvedMemberId,
+          conversationId: norm.cleanConvId,
+          nodeId: norm.targetNodeId,
+          hostId: norm.targetHostId,
+          centerNodeId: cleanCenterNodeId,
+          centerHostId: cleanCenterHostId,
+          callerNodeId: cleanCenterNodeId,
+        });
+      } catch (err) {
+        if (err?.code === 'ROLE_ALREADY_BOUND') {
+          blockedByPerRoleGuard = true;
+        } else {
+          throw err;
+        }
+      }
+    }
+    if (blockedByPerRoleGuard) {
+      deletePendingRebind(dbTarget, {
+        subscriptionId: existingSub.id,
+        memberId: resolvedMemberId,
+        expectedRevision: pendingRebind.revision,
+        nowMs: lockNowMs,
+      });
+      return {
+        promoted: false,
+        deferred: false,
+        pruned: true,
+        reason: 'role_already_bound',
+        subscriptionId: existingSub.id,
+        memberId: resolvedMemberId,
+        revision: Number(pendingRebind.revision || 0),
+        role: existingSub.role || '',
+        scopeKey: targetScopeKey,
+      };
+    }
+
     const busyCheckArgs = {
       conn: sqlConn,
       subscription: existingSub,
@@ -170,6 +223,8 @@ export async function promotePendingRebind({
         ? { fallbackModels: pendingRebind.fallbackModels }
         : {}),
       ...norm.bindScopePatch,
+      centerNodeId: cleanCenterNodeId,
+      centerHostId: cleanCenterHostId,
     });
 
     const displacedBusyChecks = [];

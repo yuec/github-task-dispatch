@@ -1,5 +1,6 @@
 import { HOST_ID_RE, isHostRuntimeOnline } from '../db/host-runtimes.mjs';
 import { getDefaultHostRegistry } from '../hosts/index.mjs';
+import { assertNoPerRoleDisplacement } from '../role-bind-guard.mjs';
 
 export { HOST_ID_RE };
 export const NODE_ID_RE = /^node:[0-9a-f]{16}$/;
@@ -149,9 +150,9 @@ export function resolveTargetScope(sub, member = null) {
  */
 export function isSameTargetScope(a = {}, b = {}) {
   const aNode = typeof a?.nodeId === 'string' ? a.nodeId.trim() : '';
-  const aHost = typeof a?.hostId === 'string' ? a.hostId.trim() : '';
+  const aHost = typeof a?.hostId === 'string' ? a.hostId.trim().toLowerCase() : '';
   const bNode = typeof b?.nodeId === 'string' ? b.nodeId.trim() : '';
-  const bHost = typeof b?.hostId === 'string' ? b.hostId.trim() : '';
+  const bHost = typeof b?.hostId === 'string' ? b.hostId.trim().toLowerCase() : '';
   return aNode === bNode && aHost === bHost;
 }
 
@@ -160,8 +161,27 @@ export function isSameTargetScope(a = {}, b = {}) {
  */
 export function displaceConflictingBindings(
   subscriptions = [],
-  { targetSubId, targetMemberId = '', conversationId, nodeId = '', hostId = '' }
+  {
+    targetSubId,
+    targetMemberId = '',
+    conversationId,
+    nodeId = '',
+    hostId = '',
+    centerNodeId = '',
+    centerHostId = '',
+    callerNodeId = '',
+  }
 ) {
+  assertNoPerRoleDisplacement(subscriptions, {
+    targetSubId,
+    targetMemberId,
+    conversationId,
+    nodeId,
+    hostId,
+    centerNodeId,
+    centerHostId,
+    callerNodeId,
+  });
   const displaced = [];
   const targetScope = { nodeId, hostId };
   for (const s of subscriptions) {

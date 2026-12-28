@@ -250,8 +250,19 @@ test('P0-3 & P1-2: ui_bind_conversation and all 8 ui_* handlers preserve caller 
       'conv-host-A'
     );
 
-    // 3. ui_bind_conversation switching to ephemeral must keep caller currentConversationId = conv-host-A
-    const bindEphRes = await client.rpc(4, 'tools/call', {
+    // 3. Explicit unbind then switch to ephemeral keeps caller currentConversationId = conv-host-A
+    const unbindRes = await client.rpc(4, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_bind_conversation',
+        params: {
+          subscriptionId: 'sub:acme__app:worker',
+          windowMode: 'unbind',
+        },
+      },
+    });
+    assert.equal(unbindRes.result?.structuredContent?.boundConversationId, '');
+    const bindEphRes = await client.rpc(5, 'tools/call', {
       name: 'ui_action',
       arguments: {
         action: 'ui_bind_conversation',

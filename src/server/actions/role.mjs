@@ -30,6 +30,7 @@ import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
 import { getConfigPath } from '../../shared/paths.mjs';
 import { resolveSubscriptionScopeKey } from '../../shared/scope-key.mjs';
 import { resolveHostProjectId } from '../../shared/operations/session.mjs';
+import { assertPerRoleSaveAllowed, toRoleGuardErrorPayload } from '../../shared/role-bind-guard.mjs';
 import { APP_ONLY_META, jsonToolResponse, resolveAuthLogin } from '../mcp-utils.mjs';
 import { createHandshakeWaitCoordinator } from './handshake-wait.mjs';
 
@@ -108,27 +109,51 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
     },
     async (args, extra) => {
       const db = getSharedDb();
-      const { saved, subscription } = await withConfigLock(async () => {
-        const cfg = loadConfig();
-        const { config: nextCfg, subscription: nextSub } = upsertSubscription(cfg, args.subscription, {
-          ensureUniqueId: !args.subscription?.id,
-        });
-        if (nextSub.githubAccountId) {
-          resolveScopedGithubAccountStrict(nextCfg, { repo: nextSub.repo, subscription: nextSub });
-        }
-        for (const m of nextSub.poolMembers || []) {
-          if (m.githubAccountId) {
-            resolveScopedGithubAccountStrict(nextCfg, {
-              repo: nextSub.repo,
-              subscription: nextSub,
-              member: m,
+      const centerNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
+      const centerHostId = String(hostAdapter?.id || '').trim();
+      let saved;
+      let subscription;
+      try {
+        ({ saved, subscription } = await withConfigLock(async () => {
+          const cfg = loadConfig();
+          const requestedId = String(args.subscription?.id || '').trim();
+          const existing = requestedId
+            ? (cfg.subscriptions || []).find((s) => s.id === requestedId) || null
+            : null;
+          if (existing) {
+            assertPerRoleSaveAllowed(existing, args.subscription, {
+              callerNodeId: centerNodeId,
+              centerNodeId,
+              centerHostId,
+              allowEmptyConvIdAsPreserve: false,
             });
           }
+          const { config: nextCfg, subscription: nextSub } = upsertSubscription(cfg, args.subscription, {
+            ensureUniqueId: !args.subscription?.id,
+          });
+          if (nextSub.githubAccountId) {
+            resolveScopedGithubAccountStrict(nextCfg, { repo: nextSub.repo, subscription: nextSub });
+          }
+          for (const m of nextSub.poolMembers || []) {
+            if (m.githubAccountId) {
+              resolveScopedGithubAccountStrict(nextCfg, {
+                repo: nextSub.repo,
+                subscription: nextSub,
+                member: m,
+              });
+            }
+          }
+          const savedCfg = saveConfig(nextCfg);
+          pruneOrphanPendingRebindsForSubscription(db, nextSub);
+          return { saved: savedCfg, subscription: nextSub };
+        }));
+      } catch (err) {
+        if (err?.code === 'ROLE_ALREADY_BOUND') {
+          const payload = toRoleGuardErrorPayload(err);
+          return jsonToolResponse(payload, `${payload.code}: ${payload.error}`);
         }
-        const savedCfg = saveConfig(nextCfg);
-        pruneOrphanPendingRebindsForSubscription(db, nextSub);
-        return { saved: savedCfg, subscription: nextSub };
-      });
+        throw err;
+      }
       let labelSyncResult = null;
       let labelSyncWarning = '';
       if (args?.syncMissingLabels !== false && subscription?.repo) {
@@ -356,27 +381,36 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
         livenessProbe = 'none';
       }
 
-      const res = await executeBindWithPendingRebind({
-        db,
-        configPath: getConfigPath(),
-        subscriptionId: args.subscriptionId,
-        memberId: args.memberId || '',
-        conversationId: convId,
-        windowMode,
-        model: args.model,
-        fallbackModels: args.fallbackModels,
-        hostProjectId: detectedProjectId,
-        ...(effectiveNodeId !== undefined ? { nodeId: effectiveNodeId } : {}),
-        ...(effectiveHostId !== undefined ? { hostId: effectiveHostId } : {}),
-        centerNodeId,
-        centerHostId: hostAdapter?.id || '',
-        requestedByNodeId: String(effectiveNodeId || centerNodeId || '').trim(),
-        requestedByHostId: String(effectiveHostId || hostAdapter?.id || '').trim(),
-        livenessProbe,
-        livenessAvailable,
-        localConversations,
-        expectedRevision: args.expectedRevision,
-      });
+      let res;
+      try {
+        res = await executeBindWithPendingRebind({
+          db,
+          configPath: getConfigPath(),
+          subscriptionId: args.subscriptionId,
+          memberId: args.memberId || '',
+          conversationId: convId,
+          windowMode,
+          model: args.model,
+          fallbackModels: args.fallbackModels,
+          hostProjectId: detectedProjectId,
+          ...(effectiveNodeId !== undefined ? { nodeId: effectiveNodeId } : {}),
+          ...(effectiveHostId !== undefined ? { hostId: effectiveHostId } : {}),
+          centerNodeId,
+          centerHostId: hostAdapter?.id || '',
+          requestedByNodeId: String(effectiveNodeId || centerNodeId || '').trim(),
+          requestedByHostId: String(effectiveHostId || hostAdapter?.id || '').trim(),
+          livenessProbe,
+          livenessAvailable,
+          localConversations,
+          expectedRevision: args.expectedRevision,
+        });
+      } catch (err) {
+        if (err?.code === 'ROLE_ALREADY_BOUND') {
+          const payload = toRoleGuardErrorPayload(err);
+          return jsonToolResponse(payload, `${payload.code}: ${payload.error}`);
+        }
+        throw err;
+      }
 
       if (!res.pending && !res.noop && !isClearingMode && convId && !args?.conversationId) {
         db.setKv('identified_window', { conversationId: convId, identifiedAt: res.nowMs }, res.nowMs);
@@ -447,70 +481,78 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
       const centerNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
       const action = args.action;
       let result;
-      if (action === 'cancel') {
-        result = await cancelPendingRebind({
-          db,
-          configPath: getConfigPath(),
-          subscriptionId: args.subscriptionId,
-          memberId: args.memberId || '',
-          senderNodeId: centerNodeId,
-          centerNodeId,
-          expectedRevision: args.expectedRevision,
-        });
-      } else {
-        let livenessProbe = hostAdapter?.capabilities?.livenessProbe || 'none';
-        let livenessAvailable = true;
-        let localConversations = [];
-        if (livenessProbe === 'api' && typeof stateRuntime?.resolveHostSessionsSnapshot === 'function') {
-          const snap = await stateRuntime.resolveHostSessionsSnapshot(db, { forceRefresh: true });
-          livenessAvailable = snap?.available === true;
-          localConversations = Array.isArray(snap?.sessions) ? snap.sessions : [];
-        } else if (livenessProbe === 'api') {
-          livenessProbe = 'none';
+      try {
+        if (action === 'cancel') {
+          result = await cancelPendingRebind({
+            db,
+            configPath: getConfigPath(),
+            subscriptionId: args.subscriptionId,
+            memberId: args.memberId || '',
+            senderNodeId: centerNodeId,
+            centerNodeId,
+            expectedRevision: args.expectedRevision,
+          });
+        } else {
+          let livenessProbe = hostAdapter?.capabilities?.livenessProbe || 'none';
+          let livenessAvailable = true;
+          let localConversations = [];
+          if (livenessProbe === 'api' && typeof stateRuntime?.resolveHostSessionsSnapshot === 'function') {
+            const snap = await stateRuntime.resolveHostSessionsSnapshot(db, { forceRefresh: true });
+            livenessAvailable = snap?.available === true;
+            localConversations = Array.isArray(snap?.sessions) ? snap.sessions : [];
+          } else if (livenessProbe === 'api') {
+            livenessProbe = 'none';
+          }
+          const applied = await applyPendingRebind({
+            db,
+            configPath: getConfigPath(),
+            subscriptionId: args.subscriptionId,
+            memberId: args.memberId || '',
+            senderNodeId: centerNodeId,
+            centerNodeId,
+            centerHostId: hostAdapter?.id || '',
+            expectedRevision: args.expectedRevision,
+            livenessProbe,
+            livenessAvailable,
+            localConversations,
+          });
+          const savedCfg = applied.config || loadConfig();
+          if (
+            savedCfg.dispatchEnabled === true &&
+            applied.subscription?.role === 'control' &&
+            (applied.windowMode === 'ephemeral' || Boolean(applied.conversationId))
+          ) {
+            await drainChannelInbox(db, savedCfg, { subscriptionId: applied.subscription.id }).catch(() => {});
+          }
+          const { subscription: _sub, config: _cfg, ...publicFields } = applied;
+          const effectiveOwnerNode = String(applied.nodeId || centerNodeId || '').trim();
+          const isLocalOwner =
+            (Boolean(centerNodeId) && effectiveOwnerNode === centerNodeId) ||
+            (!centerNodeId && !effectiveOwnerNode);
+          const extraPrefixes = collectProjectionPathPrefixes(db?.conn || db, getConfigPath(), savedCfg);
+          const safeLastBindEvent = applied.lastBindEvent
+            ? {
+                ...applied.lastBindEvent,
+                conversationId: isLocalOwner ? String(applied.lastBindEvent.conversationId || '') : '',
+              }
+            : null;
+          const safeDisplaced = (Array.isArray(applied.displaced) ? applied.displaced : []).map((d) => ({
+            ...d,
+            ...(d?.label !== undefined ? { label: sanitizeProjectionText(d.label, { extraPrefixes }) } : {}),
+          }));
+          result = {
+            ...publicFields,
+            conversationId: isLocalOwner ? String(applied.conversationId || '') : '',
+            lastBindEvent: safeLastBindEvent,
+            displaced: safeDisplaced,
+          };
         }
-        const applied = await applyPendingRebind({
-          db,
-          configPath: getConfigPath(),
-          subscriptionId: args.subscriptionId,
-          memberId: args.memberId || '',
-          senderNodeId: centerNodeId,
-          centerNodeId,
-          centerHostId: hostAdapter?.id || '',
-          expectedRevision: args.expectedRevision,
-          livenessProbe,
-          livenessAvailable,
-          localConversations,
-        });
-        const savedCfg = applied.config || loadConfig();
-        if (
-          savedCfg.dispatchEnabled === true &&
-          applied.subscription?.role === 'control' &&
-          (applied.windowMode === 'ephemeral' || Boolean(applied.conversationId))
-        ) {
-          await drainChannelInbox(db, savedCfg, { subscriptionId: applied.subscription.id }).catch(() => {});
+      } catch (err) {
+        if (err?.code === 'ROLE_ALREADY_BOUND') {
+          const payload = toRoleGuardErrorPayload(err);
+          return jsonToolResponse(payload, `${payload.code}: ${payload.error}`);
         }
-        const { subscription: _sub, config: _cfg, ...publicFields } = applied;
-        const effectiveOwnerNode = String(applied.nodeId || centerNodeId || '').trim();
-        const isLocalOwner =
-          (Boolean(centerNodeId) && effectiveOwnerNode === centerNodeId) ||
-          (!centerNodeId && !effectiveOwnerNode);
-        const extraPrefixes = collectProjectionPathPrefixes(db?.conn || db, getConfigPath(), savedCfg);
-        const safeLastBindEvent = applied.lastBindEvent
-          ? {
-              ...applied.lastBindEvent,
-              conversationId: isLocalOwner ? String(applied.lastBindEvent.conversationId || '') : '',
-            }
-          : null;
-        const safeDisplaced = (Array.isArray(applied.displaced) ? applied.displaced : []).map((d) => ({
-          ...d,
-          ...(d?.label !== undefined ? { label: sanitizeProjectionText(d.label, { extraPrefixes }) } : {}),
-        }));
-        result = {
-          ...publicFields,
-          conversationId: isLocalOwner ? String(applied.conversationId || '') : '',
-          lastBindEvent: safeLastBindEvent,
-          displaced: safeDisplaced,
-        };
+        throw err;
       }
       const latestCfg = loadConfig();
       const conversationTitles = await stateRuntime.resolveConversationTitles(db);

@@ -18,6 +18,7 @@ import { emitHandshakeSignal } from './handshake-events.mjs';
 import { getConfigPath } from './paths.mjs';
 import { resolveSubscriptionScopeKey } from './scope-key.mjs';
 import { isBindingTargetBusy, resolveConn } from './pending-rebinds-busy.mjs';
+import { isControlProtectedFromActor, sanitizePendingRebindRecord } from './role-bind-guard.mjs';
 import {
   normalizeHostAdapter,
   recordBindEvent,
@@ -25,7 +26,7 @@ import {
   writeConversationRepoBinding,
 } from './operations/handshake-store.mjs';
 
-export { isBindingTargetBusy, resolveConn };
+export { isBindingTargetBusy, isControlProtectedFromActor, resolveConn, sanitizePendingRebindRecord };
 
 export const PENDING_REBINDS_KV_KEY = 'pending_rebinds';
 export const PENDING_REBIND_REVISIONS_KV_KEY = 'pending_rebind_revisions';
@@ -129,44 +130,6 @@ export function listPendingRebindsForScope(dbOrConn, scopeKey = '') {
       String(a.subscriptionId || '').localeCompare(String(b.subscriptionId || '')) ||
       String(a.memberId || '').localeCompare(String(b.memberId || ''))
   );
-}
-
-export function sanitizePendingRebindRecord(
-  record,
-  {
-    senderNodeId = '',
-    centerNodeId = '',
-    redactRemote = true,
-    allowStandaloneLocal = false,
-    sanitizeReasonFn = null,
-  } = {}
-) {
-  if (!isPlainObject(record)) return null;
-  const cleanCenter = String(centerNodeId || '').trim();
-  const cleanSender = String(senderNodeId || '').trim();
-  const targetOwner = String(record.targetNodeId || cleanCenter || '').trim();
-  const keepConv =
-    !redactRemote ||
-    (Boolean(cleanSender) && targetOwner === cleanSender) ||
-    (allowStandaloneLocal && !cleanCenter && !targetOwner);
-  const rawReason = String(record.reason || '');
-  const safeReason = typeof sanitizeReasonFn === 'function' ? sanitizeReasonFn(rawReason) : rawReason;
-  return {
-    subscriptionId: String(record.subscriptionId || ''),
-    memberId: String(record.memberId || ''),
-    scopeKey: String(record.scopeKey || ''),
-    targetNodeId: String(record.targetNodeId || ''),
-    targetHostId: String(record.targetHostId || ''),
-    targetConversationId: keepConv ? String(record.targetConversationId || '') : '',
-    windowMode: String(record.windowMode || 'bound'),
-    ...(record.model !== undefined ? { model: String(record.model) } : {}),
-    ...(Array.isArray(record.fallbackModels) ? { fallbackModels: record.fallbackModels.map(String) } : {}),
-    requestedByNodeId: String(record.requestedByNodeId || ''),
-    requestedByHostId: String(record.requestedByHostId || ''),
-    requestedAtMs: Number(record.requestedAtMs || 0),
-    revision: Number(record.revision || 0),
-    reason: safeReason,
-  };
 }
 
 export function projectSanitizedPendingRebinds(
@@ -323,13 +286,6 @@ export function loadConfigForBind(configPath, fallbackCfg, { strictConfig = fals
   return fallbackCfg ? normalizeConfig(fallbackCfg) : createDefaultConfig();
 }
 
-export function isControlProtectedFromActor(sub, actorNodeId, centerNodeId) {
-  if (!sub || sub.role !== 'control' || !actorNodeId) return false;
-  const existingConvId = normalizeConversationId(sub.conversationId);
-  const existingOwnerNode = String(sub.nodeId || centerNodeId || '').trim();
-  return Boolean(existingConvId && existingOwnerNode !== actorNodeId);
-}
-
 export function resolveMemberForSub(sub, memberId = '') {
   const cleanMemberId = String(memberId || '').trim();
   if (sub.routeMode === 'pool' && !cleanMemberId) {
@@ -412,10 +368,15 @@ export function computeNormalizedBindTarget({
   const rawNodeArg = nodeId !== undefined && nodeId !== null ? String(nodeId).trim() : undefined;
   const rawHostArg = hostId !== undefined && hostId !== null ? String(hostId).trim() : undefined;
 
+  const isPerRoleUnbind = Boolean(
+    !existingMember && existingSub?.routeMode === 'per-role' && effectiveWindowMode === 'unbind'
+  );
   let targetNodeId = '';
   let targetHostId = '';
   let bindScopePatch = {};
-  if (effectiveWindowMode === 'bound') {
+  if (isPerRoleUnbind) {
+    bindScopePatch = { nodeId: '', hostId: '' };
+  } else if (effectiveWindowMode === 'bound') {
     const incomingNode = rawNodeArg !== undefined ? rawNodeArg : cleanSenderNodeId;
     targetNodeId = incomingNode || cleanCenterNodeId;
     const isTargetCenter =
@@ -477,10 +438,21 @@ export function computeNormalizedBindTarget({
 
   const clearRespectsIncomingHost =
     isCurrentCenterOwned && (!cleanSenderNodeId || !cleanCenterNodeId || cleanSenderNodeId === cleanCenterNodeId);
-  const clearHostMatches = !clearRespectsIncomingHost || !rawHostArg || targetHostId === curNormHostId;
+  const clearHostMatches =
+    !clearRespectsIncomingHost ||
+    !rawHostArg ||
+    targetHostId.toLowerCase() === curNormHostId.toLowerCase();
 
   let isNoop = false;
-  if (effectiveWindowMode === 'unbind') {
+  if (isPerRoleUnbind) {
+    isNoop =
+      !curIsEphemeral &&
+      curConvId === '' &&
+      !currentScope.nodeId &&
+      !currentScope.hostId &&
+      modelMatches &&
+      fallbackMatches;
+  } else if (effectiveWindowMode === 'unbind') {
     isNoop = !curIsEphemeral && curConvId === '' && clearHostMatches && modelMatches && fallbackMatches;
   } else if (effectiveWindowMode === 'ephemeral') {
     isNoop = curIsEphemeral && curConvId === '' && clearHostMatches && modelMatches && fallbackMatches;
@@ -489,7 +461,7 @@ export function computeNormalizedBindTarget({
       !curIsEphemeral &&
       curConvId === cleanConvId &&
       targetNodeId === curNormNodeId &&
-      targetHostId === curNormHostId &&
+      targetHostId.toLowerCase() === curNormHostId.toLowerCase() &&
       modelMatches &&
       fallbackMatches;
   }
@@ -572,6 +544,7 @@ export function commitBindConfigAndKv({
   fallbackHostId = '',
   cleanCenterNodeId = '',
   cleanCenterHostId = '',
+  callerNodeId = '',
   expectedPendingRevision = undefined,
   recheckBusyInTx = false,
   busyCheckArgs = null,
@@ -590,12 +563,20 @@ export function commitBindConfigAndKv({
     ...(Array.isArray(fallbackModels) ? { fallbackModels } : {}),
     ...(hostProjectId ? { hostProjectId } : {}),
     ...scopePatch,
+    centerNodeId: cleanCenterNodeId,
+    centerHostId: cleanCenterHostId,
+    callerNodeId,
   });
   const resolvedMemberId = nextBound.member?.memberId || '';
-  const effectiveHostId =
-    nextBound.member?.hostId || nextBound.subscription.hostId || fallbackHostId || cleanCenterHostId || '';
-  const effectiveNodeId =
-    nextBound.member?.nodeId || nextBound.subscription.nodeId || fallbackNodeId || cleanCenterNodeId;
+  const isPerRoleUnbind = Boolean(
+    !resolvedMemberId && nextBound.subscription.routeMode === 'per-role' && windowMode === 'unbind'
+  );
+  const effectiveHostId = isPerRoleUnbind
+    ? ''
+    : nextBound.member?.hostId || nextBound.subscription.hostId || fallbackHostId || cleanCenterHostId || '';
+  const effectiveNodeId = isPerRoleUnbind
+    ? ''
+    : nextBound.member?.nodeId || nextBound.subscription.nodeId || fallbackNodeId || cleanCenterNodeId;
   const effectiveWindowMode =
     windowMode === 'unbind' ? 'unbind' : nextBound.member?.windowMode || nextBound.subscription.routeMode;
   const bucketKey = buildPendingRebindBucketKey(nextBound.subscription.id, resolvedMemberId);
@@ -632,7 +613,7 @@ export function commitBindConfigAndKv({
         txSetKv(PENDING_REBINDS_KV_KEY, nextMap, lockNowMs);
         recordHighWaterRevisionInTx(txGetKv, txSetKv, bucketKey, existing.revision, lockNowMs);
       }
-      const eventNodeId = effectiveNodeId || cleanCenterNodeId;
+      const eventNodeId = isPerRoleUnbind ? '' : effectiveNodeId || cleanCenterNodeId;
       const bindEvt = recordBindEvent(
         kvTarget,
         {
@@ -712,7 +693,14 @@ export function resolveBindContext({ db = null, conn = null, configPath = '', su
   };
 }
 
-export function loadValidatedSubAndMember(currentCfg, cleanSubId, memberId, actorNodeId, cleanCenterNodeId) {
+export function loadValidatedSubAndMember(
+  currentCfg,
+  cleanSubId,
+  memberId,
+  actorNodeId,
+  cleanCenterNodeId,
+  { skipControlProtection = false } = {}
+) {
   const subScopeById = new Map(
     (currentCfg.subscriptions || []).map((s) => [s.id, resolveSubscriptionScopeKey(s)])
   );
@@ -720,7 +708,7 @@ export function loadValidatedSubAndMember(currentCfg, cleanSubId, memberId, acto
   if (!existingSub) {
     throw makePendingRebindError(404, 'SUBSCRIPTION_NOT_FOUND', `Subscription not found: ${cleanSubId}`);
   }
-  if (isControlProtectedFromActor(existingSub, actorNodeId, cleanCenterNodeId)) {
+  if (!skipControlProtection && isControlProtectedFromActor(existingSub, actorNodeId, cleanCenterNodeId)) {
     throw makePendingRebindError(403, 'CONTROL_ROLE_PROTECTED', 'Control role is bound to another node');
   }
   const existingMember = resolveMemberForSub(existingSub, memberId);
@@ -779,6 +767,9 @@ export function emitOutcomeSignalAndEvents({
 }
 
 export function buildScopePatchForPendingRecord(pendingRebind, existingSub, existingMember, cleanCenterNodeId) {
+  if (!existingMember && existingSub?.routeMode === 'per-role' && pendingRebind?.windowMode === 'unbind') {
+    return { nodeId: '', hostId: '' };
+  }
   const currentScope = resolveTargetScope(existingSub, existingMember);
   const isCurrentCenterOwned =
     !currentScope.nodeId || (Boolean(cleanCenterNodeId) && currentScope.nodeId === cleanCenterNodeId);
