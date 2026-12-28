@@ -582,7 +582,12 @@ server.registerTool(
     const action = String(args?.action || '').trim();
     const cfg = loadConfig();
     if (isThinClientConfig(cfg)) {
-      const clientState = await resolveThinClientState(cfg, { hostAdapter });
+      const healthScopeKey =
+        action === 'ui_check_health' ? String(args?.params?.scopeKey || '').trim() : '';
+      const clientState = await resolveThinClientState(cfg, {
+        ...(healthScopeKey ? { scopeKey: healthScopeKey } : {}),
+        hostAdapter,
+      });
       if (clientState?.connectionState !== 'online' && !isControlOfflineAllowedUiAction(action, args?.params)) {
         return buildControlOfflineResponse(action);
       }

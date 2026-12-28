@@ -1,7 +1,13 @@
 import * as React from 'react';
 import type { AppState } from '@/types';
 import type { GithubRepoSummary } from '@/components/ConnectRepoView';
-import { matchesRepoScope, parseScopeKeyUi, resolveEntryScopeKey, resolveStateScopeKey } from '@/lib/scope';
+import {
+  isThinClientOfflineState,
+  matchesRepoScope,
+  parseScopeKeyUi,
+  resolveEntryScopeKey,
+  resolveStateScopeKey,
+} from '@/lib/scope';
 import { resolveEffectiveGithubAccount } from '@/lib/status';
 import { isControlWritePending, WAVE2_READONLY_HINT } from '@/lib/utils';
 
@@ -61,7 +67,9 @@ export function useRepoOperations({
   const [checkingHealth, setCheckingHealth] = React.useState<boolean>(false);
 
   const ghReposLoading = ghReposStatus === 'loading';
-  const showConnectView = Boolean(thisWindowConvId) && (!activeRepo || changingRepo);
+  const isThinClientOffline = isThinClientOfflineState(state);
+  const showConnectView =
+    Boolean(thisWindowConvId) && (!activeRepo || changingRepo) && !isThinClientOffline;
 
   const stateLatestRef = React.useRef(state);
   stateLatestRef.current = state;
@@ -102,9 +110,15 @@ export function useRepoOperations({
   const prevShowConnectRef = React.useRef<boolean>(false);
   React.useEffect(() => {
     if (!state) return;
+    const isReadonlyOffline =
+      state.connectionState === 'control_offline' || Boolean(state.readonlySnapshot);
     const entering = showConnectView && !prevShowConnectRef.current;
     prevShowConnectRef.current = showConnectView;
-    if (showConnectView && (ghReposStatus === 'idle' || (entering && ghReposStatus === 'error'))) {
+    if (
+      showConnectView &&
+      !isReadonlyOffline &&
+      (ghReposStatus === 'idle' || (entering && ghReposStatus === 'error'))
+    ) {
       void refreshGithubRepos();
     }
   }, [state, showConnectView, ghReposStatus, refreshGithubRepos]);
@@ -417,10 +431,13 @@ export function useRepoOperations({
     setCheckingHealth(true);
     setErrorMsgRef.current('');
     try {
-      const res = await callUiTool(
-        'ui_check_health',
-        canStartSidecar ? { startSidecar: true } : {}
-      );
+      const checkScopeKey = activeScopeKeyRef?.current || activeScopeKey || '';
+      const checkParams = canStartSidecar
+        ? { startSidecar: true }
+        : state?.controlMode === 'thin-client' && checkScopeKey
+          ? { scopeKey: checkScopeKey }
+          : {};
+      const res = await callUiTool('ui_check_health', checkParams);
       if (res?.state) applyNextState(res.state as AppState);
       const isThinClientRes =
         res?.controlMode === 'thin-client' ||

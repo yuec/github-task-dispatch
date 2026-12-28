@@ -233,6 +233,14 @@ export function useWorkspacePolling({
       }
     };
 
+    if (
+      stateRef.current?.controlMode === 'thin-client' &&
+      stateRef.current?.scope === null &&
+      (activeScopeKeyRef?.current || latestScopeKeyRef.current)
+    ) {
+      void pollOnce();
+    }
+
     const interval = setInterval(() => {
       void pollOnce();
     }, 4000);
@@ -288,8 +296,13 @@ export function useWorkspacePolling({
 
       pollInFlightRef.current = true;
       const pollEpoch = stateEpochRef.current;
+      const probeScopeKey = activeScopeKeyRef?.current || latestScopeKeyRef.current || '';
+      const probeParams =
+        stateRef.current?.controlMode === 'thin-client' && probeScopeKey
+          ? { scopeKey: probeScopeKey }
+          : {};
       try {
-        const res = (await callUiTool('ui_check_health', {})) as {
+        const res = (await callUiTool('ui_check_health', probeParams)) as {
           connectionState?: string;
           readonlySnapshot?: boolean;
           state?: AppState;

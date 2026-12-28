@@ -9,6 +9,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import type { AppState } from '@/types';
 import {
+  hasMatchingWorkspaceScope,
   isAmbiguousRepoSlug,
   parseScopeKeyUi,
   resolveActiveRepoFromScope,
@@ -282,11 +283,19 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
 
       const isOfflineSnapshot =
         next.connectionState === 'control_offline' || Boolean(next.readonlySnapshot);
+      const prevScopeKey = prevSnapshot
+        ? resolveActiveScopeKey(prevSnapshot, activeScopeKeyRef.current)
+        : '';
       const keepPrevCachedSnapshot =
         isOfflineSnapshot &&
         Boolean(prevSnapshot?.config?.repos?.length) &&
-        !(next.config?.repos?.length) &&
-        !next.lastSyncedAt;
+        ((!(next.config?.repos?.length) && !next.lastSyncedAt) ||
+          (next.controlMode === 'thin-client' &&
+            next.scope === null &&
+            !(next.config?.subscriptions?.length) &&
+            !next.activeScopeKey &&
+            Boolean(prevScopeKey) &&
+            prevScopeKey === activeScopeKeyRef.current));
 
       const mergedNext: AppState = {
         ...next,
@@ -451,7 +460,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
           parsed.controlMode === 'thin-client' &&
           parsed.connectionState !== 'control_offline' &&
           resolvedSk &&
-          (!parsed.activeScopeKey || parsed.scope === null) &&
+          (!parsed.activeScopeKey || !hasMatchingWorkspaceScope(parsed, resolvedSk)) &&
           reqEpoch + 1 === stateEpochRef.current
         ) {
           const followEpoch = stateEpochRef.current;

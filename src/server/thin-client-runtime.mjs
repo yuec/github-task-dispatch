@@ -417,7 +417,7 @@ export async function resolveThinClientState(cfg, { scopeKey = '', repo = '', ho
         if (latestBase && latestBase.connectionState !== 'online') {
           return buildOfflineCachedScopeState(latestBase, targetScopeKey);
         }
-        if (latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope) {
+        if (latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope?.scopeKey === targetScopeKey) {
           return latestBase;
         }
         return wasInvalidated || scopeMissing
@@ -438,7 +438,7 @@ export async function resolveThinClientState(cfg, { scopeKey = '', repo = '', ho
         if (mySeq < prevCompleted) {
           const cachedSnap = scopeSnapshotCache.get(targetScopeKey)?.snapshot;
           if (cachedSnap) return cachedSnap;
-          if (latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope) {
+          if (latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope?.scopeKey === targetScopeKey) {
             return latestBase;
           }
           return buildEmptyScopedState(latestBase, targetScopeKey);

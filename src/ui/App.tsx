@@ -55,8 +55,11 @@ import { useRoleManager } from '@/hooks/useRoleManager';
 import { useTaskInspector } from '@/hooks/useTaskInspector';
 import {
   deriveScopedWorkspaceSlice,
+  hasMatchingWorkspaceScope,
   resolveEntryScopeKey,
   resolveFactoryInitTarget,
+  shouldEnableLivePolling,
+  shouldHideOfflineBannerActions,
 } from '@/lib/scope';
 
 export function App() {
@@ -362,18 +365,11 @@ export function App() {
 
   const showRepoWorkspace = Boolean(activeRepo) && !repoOps.changingRepo;
   hasActiveRepoRef.current = showRepoWorkspace && Boolean(activeRepoConfig);
-  const isNeedsIdentifyGate =
-    !showRepoWorkspace && !thisWindow.convId && !isNativeSidebar && canMessageConversation;
-  const shouldIdentifyRecoveryPoll =
-    Boolean(state) &&
-    isNeedsIdentifyGate &&
-    Boolean(handshake.pendingIdentifyNonce) &&
-    !handshake.identifyWait &&
-    !handshake.bindingWait;
-  const shouldLivePoll =
-    Boolean(state) &&
-    ((showRepoWorkspace && !handshake.bindingWait && !handshake.identifyWait) ||
-      shouldIdentifyRecoveryPoll);
+  const shouldLivePoll = shouldEnableLivePolling({
+    state, showRepoWorkspace, hasWindowConvId: Boolean(thisWindow.convId), isNativeSidebar,
+    canMessageConversation, pendingIdentifyNonce: Boolean(handshake.pendingIdentifyNonce),
+    identifyWait: Boolean(handshake.identifyWait), bindingWait: Boolean(handshake.bindingWait),
+  });
 
   useWorkspacePolling({
     state,
@@ -588,6 +584,11 @@ export function App() {
   }
 
   const isReadonlyOffline = Boolean(state.readonlySnapshot || state.connectionState === 'control_offline');
+  const hasMatchingScope = hasMatchingWorkspaceScope(state, effectiveScopeKey, activeRepo);
+  const hideBannerActions = shouldHideOfflineBannerActions({
+    isThinClient, isReadonlyOffline, hasScope: hasMatchingScope, activeSubsCount: activeSubs.length,
+    showRepoWorkspace, hasWindowConvId: Boolean(thisWindow.convId), isNativeSidebar, showConnectView: repoOps.showConnectView,
+  });
   const clusterDiagnostics = state.networkDiagnostics || state.discoveryDiagnostics || [];
 
   return (
@@ -620,8 +621,8 @@ export function App() {
         offlineReason={state.offlineReason}
         diagnostics={clusterDiagnostics}
         retrying={repoOps.checkingHealth}
-        onRetryHealth={() => void repoOps.handleCheckHealth()}
-        onOpenSettings={() => openSettings({ tab: 'connection' })}
+        onRetryHealth={hideBannerActions ? undefined : () => void repoOps.handleCheckHealth()}
+        onOpenSettings={hideBannerActions ? undefined : () => openSettings({ tab: 'connection' })}
       />
 
       {showRepoWorkspace && activeSubs.length > 0 && !thisWindow.convId && (
@@ -762,7 +763,7 @@ export function App() {
           <ThinClientScopePlaceholder
             isThinClient={isThinClient}
             isReadonlyOffline={isReadonlyOffline}
-            hasScope={state.scope != null}
+            hasScope={hasMatchingScope}
             activeRepo={activeRepo}
             busy={Boolean(busyMsg) || isReadonlyOffline}
             checkingHealth={repoOps.checkingHealth}

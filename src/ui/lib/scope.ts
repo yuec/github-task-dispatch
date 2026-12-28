@@ -370,6 +370,46 @@ export type EmptySubsViewMode =
   | 'mode_setup';
 
 /**
+ * Return true when Thin Client is currently in an offline / readonly snapshot state.
+ */
+export function isThinClientOfflineState(state: AppState | null | undefined): boolean {
+  return Boolean(
+    state &&
+      state.controlMode === 'thin-client' &&
+      (state.connectionState === 'control_offline' || Boolean(state.readonlySnapshot))
+  );
+}
+
+/**
+ * Verify that Thin Client's projected `state.scope` belongs to the active workspace
+ * rather than being null, unready, or a cross-repo scope from another repository.
+ */
+export function hasMatchingWorkspaceScope(
+  state: AppState | null | undefined,
+  targetScopeKey = '',
+  targetRepo = ''
+): boolean {
+  if (!state) return false;
+  if (state.controlMode !== 'thin-client') return true;
+  if (!state.scope || typeof state.scope !== 'object') return false;
+  const returnedRaw = String(state.scope.scopeKey || '').trim();
+  if (!returnedRaw) return false;
+  const returnedScope =
+    parseScopeKeyUi(returnedRaw)?.scopeKey || returnedRaw.toLowerCase();
+  const cleanTargetScope = String(targetScopeKey || '').trim();
+  if (cleanTargetScope) {
+    const normalizedTarget =
+      parseScopeKeyUi(cleanTargetScope)?.scopeKey || cleanTargetScope.toLowerCase();
+    return returnedScope === normalizedTarget;
+  }
+  const cleanRepo = String(targetRepo || '').trim().toLowerCase();
+  if (!cleanRepo) return false;
+  if (isAmbiguousRepoSlug(state.config?.repos, cleanRepo)) return false;
+  const parsedReturned = parseScopeKeyUi(returnedScope);
+  return Boolean(parsedReturned && parsedReturned.repo === cleanRepo);
+}
+
+/**
  * Resolve workspace view when evaluating Thin Client scope readiness vs ModeSetupView.
  */
 export function resolveEmptySubsViewMode(params: {
@@ -383,4 +423,49 @@ export function resolveEmptySubsViewMode(params: {
     return params.isReadonlyOffline ? 'thin_client_offline' : 'thin_client_loading';
   }
   return 'mode_setup';
+}
+
+export function shouldEnableLivePolling(params: {
+  state: AppState | null | undefined;
+  showRepoWorkspace: boolean;
+  hasWindowConvId: boolean;
+  isNativeSidebar: boolean;
+  canMessageConversation: boolean;
+  pendingIdentifyNonce: boolean;
+  identifyWait: boolean;
+  bindingWait: boolean;
+}): boolean {
+  if (!params.state || params.identifyWait || params.bindingWait) return false;
+  if (params.showRepoWorkspace) return true;
+  if (isThinClientOfflineState(params.state) && (params.hasWindowConvId || params.isNativeSidebar)) {
+    return true;
+  }
+  return (
+    !params.hasWindowConvId &&
+    !params.isNativeSidebar &&
+    params.canMessageConversation &&
+    params.pendingIdentifyNonce
+  );
+}
+
+export function shouldHideOfflineBannerActions(params: {
+  isThinClient: boolean;
+  isReadonlyOffline: boolean;
+  hasScope: boolean;
+  activeSubsCount: number;
+  showRepoWorkspace: boolean;
+  hasWindowConvId: boolean;
+  isNativeSidebar: boolean;
+  showConnectView: boolean;
+}): boolean {
+  if (!(params.showRepoWorkspace || params.hasWindowConvId || params.isNativeSidebar)) return false;
+  if (params.showConnectView) return false;
+  return (
+    resolveEmptySubsViewMode({
+      isThinClient: params.isThinClient,
+      isReadonlyOffline: params.isReadonlyOffline,
+      hasScope: params.hasScope,
+      activeSubsCount: params.activeSubsCount,
+    }) === 'thin_client_offline'
+  );
 }
