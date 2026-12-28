@@ -22,6 +22,7 @@ import {
 } from '../../shared/channels/index.mjs';
 import { loadConfig, normalizeRepoSlug } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
+import { isThinClientConfig } from '../client-state.mjs';
 import {
   clearAccountRuntimeErrors,
   recordLiveSlackError,
@@ -48,6 +49,25 @@ function isSharedChannelLevelError(err, slackErrCode = '') {
   }
   const msg = String(err?.message || err || '').trim();
   return SHARED_CHANNEL_ERROR_MSG_RE.test(msg);
+}
+
+function checkControlReplyWindowGate(db, cfg, sub, callerConvId) {
+  if (isThinClientConfig(cfg)) {
+    return { allowed: false, hint: '当前为只读视图，仅 Control 绑定窗口可回复' };
+  }
+  if (!sub || sub.role !== 'control') return { allowed: true, hint: '' };
+  const cleanCallerConvId = String(callerConvId || '').trim();
+  const boundConvId = String(sub.conversationId || '').trim();
+  const localNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
+  const subNodeId = String(sub.boundNodeId || sub.nodeId || '').trim();
+  const hostLabel = String(sub.boundHostId || sub.hostId || '').trim();
+  const otherHint = hostLabel
+    ? `当前为只读视图，仅 ${hostLabel} 的 Control 绑定窗口可回复`
+    : '当前为只读视图，仅 Control 绑定窗口可回复';
+  if (subNodeId && (!localNodeId || subNodeId !== localNodeId)) return { allowed: false, hint: otherHint };
+  if (!boundConvId) return { allowed: false, hint: 'Control 尚未绑定窗口，请先绑定 Control 窗口后再回复' };
+  if (!cleanCallerConvId || boundConvId !== cleanCallerConvId) return { allowed: false, hint: otherHint };
+  return { allowed: true, hint: '' };
 }
 
 export function registerChannelMessageActions(registerUiAction, { stateRuntime }) {
@@ -459,6 +479,18 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
         allowGlobalFallback: false,
       });
       const sendSource = extra?._gtdIdentifyNonce ? 'ui_sent' : 'agent_sent';
+      if (sendSource === 'ui_sent') {
+        const replyGate = checkControlReplyWindowGate(db, cfg, sub, callerConvId);
+        if (!replyGate.allowed) {
+          return jsonToolResponse({
+            ok: false,
+            code: 'CONTROL_WINDOW_REQUIRED',
+            errorCode: 'CONTROL_WINDOW_REQUIRED',
+            error: replyGate.hint,
+            state: await stateRuntime.buildStateForCall(db, cfg, extra, { workspaceContext }),
+          });
+        }
+      }
       let res;
       try {
         res = await sendControlChannelMessage(db, cfg, {

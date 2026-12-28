@@ -502,3 +502,74 @@ export function findWindowAssignments(
   }
   return results;
 }
+
+export interface ControlReplyGate {
+  allowed: boolean;
+  reason: 'ok' | 'unbound' | 'other_window';
+  targetHostLabel: string;
+  hint: string;
+}
+
+export interface ControlReplyWindowContext {
+  convId?: string;
+  localNodeId?: string;
+  centerNodeId?: string;
+  centerHostId?: string;
+  hostRuntimes?: HostRuntimeItem[];
+  controlOnline?: boolean;
+  isThinClient?: boolean;
+}
+
+export interface CanReplyInControlChannelInput extends ControlReplyWindowContext {
+  controlSub?: SubscriptionConfig | null;
+}
+
+/**
+ * Determine whether the current host+conversation window may execute human reply writes
+ * on a Control subscription (`isBoundToLocalWindow`), returning the localized read-only hint otherwise.
+ */
+export function canReplyInControlChannel({
+  controlSub,
+  convId = '',
+  localNodeId = '',
+  centerNodeId = '',
+  centerHostId = '',
+  hostRuntimes,
+  controlOnline,
+  isThinClient = false,
+}: CanReplyInControlChannelInput): ControlReplyGate {
+  if (!controlSub) {
+    return {
+      allowed: false,
+      reason: 'unbound',
+      targetHostLabel: '',
+      hint: 'Control 尚未绑定窗口，请先绑定 Control 窗口后再回复',
+    };
+  }
+  const targetHostLabel = resolveRoleHostDisplay({
+    sub: controlSub,
+    centerNodeId,
+    centerHostId,
+    hostRuntimes,
+    controlOnline,
+  }).label;
+  if (isBoundToLocalWindow(controlSub, convId, localNodeId, isThinClient)) {
+    return { allowed: true, reason: 'ok', targetHostLabel, hint: '' };
+  }
+  if (!isRoleWindowBound(controlSub)) {
+    return {
+      allowed: false,
+      reason: 'unbound',
+      targetHostLabel: '',
+      hint: 'Control 尚未绑定窗口，请先绑定 Control 窗口后再回复',
+    };
+  }
+  return {
+    allowed: false,
+    reason: 'other_window',
+    targetHostLabel,
+    hint: targetHostLabel
+      ? `当前为只读视图，仅 ${targetHostLabel} 的 Control 绑定窗口可回复`
+      : '当前为只读视图，仅 Control 绑定窗口可回复',
+  };
+}

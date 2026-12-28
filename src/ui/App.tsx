@@ -9,6 +9,7 @@ import {
 import {
   buildMemberBindTarget,
   buildRoleBindTarget,
+  canReplyInControlChannel,
   computeSetupProgress,
   extractRepoAgentStates,
   extractRepoSyncSummary,
@@ -848,6 +849,7 @@ export function App() {
                 bossTodos={bossTodos}
                 active
                 readonly={isReadonlyOffline}
+                replyWindowContext={{ convId: thisWindow.convId, localNodeId: state.localNodeId || '', centerNodeId, centerHostId: state.centerHostId || '', hostRuntimes: state.hostRuntimes || [], controlOnline, isThinClient }}
                 onBack={() => setHistoryOpen(false)}
                 onOpenExternalUrl={openExternalUrl}
                 requestedThread={requestedThread}
@@ -1153,32 +1155,26 @@ export function App() {
               }
             : bossThreadTarget.fallbackContext
           : null;
+        const gateSub = targetSub || activeSubs.find((s) => s.role === 'control') || null;
+        const bossReplyGate = !gateSub || gateSub.role === 'control' ? canReplyInControlChannel({ controlSub: gateSub, convId: thisWindow.convId, localNodeId: state.localNodeId || '', centerNodeId, centerHostId: state.centerHostId || '', hostRuntimes: state.hostRuntimes || [], controlOnline, isThinClient }) : null;
         return (
           <ChannelThreadSheet
             open={Boolean(bossThreadTarget)}
-            onOpenChange={(open) => {
-              if (!open) {
-                setBossThreadTarget(null);
-                setActiveBossTodoId(null);
-              }
-            }}
+            onOpenChange={(open) => { if (!open) { setBossThreadTarget(null); setActiveBossTodoId(null); } }}
             subscriptionId={bossThreadTarget?.subscriptionId || ''}
             channelId={bossThreadTarget?.channelId || ''}
             channelName={bossThreadTarget?.channelName || ''}
             threadId={bossThreadTarget?.threadId || ''}
             repo={activeRepo}
-            selfBotAvatarUrl={
-              targetAccount ? state.channelAccountAvatars?.[targetAccount.id] || '' : ''
-            }
+            selfBotAvatarUrl={targetAccount ? state.channelAccountAvatars?.[targetAccount.id] || '' : ''}
             knownUsers={[]}
-            scopeGap={
-              targetAccount ? state.channelScopeGaps?.[targetAccount.id] || null : null
-            }
+            scopeGap={targetAccount ? state.channelScopeGaps?.[targetAccount.id] || null : null}
             userAuth={targetUserAuth}
             oauthStatus={state.channelOAuthStatus || null}
             taskContext={taskContext}
             todoNav={bossTodoNav}
             readonly={isReadonlyOffline}
+            replyDisabledReason={bossReplyGate && !bossReplyGate.allowed ? bossReplyGate.hint : ''}
             previews={bossAttachments.previews}
             onLoadAttachment={bossAttachments.handleLoadAttachment}
             onPreviewImage={bossAttachments.openPreviewImage}

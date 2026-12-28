@@ -22,6 +22,7 @@ const stubHostAdapter = {
   id: 'antigravity',
   capabilities: { livenessProbe: 'none', dispatchTransport: 'cli-session' },
   parseConversationId: (v) => String(v || ''),
+  extractMetaConversationId: (meta) => String(meta?.conversationId || ''),
 };
 
 function makeTempEnv(prefix = 'gtd-msg-attr-') {
@@ -339,7 +340,7 @@ test('shared thread: message-level raw.issueNumber overrides thread anchor for l
       replyToMessageId: escB.messageId,
       targetIssueNumber: 102,
     },
-    { _gtdIdentifyNonce: 'pane-nonce-1' }
+    { _gtdIdentifyNonce: 'pane-nonce-1', _meta: { conversationId: 'conv-ctrl' } }
   );
   const sentPayload = JSON.parse(sendRes.content[0].text);
   assert.equal(sentPayload.ok, true);
@@ -356,7 +357,7 @@ test('shared thread: message-level raw.issueNumber overrides thread anchor for l
       text: '[#102] 已有编号前缀',
       targetIssueNumber: 102,
     },
-    { _gtdIdentifyNonce: 'pane-nonce-1' }
+    { _gtdIdentifyNonce: 'pane-nonce-1', _meta: { conversationId: 'conv-ctrl' } }
   );
   assert.equal(postedMessages.at(-1).text, '[#102] 已有编号前缀');
 

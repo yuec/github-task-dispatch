@@ -679,6 +679,55 @@ server.registerTool(
       if (clientState?.connectionState !== 'online' && !CONTROL_OFFLINE_ALLOWED_ACTIONS.has(action)) {
         return buildControlOfflineResponse(action);
       }
+      const identifyNonce = normalizeIdentifyNonce(args?.identifyNonce || extra?._gtdIdentifyNonce || '');
+      if (action === 'ui_channel_send_message' && identifyNonce) {
+        let convId = stateRuntime.extractCallConversationId(extra, args?.conversationId);
+        if (!convId && clientState?.connectionState === 'online') {
+          const client = getActiveThinClient();
+          if (client && typeof client.getHandshakeStatus === 'function') {
+            try {
+              const statusRes = await client.getHandshakeStatus({ action: 'identify', nonce: identifyNonce });
+              convId = normalizeConversationId(statusRes?.identifiedSession?.conversationId || '');
+            } catch {
+              convId = '';
+            }
+          }
+        }
+        const subId = String(args?.params?.subscriptionId || '').trim();
+        const subs = Array.isArray(clientState?.scope?.subscriptions)
+          ? clientState.scope.subscriptions
+          : Array.isArray(clientState?.config?.subscriptions)
+            ? clientState.config.subscriptions
+            : [];
+        const sub = subs.find((s) => s?.id === subId) || null;
+        const localNodeId = String(clientState?.localNodeId || '').trim();
+        const boundNodeId = String(sub?.boundNodeId || sub?.nodeId || '').trim();
+        const boundConvId = normalizeConversationId(sub?.conversationId || '');
+        const isLocalControlBound = Boolean(
+          sub &&
+            sub.role === 'control' &&
+            convId &&
+            boundConvId &&
+            boundConvId === convId &&
+            (!boundNodeId || (localNodeId && boundNodeId === localNodeId))
+        );
+        if (!sub || sub.role === 'control') {
+          if (!isLocalControlBound) {
+            return jsonToolResponse(
+              {
+                ok: false,
+                code: 'CONTROL_WINDOW_REQUIRED',
+                errorCode: 'CONTROL_WINDOW_REQUIRED',
+                action,
+                error: sub?.windowBound
+                  ? '当前为只读视图，仅 Control 绑定窗口可回复'
+                  : 'Control 尚未绑定窗口，请先绑定 Control 窗口后再回复',
+              },
+              'CONTROL_WINDOW_REQUIRED (ui_channel_send_message)'
+            );
+          }
+        }
+      }
       return buildControlWritePendingResponse(action);
     }
     const entry = uiChannelActionHandlers.get(action);

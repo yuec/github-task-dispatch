@@ -75,6 +75,7 @@ export interface ChannelThreadSheetProps {
   taskContext?: ChannelThreadTaskContext | null;
   todoNav?: TodoDetailNavProps | null;
   readonly?: boolean;
+  replyDisabledReason?: string;
   previews: Record<string, ChannelAttachmentPreview>;
   onLoadAttachment: (att: ChannelAttachmentItem, msg: ChannelMessageItem, refresh?: boolean) => void;
   onPreviewImage: (att: ChannelAttachmentItem, msg: ChannelMessageItem) => void;
@@ -112,6 +113,7 @@ export function ChannelThreadSheet({
   taskContext = null,
   todoNav = null,
   readonly = false,
+  replyDisabledReason = '',
   previews,
   onLoadAttachment,
   onPreviewImage,
@@ -374,6 +376,7 @@ export function ChannelThreadSheet({
     }
   };
 
+  const replyLocked = Boolean(readonly || replyDisabledReason);
   const replyCount = messages.filter((m) => m.message_id !== threadId).length;
   const compactReplyLabel = earlier ? `${messages.length} 条` : `${replyCount} 回复`;
   const descriptionText = earlier
@@ -573,7 +576,7 @@ export function ChannelThreadSheet({
                   onLoadAttachment={onLoadAttachment}
                   onPreviewImage={onPreviewImage}
                   onOpenTask={onOpenTask}
-                  onReplyToMessage={handleSelectReplyTarget}
+                  onReplyToMessage={replyLocked ? undefined : handleSelectReplyTarget}
                   onOpenChannelSettings={
                     onOpenChannelSettings
                       ? () => onOpenChannelSettings('permissions')
@@ -594,19 +597,22 @@ export function ChannelThreadSheet({
           <>
             {quickReplies.length > 0 && (
               <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-border/60 bg-muted/20 px-3 py-1.5">
-                <span className="shrink-0 text-[10px] text-muted-foreground">快捷回复</span>
+                <span className="shrink-0 text-[10px] text-muted-foreground">
+                  {replyLocked ? '快捷回复（只读）' : '快捷回复'}
+                </span>
                 {quickReplies.map((phrase) => (
                   <Button
                     key={phrase}
                     type="button"
                     size="xs"
                     variant="outline"
-                    disabled={readonly}
-                    title={phrase}
+                    disabled={replyLocked}
+                    title={replyDisabledReason || phrase}
                     className="h-6 max-w-full truncate px-2 text-[11px]"
-                    onClick={() =>
-                      setPrefill((prev) => ({ text: phrase, token: prev.token + 1 }))
-                    }
+                    onClick={() => {
+                      if (replyLocked) return;
+                      setPrefill((prev) => ({ text: phrase, token: prev.token + 1 }));
+                    }}
                   >
                     {phrase}
                   </Button>
@@ -625,6 +631,7 @@ export function ChannelThreadSheet({
               userAuth={userAuth}
               oauthStatus={oauthStatus}
               readonly={readonly}
+              replyDisabledReason={replyDisabledReason}
               prefillText={prefill.text}
               prefillToken={prefill.token}
               replyTarget={replyTarget}
