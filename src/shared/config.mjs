@@ -1001,9 +1001,7 @@ export function bindConversation(
     windowMode = '',
     model,
     fallbackModels,
-    hostProjectId,
-    nodeId,
-    hostId,
+    hostProjectId, nodeId, hostId, centerNodeId = '', centerHostId = '', callerNodeId = '',
   }
 ) {
   const next = normalizeConfig(cfg);
@@ -1063,10 +1061,8 @@ export function bindConversation(
     const displaced =
       !isClearingMode && cleanConvId
         ? displaceConflictingBindings(next.subscriptions, {
-            targetSubId: sub.id,
-            targetMemberId: member.memberId,
-            conversationId: cleanConvId,
-            ...effectiveScope,
+            targetSubId: sub.id, targetMemberId: member.memberId, conversationId: cleanConvId,
+            ...effectiveScope, centerNodeId, centerHostId, callerNodeId,
           })
         : [];
     if (nodeId !== undefined) member.nodeId = nextBinding.nodeId;
@@ -1094,11 +1090,11 @@ export function bindConversation(
   const displaced =
     !isClearingMode && cleanConvId
       ? displaceConflictingBindings(next.subscriptions, {
-          targetSubId: sub.id,
-          conversationId: cleanConvId,
-          ...nextBinding,
+          targetSubId: sub.id, conversationId: cleanConvId, ...nextBinding,
+          centerNodeId, centerHostId, callerNodeId,
         })
       : [];
+  const wasPerRole = sub.routeMode === 'per-role';
   if (nodeId !== undefined) sub.nodeId = nextBinding.nodeId;
   if (hostId !== undefined) sub.hostId = nextBinding.hostId;
   if (targetMode === 'ephemeral') {
@@ -1106,7 +1102,10 @@ export function bindConversation(
     sub.conversationId = '';
   } else if (targetMode === 'unbind') {
     sub.conversationId = '';
-    if (sub.routeMode === 'ephemeral') {
+    if (wasPerRole) {
+      sub.nodeId = '';
+      sub.hostId = '';
+    } else if (sub.routeMode === 'ephemeral') {
       sub.routeMode = 'per-role';
     }
   } else {

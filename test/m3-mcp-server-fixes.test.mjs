@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -202,10 +203,22 @@ test('P0-3 & P1-2: ui_bind_conversation and all 8 ui_* handlers preserve caller 
   });
   saveConfig(cfg, env.cfgPath);
 
+  const lsSrv = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      conversations: [{ id: 'conv-target-B', state: { runState: 'RUN_STATE_IDLE' } }],
+    }));
+  });
+  await new Promise((resolve) => lsSrv.listen(0, '127.0.0.1', resolve));
+  const lsPort = lsSrv.address().port;
+
   const client = startMcpStdioClient({
     dataDir: env.dir,
     extraEnv: {
       ANTIGRAVITY_CONVERSATION_ID: 'conv-host-A',
+      ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsPort}`,
+      ANTIGRAVITY_CSRF_TOKEN: 'm3-test-csrf',
       GITHUB_TASK_DISPATCH_GH_BIN: ghBin,
     },
   });
@@ -250,8 +263,19 @@ test('P0-3 & P1-2: ui_bind_conversation and all 8 ui_* handlers preserve caller 
       'conv-host-A'
     );
 
-    // 3. ui_bind_conversation switching to ephemeral must keep caller currentConversationId = conv-host-A
-    const bindEphRes = await client.rpc(4, 'tools/call', {
+    // 3. Explicit unbind then switch to ephemeral keeps caller currentConversationId = conv-host-A
+    const unbindRes = await client.rpc(4, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_bind_conversation',
+        params: {
+          subscriptionId: 'sub:acme__app:worker',
+          windowMode: 'unbind',
+        },
+      },
+    });
+    assert.equal(unbindRes.result?.structuredContent?.boundConversationId, '');
+    const bindEphRes = await client.rpc(5, 'tools/call', {
       name: 'ui_action',
       arguments: {
         action: 'ui_bind_conversation',
@@ -293,6 +317,7 @@ test('P0-3 & P1-2: ui_bind_conversation and all 8 ui_* handlers preserve caller 
     }
   } finally {
     await client.close();
+    await new Promise((resolve) => lsSrv.close(resolve));
     env.cleanup();
   }
 });

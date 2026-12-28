@@ -3653,11 +3653,21 @@ test('Wave 2/2 (#271) MCP Thin Client write passthrough: ui_get_state({ identify
   assert.equal(rogueGet.body?.identifiedSession, null);
   assert.equal(rogueGet.body?.controlOnline, true);
 
-  // 3. Protocol error passthrough: CONTROL_ROLE_PROTECTED, MEMBER_ID_REQUIRED, MISSING_RELEASE_SELECTOR.
-  const protectedRes = parseToolPayload(
+  // 3. Protocol error passthrough: ROLE_ALREADY_BOUND, CONTROL_ROLE_PROTECTED, MEMBER_ID_REQUIRED, MISSING_RELEASE_SELECTOR.
+  const alreadyBoundRes = parseToolPayload(
     await mcp.rpc('tools/call', {
       name: 'ui_action',
       arguments: { action: 'ui_bind_conversation', params: { subscriptionId: 'sub:a:ctrl', conversationId: 'conv-steal' } },
+    })
+  );
+  assert.equal(alreadyBoundRes.body?.ok, false);
+  assert.equal(alreadyBoundRes.body?.code, 'ROLE_ALREADY_BOUND');
+  assert.equal(alreadyBoundRes.body?.errorCode, 'ROLE_ALREADY_BOUND');
+
+  const protectedRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_delete_subscription', params: { subscriptionId: 'sub:a:ctrl' } },
     })
   );
   assert.equal(protectedRes.body?.ok, false);

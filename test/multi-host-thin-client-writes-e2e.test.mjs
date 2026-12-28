@@ -618,7 +618,18 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
   );
   thinCtrlSameUuidMount.unmount();
 
-  // Switch Judge to ephemeral via ui_bind_conversation and verify both sides reflect ephemeral
+  // Unbind Judge first, then switch Judge to ephemeral via ui_bind_conversation and verify both sides reflect ephemeral
+  const unbindJudgeRes = parseToolBody(
+    await handleThinClientUiAction({
+      action: 'ui_bind_conversation',
+      args: { action: 'ui_bind_conversation', params: { subscriptionId: 'sub:alpha:judge', windowMode: 'unbind' } },
+      extra: {},
+      cfg: thinCfg,
+      hostAdapter: codexAdapter,
+      getActiveThinClient,
+    })
+  );
+  assert.equal(unbindJudgeRes.ok, true);
   const ephemRes = parseToolBody(
     await handleThinClientUiAction({
       action: 'ui_bind_conversation',
@@ -1002,7 +1013,61 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
     'ui_wait_handshake(bind) state must reflect bound sub:beta:judge in SCOPE_BETA'
   );
 
-  // Cross-repo displacement: bind sub:beta:judge to CONV_CODEX_JUDGE_NEW -> displaces sub:alpha:judge!
+  // Unbind sub:beta:judge first, then verify cross-repo per-role displacement protection: sub:beta:judge cannot steal CONV_CODEX_JUDGE_NEW while sub:alpha:judge holds it
+  const unbindBetaJudgeRes = parseToolBody(
+    await handleThinClientUiAction({
+      action: 'ui_bind_conversation',
+      args: {
+        action: 'ui_bind_conversation',
+        params: { subscriptionId: 'sub:beta:judge', windowMode: 'unbind' },
+      },
+      extra: {},
+      cfg: thinCfg,
+      hostAdapter: codexAdapter,
+      getActiveThinClient,
+    })
+  );
+  assert.equal(unbindBetaJudgeRes.ok, true);
+  const blockedCrossBindRes = parseToolBody(
+    await handleThinClientUiAction({
+      action: 'ui_bind_conversation',
+      args: {
+        action: 'ui_bind_conversation',
+        params: { subscriptionId: 'sub:beta:judge', windowMode: 'bound', conversationId: CONV_CODEX_JUDGE_NEW },
+      },
+      extra: {},
+      cfg: thinCfg,
+      hostAdapter: codexAdapter,
+      getActiveThinClient,
+    })
+  );
+  assert.equal(blockedCrossBindRes.ok, false);
+  assert.equal(blockedCrossBindRes.code, 'ROLE_ALREADY_BOUND');
+  assert.equal(blockedCrossBindRes.subscriptionId, 'sub:alpha:judge');
+  assert.equal(loadConfig(configPath).subscriptions.find((s) => s.id === 'sub:alpha:judge')?.conversationId, CONV_CODEX_JUDGE_NEW);
+
+  // Explicit unbind of sub:alpha:judge clears it on Thin Client & Control and lets sub:beta:judge bind CONV_CODEX_JUDGE_NEW
+  const unbindAlphaJudgeRes = parseToolBody(
+    await handleThinClientUiAction({
+      action: 'ui_bind_conversation',
+      args: {
+        action: 'ui_bind_conversation',
+        params: { subscriptionId: 'sub:alpha:judge', windowMode: 'unbind' },
+      },
+      extra: {},
+      cfg: thinCfg,
+      hostAdapter: codexAdapter,
+      getActiveThinClient,
+    })
+  );
+  assert.equal(unbindAlphaJudgeRes.ok, true);
+  await waitUntil(async () => {
+    const aSnap = await client.fetchScopeState(SCOPE_ALPHA);
+    const j = (aSnap?.scope?.subscriptions || []).find((s) => s.id === 'sub:alpha:judge');
+    return j && j.windowBound === false;
+  });
+  assert.equal(loadConfig(configPath).subscriptions.find((s) => s.id === 'sub:alpha:judge')?.conversationId, '');
+
   const crossBindRes = parseToolBody(
     await handleThinClientUiAction({
       action: 'ui_bind_conversation',
@@ -1017,17 +1082,7 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
     })
   );
   assert.equal(crossBindRes.ok, true);
-  assert.ok(
-    (crossBindRes.displaced || []).some((d) => d.subscriptionId === 'sub:alpha:judge'),
-    'Cross-repo bind must displace sub:alpha:judge'
-  );
-  // Wait for SSE invalidation to settle and verify SCOPE_ALPHA Judge is unbound on Thin Client & Control
-  await waitUntil(async () => {
-    const aSnap = await client.fetchScopeState(SCOPE_ALPHA);
-    const j = (aSnap?.scope?.subscriptions || []).find((s) => s.id === 'sub:alpha:judge');
-    return j && j.windowBound === false;
-  });
-  assert.equal(loadConfig(configPath).subscriptions.find((s) => s.id === 'sub:alpha:judge')?.conversationId, '');
+  assert.equal(loadConfig(configPath).subscriptions.find((s) => s.id === 'sub:beta:judge')?.conversationId, CONV_CODEX_JUDGE_NEW);
 
   // ui_save_subscription create + ui_delete_subscription delete in SCOPE_BETA
   const createCustomRes = parseToolBody(

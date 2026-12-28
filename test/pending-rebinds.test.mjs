@@ -455,11 +455,11 @@ test('AC-1/AC-3: Control bind routes queue when busy, preserve omitted model fie
   });
   t.after(() => srvRunning.close());
   const busyCenter = await signedPost(srvRunning, center, center, '/v1/roles/bind', {
-    nodeId: center.nodeId, subscriptionId: 'sub:alpha:planner', hostId: 'antigravity', conversationId: 'conv-plan-center-2',
+    nodeId: center.nodeId, subscriptionId: 'sub:alpha:planner', windowMode: 'unbind',
   });
   assert.equal(busyCenter.status, 200);
   assert.equal(busyCenter.body.pending, true);
-  assert.equal(busyCenter.body.pendingRebind?.targetConversationId, 'conv-plan-center-2');
+  assert.equal(busyCenter.body.pendingRebind?.windowMode, 'unbind');
   assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner').conversationId, 'conv-plan-center-1');
   await srvRunning.close();
 
@@ -539,14 +539,15 @@ test('AC-1/AC-3: Control bind routes queue when busy, preserve omitted model fie
   assert.equal(db.getKv('pending_rebinds', {})['sub:alpha:worker:w-a'], undefined);
   assert.ok(srv.events.getEventsSince({ sinceSeq: seqNoop }).events.some((e) => e.type === 'binding_updated'));
 
-  // Remote target unbind preserves original remote nodeId/hostId; unbind on already unbound is noop
+  // Remote per-role unbind clears all 3 fields (conversationId/nodeId/hostId); unbind on already unbound is noop
   const remoteUnbind = await signedPost(srv, center, nodeB, '/v1/roles/bind', {
     nodeId: nodeB.nodeId, subscriptionId: 'sub:alpha:control', windowMode: 'unbind',
   });
   assert.equal(remoteUnbind.status, 200);
   const ctrlAfterUnbind = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:control');
-  assert.equal(ctrlAfterUnbind.nodeId, nodeB.nodeId);
-  assert.equal(ctrlAfterUnbind.hostId, 'antigravity');
+  assert.equal(ctrlAfterUnbind.nodeId, '');
+  assert.equal(ctrlAfterUnbind.hostId, '');
+  assert.equal(ctrlAfterUnbind.conversationId, '');
   const unbindAgain = await signedPost(srv, center, nodeB, '/v1/roles/bind', {
     nodeId: nodeB.nodeId, subscriptionId: 'sub:alpha:control', windowMode: 'unbind',
   });
@@ -558,8 +559,6 @@ test('AC-1/AC-3: Control bind routes queue when busy, preserve omitted model fie
   });
   assert.equal(remoteEph.status, 200);
   const ctrlAfterEph = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:control');
-  assert.equal(ctrlAfterEph.nodeId, nodeB.nodeId);
-  assert.equal(ctrlAfterEph.hostId, 'antigravity');
   assert.equal(ctrlAfterEph.routeMode, 'ephemeral');
 });
 
@@ -715,12 +714,11 @@ test('AC-1/AC-2/AC-3: Local state snapshot, role actions, opBindConversation, ui
   assert.ok(roleHandlers.has('ui_pending_rebind'), 'role.mjs must register ui_pending_rebind');
 
   const uiBindRes = await roleHandlers.get('ui_bind_conversation').handler({
-    subscriptionId: 'sub:alpha:planner', conversationId: 'conv-plan-ui-queued', windowMode: 'bound',
+    subscriptionId: 'sub:alpha:planner', windowMode: 'unbind',
   }, {});
   assert.equal(uiBindRes.structuredContent.pending, true);
-  assert.equal(uiBindRes.structuredContent.pendingRebind?.targetHostId, 'antigravity');
+  assert.equal(uiBindRes.structuredContent.pendingRebind?.windowMode, 'unbind');
   assert.ok(Array.isArray(uiBindRes.structuredContent.state?.pendingRebinds));
-  assert.equal((db.getKv('conversation_repo_bindings', {}) || {})['conv-plan-ui-queued'], undefined);
 
   // ui_wait_handshake returns immediately with matched: true, pending: true
   const coordinator = createHandshakeWaitCoordinator({ stateRuntime });
@@ -730,17 +728,25 @@ test('AC-1/AC-2/AC-3: Local state snapshot, role actions, opBindConversation, ui
   }, {});
   assert.equal(waitRes.structuredContent.matched, true);
   assert.equal(waitRes.structuredContent.pending, true);
-  assert.equal(waitRes.structuredContent.pendingRebind?.targetConversationId, 'conv-plan-ui-queued');
+  assert.equal(waitRes.structuredContent.pendingRebind?.windowMode, 'unbind');
 
   // ui_pending_rebind cancel & opBindConversation pending/noop
   const cancelUi = await roleHandlers.get('ui_pending_rebind').handler({ subscriptionId: 'sub:alpha:planner', action: 'cancel' }, {});
   assert.equal(cancelUi.structuredContent.pendingRebind, null);
 
   const opPending = await opBindConversation(db, readDiskConfig(cfgPath), {
-    subscriptionId: 'sub:alpha:planner', conversationId: 'conv-plan-op-queued', windowMode: 'bound', hostAdapter, configPath: cfgPath,
+    subscriptionId: 'sub:alpha:worker', memberId: 'w-a', conversationId: 'conv-wa-op-queued', windowMode: 'bound', hostAdapter, configPath: cfgPath,
   });
-  assert.equal(opPending.pending, true);
-  assert.equal(opPending.pendingRebind?.targetHostId, 'antigravity');
+  // w-a is idle so let's acquire occupancy on w-a first to test opBindConversation + window_handshake pending
+  db.acquireOccupancy({
+    memberId: 'w-a', subscriptionId: 'sub:alpha:worker', scopeKey: SCOPE_ALPHA, repo: 'acme/alpha',
+    number: 89, slot: 'default', unit: 'Worker-1', conversationId: 'conv-wa-op-queued',
+  });
+  const opWaPending = await opBindConversation(db, readDiskConfig(cfgPath), {
+    subscriptionId: 'sub:alpha:worker', memberId: 'w-a', conversationId: 'conv-wa-op-queued-2', windowMode: 'bound', hostAdapter, configPath: cfgPath,
+  });
+  assert.equal(opWaPending.pending, true);
+  assert.equal(opWaPending.pendingRebind?.targetHostId, 'antigravity');
   const opNoop = await opBindConversation(db, readDiskConfig(cfgPath), {
     subscriptionId: 'sub:alpha:planner', conversationId: 'conv-plan-center-1', windowMode: 'bound',
     model: 'pro', fallbackModels: [' flash ', 'flash', 'pro'], hostAdapter, configPath: cfgPath,
@@ -760,7 +766,7 @@ test('AC-1/AC-2/AC-3: Local state snapshot, role actions, opBindConversation, ui
 
   const wsPending = await client.call('tools/call', {
     name: 'window_handshake',
-    arguments: { action: 'bind', subscriptionId: 'sub:alpha:planner', conversationId: 'conv-ws-pending-1' },
+    arguments: { action: 'bind', subscriptionId: 'sub:alpha:worker', memberId: 'w-a', conversationId: 'conv-ws-pending-1' },
   });
   const wsPendingData = wsPending.structuredContent || JSON.parse(wsPending.content?.[0]?.text || '{}');
   assert.equal(wsPendingData.pending, true);
@@ -923,7 +929,7 @@ test('AC-1/AC-2/AC-3 Judge regressions: CLI probe, cross-node redaction, local p
   };
 
   const cliRunning = await runCli(
-    ['window', 'bind', '--sub', 'sub:alpha:planner', '--conversation', 'conv-cli-run'],
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--mode', 'unbind'],
     { env: cliEnv, configPath: cfgPath }
   );
   assert.equal(cliRunning.data.pending, true);
@@ -931,13 +937,17 @@ test('AC-1/AC-2/AC-3 Judge regressions: CLI probe, cross-node redaction, local p
 
   lsMode = 'unavailable';
   const cliUnavail = await runCli(
-    ['window', 'bind', '--sub', 'sub:alpha:planner', '--conversation', 'conv-cli-unavail'],
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--mode', 'unbind'],
     { env: cliEnv, configPath: cfgPath }
   );
   assert.equal(cliUnavail.data.pending, true);
   assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner').conversationId, 'conv-plan-center-1');
 
   lsMode = 'idle';
+  await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--mode', 'unbind'],
+    { env: cliEnv, configPath: cfgPath }
+  );
   const cliIdle = await runCli(
     ['window', 'bind', '--sub', 'sub:alpha:planner', '--conversation', 'conv-cli-idle'],
     { env: cliEnv, configPath: cfgPath }
@@ -1168,27 +1178,31 @@ test('AC-1/AC-2/AC-3 Judge Round-2 regressions: mixed-host CLI liveness, tx disp
 
   lsProbeCount = 0;
   const mixedQueue = await runCli(
-    ['window', 'bind', '--sub', 'sub:alpha:planner', '--conversation', 'conv-mixed-agy-1'],
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--mode', 'unbind'],
     { env: mixedCliEnv, configPath: cfgPath }
   );
   assert.ok(lsProbeCount >= 1, 'mixed env without --host must still probe Antigravity LS');
   assert.equal(mixedQueue.data.pending, true);
-  assert.equal(mixedQueue.data.pendingRebind?.targetHostId, 'antigravity');
+  assert.equal(mixedQueue.data.pendingRebind?.windowMode, 'unbind');
   const plannerAfterMixed = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner');
   assert.equal(plannerAfterMixed.hostId, 'antigravity');
   assert.equal(plannerAfterMixed.conversationId, 'conv-plan-center-1');
 
   lsProbeCount = 0;
   const crossHostQueue = await runCli(
-    ['window', 'bind', '--sub', 'sub:alpha:planner', '--host', 'codex', '--conversation', 'conv-mixed-codex-1'],
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--host', 'codex', '--mode', 'unbind'],
     { env: mixedCliEnv, configPath: cfgPath }
   );
   assert.ok(lsProbeCount >= 1, 'explicit --host codex must still probe currently bound Antigravity session');
   assert.equal(crossHostQueue.data.pending, true);
-  assert.equal(crossHostQueue.data.pendingRebind?.targetHostId, 'codex');
+  assert.equal(crossHostQueue.data.pendingRebind?.windowMode, 'unbind');
   assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner').hostId, 'antigravity');
 
   lsMode = 'idle';
+  await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--mode', 'unbind'],
+    { env: mixedCliEnv, configPath: cfgPath }
+  );
   const crossHostIdle = await runCli(
     ['window', 'bind', '--sub', 'sub:alpha:planner', '--host', 'codex', '--conversation', 'conv-mixed-codex-idle'],
     { env: mixedCliEnv, configPath: cfgPath }
@@ -1198,7 +1212,13 @@ test('AC-1/AC-2/AC-3 Judge Round-2 regressions: mixed-host CLI liveness, tx disp
   assert.equal(plannerAfterCodex.hostId, 'codex');
   assert.equal(plannerAfterCodex.conversationId, 'conv-mixed-codex-idle');
 
-  // Restore planner back to antigravity for subsequent assertions
+  // Restore planner back to antigravity after unbind for subsequent assertions
+  await opBindConversation(db, readDiskConfig(cfgPath), {
+    subscriptionId: 'sub:alpha:planner',
+    windowMode: 'unbind',
+    livenessProbe: 'none',
+    configPath: cfgPath,
+  });
   await runCli(
     ['window', 'bind', '--sub', 'sub:alpha:planner', '--host', 'antigravity', '--conversation', 'conv-plan-center-1'],
     { env: mixedCliEnv, configPath: cfgPath }
@@ -1421,7 +1441,7 @@ test('AC-1/AC-3 Judge Round-3 regressions: implicit Center empty hostId probes a
     ANTIGRAVITY_CSRF_TOKEN: 'round3-mock-csrf',
   };
 
-  // 1. RUNNING -> both implicit (hostId='') and explicit (hostId='antigravity') probe LS once and queue pendingRebind
+  // 1. RUNNING -> both implicit (hostId='') and explicit (hostId='antigravity') probe LS once and queue unbind pendingRebind
   lsMode = 'running';
   for (const [subId, origConv, origHost] of [
     ['sub:alpha:planner-implicit', 'conv-implicit-host', ''],
@@ -1429,12 +1449,12 @@ test('AC-1/AC-3 Judge Round-3 regressions: implicit Center empty hostId probes a
   ]) {
     lsProbeCount = 0;
     const res = await runCli(
-      ['window', 'bind', '--sub', subId, '--host', 'codex', '--conversation', 'conv-codex-busy'],
+      ['window', 'bind', '--sub', subId, '--host', 'codex', '--mode', 'unbind'],
       { env: cliEnv, configPath: cfgPath }
     );
     assert.equal(lsProbeCount, 1, `${subId} RUNNING must probe active Center LS once`);
     assert.equal(res.data.pending, true);
-    assert.equal(res.data.pendingRebind?.targetHostId, 'codex');
+    assert.equal(res.data.pendingRebind?.windowMode, 'unbind');
     const diskSub = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === subId);
     assert.equal(diskSub.hostId, origHost);
     assert.equal(diskSub.conversationId, origConv);
@@ -1448,31 +1468,40 @@ test('AC-1/AC-3 Judge Round-3 regressions: implicit Center empty hostId probes a
   ]) {
     lsProbeCount = 0;
     const res = await runCli(
-      ['window', 'bind', '--sub', subId, '--host', 'codex', '--conversation', 'conv-codex-unavail'],
+      ['window', 'bind', '--sub', subId, '--host', 'codex', '--mode', 'unbind'],
       { env: cliEnv, configPath: cfgPath }
     );
     assert.equal(lsProbeCount, 1, `${subId} unavailable must probe active Center LS once`);
     assert.equal(res.data.pending, true);
-    assert.equal(res.data.pendingRebind?.targetHostId, 'codex');
+    assert.equal(res.data.pendingRebind?.windowMode, 'unbind');
     const diskSub = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === subId);
     assert.equal(diskSub.hostId, origHost);
     assert.equal(diskSub.conversationId, origConv);
   }
 
-  // 3. IDLE + same conversationId, switching host to --host codex -> NOT noop, updates hostId='codex'
+  // 3. IDLE + same conversationId, switching host to --host codex -> 409 ROLE_ALREADY_BOUND without unbind; after unbind -> binds codex
   lsMode = 'idle';
   for (const [subId, origConv] of [
     ['sub:alpha:planner-implicit', 'conv-implicit-host'],
     ['sub:alpha:planner-explicit', 'conv-explicit-host'],
   ]) {
     lsProbeCount = 0;
+    await assert.rejects(
+      () =>
+        runCli(
+          ['window', 'bind', '--sub', subId, '--host', 'codex', '--conversation', origConv],
+          { env: cliEnv, configPath: cfgPath }
+        ),
+      (err) => err?.code === 'ROLE_ALREADY_BOUND'
+    );
+    assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === subId).conversationId, origConv);
+    await runCli(['window', 'bind', '--sub', subId, '--mode', 'unbind'], { env: cliEnv, configPath: cfgPath });
     const res = await runCli(
       ['window', 'bind', '--sub', subId, '--host', 'codex', '--conversation', origConv],
       { env: cliEnv, configPath: cfgPath }
     );
-    assert.equal(lsProbeCount, 1, `${subId} same-ID cross-host switch must probe active Center LS once`);
     assert.equal(res.data.pending, false);
-    assert.equal(res.data.noop, false, `${subId} cross-host switch must NOT be treated as noop`);
+    assert.equal(res.data.noop, false);
     const diskSub = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === subId);
     assert.equal(diskSub.hostId, 'codex');
     assert.equal(diskSub.conversationId, origConv);
@@ -1489,12 +1518,16 @@ test('AC-1/AC-3 Judge Round-3 regressions: implicit Center empty hostId probes a
   assert.equal(implicitSameHostNoop.data.noop, true, 'same conversationId without --host on Center antigravity is noop');
   assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner-implicit').hostId, '');
 
+  await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner-implicit', '--mode', 'unbind'],
+    { env: cliEnv, configPath: cfgPath }
+  );
   lsProbeCount = 0;
   const implicitIdleNewConv = await runCli(
     ['window', 'bind', '--sub', 'sub:alpha:planner-implicit', '--host', 'codex', '--conversation', 'conv-codex-idle-new'],
     { env: cliEnv, configPath: cfgPath }
   );
-  assert.equal(lsProbeCount, 1);
+  assert.equal(lsProbeCount, 0);
   assert.equal(implicitIdleNewConv.data.pending, false);
   assert.equal(implicitIdleNewConv.data.noop, false);
   const diskAfterIdleNew = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner-implicit');
@@ -1604,15 +1637,29 @@ test('AC-3 r3 CLI explicit --conversation anti-pollution regression matrix', asy
   assert.equal(sameConvRunning.data.noop, true, 'same-value explicit --conversation while RUNNING must be noop without pendingRebind');
   assert.equal(db.getKv('pending_rebinds', {})['sub:alpha:planner:'], undefined);
 
-  // 2. window bind different-value control (CODEX_THREAD_ID !== --conversation, no --host, no GTD_HOST_ID)
+  // 2. window bind different-value requires explicit unbind first (409 ROLE_ALREADY_BOUND without unbind)
   reseedPlanner();
   lsMode = 'idle';
+  lsProbeCount = 0;
+  await assert.rejects(
+    () =>
+      runCli(
+        ['window', 'bind', '--sub', 'sub:alpha:planner', '--conversation', 'conv-plan-new-2'],
+        { env: buildCleanCliEnv({ CODEX_THREAD_ID: 'cx-other-999' }), configPath: cfgPath }
+      ),
+    (err) => err?.code === 'ROLE_ALREADY_BOUND'
+  );
+  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner').conversationId, 'conv-plan-center-1');
+  await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--mode', 'unbind'],
+    { env: buildCleanCliEnv({ CODEX_THREAD_ID: 'cx-other-999' }), configPath: cfgPath }
+  );
   lsProbeCount = 0;
   const diffConvIdle = await runCli(
     ['window', 'bind', '--sub', 'sub:alpha:planner', '--conversation', 'conv-plan-new-2'],
     { env: buildCleanCliEnv({ CODEX_THREAD_ID: 'cx-other-999' }), configPath: cfgPath }
   );
-  assert.equal(lsProbeCount, 1);
+  assert.equal(lsProbeCount, 0);
   assert.equal(diffConvIdle.data.pending, false);
   assert.equal(diffConvIdle.data.noop, false);
   const diskAfterDiff = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner');
@@ -1633,10 +1680,9 @@ test('AC-3 r3 CLI explicit --conversation anti-pollution regression matrix', asy
     assert.equal(getIdentifyNonceResult(db, nonce)?.host, undefined, `${label}: identify_nonces KV must omit host`);
   }
 
-  // 4. Clearing mode isolation (--mode ephemeral / unbind and whitespace-padded variants, LS idle)
+  // 4. Clearing mode isolation (--mode unbind clears 3 fields; bound per-role cannot switch directly to ephemeral; unbound -> ephemeral works)
   lsMode = 'idle';
-  for (const rawMode of ['ephemeral', 'unbind', ' ephemeral ', ' unbind ']) {
-    const trimmedMode = rawMode.trim();
+  for (const rawMode of ['unbind', ' unbind ']) {
     for (const extraConvArgs of [[], ['--conversation', 'cx-clear-1']]) {
       reseedPlanner();
       const clearRes = await runCli(
@@ -1646,33 +1692,53 @@ test('AC-3 r3 CLI explicit --conversation anti-pollution regression matrix', asy
       assert.equal(clearRes.data.pending, false, `mode=${JSON.stringify(rawMode)} must not queue pendingRebind`);
       assert.equal(clearRes.data.host, undefined, `mode=${JSON.stringify(rawMode)} must not leak env host`);
       const diskSub = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner');
-      assert.equal(diskSub.hostId, 'antigravity', `mode=${JSON.stringify(rawMode)} must preserve antigravity hostId`);
+      assert.equal(diskSub.hostId, '', `mode=${JSON.stringify(rawMode)} must clear hostId on per-role`);
+      assert.equal(diskSub.nodeId, '', `mode=${JSON.stringify(rawMode)} must clear nodeId on per-role`);
       assert.equal(diskSub.conversationId, '', `mode=${JSON.stringify(rawMode)} must clear conversationId`);
-      if (trimmedMode === 'ephemeral') {
-        assert.equal(diskSub.routeMode, 'ephemeral');
-      } else {
-        assert.equal(diskSub.routeMode, 'per-role');
-      }
+      assert.equal(diskSub.routeMode, 'per-role');
     }
+  }
+  for (const rawMode of ['ephemeral', ' ephemeral ']) {
+    reseedPlanner();
+    await assert.rejects(
+      () =>
+        runCli(
+          ['window', 'bind', '--sub', 'sub:alpha:planner', '--mode', rawMode],
+          { env: buildCleanCliEnv({ CODEX_THREAD_ID: 'cx-clear-1' }), configPath: cfgPath }
+        ),
+      (err) => err?.code === 'ROLE_ALREADY_BOUND'
+    );
+    await runCli(['window', 'bind', '--sub', 'sub:alpha:planner', '--mode', 'unbind'], { env: buildCleanCliEnv(), configPath: cfgPath });
+    const clearEph = await runCli(
+      ['window', 'bind', '--sub', 'sub:alpha:planner', '--mode', rawMode, '--conversation', 'cx-clear-1'],
+      { env: buildCleanCliEnv({ CODEX_THREAD_ID: 'cx-clear-1' }), configPath: cfgPath }
+    );
+    assert.equal(clearEph.data.pending, false);
+    assert.equal(clearEph.data.host, undefined);
+    const diskEph = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner');
+    assert.equal(diskEph.routeMode, 'ephemeral');
+    assert.equal(diskEph.conversationId, '');
   }
 
   // 5. Positive preservation controls
-  // 5a. Explicit --host codex --conversation conv-plan-center-1 (no GTD_HOST_ID, no CODEX_THREAD_ID, LS idle)
+  // 5a. Explicit --host codex --conversation conv-plan-center-1 after unbind
   reseedPlanner();
   lsMode = 'idle';
+  await runCli(['window', 'bind', '--sub', 'sub:alpha:planner', '--mode', 'unbind'], { env: buildCleanCliEnv(), configPath: cfgPath });
   lsProbeCount = 0;
   const explicitCodex = await runCli(
     ['window', 'bind', '--sub', 'sub:alpha:planner', '--host', 'codex', '--conversation', 'conv-plan-center-1'],
     { env: buildCleanCliEnv(), configPath: cfgPath }
   );
-  assert.equal(lsProbeCount, 1);
+  assert.equal(lsProbeCount, 0);
   assert.equal(explicitCodex.data.pending, false);
   assert.equal(explicitCodex.data.noop, false);
   assert.equal(explicitCodex.data.host, 'codex');
   assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner').hostId, 'codex');
 
-  // 5b. Omit --conversation with CODEX_THREAD_ID='cx-auto-1' (no --host, no GTD_HOST_ID, LS idle)
+  // 5b. Omit --conversation with CODEX_THREAD_ID='cx-auto-1' after unbind (no --host, no GTD_HOST_ID, LS idle)
   reseedPlanner();
+  await runCli(['window', 'bind', '--sub', 'sub:alpha:planner', '--mode', 'unbind'], { env: buildCleanCliEnv(), configPath: cfgPath });
   const autoIdentify = await runCli(
     ['window', 'identify', '--nonce', 'nonce-r3-auto-1'],
     { env: buildCleanCliEnv({ CODEX_THREAD_ID: 'cx-auto-1' }), configPath: cfgPath }
@@ -1694,8 +1760,9 @@ test('AC-3 r3 CLI explicit --conversation anti-pollution regression matrix', asy
   assert.equal(diskAfterAuto.hostId, 'codex');
   assert.equal(diskAfterAuto.conversationId, 'cx-auto-1');
 
-  // 5c. GTD_HOST_ID=codex + --conversation cx-same (no --host) resolves hostId='codex' via centerAdapter
+  // 5c. GTD_HOST_ID=codex + --conversation cx-same after unbind resolves hostId='codex' via centerAdapter
   reseedPlanner();
+  await runCli(['window', 'bind', '--sub', 'sub:alpha:planner', '--mode', 'unbind'], { env: buildCleanCliEnv(), configPath: cfgPath });
   const envHostBind = await runCli(
     ['window', 'bind', '--sub', 'sub:alpha:planner', '--conversation', 'cx-same'],
     { env: buildCleanCliEnv({ GTD_HOST_ID: 'codex' }), configPath: cfgPath }
@@ -1766,7 +1833,18 @@ test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides s
     true
   );
 
-  // 1a. AC-1: Center ui_bind_conversation omitting nodeId/hostId overwrites nodeA/codex on per-role judge
+  // 1a. AC-1: Bound remote per-role judge rejects direct Center overwrite (ROLE_ALREADY_BOUND);
+  // after unbind (or when legacy empty convId has stale nodeId/hostId), Center ui_bind_conversation omitting nodeId/hostId overrides nodeA/codex
+  const blockedJudge = await roleHandlers.get('ui_bind_conversation').handler({
+    subscriptionId: 'sub:alpha:judge',
+    conversationId: 'conv-center-agy-1',
+    windowMode: 'bound',
+  }, {});
+  assert.equal(blockedJudge.structuredContent.ok, false);
+  assert.equal(blockedJudge.structuredContent.code, 'ROLE_ALREADY_BOUND');
+
+  // Seed legacy empty convId with stale nodeA/codex -> Center local rebind omitting nodeId/hostId overrides stale remote nodeId/hostId
+  seedRemoteJudge('');
   const rebindJudge = await roleHandlers.get('ui_bind_conversation').handler({
     subscriptionId: 'sub:alpha:judge',
     conversationId: 'conv-center-agy-1',
@@ -1796,8 +1874,12 @@ test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides s
     false
   );
 
-  // 1b. Same conversationId switch from remote (nodeA, codex) to Center must NOT be noop
+  // 1b. Unbind remote (nodeA, codex) judge then bind same conversationId on Center must NOT be noop
   seedRemoteJudge('conv-shared-switch');
+  await roleHandlers.get('ui_bind_conversation').handler({
+    subscriptionId: 'sub:alpha:judge',
+    windowMode: 'unbind',
+  }, {});
   const sameConvSwitch = await roleHandlers.get('ui_bind_conversation').handler({
     subscriptionId: 'sub:alpha:judge',
     conversationId: 'conv-shared-switch',
@@ -1824,8 +1906,8 @@ test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides s
   assert.equal(waEvt?.nodeId, center.nodeId);
   assert.equal(waEvt?.hostId, 'antigravity');
 
-  // 1d. Busy queue -> promotePendingRebind preserves Center targetNodeId/targetHostId override
-  seedRemoteJudge('conv-remote-busy');
+  // 1d. Busy queue -> promotePendingRebind preserves Center targetNodeId/targetHostId override (when unbound with active occupancy)
+  seedRemoteJudge('');
   db.acquireOccupancy({
     memberId: 'judge-slot',
     subscriptionId: 'sub:alpha:judge',
@@ -1858,8 +1940,8 @@ test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides s
   assert.equal(judgePromoted.hostId, 'antigravity');
   assert.equal(judgePromoted.conversationId, 'conv-center-promoted');
 
-  // 2. AC-2: opBindConversation omitting nodeId overrides old remote nodeId/hostId (both clustered and standalone)
-  seedRemoteJudge('conv-remote-cli-before');
+  // 2. AC-2: opBindConversation omitting nodeId overrides stale remote nodeId/hostId (both clustered and standalone)
+  seedRemoteJudge('');
   const opResClustered = await opBindConversation(db, readDiskConfig(cfgPath), {
     subscriptionId: 'sub:alpha:judge',
     conversationId: 'conv-op-center-1',
@@ -1879,7 +1961,7 @@ test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides s
   const standaloneDb = new DispatchDb(path.join(standaloneDir, 'dispatch.db'));
   t.after(() => standaloneDb.close());
   const standaloneCfgPath = path.join(standaloneDir, 'config.json');
-  const seedStandaloneRemote = () => {
+  const seedStandaloneRemote = (convId = 'conv-stale-remote') => {
     saveConfig(normalizeConfig({
       version: 1,
       repos: [{ id: `repo:${SCOPE_ALPHA}`, scopeKey: SCOPE_ALPHA, repo: 'acme/alpha', localPath: path.join(standaloneDir, 'repo'), enabled: true }],
@@ -1893,12 +1975,12 @@ test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides s
         routeMode: 'per-role',
         nodeId: nodeA.nodeId,
         hostId: 'codex',
-        conversationId: 'conv-stale-remote',
+        conversationId: convId,
         enabled: true,
       }],
     }), standaloneCfgPath);
   };
-  seedStandaloneRemote();
+  seedStandaloneRemote('');
   const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
   process.env.GITHUB_TASK_DISPATCH_DATA_DIR = standaloneDir;
   closeSharedDb();
@@ -1935,7 +2017,7 @@ test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides s
   );
 
   // Standalone queued pendingRebind -> promotePendingRebind must also clear nodeId to ''
-  seedStandaloneRemote();
+  seedStandaloneRemote('');
   standaloneDb.acquireOccupancy({
     memberId: 'judge-slot',
     subscriptionId: 'sub:alpha:judge',
@@ -1968,7 +2050,7 @@ test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides s
   assert.equal(standaloneAfterPromo.hostId, 'antigravity');
   assert.equal(standaloneAfterPromo.conversationId, 'conv-standalone-queued');
 
-  seedStandaloneRemote();
+  seedStandaloneRemote('');
   const standaloneOpRes = await opBindConversation(standaloneDb, readDiskConfig(standaloneCfgPath), {
     subscriptionId: 'sub:alpha:judge',
     conversationId: 'conv-standalone-op-1',
@@ -1981,31 +2063,50 @@ test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides s
   assert.equal(standaloneAfterOp.nodeId, '');
   assert.equal(standaloneAfterOp.hostId, 'antigravity');
 
-  // 3. AC-3: Clearing modes (unbind / ephemeral) and explicit remote nodeId/hostId preserve remote target
+  // 3. AC-3: per-role unbind clears all 3 fields; ephemeral (after unbind) preserves remote target; pool member unbind/ephemeral preserves remote target
   process.env.GITHUB_TASK_DISPATCH_DATA_DIR = centerDir;
   closeSharedDb();
+  seedRemoteJudge('conv-remote-clear-preserve');
+  await roleHandlers.get('ui_bind_conversation').handler({
+    subscriptionId: 'sub:alpha:judge',
+    windowMode: 'unbind',
+  }, {});
+  const afterUiUnbind = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
+  assert.equal(afterUiUnbind.nodeId, '', 'per-role unbind must clear remote nodeId');
+  assert.equal(afterUiUnbind.hostId, '', 'per-role unbind must clear remote hostId');
+  assert.equal(afterUiUnbind.conversationId, '');
+
+  seedRemoteJudge('conv-remote-op-clear-preserve');
+  await opBindConversation(db, readDiskConfig(cfgPath), {
+    subscriptionId: 'sub:alpha:judge',
+    windowMode: 'unbind',
+    hostAdapter,
+    configPath: cfgPath,
+  });
+  const afterOpUnbind = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
+  assert.equal(afterOpUnbind.nodeId, '', 'opBindConversation per-role unbind must clear remote nodeId');
+  assert.equal(afterOpUnbind.hostId, '', 'opBindConversation per-role unbind must clear remote hostId');
+  assert.equal(afterOpUnbind.conversationId, '');
+
+  // Pool member unbind/ephemeral preserves remote target (nodeA, codex)
   for (const clearMode of ['unbind', 'ephemeral']) {
-    seedRemoteJudge('conv-remote-clear-preserve');
     await roleHandlers.get('ui_bind_conversation').handler({
-      subscriptionId: 'sub:alpha:judge',
+      subscriptionId: 'sub:alpha:worker',
+      memberId: 'w-a',
+      conversationId: 'conv-wa-remote-clear',
+      nodeId: nodeA.nodeId,
+      hostId: 'codex',
+      windowMode: 'bound',
+    }, {});
+    await roleHandlers.get('ui_bind_conversation').handler({
+      subscriptionId: 'sub:alpha:worker',
+      memberId: 'w-a',
       windowMode: clearMode,
     }, {});
-    const afterUiClear = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
-    assert.equal(afterUiClear.nodeId, nodeA.nodeId, `ui ${clearMode} must preserve remote nodeId`);
-    assert.equal(afterUiClear.hostId, 'codex', `ui ${clearMode} must preserve remote hostId`);
-    assert.equal(afterUiClear.conversationId, '');
-
-    seedRemoteJudge('conv-remote-op-clear-preserve');
-    await opBindConversation(db, readDiskConfig(cfgPath), {
-      subscriptionId: 'sub:alpha:judge',
-      windowMode: clearMode,
-      hostAdapter,
-      configPath: cfgPath,
-    });
-    const afterOpClear = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
-    assert.equal(afterOpClear.nodeId, nodeA.nodeId, `opBindConversation ${clearMode} must preserve remote nodeId`);
-    assert.equal(afterOpClear.hostId, 'codex', `opBindConversation ${clearMode} must preserve remote hostId`);
-    assert.equal(afterOpClear.conversationId, '');
+    const afterPoolClear = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:worker').poolMembers.find((m) => m.memberId === 'w-a');
+    assert.equal(afterPoolClear.nodeId, nodeA.nodeId, `pool ${clearMode} must preserve remote nodeId`);
+    assert.equal(afterPoolClear.hostId, 'codex', `pool ${clearMode} must preserve remote hostId`);
+    assert.equal(afterPoolClear.conversationId, '');
   }
 
   const explicitRemoteBind = await roleHandlers.get('ui_bind_conversation').handler({
@@ -2063,13 +2164,12 @@ test('Issue #311 AC-4: isBindingTargetBusy expires stale queued/started dispatch
   });
   assert.equal(check({ subscription: plannerSub, member: null }), false, 'stale non-pool queued must not block');
 
-  // Direct rebind succeeds immediately when only stale queued exists
+  // Direct unbind succeeds immediately when only stale queued exists
   const directRes = await executeBindWithPendingRebind({
     db,
     configPath: cfgPath,
     subscriptionId: plannerSub.id,
-    conversationId: 'conv-planner-direct-after-stale',
-    windowMode: 'bound',
+    windowMode: 'unbind',
     nodeId: center.nodeId,
     hostId: 'antigravity',
     centerNodeId: center.nodeId,
@@ -2077,7 +2177,7 @@ test('Issue #311 AC-4: isBindingTargetBusy expires stale queued/started dispatch
     nowMs: baseMs,
   });
   assert.equal(directRes.pending, false, 'stale queued row must not queue pendingRebind');
-  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === plannerSub.id).conversationId, 'conv-planner-direct-after-stale');
+  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === plannerSub.id).conversationId, '');
 
   // Fresh queued blocks into pendingRebind, then auto-promotes once nowMs crosses RECEIPT_TIMEOUT_MS
   const freshQueuedAt = baseMs + 1000;
@@ -2198,8 +2298,20 @@ test('Issue #316 AC-3/AC-4: isBindingTargetBusy ignores revoked-peer orphans whi
   db.conn.prepare('UPDATE trusted_peers SET revoked_at = NULL WHERE node_id = ?').run(nodeB.nodeId);
   assert.equal(check({ subscription: plannerSub, member: null }), true, 're-paired peer pending_pane must block again');
 
-  // Revoke nodeB again cleanly and switch Planner directly to ephemeral without queuing pendingRebind
+  // Revoke nodeB again cleanly and unbind Planner directly without queuing pendingRebind, then switch to ephemeral
   db.conn.prepare('UPDATE trusted_peers SET revoked_at = ? WHERE node_id = ?').run(baseMs, nodeB.nodeId);
+  const directUnbind = await executeBindWithPendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: plannerSub.id,
+    conversationId: '',
+    windowMode: 'unbind',
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    nowMs: baseMs + 100,
+  });
+  assert.equal(directUnbind.pending, false, 'unbind must succeed immediately when only revoked-peer orphan remains');
+  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === plannerSub.id).conversationId, '');
   const directEphemeral = await executeBindWithPendingRebind({
     db,
     configPath: cfgPath,
@@ -2208,9 +2320,9 @@ test('Issue #316 AC-3/AC-4: isBindingTargetBusy ignores revoked-peer orphans whi
     windowMode: 'ephemeral',
     centerNodeId: center.nodeId,
     centerHostId: 'antigravity',
-    nowMs: baseMs + 100,
+    nowMs: baseMs + 110,
   });
-  assert.equal(directEphemeral.pending, false, 'ephemeral switch must succeed immediately when only revoked-peer orphan remains');
+  assert.equal(directEphemeral.pending, false);
   assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === plannerSub.id).routeMode, 'ephemeral');
 
   // 2. End-to-end: nodeA has pending_pane + occupancy, user queues switch to ephemeral into pending_rebinds,
@@ -2337,10 +2449,8 @@ test('Issue #316 Judge regressions: fail-closed Center liveness on CLI/UI revoke
     db,
     configPath: cfgPath,
     subscriptionId: plannerSub.id,
-    conversationId: 'conv-center-new',
-    windowMode: 'bound',
-    nodeId: center.nodeId,
-    hostId: 'antigravity',
+    conversationId: '',
+    windowMode: 'unbind',
     centerNodeId: center.nodeId,
     centerHostId: 'antigravity',
     livenessProbe: 'api',
@@ -2508,7 +2618,7 @@ test('Issue #316 Judge regressions: fail-closed Center liveness on CLI/UI revoke
       targetNodeId: '',
       targetHostId: '',
       targetConversationId: '',
-      windowMode: 'ephemeral',
+      windowMode: 'unbind',
       requestedByNodeId: center.nodeId,
       requestedByHostId: 'antigravity',
       requestedAtMs: baseMs + 230,
@@ -2538,8 +2648,8 @@ test('Issue #316 Judge regressions: fail-closed Center liveness on CLI/UI revoke
   assert.equal(cliCustomCfg.data.reconciledDispatchCount, 1);
   assert.equal(cliCustomCfg.data.promotedRebindCount, 1, 'custom configPath outside dataDir must promote idle pendingRebind');
   assert.equal(
-    readDiskConfig(customCfgPath).subscriptions.find((s) => s.id === 'sub:beta:control').routeMode,
-    'ephemeral'
+    readDiskConfig(customCfgPath).subscriptions.find((s) => s.id === 'sub:beta:control').conversationId,
+    ''
   );
   assert.equal(fs.readFileSync(cfgPath, 'utf8'), beforeDefaultCfg, 'default config.json must remain untouched when custom configPath is provided');
 });

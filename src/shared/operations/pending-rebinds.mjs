@@ -28,6 +28,11 @@ import {
   sanitizePendingRebindRecord,
 } from '../pending-rebinds-store.mjs';
 import {
+  assertNoPerRoleDisplacement,
+  isControlProtectedFromActor,
+  isPerRoleOverwriteBlocked,
+} from '../role-bind-guard.mjs';
+import {
   getIdentifyNonceResult,
   normalizeHostAdapter,
   normalizeIdentifyNonce,
@@ -112,7 +117,9 @@ export async function executeBindWithPendingRebind({
       existingMember,
       resolvedMemberId,
       targetScopeKey,
-    } = loadValidatedSubAndMember(currentCfg, cleanSubId, memberId, actorNodeId, cleanCenterNodeId);
+    } = loadValidatedSubAndMember(currentCfg, cleanSubId, memberId, actorNodeId, cleanCenterNodeId, {
+      skipControlProtection: true,
+    });
 
     const norm = computeNormalizedBindTarget({
       existingSub,
@@ -128,9 +135,31 @@ export async function executeBindWithPendingRebind({
       fallbackModels,
     });
 
+    isPerRoleOverwriteBlocked({
+      existingSub,
+      existingMember,
+      windowMode: norm.effectiveWindowMode,
+      conversationId: norm.cleanConvId,
+      targetNodeId: norm.targetNodeId,
+      targetHostId: norm.targetHostId,
+      callerNodeId: actorNodeId,
+      centerNodeId: cleanCenterNodeId,
+      centerHostId: cleanCenterHostId,
+    });
+
+    if (
+      norm.effectiveWindowMode !== 'unbind' &&
+      isControlProtectedFromActor(existingSub, actorNodeId, cleanCenterNodeId)
+    ) {
+      throw makePendingRebindError(403, 'CONTROL_ROLE_PROTECTED', 'Control role is bound to another node');
+    }
+
     const lockNowMs = Date.now();
     const effectiveActorNode = actorNodeId || norm.targetNodeId || cleanCenterNodeId;
-    const eventOwnerNode = norm.targetNodeId || cleanCenterNodeId;
+    const isPerRoleUnbind = Boolean(
+      !existingMember && existingSub.routeMode === 'per-role' && norm.effectiveWindowMode === 'unbind'
+    );
+    const eventOwnerNode = isPerRoleUnbind ? '' : norm.targetNodeId || cleanCenterNodeId;
 
     if (cleanNonce) {
       const existingNonce = getIdentifyNonceResult(kvTarget, cleanNonce, { nowMs: lockNowMs });
@@ -205,6 +234,19 @@ export async function executeBindWithPendingRebind({
         cleanConvId: norm.cleanConvId,
         config: currentCfg,
       };
+    }
+
+    if (!norm.isClearingMode && norm.cleanConvId) {
+      assertNoPerRoleDisplacement(currentCfg.subscriptions, {
+        targetSubId: existingSub.id,
+        targetMemberId: resolvedMemberId,
+        conversationId: norm.cleanConvId,
+        nodeId: norm.targetNodeId,
+        hostId: norm.targetHostId,
+        centerNodeId: cleanCenterNodeId,
+        centerHostId: cleanCenterHostId,
+        callerNodeId: actorNodeId,
+      });
     }
 
     const beforeBusyCheckResult =
@@ -306,6 +348,7 @@ export async function executeBindWithPendingRebind({
       fallbackHostId: norm.targetHostId,
       cleanCenterNodeId,
       cleanCenterHostId,
+      callerNodeId: actorNodeId,
       expectedPendingRevision: expectedRevision,
       recheckBusyInTx: true,
       busyCheckArgs,
@@ -411,8 +454,19 @@ export async function cancelPendingRebind({
       cleanSubId,
       memberId,
       actorNodeId,
-      cleanCenterNodeId
+      cleanCenterNodeId,
+      { skipControlProtection: true }
     );
+    const existingPending = getPendingRebind(dbTarget, {
+      subscriptionId: existingSub.id,
+      memberId: resolvedMemberId,
+    });
+    if (
+      isControlProtectedFromActor(existingSub, actorNodeId, cleanCenterNodeId) &&
+      existingPending?.windowMode !== 'unbind'
+    ) {
+      throw makePendingRebindError(403, 'CONTROL_ROLE_PROTECTED', 'Control role is bound to another node');
+    }
     const del = deletePendingRebind(dbTarget, {
       subscriptionId: existingSub.id,
       memberId: resolvedMemberId,
@@ -509,11 +563,19 @@ export async function applyPendingRebind({
       existingMember,
       resolvedMemberId,
       targetScopeKey,
-    } = loadValidatedSubAndMember(currentCfg, cleanSubId, memberId, actorNodeId, cleanCenterNodeId);
+    } = loadValidatedSubAndMember(currentCfg, cleanSubId, memberId, actorNodeId, cleanCenterNodeId, {
+      skipControlProtection: true,
+    });
     const pendingRebind = getPendingRebind(dbTarget, {
       subscriptionId: existingSub.id,
       memberId: resolvedMemberId,
     });
+    if (
+      isControlProtectedFromActor(existingSub, actorNodeId, cleanCenterNodeId) &&
+      pendingRebind?.windowMode !== 'unbind'
+    ) {
+      throw makePendingRebindError(403, 'CONTROL_ROLE_PROTECTED', 'Control role is bound to another node');
+    }
     if (!pendingRebind) {
       if (expectedRevision !== undefined && expectedRevision !== null) {
         throw makePendingRebindError(409, 'PENDING_REBIND_CONFLICT', 'Pending rebind revision conflict');
@@ -522,7 +584,50 @@ export async function applyPendingRebind({
     }
     assertPendingRevisionMatches(pendingRebind, expectedRevision);
 
+    const isBoundPending = String(pendingRebind.windowMode || 'bound').trim() === 'bound';
+    const norm = computeNormalizedBindTarget({
+      existingSub,
+      existingMember,
+      windowMode: pendingRebind.windowMode,
+      conversationId: pendingRebind.targetConversationId,
+      nodeId: isBoundPending
+        ? String(pendingRebind.targetNodeId || cleanCenterNodeId || '').trim()
+        : pendingRebind.targetNodeId || undefined,
+      hostId: isBoundPending
+        ? String(pendingRebind.targetHostId || cleanCenterHostId || '').trim()
+        : pendingRebind.targetHostId || undefined,
+      senderNodeId: pendingRebind.targetNodeId || cleanCenterNodeId,
+      centerNodeId: cleanCenterNodeId,
+      centerHostId: cleanCenterHostId,
+      model: pendingRebind.model,
+      fallbackModels: pendingRebind.fallbackModels,
+    });
+    isPerRoleOverwriteBlocked({
+      existingSub,
+      existingMember,
+      windowMode: norm.effectiveWindowMode,
+      conversationId: norm.cleanConvId,
+      targetNodeId: norm.targetNodeId,
+      targetHostId: norm.targetHostId,
+      callerNodeId: actorNodeId,
+      centerNodeId: cleanCenterNodeId,
+      centerHostId: cleanCenterHostId,
+    });
+    if (!norm.isClearingMode && norm.cleanConvId) {
+      assertNoPerRoleDisplacement(currentCfg.subscriptions, {
+        targetSubId: existingSub.id,
+        targetMemberId: resolvedMemberId,
+        conversationId: norm.cleanConvId,
+        nodeId: norm.targetNodeId,
+        hostId: norm.targetHostId,
+        centerNodeId: cleanCenterNodeId,
+        centerHostId: cleanCenterHostId,
+        callerNodeId: actorNodeId,
+      });
+    }
+
     const lockNowMs = Number(nowMs) || Date.now();
+
     const beforeBusyCheckResult =
       typeof beforeBusyCheck === 'function'
         ? beforeBusyCheck({
@@ -570,6 +675,7 @@ export async function applyPendingRebind({
       fallbackHostId: String(pendingRebind.targetHostId || '').trim(),
       cleanCenterNodeId,
       cleanCenterHostId,
+      callerNodeId: actorNodeId,
       expectedPendingRevision: pendingRebind.revision,
       lockNowMs,
     });

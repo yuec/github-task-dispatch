@@ -15,6 +15,7 @@ import {
   normalizeIdentifyNonce,
 } from '../shared/operations.mjs';
 import { parseScopeKey } from '../shared/scope-key.mjs';
+import { pickRoleGuardErrorFields } from '../shared/role-bind-guard.mjs';
 import { buildClientUiState } from './client-state.mjs';
 import { extractMetaConversationId, jsonToolResponse } from './mcp-utils.mjs';
 import {
@@ -72,12 +73,17 @@ export function buildThinClientErrorResponse(action, err) {
   if (code === 'CONTROL_OFFLINE') {
     return buildControlOfflineResponse(action, message);
   }
+  const guardFields = {
+    ...pickRoleGuardErrorFields(err),
+    ...pickRoleGuardErrorFields(err?.body),
+  };
   return jsonToolResponse(
     {
       ok: false,
       code,
       errorCode: code,
       ...(action ? { action } : {}),
+      ...guardFields,
       error: message,
     },
     `${code}${action ? ` (${action})` : ''}: ${message}`

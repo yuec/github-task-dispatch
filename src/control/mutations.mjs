@@ -454,7 +454,8 @@ export function registerControlMutationRoutes(
               currentCfg,
               payload.subscription,
               ctx.senderNodeId,
-              centerNodeId
+              centerNodeId,
+              cleanCenterHostId
             );
             let upserted;
             try {

@@ -2557,6 +2557,14 @@ test('antigravityAdapter.createSession isolates parent env, injects target proje
       });
       assert.equal(loadConfig(cfgPath).repos[0].hostProjectId, 'proj-env-bind-1');
 
+      // Explicit unbind before binding a different conversationId on per-role Control
+      await opBindConversation(db, loadConfig(cfgPath), {
+        subscriptionId: 'sub:acme__app:control',
+        windowMode: 'unbind',
+        host: 'antigravity',
+        livenessProbe: 'none',
+        configPath: cfgPath,
+      });
       // Regression: opBindConversation with non-empty conversationId and missing ANTIGRAVITY_CONVERSATION_ID
       // must NOT overwrite existing repo.hostProjectId with host default ANTIGRAVITY_PROJECT_ID
       await opBindConversation(db, loadConfig(cfgPath), {
@@ -2594,6 +2602,15 @@ test('antigravityAdapter.createSession isolates parent env, injects target proje
         configPath: cfgPath,
       });
       assert.equal(loadConfig(cfgPath).repos[0].hostProjectId, 'proj-env-identify-2');
+
+      // Explicit unbind before testing MCP window_handshake bind on per-role Control
+      await opBindConversation(db, loadConfig(cfgPath), {
+        subscriptionId: 'sub:acme__app:control',
+        windowMode: 'unbind',
+        host: 'antigravity',
+        livenessProbe: 'none',
+        configPath: cfgPath,
+      });
 
       // MCP window_handshake handler smoke test:
       // 1) _meta convId without matching env ANTIGRAVITY_CONVERSATION_ID must NOT pollute repo.hostProjectId
