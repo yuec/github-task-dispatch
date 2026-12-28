@@ -1351,3 +1351,151 @@ test('AC-1/AC-2/AC-3 Judge Round-2 regressions: mixed-host CLI liveness, tx disp
   assert.equal(uiApplyRemote.structuredContent.conversationId, '', 'Center ui_pending_rebind apply must redact remote conversationId');
   assert.equal(uiApplyRemote.structuredContent.lastBindEvent?.conversationId, '');
 });
+
+test('AC-1/AC-3 Judge Round-3 regressions: implicit Center empty hostId probes active Center host and distinguishes cross-host switch from noop', async (t) => {
+  const { centerDir, cfgPath } = seedFixture(t);
+  useIsolatedDataDir(t, centerDir);
+  const { upsertSubscription, saveConfig } = await import('../src/shared/config.mjs');
+
+  let lsMode = 'running';
+  let lsProbeCount = 0;
+  const lsSrv = http.createServer((req, res) => {
+    req.resume();
+    lsProbeCount += 1;
+    if (lsMode === 'unavailable') {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 'unavailable' }));
+      return;
+    }
+    const runState = lsMode === 'running' ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE';
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      conversations: [
+        { id: 'conv-implicit-host', state: { runState } },
+        { id: 'conv-explicit-host', state: { runState } },
+      ],
+    }));
+  });
+  await new Promise((resolve) => lsSrv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => lsSrv.close(resolve)));
+
+  const seedImplicitAndExplicit = () => {
+    let cfg = readDiskConfig(cfgPath);
+    cfg = upsertSubscription(cfg, {
+      id: 'sub:alpha:planner-implicit',
+      scopeKey: SCOPE_ALPHA,
+      repo: 'acme/alpha',
+      name: 'PlannerImplicit',
+      unit: 'PlannerImplicit',
+      role: 'custom',
+      routeMode: 'per-role',
+      nodeId: '',
+      hostId: '',
+      conversationId: 'conv-implicit-host',
+      enabled: true,
+    }).config;
+    cfg = upsertSubscription(cfg, {
+      id: 'sub:alpha:planner-explicit',
+      scopeKey: SCOPE_ALPHA,
+      repo: 'acme/alpha',
+      name: 'PlannerExplicit',
+      unit: 'PlannerExplicit',
+      role: 'custom',
+      routeMode: 'per-role',
+      nodeId: '',
+      hostId: 'antigravity',
+      conversationId: 'conv-explicit-host',
+      enabled: true,
+    }).config;
+    saveConfig(cfg, cfgPath);
+  };
+  seedImplicitAndExplicit();
+
+  const cliEnv = {
+    ...process.env,
+    GITHUB_TASK_DISPATCH_DATA_DIR: centerDir,
+    GTD_HOST_ID: 'antigravity',
+    ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsSrv.address().port}`,
+    ANTIGRAVITY_CSRF_TOKEN: 'round3-mock-csrf',
+  };
+
+  // 1. RUNNING -> both implicit (hostId='') and explicit (hostId='antigravity') probe LS once and queue pendingRebind
+  lsMode = 'running';
+  for (const [subId, origConv, origHost] of [
+    ['sub:alpha:planner-implicit', 'conv-implicit-host', ''],
+    ['sub:alpha:planner-explicit', 'conv-explicit-host', 'antigravity'],
+  ]) {
+    lsProbeCount = 0;
+    const res = await runCli(
+      ['window', 'bind', '--sub', subId, '--host', 'codex', '--conversation', 'conv-codex-busy'],
+      { env: cliEnv, configPath: cfgPath }
+    );
+    assert.equal(lsProbeCount, 1, `${subId} RUNNING must probe active Center LS once`);
+    assert.equal(res.data.pending, true);
+    assert.equal(res.data.pendingRebind?.targetHostId, 'codex');
+    const diskSub = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === subId);
+    assert.equal(diskSub.hostId, origHost);
+    assert.equal(diskSub.conversationId, origConv);
+  }
+
+  // 2. API unavailable -> both implicit and explicit probe LS once, fail closed, and keep disk unchanged
+  lsMode = 'unavailable';
+  for (const [subId, origConv, origHost] of [
+    ['sub:alpha:planner-implicit', 'conv-implicit-host', ''],
+    ['sub:alpha:planner-explicit', 'conv-explicit-host', 'antigravity'],
+  ]) {
+    lsProbeCount = 0;
+    const res = await runCli(
+      ['window', 'bind', '--sub', subId, '--host', 'codex', '--conversation', 'conv-codex-unavail'],
+      { env: cliEnv, configPath: cfgPath }
+    );
+    assert.equal(lsProbeCount, 1, `${subId} unavailable must probe active Center LS once`);
+    assert.equal(res.data.pending, true);
+    assert.equal(res.data.pendingRebind?.targetHostId, 'codex');
+    const diskSub = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === subId);
+    assert.equal(diskSub.hostId, origHost);
+    assert.equal(diskSub.conversationId, origConv);
+  }
+
+  // 3. IDLE + same conversationId, switching host to --host codex -> NOT noop, updates hostId='codex'
+  lsMode = 'idle';
+  for (const [subId, origConv] of [
+    ['sub:alpha:planner-implicit', 'conv-implicit-host'],
+    ['sub:alpha:planner-explicit', 'conv-explicit-host'],
+  ]) {
+    lsProbeCount = 0;
+    const res = await runCli(
+      ['window', 'bind', '--sub', subId, '--host', 'codex', '--conversation', origConv],
+      { env: cliEnv, configPath: cfgPath }
+    );
+    assert.equal(lsProbeCount, 1, `${subId} same-ID cross-host switch must probe active Center LS once`);
+    assert.equal(res.data.pending, false);
+    assert.equal(res.data.noop, false, `${subId} cross-host switch must NOT be treated as noop`);
+    const diskSub = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === subId);
+    assert.equal(diskSub.hostId, 'codex');
+    assert.equal(diskSub.conversationId, origConv);
+  }
+
+  // 4. IDLE + new conversationId on fresh implicit Center binding + same-host noop check
+  seedImplicitAndExplicit();
+  lsProbeCount = 0;
+  const implicitSameHostNoop = await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner-implicit', '--conversation', 'conv-implicit-host'],
+    { env: cliEnv, configPath: cfgPath }
+  );
+  assert.equal(implicitSameHostNoop.data.pending, false);
+  assert.equal(implicitSameHostNoop.data.noop, true, 'same conversationId without --host on Center antigravity is noop');
+  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner-implicit').hostId, '');
+
+  lsProbeCount = 0;
+  const implicitIdleNewConv = await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner-implicit', '--host', 'codex', '--conversation', 'conv-codex-idle-new'],
+    { env: cliEnv, configPath: cfgPath }
+  );
+  assert.equal(lsProbeCount, 1);
+  assert.equal(implicitIdleNewConv.data.pending, false);
+  assert.equal(implicitIdleNewConv.data.noop, false);
+  const diskAfterIdleNew = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner-implicit');
+  assert.equal(diskAfterIdleNew.hostId, 'codex');
+  assert.equal(diskAfterIdleNew.conversationId, 'conv-codex-idle-new');
+});

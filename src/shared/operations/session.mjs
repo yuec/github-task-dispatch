@@ -441,9 +441,11 @@ export async function opBindConversation(
   const mode = windowMode || '';
   const isClearingMode = mode === 'ephemeral' || mode === 'unbind';
   const cleanHost = normalizeHostAdapter(host);
+  const centerAdapter = hostAdapter || resolveProjectHostAdapter(null, '', env);
+  const resolvedCenterHostId = String(centerAdapter?.id || '').trim();
   const targetAdapter = cleanHost
     ? (hostAdapter && hostAdapter.id === cleanHost ? hostAdapter : getHostAdapter(cleanHost))
-    : (hostAdapter || resolveProjectHostAdapter(null, '', env));
+    : centerAdapter;
   const resolvedHostId = targetAdapter?.id || cleanHost || '';
   const convId = isClearingMode ? '' : normalizeConversationId(conversationId || '');
   if (!isClearingMode && !convId) {
@@ -473,9 +475,12 @@ export async function opBindConversation(
   const isCurrentCenterOwned = !curOwner || (Boolean(centerNodeId) && curOwner === centerNodeId);
   const curConvId = normalizeConversationId(curMem?.conversationId || curSub?.conversationId || '');
   const curIsEphemeral = curMem ? curMem.windowMode === 'ephemeral' : curSub?.routeMode === 'ephemeral';
-  const livenessAdapter = curHostId
-    ? (hostAdapter && hostAdapter.id === curHostId ? hostAdapter : getHostAdapter(curHostId))
-    : targetAdapter;
+  const effectiveCurrentHostId = curHostId || (isCurrentCenterOwned ? resolvedCenterHostId : '');
+  const livenessAdapter = effectiveCurrentHostId
+    ? (hostAdapter && hostAdapter.id === effectiveCurrentHostId
+        ? hostAdapter
+        : getHostAdapter(effectiveCurrentHostId))
+    : null;
 
   let effectiveHostId = hostId;
   if (effectiveHostId === undefined && resolvedHostId) {
@@ -532,7 +537,7 @@ export async function opBindConversation(
     ...(effectiveHostId !== undefined ? { hostId: effectiveHostId } : {}),
     host: cleanHost,
     centerNodeId,
-    centerHostId: resolvedHostId,
+    centerHostId: resolvedCenterHostId,
     requestedByNodeId: String(nodeId || centerNodeId || '').trim(),
     requestedByHostId: String(effectiveHostId || resolvedHostId || cleanHost || '').trim(),
     nonce: cleanNonce,

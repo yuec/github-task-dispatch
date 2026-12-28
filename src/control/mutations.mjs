@@ -431,9 +431,7 @@ export function registerControlMutationRoutes(
         assertConfigPath(configPath);
         const payload = ctx.json;
         if (!isPlainObject(payload)) throw makeHttpError(400, 'INVALID_SUBSCRIPTION', 'Payload must be a JSON object');
-        const expectedRevision = parseOptionalExpectedRevision(payload.expectedRevision);
-
-  const centerNodeId = ctx.clusterState.centerNodeId;
+        const centerNodeId = ctx.clusterState.centerNodeId;
         const { savedSub, targetScopeKey } = await withConfigLock(
           () => {
             const currentCfg = loadControlConfigStrict(configPath);
@@ -522,9 +520,7 @@ export function registerControlMutationRoutes(
         const subscriptionId = typeof payload.subscriptionId === 'string' ? payload.subscriptionId.trim() : '';
         if (!subscriptionId) throw makeHttpError(400, 'INVALID_SUBSCRIPTION_ID', 'subscriptionId is required');
 
-        const expectedRevision = parseOptionalExpectedRevision(payload.expectedRevision);
-
-  const centerNodeId = ctx.clusterState.centerNodeId;
+        const centerNodeId = ctx.clusterState.centerNodeId;
         const { targetScopeKey } = await withConfigLock(
           () => {
             const currentCfg = loadControlConfigStrict(configPath);
@@ -587,9 +583,7 @@ export function registerControlMutationRoutes(
         if (!parsedScope) throw makeHttpError(400, 'INVALID_SCOPE_KEY', 'Valid scopeKey is required');
         const targetScopeKey = parsedScope.scopeKey;
         const replaceExisting = Boolean(payload.replaceExisting);
-        const expectedRevision = parseOptionalExpectedRevision(payload.expectedRevision);
-
-  const centerNodeId = ctx.clusterState.centerNodeId;
+        const centerNodeId = ctx.clusterState.centerNodeId;
 
         await withConfigLock(
           () => {
