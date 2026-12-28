@@ -26,6 +26,7 @@ import {
   loadControlConfigStrict,
   makeHttpError,
 } from './mutation-helpers.mjs';
+import { resolveCenterOwnedConvScopes, selectCenterLocalConversations } from './session-liveness.mjs';
 import {
   collectProjectionPathPrefixes,
   safeChannelText,
@@ -63,7 +64,16 @@ function recordControlChannelError(dbFacade, sub, channelId, err) {
  */
 export function registerControlChannelRoutes(
   routeTable,
-  { conn, db = null, events, configPath = '', instanceBootId, centerHostId = '', getLivenessSnapshot = null }
+  {
+    conn,
+    db = null,
+    events,
+    configPath = '',
+    instanceBootId,
+    centerHostId = '',
+    getLivenessSnapshot = null,
+    getLivenessSnapshotFresh = null,
+  }
 ) {
   routeTable.set('POST /v1/channels/messages', {
     authMode: 'envelope',
@@ -172,12 +182,44 @@ export function registerControlChannelRoutes(
             },
           };
         }
+        let livenessProbe = 'none';
+        let localConversations = [];
+        const threadId = typeof payload.threadId === 'string' ? payload.threadId : '';
+        if (sub.role !== 'control' && threadId.trim()) {
+          const livenessSnap =
+            typeof getLivenessSnapshotFresh === 'function'
+              ? await getLivenessSnapshotFresh()
+              : typeof getLivenessSnapshot === 'function'
+                ? await getLivenessSnapshot()
+                : null;
+          livenessProbe =
+            String(livenessSnap?.livenessProbe || '').trim().toLowerCase() === 'api' ? 'api' : 'none';
+          const rawLocalConvs = Array.isArray(livenessSnap?.localConversations)
+            ? livenessSnap.localConversations
+            : [];
+          if (livenessProbe === 'api' && rawLocalConvs.length > 0) {
+            const scopeForLiveness = resolveSubscriptionScopeKey(sub);
+            const activeOccupancies = dbFacade.listActiveOccupancy({
+              ...(scopeForLiveness ? { scopeKey: scopeForLiveness } : {}),
+              nowMs: Date.now(),
+            });
+            const { allowedConvIds } = resolveCenterOwnedConvScopes(cfg, {
+              centerNodeId,
+              centerHostId,
+              activeOccupancies,
+              scopeKey: scopeForLiveness,
+            });
+            localConversations = selectCenterLocalConversations(rawLocalConvs, allowedConvIds);
+          }
+        }
         const authTarget = resolveReplyAuthTargetFromDb({
           db: dbFacade,
           cfg,
           sub,
           channelId: typeof payload.channelId === 'string' ? payload.channelId : '',
-          threadId: typeof payload.threadId === 'string' ? payload.threadId : '',
+          threadId,
+          localConversations,
+          livenessProbe,
         });
         if (!authTarget.requiresControlGate) {
           return {

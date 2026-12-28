@@ -108,12 +108,28 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime, 
             state: await stateRuntime.buildStateForCall(db, cfg, extra, { workspaceContext }),
           });
         }
+        let localConversations = [];
+        const livenessProbe =
+          String(hostAdapter?.capabilities?.livenessProbe || stateRuntime?.livenessProbe || '')
+            .trim()
+            .toLowerCase() || 'none';
+        if (
+          sub &&
+          sub.role !== 'control' &&
+          String(args.threadId || '').trim() &&
+          livenessProbe === 'api' &&
+          typeof stateRuntime?.resolveHostSessionsSnapshot === 'function'
+        ) {
+          localConversations = await stateRuntime.resolveHostSessionsSnapshot(db, { forceRefresh: true });
+        }
         const authTarget = resolveReplyAuthTargetFromDb({
           db,
           cfg,
           sub,
           channelId: args.channelId || '',
           threadId: args.threadId || '',
+          localConversations,
+          livenessProbe,
         });
         const localHostId = String(hostAdapter?.id || stateRuntime?.hostAdapterId || '').trim();
         const callerHostId = String(identifiedSession?.host || identifiedSession?.hostId || '').trim();

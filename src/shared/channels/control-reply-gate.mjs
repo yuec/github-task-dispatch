@@ -1,3 +1,4 @@
+import { buildAgentStatesForRepo } from '../agent-state.mjs';
 import { normalizeConversationId, normalizeRepoSlug } from '../config.mjs';
 import {
   evaluateRepoDagFromDb,
@@ -190,10 +191,40 @@ export function matchesBossTodoThread({
   return false;
 }
 
+function collectStalledTaskNumbersFromAgentStates(agents = []) {
+  const stalledNumbers = new Set();
+  const collectActive = (list, parentStalled) => {
+    for (const at of Array.isArray(list) ? list : []) {
+      if (at?.isStalled || at?.liveness === 'stalled' || parentStalled) {
+        const n = Number(at?.number || 0);
+        if (n > 0) stalledNumbers.add(Math.trunc(n));
+      }
+    }
+  };
+  for (const a of Array.isArray(agents) ? agents : []) {
+    if (!a) continue;
+    collectActive(a.activeTasks, Boolean(a.isStalled));
+    for (const m of Array.isArray(a.memberStates) ? a.memberStates : []) {
+      if (!m) continue;
+      collectActive(m.activeTasks, Boolean(m.isStalled || a.isStalled));
+    }
+  }
+  return stalledNumbers;
+}
+
 /**
  * Resolve the authoritative Control authorization target for a panel send from local/Center DB state.
  */
-export function resolveReplyAuthTargetFromDb({ db, cfg, sub, channelId = '', threadId = '' } = {}) {
+export function resolveReplyAuthTargetFromDb({
+  db,
+  cfg,
+  sub,
+  channelId = '',
+  threadId = '',
+  localConversations = [],
+  livenessProbe = 'none',
+  nowMs = Date.now(),
+} = {}) {
   if (!sub) {
     return { found: false, requiresControlGate: true, authSub: null, isBossTodoReply: false };
   }
@@ -248,18 +279,27 @@ export function resolveReplyAuthTargetFromDb({ db, cfg, sub, channelId = '', thr
   const rawMismatches = typeof db.getKv === 'function' ? db.getKv('github_identity_mismatches', {}) : {};
   const mismatchNumbers = extractMismatchNumbersForScope(rawMismatches, scopeKey, sub.repo || '');
 
-  const stalledNumbers = new Set();
-  if (typeof db.listActiveOccupancy === 'function' && scopeKey) {
-    const obsMap = (typeof db.getKv === 'function' ? db.getKv('lease_liveness_observations', {}) : {}) || {};
-    for (const occ of db.listActiveOccupancy({ scopeKey }) || []) {
-      const obsKey = `${occ.subscription_id}:${occ.number}:${occ.slot || 'default'}`;
-      const obs = obsMap?.[obsKey];
-      if (obs?.isStalled || obs?.liveness === 'stalled') {
-        const n = Number(occ.number || 0);
-        if (n > 0) stalledNumbers.add(n);
-      }
-    }
-  }
+  const { agents } = buildAgentStatesForRepo({
+    db,
+    cfg,
+    scopeKey,
+    repo: sub.repo || '',
+    subscriptions: Array.isArray(cfg?.subscriptions) ? cfg.subscriptions : [sub],
+    tasks: openTasks,
+    ...(typeof db.listActiveOccupancy !== 'function' ? { occupancies: [] } : {}),
+    ...(typeof db.listChannelInboxItems !== 'function' ? { channelInboxItems: [] } : {}),
+    ...(typeof db.getKv !== 'function' ? { livenessObservations: {} } : {}),
+    dispatchLogs: [],
+    queuedBusyLogs: [],
+    channelCursors: [],
+    channelRuntimeStatus: {},
+    syncState: { scope_key: scopeKey, repo: sub.repo || '', last_poll_at: 0 },
+    sidecar: { running: false, lastTickAt: 0 },
+    localConversations: Array.isArray(localConversations) ? localConversations : [],
+    livenessProbe,
+    nowMs,
+  });
+  const stalledNumbers = collectStalledTaskNumbersFromAgentStates(agents);
 
   const pendingQuickReplyThreads =
     typeof db.listPendingQuickReplyThreads === 'function' &&
@@ -372,27 +412,13 @@ export function resolveReplyAuthTargetFromScope({ clientState, sub, channelId = 
   const rawMismatches = scope.identityMismatches || clientState?.identityMismatches || {};
   const mismatchNumbers = extractMismatchNumbersForScope(rawMismatches, scopeKey, sub.repo || '');
 
-  const stalledNumbers = new Set();
   const agentMap = scope.agentStates || clientState?.agentStates || {};
   const scopedAgents = Array.isArray(agentMap[scopeKey])
     ? agentMap[scopeKey]
     : Array.isArray(agentMap[sub.repo])
       ? agentMap[sub.repo]
       : [];
-  for (const a of scopedAgents) {
-    const collectActive = (list, parentStalled) => {
-      for (const at of Array.isArray(list) ? list : []) {
-        if (at?.isStalled || at?.liveness === 'stalled' || parentStalled) {
-          const n = Number(at?.number || 0);
-          if (n > 0) stalledNumbers.add(Math.trunc(n));
-        }
-      }
-    };
-    collectActive(a?.activeTasks, Boolean(a?.isStalled));
-    for (const m of Array.isArray(a?.memberStates) ? a.memberStates : []) {
-      collectActive(m?.activeTasks, Boolean(m?.isStalled || a?.isStalled));
-    }
-  }
+  const stalledNumbers = collectStalledTaskNumbersFromAgentStates(scopedAgents);
 
   const isTodo = matchesBossTodoThread({
     sub,

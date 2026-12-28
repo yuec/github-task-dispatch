@@ -2272,3 +2272,558 @@ test('Local & Paired Thin Client + Center (AC-1..AC-3): Boss Todo Worker-thread 
   assert.equal(assistantSend.ok, true);
   assert.equal(slackPosts.length, 5);
 });
+
+test('stalled-only Worker Boss Todo uses authoritative liveness across local and Center+ThinClient, and restores normal Worker behavior upon recovery', async (t) => {
+  const now = Date.now();
+  const slackPosts = [];
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url || '');
+    if (u.includes('slack.com/api/chat.postMessage')) {
+      const body = JSON.parse(String(init.body || '{}'));
+      slackPosts.push(body);
+      const ts = `170000900${slackPosts.length}.000100`;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          channel: body.channel,
+          ts,
+          message: { ts, thread_ts: body.thread_ts || ts, text: body.text, user: 'U_BOSS' },
+        }),
+      };
+    }
+    throw new Error(`Unexpected fetch URL: ${u}`);
+  };
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+  });
+
+  // --- Part A: Local server with authoritative liveness ---
+  const localEnv = makeTempEnv('gtd-stalled-todo-local-');
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = localEnv.dir;
+  t.after(() => {
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    localEnv.cleanup();
+  });
+
+  setChannelSecret('acct-1', { botToken: 'xoxb-mock-st-bot', appId: 'A_ST', teamId: 'T_ST' }, localEnv.secretsPath);
+  setChannelSecret(
+    slackUserSecretKey('T_ST'),
+    { userToken: 'xoxp-mock-st-user', userId: 'U_BOSS', userName: 'boss', displayName: 'Boss', teamId: 'T_ST', scopes: ['chat:write', 'files:write'] },
+    localEnv.secretsPath
+  );
+
+  let localCfg = createDefaultConfig();
+  localCfg.repos.push({ id: 'repo:acme/app', scopeKey: 'github.com|default|acme/app', repo: 'acme/app', enabled: true });
+  localCfg = upsertChannelAccount(localCfg, {
+    id: 'acct-1',
+    provider: 'slack',
+    label: 'CtrlSlack',
+    workspaceId: 'T_ST',
+    workspaceName: 'Acme',
+    accountId: 'U_BOT',
+    botId: 'B_BOT',
+    appId: 'A_ST',
+    accountName: 'CtrlBot',
+    scopes: [...SLACK_BOT_SCOPES],
+  }).config;
+  localCfg.subscriptions.push(
+    {
+      id: 'sub:acme__app:control',
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'acme/app',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      routeMode: 'per-role',
+      hostId: 'antigravity',
+      conversationId: 'conv-local-ctrl',
+      humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-1', channelId: 'C_CTRL', channelName: 'ctrl-app', triggerMode: 'all', triggerKeywords: [], notifyOnEscalation: true, maxAutomatedHops: 8 },
+    },
+    {
+      id: 'sub:acme__app:worker',
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'acme/app',
+      name: 'Worker',
+      unit: 'Worker',
+      role: 'worker',
+      enabled: true,
+      routeMode: 'per-role',
+      hostId: 'antigravity',
+      conversationId: 'conv-worker-stalled',
+      humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-1', channelId: 'C_WORKER', channelName: 'worker-app', triggerMode: 'all', triggerKeywords: [], notifyOnEscalation: true, maxAutomatedHops: 8 },
+    }
+  );
+  saveConfig(localCfg, localEnv.cfgPath);
+
+  const localDb = new DispatchDb(localEnv.dbPath);
+  t.after(() => localDb.close());
+  // Pure stage:work open issue (NO human-gate, NO blocked, NO quick-replies)
+  localDb.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 296,
+    kind: 'issue',
+    title: 'Stalled work issue',
+    state: 'open',
+    stage: 'stage:work',
+    labels: ['stage:work', 'P2'],
+    updatedAtMs: now - 300_000,
+  });
+  localDb.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 100,
+    kind: 'issue',
+    title: 'Normal work issue',
+    state: 'open',
+    stage: 'stage:work',
+    labels: ['stage:work', 'P2'],
+    updatedAtMs: now - 60_000,
+  });
+  localDb.upsertTaskChannelThread({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 296,
+    subscriptionId: 'sub:acme__app:worker',
+    provider: 'slack',
+    channelId: 'C_WORKER',
+    threadId: '1700.296',
+  });
+  localDb.upsertTaskChannelThread({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 100,
+    subscriptionId: 'sub:acme__app:worker',
+    provider: 'slack',
+    channelId: 'C_WORKER',
+    threadId: '1700.100',
+  });
+  localDb.conn
+    .prepare(
+      `INSERT INTO worker_occupancy (scope_key, subscription_id, member_id, unit, repo, number, slot, conversation_id, target_node_id, target_host_id, status, acquired_at, expires_at)
+       VALUES (?, ?, '', ?, ?, ?, 'default', ?, '', 'antigravity', 'busy', ?, ?)`
+    )
+    .run('github.com|default|acme/app', 'sub:acme__app:worker', 'Worker', 'acme/app', 296, 'conv-worker-stalled', now - 300_000, now + 600_000);
+  // Production format key: `${convId}:${nonce}`
+  localDb.setKv('lease_liveness_observations', {
+    'conv-worker-stalled:nonce-296': {
+      lastBusyAt: now - 360_000,
+      firstInactiveAt: now - 300_000,
+      updatedAt: now - 60_000,
+    },
+  });
+
+  let localWorkerRunState = 'RUN_STATE_IDLE';
+  let localWorkerUpdateTime = new Date(now - 300_000).toISOString();
+  const livenessHostAdapter = {
+    id: 'antigravity',
+    capabilities: { livenessProbe: 'api', dispatchTransport: 'cli-session' },
+    parseConversationId: (v) => String(v || ''),
+    extractMetaConversationId: (meta) => String(meta?.conversationId || ''),
+    listSessions: async () => ({
+      available: true,
+      sessions: [
+        { id: 'conv-worker-stalled', runState: localWorkerRunState, updateTime: localWorkerUpdateTime },
+      ],
+    }),
+  };
+
+  const stateRuntime = createStateRuntime({
+    hostAdapter: livenessHostAdapter,
+    sidecarWatch: { health: () => ({ running: true, status: 'ok', lastTickAt: now, lastError: '', updatedAt: now, stale: false }) },
+    slackOAuthManager: { getStatus: () => null },
+    server: null,
+  });
+  const localUiState = await stateRuntime.buildStateForCall(localDb, localCfg, { _meta: { conversationId: 'conv-local-other' } });
+  const localWorkerAgent = (localUiState.agentStates['github.com|default|acme/app'] || []).find((a) => a.subscriptionId === 'sub:acme__app:worker');
+  assert.equal(localWorkerAgent?.isStalled, true);
+
+  const localHandlers = new Map();
+  registerChannelMessageActions((name, _meta, handler) => localHandlers.set(name, handler), {
+    stateRuntime,
+    hostAdapter: livenessHostAdapter,
+  });
+  const localSend = localHandlers.get('ui_channel_send_message');
+
+  // A1. Local non-Control window on stalled-only Worker todo -> CONTROL_WINDOW_REQUIRED, 0 Slack sends
+  const localRejectStalled = JSON.parse(
+    (await localSend(
+      { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', threadId: '1700.296', text: 'nudge stalled' },
+      { _gtdIdentifyNonce: 'pane-st-loc-1', _meta: { conversationId: 'conv-local-other' } }
+    )).content[0].text
+  );
+  assert.equal(localRejectStalled.ok, false);
+  assert.equal(localRejectStalled.code, 'CONTROL_WINDOW_REQUIRED');
+  assert.equal(slackPosts.length, 0);
+
+  // A2. Local bound Control window on stalled-only Worker todo -> ok, 1 Slack send to C_WORKER / 1700.296
+  const localAllowStalled = JSON.parse(
+    (await localSend(
+      { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', threadId: '1700.296', text: '继续处理' },
+      { _gtdIdentifyNonce: 'pane-st-loc-2', _meta: { conversationId: 'conv-local-ctrl' } }
+    )).content[0].text
+  );
+  assert.equal(localAllowStalled.ok, true);
+  assert.equal(slackPosts.length, 1);
+  assert.equal(slackPosts[0].channel, 'C_WORKER');
+  assert.equal(slackPosts[0].thread_ts, '1700.296');
+
+  // A3. Local non-Control window on normal Worker thread 1700.100 -> ok (slackPosts = 2)
+  const localNormalOk = JSON.parse(
+    (await localSend(
+      { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', threadId: '1700.100', text: 'normal worker msg' },
+      { _gtdIdentifyNonce: 'pane-st-loc-3', _meta: { conversationId: 'conv-local-other' } }
+    )).content[0].text
+  );
+  assert.equal(localNormalOk.ok, true);
+  assert.equal(slackPosts.length, 2);
+
+  // A4. Worker resumes running -> no longer stalled -> local non-Control window can reply normally to 1700.296 (slackPosts = 3)
+  localWorkerRunState = 'RUN_STATE_RUNNING';
+  localWorkerUpdateTime = new Date(Date.now()).toISOString();
+  const localRecoveredState = await stateRuntime.buildStateForCall(
+    localDb,
+    localCfg,
+    { _meta: { conversationId: 'conv-local-other' } },
+    { forceRefreshSessions: true }
+  );
+  const localRecoveredWorker = (localRecoveredState.agentStates['github.com|default|acme/app'] || []).find((a) => a.subscriptionId === 'sub:acme__app:worker');
+  assert.equal(localRecoveredWorker?.isStalled, false);
+
+  const localRecoveredSend = JSON.parse(
+    (await localSend(
+      { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', threadId: '1700.296', text: 'after recovery' },
+      { _gtdIdentifyNonce: 'pane-st-loc-4', _meta: { conversationId: 'conv-local-other' } }
+    )).content[0].text
+  );
+  assert.equal(localRecoveredSend.ok, true);
+  assert.equal(slackPosts.length, 3);
+  assert.equal(slackPosts[2].channel, 'C_WORKER');
+  assert.equal(slackPosts[2].thread_ts, '1700.296');
+
+  // --- Part B: Paired Center + Codex Thin Client + Antigravity Thin Client ---
+  const centerEnv = makeTempEnv('gtd-stalled-center-');
+  const codexEnv = makeTempEnv('gtd-stalled-codex-');
+  const agyEnv = makeTempEnv('gtd-stalled-agy-');
+  t.after(() => {
+    centerEnv.cleanup();
+    codexEnv.cleanup();
+    agyEnv.cleanup();
+  });
+
+  const center = loadOrCreateNodeIdentity(centerEnv.dir);
+  const codexId = loadOrCreateNodeIdentity(codexEnv.dir);
+  const agyId = loadOrCreateNodeIdentity(agyEnv.dir);
+  const centerDb = new DispatchDb(centerEnv.dbPath);
+  centerDb.initOrGetClusterState({ clusterId: 'cluster:stalled-todo-e2e', centerNodeId: center.nodeId, nowMs: now });
+  pairNode(centerDb, 'cluster:stalled-todo-e2e', center, codexId, 'codex-thin');
+  pairNode(centerDb, 'cluster:stalled-todo-e2e', center, agyId, 'agy-thin');
+
+  setChannelSecret('acct-1', { botToken: 'xoxb-mock-st-cbot', appId: 'A_ST', teamId: 'T_ST' }, centerEnv.secretsPath);
+  setChannelSecret(
+    slackUserSecretKey('T_ST'),
+    { userToken: 'xoxp-mock-st-cuser', userId: 'U_BOSS', userName: 'boss', displayName: 'Boss', teamId: 'T_ST', scopes: ['chat:write', 'files:write'] },
+    centerEnv.secretsPath
+  );
+
+  let centerCfg = createDefaultConfig();
+  centerCfg.repos.push({ id: 'repo:acme/app', scopeKey: 'github.com|default|acme/app', repo: 'acme/app', enabled: true });
+  centerCfg = upsertChannelAccount(centerCfg, {
+    id: 'acct-1',
+    provider: 'slack',
+    label: 'CtrlSlack',
+    workspaceId: 'T_ST',
+    workspaceName: 'Acme',
+    accountId: 'U_BOT',
+    botId: 'B_BOT',
+    appId: 'A_ST',
+    accountName: 'CtrlBot',
+    scopes: [...SLACK_BOT_SCOPES],
+  }).config;
+  centerCfg.subscriptions.push(
+    {
+      id: 'sub:acme__app:control',
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'acme/app',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      routeMode: 'per-role',
+      nodeId: codexId.nodeId,
+      hostId: 'codex',
+      conversationId: 'conv-codex-ctrl',
+      humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-1', channelId: 'C_CTRL', channelName: 'ctrl-app', triggerMode: 'all', triggerKeywords: [], notifyOnEscalation: true, maxAutomatedHops: 8 },
+    },
+    {
+      id: 'sub:acme__app:worker',
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'acme/app',
+      name: 'Worker',
+      unit: 'Worker',
+      role: 'worker',
+      enabled: true,
+      routeMode: 'per-role',
+      nodeId: center.nodeId,
+      hostId: 'antigravity',
+      conversationId: 'conv-center-worker',
+      humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-1', channelId: 'C_WORKER', channelName: 'worker-app', triggerMode: 'all', triggerKeywords: [], notifyOnEscalation: true, maxAutomatedHops: 8 },
+    }
+  );
+  saveConfig(centerCfg, centerEnv.cfgPath);
+
+  centerDb.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 296,
+    kind: 'issue',
+    title: 'Center stalled work issue',
+    state: 'open',
+    stage: 'stage:work',
+    labels: ['stage:work', 'P2'],
+    updatedAtMs: now - 300_000,
+  });
+  centerDb.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 100,
+    kind: 'issue',
+    title: 'Normal work issue',
+    state: 'open',
+    stage: 'stage:work',
+    labels: ['stage:work', 'P2'],
+    updatedAtMs: now - 60_000,
+  });
+  centerDb.upsertTaskChannelThread({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 296,
+    subscriptionId: 'sub:acme__app:worker',
+    provider: 'slack',
+    channelId: 'C_WORKER',
+    threadId: '1700.296',
+  });
+  centerDb.upsertTaskChannelThread({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 100,
+    subscriptionId: 'sub:acme__app:worker',
+    provider: 'slack',
+    channelId: 'C_WORKER',
+    threadId: '1700.100',
+  });
+  centerDb.conn
+    .prepare(
+      `INSERT INTO worker_occupancy (scope_key, subscription_id, member_id, unit, repo, number, slot, conversation_id, target_node_id, target_host_id, status, acquired_at, expires_at)
+       VALUES (?, ?, '', ?, ?, ?, 'default', ?, ?, 'antigravity', 'busy', ?, ?)`
+    )
+    .run('github.com|default|acme/app', 'sub:acme__app:worker', 'Worker', 'acme/app', 296, 'conv-center-worker', center.nodeId, now - 300_000, now + 600_000);
+  centerDb.setKv('lease_liveness_observations', {
+    'conv-center-worker:nonce-center-296': {
+      lastBusyAt: now - 360_000,
+      firstInactiveAt: now - 300_000,
+      updatedAt: now - 60_000,
+    },
+  });
+
+  let centerWorkerRunState = 'RUN_STATE_IDLE';
+  let centerWorkerUpdateTime = new Date(now - 300_000).toISOString();
+  const centerSessionLiveness = {
+    getSnapshot: async () => ({
+      livenessProbe: 'api',
+      localConversations: [
+        { id: 'conv-center-worker', runState: centerWorkerRunState, updateTime: centerWorkerUpdateTime },
+      ],
+    }),
+  };
+
+  const srv = await createControlServer({
+    db: centerDb,
+    identity: center,
+    clusterId: centerDb.getClusterState().clusterId,
+    host: '127.0.0.1',
+    port: 0,
+    configPath: centerEnv.cfgPath,
+    centerHostId: 'antigravity',
+    sessionLiveness: centerSessionLiveness,
+  });
+  t.after(async () => {
+    await srv.close();
+    centerDb.close();
+  });
+
+  const writeThin = (cfgPath) => {
+    const c = createDefaultConfig();
+    c.controlClient = {
+      discoveryMode: 'manual',
+      manualUrl: srv.url,
+      expectedPubKeyFp: center.pubKeyFp,
+      registryUrl: '',
+      remoteDispatchEnabled: false,
+    };
+    saveConfig(c, cfgPath);
+  };
+  writeThin(codexEnv.cfgPath);
+  writeThin(agyEnv.cfgPath);
+
+  const codexMcp = startMcpStdioClient({ dataDir: codexEnv.dir, env: { GTD_HOST_ID: 'codex' } });
+  const agyMcp = startMcpStdioClient({ dataDir: agyEnv.dir, env: { GTD_HOST_ID: 'antigravity' } });
+  t.after(async () => {
+    await codexMcp.close().catch(() => {});
+    await agyMcp.close().catch(() => {});
+  });
+  await codexMcp.init();
+  await agyMcp.init();
+
+  let agyStRes = await agyMcp.rpc(1011, 'tools/call', {
+    name: 'ui_get_state',
+    arguments: { scopeKey: 'github.com|default|acme/app' },
+  });
+  if (!agyStRes.result?.structuredContent?.agentStates?.['github.com|default|acme/app']) {
+    agyStRes = await agyMcp.rpc(1012, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: { scopeKey: 'github.com|default|acme/app' },
+    });
+  }
+  assert.equal(agyStRes.result?.structuredContent?.controlOnline, true);
+
+  let stRes = await codexMcp.rpc(101, 'tools/call', {
+    name: 'ui_get_state',
+    arguments: { scopeKey: 'github.com|default|acme/app' },
+  });
+  if (!stRes.result?.structuredContent?.agentStates?.['github.com|default|acme/app']) {
+    stRes = await codexMcp.rpc(1010, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: { scopeKey: 'github.com|default|acme/app' },
+    });
+  }
+  assert.equal(stRes.result?.structuredContent?.controlOnline, true);
+  const codexWorkerState = (stRes.result?.structuredContent?.agentStates?.['github.com|default|acme/app'] || []).find(
+    (a) => a.subscriptionId === 'sub:acme__app:worker'
+  );
+  assert.equal(codexWorkerState?.isStalled, true);
+
+  // B1. Bound Codex Control window replies to stalled-only Worker todo -> ok, 1 Slack send to C_WORKER / 1700.296 (slackPosts = 4)
+  const codexAllowStalled = await codexMcp.rpc(102, 'tools/call', {
+    name: 'ui_channel_action',
+    arguments: {
+      action: 'ui_channel_send_message',
+      identifyNonce: 'pane-st-codex-1',
+      conversationId: 'conv-codex-ctrl',
+      params: {
+        subscriptionId: 'sub:acme__app:worker',
+        channelId: 'C_WORKER',
+        threadId: '1700.296',
+        text: '恢复并继续',
+      },
+    },
+  });
+  assert.equal(codexAllowStalled.result?.structuredContent?.ok, true, `Bound Codex stalled-todo failed: ${JSON.stringify(codexAllowStalled.result)}`);
+  assert.equal(slackPosts.length, 4);
+  assert.equal(slackPosts[3].channel, 'C_WORKER');
+  assert.equal(slackPosts[3].thread_ts, '1700.296');
+
+  // B2. Other Codex window & remote Antigravity window -> CONTROL_WINDOW_REQUIRED, 0 new Slack sends
+  const otherCodexReject = await codexMcp.rpc(103, 'tools/call', {
+    name: 'ui_channel_action',
+    arguments: {
+      action: 'ui_channel_send_message',
+      identifyNonce: 'pane-st-codex-2',
+      conversationId: 'conv-codex-other',
+      params: {
+        subscriptionId: 'sub:acme__app:worker',
+        channelId: 'C_WORKER',
+        threadId: '1700.296',
+        text: 'should reject',
+      },
+    },
+  });
+  assert.equal(otherCodexReject.result?.structuredContent?.ok, false);
+  assert.equal(otherCodexReject.result?.structuredContent?.code, 'CONTROL_WINDOW_REQUIRED');
+  assert.equal(slackPosts.length, 4);
+
+  const remoteAgyReject = await agyMcp.rpc(104, 'tools/call', {
+    name: 'ui_channel_action',
+    arguments: {
+      action: 'ui_channel_send_message',
+      identifyNonce: 'pane-st-agy-1',
+      conversationId: 'conv-codex-ctrl',
+      params: {
+        subscriptionId: 'sub:acme__app:worker',
+        channelId: 'C_WORKER',
+        threadId: '1700.296',
+        text: 'should reject cross-host',
+      },
+    },
+  });
+  assert.equal(remoteAgyReject.result?.structuredContent?.ok, false);
+  assert.equal(remoteAgyReject.result?.structuredContent?.code, 'CONTROL_WINDOW_REQUIRED');
+  assert.equal(slackPosts.length, 4);
+
+  // B3. Normal Worker thread 1700.100 on Thin Client -> CONTROL_WRITE_PENDING
+  const normalPending = await codexMcp.rpc(105, 'tools/call', {
+    name: 'ui_channel_action',
+    arguments: {
+      action: 'ui_channel_send_message',
+      identifyNonce: 'pane-st-codex-3',
+      conversationId: 'conv-codex-ctrl',
+      params: {
+        subscriptionId: 'sub:acme__app:worker',
+        channelId: 'C_WORKER',
+        threadId: '1700.100',
+        text: 'normal pending',
+      },
+    },
+  });
+  assert.equal(normalPending.result?.structuredContent?.ok, false);
+  assert.equal(normalPending.result?.structuredContent?.code, 'CONTROL_WRITE_PENDING');
+  assert.equal(slackPosts.length, 4);
+
+  // B4. Worker resumes running on Center -> Thin Client sees isStalled=false and reverts 1700.296 to normal Worker thread (CONTROL_WRITE_PENDING)
+  centerWorkerRunState = 'RUN_STATE_RUNNING';
+  centerWorkerUpdateTime = new Date(Date.now()).toISOString();
+  const recoveredSt = await codexMcp.rpc(106, 'tools/call', {
+    name: 'ui_get_state',
+    arguments: { scopeKey: 'github.com|default|acme/app' },
+  });
+  const recoveredWorker = (recoveredSt.result?.structuredContent?.agentStates?.['github.com|default|acme/app'] || []).find(
+    (a) => a.subscriptionId === 'sub:acme__app:worker'
+  );
+  assert.equal(recoveredWorker?.isStalled, false);
+
+  const recoveredThinSend = await codexMcp.rpc(107, 'tools/call', {
+    name: 'ui_channel_action',
+    arguments: {
+      action: 'ui_channel_send_message',
+      identifyNonce: 'pane-st-codex-4',
+      conversationId: 'conv-codex-ctrl',
+      params: {
+        subscriptionId: 'sub:acme__app:worker',
+        channelId: 'C_WORKER',
+        threadId: '1700.296',
+        text: 'recovered back to normal worker thread',
+      },
+    },
+  });
+  assert.equal(recoveredThinSend.result?.structuredContent?.ok, false);
+  assert.equal(recoveredThinSend.result?.structuredContent?.code, 'CONTROL_WRITE_PENDING');
+  assert.equal(slackPosts.length, 4);
+
+  // B5. Assistant / CLI sendControlChannelMessage remains unaffected (slackPosts = 5)
+  const assistantStalledSend = await sendControlChannelMessage(centerDb, centerCfg, {
+    subscriptionId: 'sub:acme__app:worker',
+    channelId: 'C_WORKER',
+    threadId: '1700.296',
+    text: 'assistant stalled ok',
+    source: 'agent_sent',
+    secretsPath: centerEnv.secretsPath,
+  });
+  assert.equal(assistantStalledSend.ok, true);
+  assert.equal(slackPosts.length, 5);
+});

@@ -560,7 +560,7 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
   });
 
   registerControlMutationRoutes(routeTable, { conn, db, events, configPath, instanceBootId, centerHostId, getLivenessSnapshot: liveness ? () => liveness.getCachedSnapshot() : null });
-  registerControlChannelRoutes(routeTable, { conn, db, events, configPath, instanceBootId, centerHostId, getLivenessSnapshot: liveness ? () => liveness.getCachedSnapshot() : null });
+  registerControlChannelRoutes(routeTable, { conn, db, events, configPath, instanceBootId, centerHostId, getLivenessSnapshot: liveness ? () => liveness.getCachedSnapshot() : null, getLivenessSnapshotFresh: liveness ? () => liveness.refresh({ force: true }) : null });
 
   const extraEntries = routes instanceof Map ? [...routes.entries()] : Object.entries(routes || {});
   for (const [rawKey, entry] of extraEntries) {
