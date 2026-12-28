@@ -7,8 +7,105 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_SIDECAR_DAEMON_SCRIPT = path.resolve(__dirname, '../../sidecar/daemon.mjs');
 const DEFAULT_CONTROL_DAEMON_SCRIPT = path.resolve(__dirname, '../../control/daemon.mjs');
-const SIDECAR_SCRIPT_RE =
-  /(?:^|[\s"'\\/])src[\\/]sidecar[\\/]daemon\.mjs(?:$|[\s"'])|(?:^|[\s"'\\/])src[\\/]control[\\/]daemon\.mjs(?:$|[\s"'])/;
+const CANONICAL_SIDECAR_DAEMON_SCRIPT = canonicalizePath(DEFAULT_SIDECAR_DAEMON_SCRIPT);
+const CANONICAL_CONTROL_DAEMON_SCRIPT = canonicalizePath(DEFAULT_CONTROL_DAEMON_SCRIPT);
+const SCRIPT_EXTENSION_RE = /\.(?:[cm]?js|[cm]?ts|jsx|tsx|py|sh|zsh|bash|rb|pl|php|bak)$/i;
+const NODE_RUNTIME_BASE_RE = /^(?:node(?:js|[-_.]?v?\d+(?:\.\d+)*)?|iojs|electron)$/i;
+const HOST_RUNTIME_BASE_RE = /^(?:antigravity|codex|deepseek(?:-harness)?)(?:[\s_-]+helper.*)?$/i;
+const NODE_NON_SCRIPT_FLAGS = new Set([
+  '-e',
+  '--eval',
+  '-p',
+  '--print',
+  '-c',
+  '--check',
+  '-i',
+  '--interactive',
+  '-v',
+  '--version',
+  '-h',
+  '--help',
+  '--v8-options',
+  '--completion-bash',
+  '--prof-process',
+  '--run',
+]);
+const NODE_VALUE_FLAGS = new Set([
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '-C',
+  '--conditions',
+  '--input-type',
+  '--env-file',
+  '--env-file-if-exists',
+  '--diagnostic-dir',
+  '--redirect-warnings',
+  '--icu-data-dir',
+  '--openssl-config',
+  '--tls-cipher-list',
+  '--tls-keylog',
+  '--use-largepages',
+  '--unhandled-rejections',
+  '--disable-proto',
+  '--disable-warning',
+  '--dns-result-order',
+  '--cpu-prof-dir',
+  '--cpu-prof-interval',
+  '--cpu-prof-name',
+  '--heap-prof-dir',
+  '--heap-prof-interval',
+  '--heap-prof-name',
+  '--heapsnapshot-near-heap-limit',
+  '--heapsnapshot-signal',
+  '--max-http-header-size',
+  '--max-old-space-size',
+  '--max-old-space-size-percentage',
+  '--v8-pool-size',
+  '--stack-size',
+  '--title',
+  '--watch-path',
+  '--watch-kill-signal',
+  '--report-directory',
+  '--report-dir',
+  '--report-filename',
+  '--report-signal',
+  '--trace-event-categories',
+  '--trace-event-file-pattern',
+  '--trace-require-module',
+  '--experimental-package-map',
+  '--experimental-config-file',
+  '--experimental-sea-config',
+  '--build-snapshot-config',
+  '--snapshot-blob',
+  '--localstorage-file',
+  '--network-family-autoselection-attempt-timeout',
+  '--secure-heap',
+  '--secure-heap-min',
+  '--permission-audit',
+  '--allow-fs-read',
+  '--allow-fs-write',
+  '--inspect-port',
+  '--debug-port',
+  '--inspect-publish-uid',
+  '--test-name-pattern',
+  '--test-skip-pattern',
+  '--test-reporter',
+  '--test-reporter-destination',
+  '--test-concurrency',
+  '--test-shard',
+  '--test-timeout',
+  '--test-global-setup',
+  '--test-isolation',
+  '--test-rerun-failures',
+  '--test-coverage-exclude',
+  '--test-coverage-include',
+  '--test-coverage-lines',
+  '--test-coverage-branches',
+  '--test-coverage-functions',
+]);
 const SIDECAR_OPEN_FILE_NAMES = new Set([
   'dispatch.db',
   'dispatch.db-wal',
@@ -58,7 +155,7 @@ function runPosixCommand(execFileSyncFn, bins, args) {
   return '';
 }
 
-function tokenizeCommandLine(command) {
+function tokenizeCommandLineWithStatus(command) {
   const text = String(command || '');
   const tokens = [];
   let current = '';
@@ -111,9 +208,16 @@ function tokenizeCommandLine(command) {
     }
   }
 
-  if (quote !== null) return null;
+  if (quote !== null) {
+    return { tokens, unclosedQuote: true };
+  }
   if (hasToken) tokens.push(current);
-  return tokens;
+  return { tokens, unclosedQuote: false };
+}
+
+function tokenizeCommandLine(command) {
+  const { tokens, unclosedQuote } = tokenizeCommandLineWithStatus(command);
+  return unclosedQuote ? null : tokens;
 }
 
 function extractCliDataDirFromArgv(argv) {
@@ -178,13 +282,195 @@ function extractEnvValueFromPsEww(raw, key) {
   return m ? m[1].trim() : '';
 }
 
-function isExpectedSidecarCommand(command) {
-  if (!command) return false;
-  if (SIDECAR_SCRIPT_RE.test(command)) return true;
-  return (
-    command.includes(canonicalizePath(DEFAULT_SIDECAR_DAEMON_SCRIPT)) ||
-    command.includes(canonicalizePath(DEFAULT_CONTROL_DAEMON_SCRIPT))
-  );
+function isExistingFile(filePath, statSyncFn = fs.statSync) {
+  if (!filePath) return false;
+  try {
+    return statSyncFn(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isLikelyNodeRuntime(exe, { envHasElectronRunAsNode = false } = {}) {
+  const raw = String(exe || '').trim();
+  if (!raw || raw.startsWith('-')) return false;
+  if (SCRIPT_EXTENSION_RE.test(raw)) return false;
+  const normalized = raw.replace(/\\/g, '/');
+  const base = path.posix.basename(normalized).toLowerCase().replace(/\.exe$/i, '');
+  if (!base) return false;
+  if (NODE_RUNTIME_BASE_RE.test(base)) return true;
+  if (envHasElectronRunAsNode) return true;
+  if (HOST_RUNTIME_BASE_RE.test(base)) return true;
+  return false;
+}
+
+export function isExpectedSidecarScriptPath(candidate, expectedScripts = null) {
+  const raw = String(candidate || '').trim();
+  if (!raw) return false;
+  const normalized = raw.replace(/\\/g, '/');
+  if (Array.isArray(expectedScripts) && expectedScripts.length > 0) {
+    const canonCandidate = canonicalizePath(raw);
+    for (const target of expectedScripts) {
+      const targetNorm = String(target || '').trim().replace(/\\/g, '/');
+      if (!targetNorm) continue;
+      if (normalized === targetNorm || canonCandidate === canonicalizePath(target)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (
+    normalized === 'src/sidecar/daemon.mjs' ||
+    normalized === 'src/control/daemon.mjs' ||
+    normalized.endsWith('/src/sidecar/daemon.mjs') ||
+    normalized.endsWith('/src/control/daemon.mjs')
+  ) {
+    return true;
+  }
+  const canon = canonicalizePath(raw);
+  return canon === CANONICAL_SIDECAR_DAEMON_SCRIPT || canon === CANONICAL_CONTROL_DAEMON_SCRIPT;
+}
+
+function resolveUnquotedPosixRuntime(tokens, { envHasElectronRunAsNode = false, statSyncFn = fs.statSync } = {}) {
+  if (!Array.isArray(tokens) || tokens.length === 0) return null;
+  if (isLikelyNodeRuntime(tokens[0], { envHasElectronRunAsNode })) {
+    return { runtimeExe: tokens[0], restStartIdx: 1 };
+  }
+  if (isExistingFile(tokens[0], statSyncFn)) {
+    return null;
+  }
+  if (tokens[0].startsWith('/')) {
+    for (let k = 1; k < tokens.length; k += 1) {
+      if (tokens[k].startsWith('-')) break;
+      const candidate = tokens.slice(0, k + 1).join(' ');
+      if (isLikelyNodeRuntime(candidate, { envHasElectronRunAsNode })) {
+        return { runtimeExe: candidate, restStartIdx: k + 1 };
+      }
+      if (isExistingFile(candidate, statSyncFn)) {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function scanNodeEntryStart(rest) {
+  let i = 0;
+  while (i < rest.length) {
+    const tok = rest[i];
+    if (tok === '--') {
+      i += 1;
+      break;
+    }
+    if (tok === '-') {
+      return -1;
+    }
+    if (!tok.startsWith('-')) {
+      break;
+    }
+    const eqIdx = tok.indexOf('=');
+    const flagName = eqIdx >= 0 ? tok.slice(0, eqIdx) : tok;
+    if (NODE_NON_SCRIPT_FLAGS.has(flagName)) {
+      return -1;
+    }
+    if (!tok.startsWith('--') && tok.length > 2 && /[epcivh]/.test(tok.slice(1))) {
+      return -1;
+    }
+    if (eqIdx < 0 && NODE_VALUE_FLAGS.has(flagName)) {
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  return i < rest.length ? i : -1;
+}
+
+function resolveUnquotedPosixEntryScript(rest, startIdx, statSyncFn = fs.statSync) {
+  if (startIdx < 0 || startIdx >= rest.length) return '';
+  let endIdx = startIdx + 1;
+  while (endIdx < rest.length) {
+    const prevCandidate = rest.slice(startIdx, endIdx).join(' ');
+    const prevToken = rest[endIdx - 1];
+    const nextToken = rest[endIdx];
+    if (
+      nextToken.startsWith('-') ||
+      nextToken.startsWith('/') ||
+      nextToken.startsWith('~/') ||
+      nextToken.startsWith('./') ||
+      nextToken.startsWith('../') ||
+      SCRIPT_EXTENSION_RE.test(prevToken) ||
+      isExistingFile(prevCandidate, statSyncFn)
+    ) {
+      break;
+    }
+    endIdx += 1;
+  }
+  return rest.slice(startIdx, endIdx).join(' ');
+}
+
+export function resolveExecutedSidecarEntry({
+  argv = null,
+  command = '',
+  platform = process.platform,
+  envHasElectronRunAsNode = false,
+  statSyncFn = fs.statSync,
+  expectedScripts = null,
+} = {}) {
+  let tokens = null;
+  let hasExactArgv = false;
+  if (Array.isArray(argv) && argv.length > 0) {
+    tokens = argv.map((t) => String(t || ''));
+    hasExactArgv = true;
+  } else {
+    const text = String(command || '').trim();
+    if (!text) {
+      return { verified: false, reason: 'not_sidecar_process', argv: [] };
+    }
+    const parsed = tokenizeCommandLineWithStatus(text);
+    tokens = parsed.tokens;
+    if (tokens.length === 0) {
+      return { verified: false, reason: 'not_sidecar_process', argv: [] };
+    }
+    hasExactArgv = platform === 'win32' || /["']/.test(text);
+  }
+
+  let runtimeExe = '';
+  let restStartIdx = 1;
+  if (hasExactArgv) {
+    if (!isLikelyNodeRuntime(tokens[0], { envHasElectronRunAsNode })) {
+      return { verified: false, reason: 'not_sidecar_process', argv: tokens };
+    }
+    runtimeExe = tokens[0];
+  } else {
+    const runtimeInfo = resolveUnquotedPosixRuntime(tokens, {
+      envHasElectronRunAsNode,
+      statSyncFn,
+    });
+    if (!runtimeInfo) {
+      return { verified: false, reason: 'not_sidecar_process', argv: tokens };
+    }
+    runtimeExe = runtimeInfo.runtimeExe;
+    restStartIdx = runtimeInfo.restStartIdx;
+  }
+
+  const rest = tokens.slice(restStartIdx);
+  const entryStartIdx = scanNodeEntryStart(rest);
+  if (entryStartIdx < 0) {
+    return { verified: false, reason: 'not_sidecar_process', argv: tokens };
+  }
+
+  const entryScript = hasExactArgv
+    ? rest[entryStartIdx]
+    : resolveUnquotedPosixEntryScript(rest, entryStartIdx, statSyncFn);
+  if (!isExpectedSidecarScriptPath(entryScript, expectedScripts)) {
+    return { verified: false, reason: 'not_sidecar_process', argv: tokens, entryScript };
+  }
+  return {
+    verified: true,
+    runtimeExe,
+    entryScript,
+    argv: tokens,
+  };
 }
 
 /**
@@ -199,6 +485,7 @@ export function inspectManagedSidecarProcess(
     readFileSyncFn = fs.readFileSync,
     readdirSyncFn = fs.readdirSync,
     readlinkSyncFn = fs.readlinkSync,
+    statSyncFn = fs.statSync,
     platform = process.platform,
   } = {}
 ) {
@@ -221,32 +508,61 @@ export function inspectManagedSidecarProcess(
       const info = JSON.parse(raw);
       const command = String(info?.CommandLine || '').trim();
       const startedAtMs = parseWindowsCreationDateMs(info?.CreationDate);
-      if (!isExpectedSidecarCommand(command)) return { verified: false, reason: 'not_sidecar_process', command };
+      const entryCheck = resolveExecutedSidecarEntry({ command, platform, statSyncFn });
+      if (!entryCheck.verified) {
+        return { verified: false, reason: 'not_sidecar_process', command, argv: entryCheck.argv };
+      }
       if (!Number.isFinite(startedAtMs) || startedAtMs <= 0) {
-        return { verified: false, reason: 'unverified_process_start', command };
+        return { verified: false, reason: 'unverified_process_start', command, argv: entryCheck.argv };
       }
       const cliDataDir = extractCliDataDirFromCommand(command);
-      if (!cliDataDir) return { verified: false, reason: 'unverified_process_ownership', command, startedAtMs };
-      if (canonicalizePath(cliDataDir) !== canonicalTarget) {
-        return { verified: false, reason: 'data_dir_mismatch', command, startedAtMs };
+      if (!cliDataDir) {
+        return {
+          verified: false,
+          reason: 'unverified_process_ownership',
+          command,
+          argv: entryCheck.argv,
+          startedAtMs,
+        };
       }
-      return { verified: true, command, startedAtMs, dataDir: canonicalTarget };
+      if (canonicalizePath(cliDataDir) !== canonicalTarget) {
+        return {
+          verified: false,
+          reason: 'data_dir_mismatch',
+          command,
+          argv: entryCheck.argv,
+          startedAtMs,
+        };
+      }
+      return {
+        verified: true,
+        command,
+        entryScript: entryCheck.entryScript,
+        argv: entryCheck.argv,
+        startedAtMs,
+        dataDir: canonicalTarget,
+      };
     } catch {
       return { verified: false, reason: 'unverified_process_identity' };
     }
   }
 
   let command = '';
+  let structuredArgv = null;
   let cliDataDir = '';
   let envDataDir = '';
   let envPluginData = '';
+  let envHasElectronRunAsNode = false;
   const openFileDirs = new Set();
 
   if (platform === 'linux' && execFileSyncFn === execFileSync) {
     try {
       const argv = readFileSyncFn(`/proc/${numericPid}/cmdline`, 'utf8').split('\0').filter(Boolean);
-      command = argv.join(' ').trim();
-      cliDataDir = extractCliDataDirFromArgv(argv);
+      if (argv.length > 0) {
+        structuredArgv = argv;
+        command = argv.join(' ').trim();
+        cliDataDir = extractCliDataDirFromArgv(argv);
+      }
     } catch {
       command = '';
     }
@@ -254,6 +570,9 @@ export function inspectManagedSidecarProcess(
       for (const entry of readFileSyncFn(`/proc/${numericPid}/environ`, 'utf8').split('\0')) {
         if (entry.startsWith('GITHUB_TASK_DISPATCH_DATA_DIR=')) envDataDir = entry.slice(30).trim();
         else if (entry.startsWith('PLUGIN_DATA=')) envPluginData = entry.slice(12).trim();
+        else if (entry === 'ELECTRON_RUN_AS_NODE=1' || entry === 'ELECTRON_RUN_AS_NODE=true') {
+          envHasElectronRunAsNode = true;
+        }
       }
     } catch {
       envDataDir = '';
@@ -279,12 +598,21 @@ export function inspectManagedSidecarProcess(
       command = runPosixCommand(execFileSyncFn, ['ps', '/bin/ps'], ['-p', String(numericPid), '-o', 'command=']).trim();
       cliDataDir = extractCliDataDirFromCommand(command, { preserveUnquotedSpaces: true });
     }
-    if (!isExpectedSidecarCommand(command)) return { verified: false, reason: 'not_sidecar_process', command };
+    const entryCheck = resolveExecutedSidecarEntry({
+      argv: structuredArgv,
+      command,
+      platform,
+      envHasElectronRunAsNode,
+      statSyncFn,
+    });
+    if (!entryCheck.verified) {
+      return { verified: false, reason: 'not_sidecar_process', command, argv: entryCheck.argv };
+    }
     const startedAtMs = Date.parse(
       runPosixCommand(execFileSyncFn, ['ps', '/bin/ps'], ['-p', String(numericPid), '-o', 'lstart=']).trim()
     );
     if (!Number.isFinite(startedAtMs) || startedAtMs <= 0) {
-      return { verified: false, reason: 'unverified_process_start', command };
+      return { verified: false, reason: 'unverified_process_start', command, argv: entryCheck.argv };
     }
 
     if (!envDataDir && !envPluginData) {
@@ -318,20 +646,27 @@ export function inspectManagedSidecarProcess(
     for (const candidate of [cliDataDir, envDataDir || envPluginData]) {
       if (!candidate) continue;
       if (canonicalizePath(candidate) !== canonicalTarget) {
-        return { verified: false, reason: 'data_dir_mismatch', command, startedAtMs };
+        return { verified: false, reason: 'data_dir_mismatch', command, argv: entryCheck.argv, startedAtMs };
       }
       matchedOwnership = true;
     }
     for (const openDir of openFileDirs) {
       if (openDir !== canonicalTarget) {
-        return { verified: false, reason: 'data_dir_mismatch', command, startedAtMs };
+        return { verified: false, reason: 'data_dir_mismatch', command, argv: entryCheck.argv, startedAtMs };
       }
       matchedOwnership = true;
     }
     if (!matchedOwnership) {
-      return { verified: false, reason: 'unverified_process_ownership', command, startedAtMs };
+      return { verified: false, reason: 'unverified_process_ownership', command, argv: entryCheck.argv, startedAtMs };
     }
-    return { verified: true, command, startedAtMs, dataDir: canonicalTarget };
+    return {
+      verified: true,
+      command,
+      entryScript: entryCheck.entryScript,
+      argv: entryCheck.argv,
+      startedAtMs,
+      dataDir: canonicalTarget,
+    };
   } catch {
     return { verified: false, reason: 'unverified_process_identity' };
   }

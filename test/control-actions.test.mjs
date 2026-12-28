@@ -1402,3 +1402,195 @@ test('AC-6: stopManagedSidecar enforces OS dataDir ownership and waitForManagedS
   assert.equal(waitedB, true);
   assert.equal(isPidAlive(sidecarB.pid), false);
 });
+
+test('AC-6: inspectManagedSidecarProcess verifies actual executed entrypoint and rejects file arguments or .bak suffixes', async (t) => {
+  const sigRecorder = createChildSignalRecorder(t, 'gtd-ac6-entry-hook-');
+  const scriptDir = makeTmpDir(t, 'gtd-ac6-report-');
+  const reportScript = path.join(scriptDir, 'report.mjs');
+  fs.writeFileSync(
+    reportScript,
+    [
+      "import fs from 'node:fs';",
+      'const target = process.argv[2];',
+      'if (target) { try { fs.statSync(target); } catch (err) { if (err?.code !== "ENOENT") throw err; } }',
+      'if (process.env.READY_FILE) fs.writeFileSync(process.env.READY_FILE, String(process.pid));',
+      'setInterval(() => {}, 1000);',
+    ].join('\n'),
+    'utf8'
+  );
+
+  const nonSidecarSamples = [
+    { label: 'report.mjs with no file arg', script: reportScript, args: [] },
+    { label: 'report.mjs with src/sidecar/daemon.mjs arg', script: reportScript, args: ['src/sidecar/daemon.mjs'] },
+    { label: 'report.mjs with src/control/daemon.mjs arg', script: reportScript, args: ['src/control/daemon.mjs'] },
+    { label: 'report.mjs with src/sidecar/daemon.mjs.bak arg', script: reportScript, args: ['src/sidecar/daemon.mjs.bak'] },
+    {
+      label: 'node -e with src/sidecar/daemon.mjs positional arg',
+      args: [
+        '-e',
+        'const fs = require("node:fs"); if (process.env.READY_FILE) fs.writeFileSync(process.env.READY_FILE, String(process.pid)); setInterval(() => {}, 1000);',
+        'src/sidecar/daemon.mjs',
+      ],
+    },
+  ];
+
+  for (const sample of nonSidecarSamples) {
+    const dir = makeTmpDir(t, 'gtd-ac6-entry-dir-');
+    const readyFile = path.join(dir, 'ready.txt');
+    const spawnArgs = sample.script ? [sample.script, ...sample.args] : sample.args;
+    const child = spawn(process.execPath, spawnArgs, {
+      cwd: WORKTREE_ROOT,
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: dir, READY_FILE: readyFile },
+    });
+    child.unref();
+    onCleanup(t, async () => {
+      if (child.pid && isPidAlive(child.pid)) {
+        try { process.kill(child.pid, 'SIGKILL'); } catch (err) { if (err?.code !== 'ESRCH') throw err; }
+        const deadline = Date.now() + 2000;
+        while (isPidAlive(child.pid) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+    });
+
+    const readyDeadline = Date.now() + 5000;
+    while (!fs.existsSync(readyFile) && Date.now() < readyDeadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(fs.existsSync(readyFile), true, `${sample.label} must reach ready state`);
+    const readyAt = Date.now();
+    fs.writeFileSync(
+      path.join(dir, 'sidecar.lock'),
+      JSON.stringify({ pid: child.pid, dataDir: dir, startedAt: readyAt, mode: 'host-managed' })
+    );
+
+    const inspected = inspectManagedSidecarProcess(child.pid, { dataDir: dir });
+    assert.equal(inspected.verified, false, `${sample.label} must fail verification`);
+    assert.equal(inspected.reason, 'not_sidecar_process', `${sample.label} reason`);
+
+    const directSignals = [];
+    const directStop = stopManagedSidecar({
+      dataDir: dir,
+      killFn: (pid, sig) => directSignals.push({ pid, sig }),
+    });
+    assert.equal(directStop.stopped, false, `${sample.label} direct stop must reject`);
+    assert.equal(directStop.reason, 'not_sidecar_process');
+    assert.deepEqual(directSignals, [], `${sample.label} direct stop must send 0 signals`);
+
+    const mcp = startMcpStdioClient(t, { dataDir: dir, hostId: 'codex', extraEnv: sigRecorder.extraEnv });
+    await mcp.init();
+    await mcp.close();
+    assert.deepEqual(
+      sigRecorder.readSignals().filter((ev) => ev.pid === child.pid),
+      [],
+      `${sample.label} MCP close must send 0 non-zero signals`
+    );
+    assert.equal(isPidAlive(child.pid), true, `${sample.label} helper process must remain alive`);
+  }
+
+  // Positive control 1: real Sidecar with spaces in dataDir passes verification and stops cleanly.
+  const spaceRoot = makeTmpDir(t, 'gtd-ac6-space data root-');
+  const spaceDataDir = path.join(spaceRoot, 'sidecar data dir');
+  fs.mkdirSync(spaceDataDir, { recursive: true });
+  saveConfig({ version: 1, dispatchEnabled: false, repos: [], subscriptions: [] }, path.join(spaceDataDir, 'config.json'));
+  const spaceSidecar = spawn(process.execPath, [DAEMON_SCRIPT_PATH, '--data-dir', spaceDataDir], {
+    cwd: WORKTREE_ROOT,
+    detached: true,
+    stdio: 'ignore',
+    env: { ...process.env, GTD_HOST_ID: 'codex', GITHUB_TASK_DISPATCH_DATA_DIR: spaceDataDir },
+  });
+  registerOwnedSidecar(t, { dataDir: spaceDataDir, pid: spaceSidecar.pid, createdAtMs: Date.now() - 2000 });
+  const spaceLockPath = path.join(spaceDataDir, 'sidecar.lock');
+  const spaceLockDeadline = Date.now() + 5000;
+  while (!fs.existsSync(spaceLockPath) && Date.now() < spaceLockDeadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(fs.existsSync(spaceLockPath), true, 'Space dataDir Sidecar must create sidecar.lock');
+  const spaceInspect = inspectManagedSidecarProcess(spaceSidecar.pid, { dataDir: spaceDataDir });
+  assert.equal(spaceInspect.verified, true);
+  assert.equal(spaceInspect.dataDir, fs.realpathSync(spaceDataDir));
+  assert.ok(Array.isArray(spaceInspect.argv) && spaceInspect.argv.length >= 2);
+  const stopSpace = stopManagedSidecar({ dataDir: spaceDataDir });
+  assert.equal(stopSpace.stopped, true);
+  assert.equal(await waitForManagedSidecarStopped({ dataDir: spaceDataDir, pid: spaceSidecar.pid, timeoutMs: 5000, intervalMs: 25 }), true);
+  assert.equal(isPidAlive(spaceSidecar.pid), false);
+
+  // Positive control 2: standalone Control daemon (`src/control/daemon.mjs`) passes verification and stops cleanly.
+  const ctrlDataDir = makeTmpDir(t, 'gtd-ac6-ctrl-daemon-');
+  saveConfig({ version: 1, dispatchEnabled: false, repos: [], subscriptions: [] }, path.join(ctrlDataDir, 'config.json'));
+  const ctrlScriptPath = path.join(WORKTREE_ROOT, 'src/control/daemon.mjs');
+  const ctrlProc = spawn(process.execPath, [ctrlScriptPath, '--data-dir', ctrlDataDir, '--host', '127.0.0.1', '--port', '0'], {
+    cwd: WORKTREE_ROOT,
+    detached: true,
+    stdio: 'ignore',
+    env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: ctrlDataDir },
+  });
+  registerOwnedSidecar(t, { dataDir: ctrlDataDir, pid: ctrlProc.pid, createdAtMs: Date.now() - 2000, daemonScriptPath: ctrlScriptPath });
+  const ctrlLockPath = path.join(ctrlDataDir, 'sidecar.lock');
+  const ctrlLockDeadline = Date.now() + 5000;
+  while (!fs.existsSync(ctrlLockPath) && Date.now() < ctrlLockDeadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(fs.existsSync(ctrlLockPath), true, 'Standalone control daemon must create sidecar.lock');
+  const ctrlInspect = inspectManagedSidecarProcess(ctrlProc.pid, { dataDir: ctrlDataDir });
+  assert.equal(ctrlInspect.verified, true);
+  const stopCtrl = stopManagedSidecar({ dataDir: ctrlDataDir });
+  assert.equal(stopCtrl.stopped, true);
+  assert.equal(await waitForManagedSidecarStopped({ dataDir: ctrlDataDir, pid: ctrlProc.pid, timeoutMs: 5000, intervalMs: 25 }), true);
+  assert.equal(isPidAlive(ctrlProc.pid), false);
+
+  // Cross-platform & structured argv checks (Node preload flags, eval flags, non-node bins, win32 CIM, POSIX unquoted ps, Linux /proc).
+  const dirCross = makeTmpDir(t, 'gtd-ac6-cross-');
+  const dirCrossSpace = path.join(dirCross, 'data space');
+  fs.mkdirSync(dirCrossSpace, { recursive: true });
+  const nowIso = new Date().toISOString();
+  const makeWin = (commandLine) => () =>
+    JSON.stringify({ ParentProcessId: 100, CommandLine: commandLine, CreationDate: nowIso });
+  const makePosix = (commandLine) => (_bin, args) => {
+    if (args.includes('command=')) return commandLine;
+    if (args.includes('lstart=')) return new Date().toUTCString();
+    return '';
+  };
+
+  assert.equal(
+    inspectManagedSidecarProcess(99201, {
+      dataDir: dirCrossSpace,
+      platform: 'win32',
+      execFileSyncFn: makeWin(`"C:\\Program Files\\nodejs\\node.exe" "C:\\repo with spaces\\src\\control\\daemon.mjs" --data-dir "${dirCrossSpace}"`),
+    }).verified,
+    true
+  );
+  assert.deepEqual(
+    inspectManagedSidecarProcess(99202, {
+      dataDir: dirCross,
+      platform: 'win32',
+      execFileSyncFn: makeWin(`"C:\\Program Files\\nodejs\\node.exe" "C:\\tools\\report.mjs" "C:\\repo\\src\\sidecar\\daemon.mjs" --data-dir "${dirCross}"`),
+    }).reason,
+    'not_sidecar_process'
+  );
+  assert.equal(
+    inspectManagedSidecarProcess(99203, {
+      dataDir: dirCrossSpace,
+      platform: 'darwin',
+      execFileSyncFn: makePosix(`node --import /tmp/hook.mjs /repo/my workspace/src/sidecar/daemon.mjs --data-dir ${dirCrossSpace}`),
+    }).verified,
+    true
+  );
+  for (const badCmd of [
+    `node /tmp/my tools/report.mjs /repo/src/sidecar/daemon.mjs --data-dir ${dirCross}`,
+    `node --import /repo/src/sidecar/daemon.mjs /tmp/other.mjs --data-dir ${dirCross}`,
+    `node -e "setInterval(()=>{},1000)" /repo/src/sidecar/daemon.mjs --data-dir ${dirCross}`,
+    `cat /repo/src/sidecar/daemon.mjs --data-dir ${dirCross}`,
+    `node /repo/src/sidecar/daemon.mjs.bak --data-dir ${dirCross}`,
+  ]) {
+    const res = inspectManagedSidecarProcess(99204, {
+      dataDir: dirCross,
+      platform: 'darwin',
+      execFileSyncFn: makePosix(badCmd),
+    });
+    assert.equal(res.verified, false, `Must reject: ${badCmd}`);
+    assert.equal(res.reason, 'not_sidecar_process', `Reason for: ${badCmd}`);
+  }
+});

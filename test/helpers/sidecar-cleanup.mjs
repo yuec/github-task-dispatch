@@ -3,6 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { resolveExecutedSidecarEntry } from '../../src/shared/hosts/sidecar-process-inspect.mjs';
 
 export const WORKTREE_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
 export const MCP_SERVER_PATH = path.join(WORKTREE_ROOT, 'src/server/mcp-server.mjs');
@@ -57,7 +58,12 @@ export function inspectSidecarProcess(
       const command = String(info?.CommandLine || '');
       const startedAtMs = parseWindowsCreationDateMs(info?.CreationDate);
       const ppid = Number(info?.ParentProcessId || 0);
-      if (!command || !command.includes(expectedScript)) {
+      const entryCheck = resolveExecutedSidecarEntry({
+        command,
+        platform,
+        expectedScripts: [expectedScript],
+      });
+      if (!entryCheck.verified) {
         return { verified: false, reason: 'not_sidecar_process', command };
       }
       if (!Number.isFinite(startedAtMs) || startedAtMs <= 0) {
@@ -74,7 +80,12 @@ export function inspectSidecarProcess(
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
-    if (!command || !command.includes(expectedScript)) {
+    const entryCheck = resolveExecutedSidecarEntry({
+      command,
+      platform,
+      expectedScripts: [expectedScript],
+    });
+    if (!entryCheck.verified) {
       return { verified: false, reason: 'not_sidecar_process', command };
     }
     const lstartRaw = execFileSyncFn('ps', ['-p', String(pid), '-o', 'lstart='], {
