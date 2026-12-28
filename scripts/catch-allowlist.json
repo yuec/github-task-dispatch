@@ -454,13 +454,6 @@
     ],
     "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
   },
-  "src/ui/lib/utils.ts": {
-    "empty": 0,
-    "comments": [
-      "// Fall through to execCommand fallback"
-    ],
-    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
-  },
   "test/channel-thread-anchoring.test.mjs": {
     "empty": 0,
     "comments": [
