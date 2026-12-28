@@ -453,3 +453,75 @@ test('detectMisplacedPrWorkSignals catches stage:work and wake:worker/wake:coder
   ];
   assert.equal(detectMisplacedPrWorkSignals(prWork, prEvents, customPrWorkerSubs), null);
 });
+
+test('evaluateEventTriggers suppresses stale wake_marker via wakeMinCreatedAtMs while preserving @mention and newer wakes', () => {
+  const item = { repo: 'acme/repo', number: 291, kind: 'issue', state: 'open', labels: ['stage:judge'] };
+  const subWorker = {
+    id: 'sub:worker',
+    unit: 'Worker',
+    rules: {
+      itemKinds: ['issue'],
+      excludeLabels: ['stage:blocked'],
+      wakeAgentIds: ['worker'],
+      watchMentions: ['worker-bot'],
+      allowSelfWakeMarkers: true,
+    },
+  };
+  const subControl = {
+    id: 'sub:control',
+    unit: 'Control',
+    rules: {
+      itemKinds: ['issue'],
+      excludeLabels: ['叫停'],
+      wakeAgentIds: ['control'],
+      allowSelfWakeMarkers: true,
+    },
+  };
+
+  const transitionSecMs = 1_798_427_219_000;
+  const events = [
+    {
+      event_uid: 'ev-before',
+      author_login: 'judge-user',
+      body: '<!-- wake:worker:rework from=Judge -->\nplease fix',
+      created_at_ms: transitionSecMs - 1000,
+    },
+    {
+      event_uid: 'ev-same-sec',
+      author_login: 'judge-user',
+      body: '<!-- wake:worker:same-sec from=Judge -->\n@worker-bot check',
+      created_at_ms: transitionSecMs,
+    },
+    {
+      event_uid: 'ev-followup',
+      author_login: 'control-user',
+      body: '<!-- wake:worker:followup from=Control -->\nnew instruction',
+      created_at_ms: transitionSecMs + 1000,
+    },
+    {
+      event_uid: 'ev-ctrl',
+      author_login: 'worker-user',
+      body: '<!-- wake:control:clarify from=Worker-B -->\nneed confirmation',
+      created_at_ms: transitionSecMs,
+    },
+  ];
+
+  // wakeMinCreatedAtMs suppresses <= boundary wake_markers (including exact same-second boundary),
+  // preserves @mention on the same-second event, and allows strictly newer wake_marker.
+  const workerTriggers = evaluateEventTriggers(subWorker, item, events, {
+    wakeMinCreatedAtMs: transitionSecMs,
+  });
+  assert.deepEqual(
+    workerTriggers.map((t) => `${t.kind}:${t.eventUid}:${t.delivery || t.mentionHandle}`),
+    ['mention:ev-same-sec:worker-bot', 'wake_marker:ev-followup:followup']
+  );
+
+  // Cross-stage Control wake with wakeMinCreatedAtMs=0 still fires normally
+  const controlTriggers = evaluateEventTriggers(subControl, { ...item, labels: ['stage:work'] }, events, {
+    wakeMinCreatedAtMs: 0,
+  });
+  assert.deepEqual(
+    controlTriggers.map((t) => `${t.kind}:${t.eventUid}:${t.delivery}`),
+    ['wake_marker:ev-ctrl:clarify']
+  );
+});

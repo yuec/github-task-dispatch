@@ -1947,11 +1947,21 @@ export async function evaluateAndDispatchRepo(
         item.number,
         'stage_rule_rework_base'
       );
+      const stageRuleRow = db.getLabelEpoch(
+        subForEval.id,
+        scopeKey,
+        item.number,
+        'stage_rule'
+      );
       const evTriggers = evaluateEventTriggers(subForEval, item, events, {
         selfLogin: Array.from(selfLogins),
         minCreatedAtMs: Number(reworkBaseRow?.last_transition_at || 0),
+        wakeMinCreatedAtMs: Number(stageRuleRow?.last_transition_at || 0),
       });
       for (const trig of evTriggers) {
+        if (transition.triggered && trig.kind === 'wake_marker') {
+          continue;
+        }
         if (db.hasProcessedDispatchForPrefix(trig.eventKey)) {
           continue;
         }

@@ -389,7 +389,7 @@ export function evaluateEventTriggers(
   subscription,
   item,
   events = [],
-  { selfLogin = '', minCreatedAtMs = 0 } = {}
+  { selfLogin = '', minCreatedAtMs = 0, wakeMinCreatedAtMs = 0 } = {}
 ) {
   if (!item || item.state !== 'open') return [];
   const itemKinds = Array.isArray(subscription.rules?.itemKinds) && subscription.rules.itemKinds.length > 0
@@ -421,9 +421,11 @@ export function evaluateEventTriggers(
 
   const triggers = [];
   const minCreatedAt = Number(minCreatedAtMs || 0);
+  const wakeMinCreatedAt = Math.max(minCreatedAt, Number(wakeMinCreatedAtMs || 0));
 
   for (const ev of events) {
-    if (minCreatedAt > 0 && Number(ev?.created_at_ms || 0) <= minCreatedAt) {
+    const evCreatedAtMs = Number(ev?.created_at_ms || 0);
+    if (minCreatedAt > 0 && evCreatedAtMs <= minCreatedAt) {
       continue;
     }
     const body = String(ev?.body || '');
@@ -431,26 +433,28 @@ export function evaluateEventTriggers(
     const authorLower = String(ev?.author_login || '').trim().toLowerCase();
     const isSelfAuthor = Boolean(authorLower && selfLoginSet.has(authorLower));
 
-    // 1. Explicit HTML wake markers
-    const markers = parseWakeMarkers(body);
-    for (const marker of markers) {
-      if (!watchAgentIds.has(marker.agentId)) continue;
-      if (isSelfAuthor) {
-        if (!allowSelfWakeMarkers) continue;
-        if (marker.fromUnit && marker.fromUnit.toLowerCase() === myUnitLower) continue;
-        if (isSelfAuthoredUnitLoop(ev, subscription)) continue;
+    // 1. Explicit HTML wake markers (suppressed when already covered by wakeMinCreatedAt)
+    if (!(wakeMinCreatedAt > 0 && evCreatedAtMs <= wakeMinCreatedAt)) {
+      const markers = parseWakeMarkers(body);
+      for (const marker of markers) {
+        if (!watchAgentIds.has(marker.agentId)) continue;
+        if (isSelfAuthor) {
+          if (!allowSelfWakeMarkers) continue;
+          if (marker.fromUnit && marker.fromUnit.toLowerCase() === myUnitLower) continue;
+          if (isSelfAuthoredUnitLoop(ev, subscription)) continue;
+        }
+        const wakeScopeKey = resolveRuleScope(item, subscription)?.scopeKey || item.repo;
+        triggers.push({
+          kind: 'wake_marker',
+          eventUid: ev.event_uid,
+          agentId: marker.agentId,
+          delivery: marker.delivery,
+          authorLogin: ev.author_login || '',
+          createdAtMs: evCreatedAtMs,
+          eventKey: `wake:${subscription.id}:${wakeScopeKey}#${item.number}:${ev.event_uid}:${marker.agentId}:${marker.delivery}`,
+          summary: body.replace(/<!--[\s\S]*?-->/g, '').trim().slice(0, 240),
+        });
       }
-      const wakeScopeKey = resolveRuleScope(item, subscription)?.scopeKey || item.repo;
-      triggers.push({
-        kind: 'wake_marker',
-        eventUid: ev.event_uid,
-        agentId: marker.agentId,
-        delivery: marker.delivery,
-        authorLogin: ev.author_login || '',
-        createdAtMs: Number(ev.created_at_ms || 0),
-        eventKey: `wake:${subscription.id}:${wakeScopeKey}#${item.number}:${ev.event_uid}:${marker.agentId}:${marker.delivery}`,
-        summary: body.replace(/<!--[\s\S]*?-->/g, '').trim().slice(0, 240),
-      });
     }
 
     // 2. Optional @handle mentions (always skip self-authored)
@@ -465,7 +469,7 @@ export function evaluateEventTriggers(
           eventUid: ev.event_uid,
           mentionHandle: handle,
           authorLogin: ev.author_login || '',
-          createdAtMs: Number(ev.created_at_ms || 0),
+          createdAtMs: evCreatedAtMs,
           eventKey: `mention:${subscription.id}:${wakeScopeKey}#${item.number}:${ev.event_uid}:${handle}`,
           summary: body.replace(/<!--[\s\S]*?-->/g, '').trim().slice(0, 240),
         });

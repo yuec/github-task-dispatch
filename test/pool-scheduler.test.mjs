@@ -537,3 +537,201 @@ test('Worker-B active GitHub lease blocks duplicate Worker-A occupancy on subseq
     cleanup();
   }
 });
+
+test('orchestrator suppresses stale wake:worker on stage_reentry and subsequent stage:judge while preserving followup and cross-stage wake:control', async () => {
+  const { db, cleanup } = createTempDb();
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  try {
+    const scopeKey = 'github.com|default|acme/app';
+    const workerSub = {
+      ...makeWorkerPoolSub(),
+      routeMode: 'pool',
+      rules: {
+        itemKinds: ['issue'],
+        allLabels: ['stage:work'],
+        anyLabels: [],
+        excludeLabels: ['stage:blocked'],
+        wakeAgentIds: ['worker'],
+        respectLeases: false,
+      },
+      poolMembers: makeWorkerPoolSub().poolMembers.map((m) => ({
+        ...m,
+        windowMode: 'ephemeral',
+        conversationId: '',
+      })),
+    };
+    const judgeSub = {
+      id: 'sub:judge',
+      repo: 'acme/app',
+      name: 'Judge',
+      unit: 'Judge',
+      role: 'judge',
+      enabled: true,
+      routeMode: 'ephemeral',
+      cooldownSec: 0,
+      rules: {
+        itemKinds: ['issue'],
+        allLabels: ['stage:judge'],
+        anyLabels: [],
+        excludeLabels: ['stage:blocked'],
+        wakeAgentIds: ['judge'],
+        respectLeases: false,
+      },
+    };
+    const controlSub = {
+      id: 'sub:control',
+      repo: 'acme/app',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      routeMode: 'per-role',
+      conversationId: 'conv-ctrl-291',
+      cooldownSec: 0,
+      rules: {
+        itemKinds: ['issue', 'pr'],
+        allLabels: [],
+        anyLabels: ['stage:blocked'],
+        excludeLabels: ['叫停'],
+        wakeAgentIds: ['control'],
+        respectLeases: false,
+      },
+    };
+    const cfg = normalizeConfig({
+      dispatchEnabled: true,
+      notifyDesktop: false,
+      repos: [{ repo: 'acme/app', enabled: true }],
+      subscriptions: [workerSub, judgeSub, controlSub],
+    });
+
+    let callSeq = 0;
+    const dispatchedTargets = [];
+    const execFn = async (_bin, args) => {
+      callSeq += 1;
+      dispatchedTargets.push(args);
+      return { stdout: JSON.stringify({ conversationId: `conv-${callSeq}` }), stderr: '' };
+    };
+
+    const setLabels = (labels, ts) => {
+      const stage = labels.find((l) => l.startsWith('stage:')) || '';
+      db.upsertRepoItem(
+        {
+          scopeKey,
+          repo: 'acme/app',
+          number: 291,
+          kind: 'issue',
+          title: 'Wake worker reentry deduplication',
+          state: 'open',
+          labels,
+          stage,
+          priority: 'P2',
+          priority_rank: 2,
+          updated_at_ms: ts,
+        },
+        ts
+      );
+    };
+
+    // 1. Initial stage:work -> stage_enter dispatches worker once
+    const tEnter = 1_798_427_000_000;
+    setLabels(['stage:work', 'P2'], tEnter);
+    const tick1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tEnter, execFn });
+    assert.deepEqual(
+      tick1.dispatched.map((d) => [d.subscriptionId, d.status]),
+      [['sub:worker-pool', 'sent']]
+    );
+
+    // 2. Worker finishes -> stage:judge (worker exits stage_rule, judge enters)
+    const tJudge1 = tEnter + 60_000;
+    setLabels(['stage:judge', 'P2'], tJudge1);
+    const tick2 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tJudge1, execFn });
+    assert.deepEqual(
+      tick2.dispatched.map((d) => [d.subscriptionId, d.status]),
+      [['sub:judge', 'sent']]
+    );
+
+    // 3. AC-1 & AC-2: Judge posts wake:worker:rework in the same second as stage_reentry -> stage:work
+    // Must dispatch ONLY stage_reentry (never duplicate wake:worker:rework in the same tick)
+    const tReentry = tJudge1 + 60_250;
+    const tReentryGitHubSec = Math.floor(tReentry / 1000) * 1000;
+    setLabels(['stage:work', 'P2'], tReentry);
+    db.upsertRepoEvents(scopeKey, 291, [
+      {
+        event_uid: 'comment:rework-1',
+        event_type: 'comment',
+        author_login: 'judge-bot',
+        body: '<!-- wake:worker:rework from=Judge -->\nplease address review',
+        created_at_iso: new Date(tReentryGitHubSec).toISOString(),
+        created_at_ms: tReentryGitHubSec,
+      },
+    ]);
+    const tick3 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tReentry, execFn });
+    const tick3Workers = tick3.dispatched.filter((d) => d.subscriptionId === 'sub:worker-pool');
+    assert.equal(tick3Workers.length, 1, 'stage_reentry + same-second wake:worker must dispatch Worker only once');
+    assert.equal(tick3Workers[0].status, 'sent');
+    const reentryLog = db.getDispatchByEventKey('rule:sub:worker-pool:github.com|default|acme/app#291:e2');
+    assert.equal(reentryLog?.rule_reason, 'stage_reentry');
+    assert.equal(
+      db.getDispatchByEventKey('wake:sub:worker-pool:github.com|default|acme/app#291:comment:rework-1:worker:rework'),
+      null
+    );
+
+    // 4. AC-3: While staying in stage:work, strictly newer wake:worker:followup AND cross-stage wake:control both fire
+    db.releaseOccupancy({ subscriptionId: 'sub:worker-pool', scopeKey, number: 291 });
+    const tFollowup = tReentry + 2_000;
+    db.upsertRepoEvents(scopeKey, 291, [
+      {
+        event_uid: 'comment:followup-1',
+        event_type: 'comment',
+        author_login: 'human-user',
+        body: '<!-- wake:worker:followup from=Control -->\nextra requirement',
+        created_at_iso: new Date(tFollowup).toISOString(),
+        created_at_ms: tFollowup,
+      },
+      {
+        event_uid: 'comment:ctrl-1',
+        event_type: 'comment',
+        author_login: 'human-user',
+        body: '<!-- wake:control:clarify from=Worker-B -->\nquestion on stage:work',
+        created_at_iso: new Date(tFollowup).toISOString(),
+        created_at_ms: tFollowup,
+      },
+    ]);
+    const tick4 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tFollowup + 500, execFn });
+    assert.deepEqual(
+      tick4.dispatched.map((d) => [d.subscriptionId, d.status]).sort(),
+      [
+        ['sub:control', 'sent'],
+        ['sub:worker-pool', 'sent'],
+      ]
+    );
+    assert.equal(
+      db.getDispatchByEventKey('wake:sub:worker-pool:github.com|default|acme/app#291:comment:followup-1:worker:followup')?.status,
+      'sent'
+    );
+    assert.equal(
+      db.getDispatchByEventKey('wake:sub:control:github.com|default|acme/app#291:comment:ctrl-1:control:clarify')?.status,
+      'sent'
+    );
+
+    // 5. AC-1: Worker finishes and moves Issue back to stage:judge -> subsequent ticks must NOT re-dispatch old wake:worker:rework
+    const tJudge2 = tFollowup + 60_000;
+    setLabels(['stage:judge', 'P2'], tJudge2);
+    const tick5 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tJudge2, execFn });
+    assert.deepEqual(
+      tick5.dispatched.map((d) => [d.subscriptionId, d.status]),
+      [['sub:judge', 'sent']]
+    );
+
+    const tick6 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tJudge2 + 35_000, execFn });
+    assert.equal(
+      tick6.dispatched.filter((d) => d.subscriptionId === 'sub:worker-pool').length,
+      0,
+      'Subsequent stage:judge poll must not re-dispatch stale wake:worker:rework'
+    );
+  } finally {
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    cleanup();
+  }
+});

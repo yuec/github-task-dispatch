@@ -28,6 +28,55 @@ const CONTROL_ACTIONS = [
   'ui_control_peers_revoke',
 ];
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+async function stopSidecarFromLock(dataDir) {
+  if (!dataDir) return;
+  const lockPath = path.join(dataDir, 'sidecar.lock');
+  if (!fs.existsSync(lockPath)) return;
+  let lockMeta = null;
+  try {
+    lockMeta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  } catch {
+    return;
+  }
+  const pid = Number(lockMeta?.pid);
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
+  if (lockMeta?.dataDir && path.resolve(String(lockMeta.dataDir)) !== path.resolve(dataDir)) {
+    return;
+  }
+  if (!isPidAlive(pid)) return;
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch (err) {
+    if (err?.code === 'ESRCH') return;
+    throw err;
+  }
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && isPidAlive(pid)) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  if (isPidAlive(pid)) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch (err) {
+      if (err?.code !== 'ESRCH') throw err;
+    }
+    const killDeadline = Date.now() + 1000;
+    while (Date.now() < killDeadline && isPidAlive(pid)) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+}
+
 function makeTmpDir(t, prefix = 'gtd-ctrl-act-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -81,16 +130,24 @@ function startMcpStdioClient(t, { dataDir, hostId = 'antigravity', extraEnv = {}
     }
   });
 
-  const close = () =>
-    new Promise((resolve) => {
-      if (child.exitCode !== null || child.signalCode !== null) return resolve();
-      const timer = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch (err) { assert.match(String(err?.code || err), /ESRCH|EPERM/); }
-        resolve();
-      }, 1500);
-      child.once('exit', () => { clearTimeout(timer); resolve(); });
-      try { child.stdin.end(); child.kill('SIGTERM'); } catch { resolve(); }
-    });
+  let closePromise = null;
+  const close = () => {
+    if (!closePromise) {
+      closePromise = (async () => {
+        await new Promise((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) return resolve();
+          const timer = setTimeout(() => {
+            try { child.kill('SIGKILL'); } catch (err) { assert.match(String(err?.code || err), /ESRCH|EPERM/); }
+            resolve();
+          }, 1500);
+          child.once('exit', () => { clearTimeout(timer); resolve(); });
+          try { child.stdin.end(); child.kill('SIGTERM'); } catch { resolve(); }
+        });
+        await stopSidecarFromLock(dataDir);
+      })();
+    }
+    return closePromise;
+  };
   t.after(close);
 
   const rpc = (method, params = {}, timeoutMs = 15_000) =>
@@ -280,6 +337,14 @@ test('AC-1 & AC-5: ui_control_server_toggle validates inputs, rejects standalone
   assert.equal(conflictRes.body?.ok, false);
   assert.equal(conflictRes.body?.code, 'CONTROL_START_FAILED');
   assert.ok(conflictRes.body?.error, 'Expected bind failure error');
+
+  const toggleLockPath = path.join(dataDir, 'sidecar.lock');
+  assert.equal(fs.existsSync(toggleLockPath), true, 'Expected sidecar.lock from managed sidecar');
+  const toggleSidecarPid = Number(JSON.parse(fs.readFileSync(toggleLockPath, 'utf8')).pid);
+  assert.ok(Number.isInteger(toggleSidecarPid) && toggleSidecarPid !== process.pid);
+  assert.equal(isPidAlive(toggleSidecarPid), true);
+  await mcp.close();
+  assert.equal(isPidAlive(toggleSidecarPid), false, 'Managed daemon.mjs from gtd-toggle-* must be terminated on close');
 
   // AC-1: stale control_runtime (updatedAt < toggleStartedAt) is ignored until fresh updatedAt >= toggleStartedAt
   const staleDir = makeTmpDir(t, 'gtd-stale-rt-');
@@ -659,4 +724,12 @@ test('BLCK-2 & BLCK-4: discoveryMode=lan switch detaches UDP discovery & module 
   saveConfig({ version: 1, dispatchEnabled: false, repos: [], subscriptions: [], controlClient: lanClientCfg }, path.join(mcpDir, 'config.json'));
   const s2 = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
   assert.equal(s2.body?.connectionState, 'online');
+
+  const lanLockPath = path.join(mcpDir, 'sidecar.lock');
+  assert.equal(fs.existsSync(lanLockPath), true, 'Expected sidecar.lock from managed sidecar');
+  const lanSidecarPid = Number(JSON.parse(fs.readFileSync(lanLockPath, 'utf8')).pid);
+  assert.ok(Number.isInteger(lanSidecarPid) && lanSidecarPid !== process.pid);
+  assert.equal(isPidAlive(lanSidecarPid), true);
+  await mcp.close();
+  assert.equal(isPidAlive(lanSidecarPid), false, 'Managed daemon.mjs from gtd-lan-detach-* must be terminated on close');
 });
