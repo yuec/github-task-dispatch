@@ -168,6 +168,7 @@ export function stripMarkdownCodeRegionsStrict(text = '') {
     const allMatched = matched === stack.length;
     if (fence && matched < fence.containerDepth) {
       fence = null;
+      stack.length = matched;
       inParagraph = false;
       inHtmlComment = false;
       flushBlock();
@@ -186,13 +187,9 @@ export function stripMarkdownCodeRegionsStrict(text = '') {
       continue;
     }
 
-    if (!allMatched) {
-      stack.length = matched;
-      inHtmlComment = false;
-    }
-
     const initialInfo = peekIndent(cur);
     if (initialInfo.isBlank) {
+      stack.length = matched;
       inParagraph = false;
       inHtmlComment = false;
       flushBlock();
@@ -200,19 +197,34 @@ export function stripMarkdownCodeRegionsStrict(text = '') {
     }
 
     if (inHtmlComment) {
-      const textAfter = cur.str.slice(initialInfo.endPos);
-      pushLine(textAfter);
-      if (textAfter.includes('-->')) {
-        inHtmlComment = false;
-        inParagraph = false;
-        flushBlock();
+      if (allMatched) {
+        const textAfter = cur.str.slice(initialInfo.endPos);
+        pushLine(textAfter);
+        if (textAfter.includes('-->')) {
+          inHtmlComment = false;
+          inParagraph = false;
+          flushBlock();
+        }
+        continue;
       }
-      continue;
+      stack.length = matched;
+      inHtmlComment = false;
+      inParagraph = false;
+      flushBlock();
     }
+
+    let containerMatched = allMatched;
+    const closeUnmatchedContainers = () => {
+      if (!containerMatched) {
+        stack.length = matched;
+        containerMatched = true;
+      }
+    };
 
     while (true) {
       const info = peekIndent(cur);
       if (info.isBlank) {
+        closeUnmatchedContainers();
         inParagraph = false;
         flushBlock();
         break;
@@ -223,6 +235,7 @@ export function stripMarkdownCodeRegionsStrict(text = '') {
           pushLine(cur.str.slice(info.endPos));
           inParagraph = true;
         } else {
+          closeUnmatchedContainers();
           inParagraph = false;
           flushBlock();
         }
@@ -232,6 +245,7 @@ export function stripMarkdownCodeRegionsStrict(text = '') {
       const afterWs = cur.str.slice(info.endPos);
 
       if (afterWs.startsWith('>')) {
+        closeUnmatchedContainers();
         cur = consumeBlockquoteMarker(cur, info);
         stack.push({ type: 'bq' });
         inParagraph = false;
@@ -241,6 +255,7 @@ export function stripMarkdownCodeRegionsStrict(text = '') {
 
       const openMatch = /^(`{3,}|~{3,})(.*)$/.exec(afterWs);
       if (openMatch && (openMatch[1][0] !== '`' || !openMatch[2].includes('`'))) {
+        closeUnmatchedContainers();
         fence = { char: openMatch[1][0], len: openMatch[1].length, containerDepth: stack.length };
         inParagraph = false;
         flushBlock();
@@ -248,6 +263,7 @@ export function stripMarkdownCodeRegionsStrict(text = '') {
       }
 
       if (THEMATIC_BREAK_RE.test(afterWs)) {
+        closeUnmatchedContainers();
         inParagraph = false;
         flushBlock();
         break;
@@ -258,8 +274,12 @@ export function stripMarkdownCodeRegionsStrict(text = '') {
         const marker = listMatch[1];
         const hasContent = Boolean(listMatch[3] && !/^[ \t]*$/.test(listMatch[3]));
         const isOrdered = /^\d+[.)]$/.test(marker);
-        const canInterruptPara = !inParagraph || (hasContent && (!isOrdered || Number(marker.slice(0, -1)) === 1));
+        const canInterruptPara =
+          !containerMatched ||
+          !inParagraph ||
+          (hasContent && (!isOrdered || Number(marker.slice(0, -1)) === 1));
         if (canInterruptPara) {
+          closeUnmatchedContainers();
           cur = {
             str: cur.str,
             pos: info.endPos + marker.length,
@@ -281,7 +301,11 @@ export function stripMarkdownCodeRegionsStrict(text = '') {
         }
       }
 
-      if (ATX_HEADING_RE.test(afterWs) || (inParagraph && SETEXT_UNDERLINE_RE.test(afterWs))) {
+      if (
+        ATX_HEADING_RE.test(afterWs) ||
+        (containerMatched && inParagraph && SETEXT_UNDERLINE_RE.test(afterWs))
+      ) {
+        closeUnmatchedContainers();
         inParagraph = false;
         flushBlock();
         pushLine(afterWs);
@@ -290,6 +314,7 @@ export function stripMarkdownCodeRegionsStrict(text = '') {
       }
 
       if (afterWs.startsWith('<!--')) {
+        closeUnmatchedContainers();
         flushBlock();
         pushLine(afterWs);
         if (afterWs.includes('-->')) {
@@ -302,6 +327,9 @@ export function stripMarkdownCodeRegionsStrict(text = '') {
         break;
       }
 
+      if (!inParagraph) {
+        closeUnmatchedContainers();
+      }
       pushLine(afterWs);
       inParagraph = true;
       break;

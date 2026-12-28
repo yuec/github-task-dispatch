@@ -1302,3 +1302,330 @@ test('AC-1 & AC-3 list-container fences: first-line fences in lists/blockquotes 
     env.cleanup();
   }
 });
+
+test('AC-1 & AC-3 consecutive ordered-list fences: 7 list combos x 2 fence chars x 3 scenarios + paragraph guard + multi-round dedup', async () => {
+  const buildListCase = ({
+    prefixLines = [],
+    itemPrefix = '',
+    linePrefix = '',
+    indent = '   ',
+    fenceChar = '~',
+    fenceBody = '<!-- gtd:approved -->',
+    trailing = '',
+  }) => {
+    const fence = fenceChar.repeat(3);
+    const lines = [
+      ...prefixLines,
+      `${linePrefix}${itemPrefix}${fence}html`,
+      `${linePrefix}${indent}${fenceBody}`,
+      `${linePrefix}${indent}${fence}`,
+    ];
+    if (trailing) {
+      lines.push(trailing);
+    }
+    return lines.join('\n');
+  };
+
+  const listVariants = [
+    {
+      name: 'ol-dot-1-2',
+      prefixLines: ['1. first'],
+      itemPrefix: '2. ',
+      linePrefix: '',
+      indent: '   ',
+    },
+    {
+      name: 'ol-paren-1-2',
+      prefixLines: ['1) first'],
+      itemPrefix: '2) ',
+      linePrefix: '',
+      indent: '   ',
+    },
+    {
+      name: 'ol-dot-1-2-3',
+      prefixLines: ['1. first', '2. second'],
+      itemPrefix: '3. ',
+      linePrefix: '',
+      indent: '   ',
+    },
+    {
+      name: 'bq-ol-dot-1-2',
+      prefixLines: ['> 1. first'],
+      itemPrefix: '2. ',
+      linePrefix: '> ',
+      indent: '   ',
+    },
+    {
+      name: 'ol-blank-1-2',
+      prefixLines: ['1. first', ''],
+      itemPrefix: '2. ',
+      linePrefix: '',
+      indent: '   ',
+    },
+    {
+      name: 'ul-dash',
+      prefixLines: ['- first'],
+      itemPrefix: '- ',
+      linePrefix: '',
+      indent: '  ',
+    },
+    {
+      name: 'ol-repeat-1-1',
+      prefixLines: ['1. first'],
+      itemPrefix: '1. ',
+      linePrefix: '',
+      indent: '   ',
+    },
+  ];
+
+  // Unit matrix: 7 list combos x 2 fence chars x 3 scenarios = 42 assertions
+  for (const variant of listVariants) {
+    for (const fenceChar of ['`', '~']) {
+      const exampleOnly = buildListCase({
+        ...variant,
+        fenceChar,
+        fenceBody: '<!-- gtd:approved -->',
+      });
+      assert.equal(
+        hasApprovedHumanGateMarker({ body: '' }, [{ body: exampleOnly }]),
+        false,
+        `expected example-only to NOT suppress (${variant.name}, ${fenceChar})`
+      );
+
+      const fencedRevoke = buildListCase({
+        ...variant,
+        fenceChar,
+        fenceBody: '<!-- gtd:approved {"status":"revoked"} -->',
+      });
+      assert.equal(
+        hasApprovedHumanGateMarker({ body: '<!-- gtd:approved -->' }, [{ body: fencedRevoke }]),
+        true,
+        `expected fenced revocation demo to keep body approval (${variant.name}, ${fenceChar})`
+      );
+
+      const afterClosedFence = buildListCase({
+        ...variant,
+        fenceChar,
+        fenceBody: 'example',
+        trailing: '\n<!-- gtd:approved -->',
+      });
+      assert.equal(
+        hasApprovedHumanGateMarker({ body: '' }, [{ body: afterClosedFence }]),
+        true,
+        `expected real approval after closed fence to suppress (${variant.name}, ${fenceChar})`
+      );
+    }
+  }
+
+  // Ordinary paragraph cannot be interrupted by non-1 ordered marker; lazy continuation & empty 2. still work
+  assert.equal(
+    hasApprovedHumanGateMarker(
+      { body: 'ordinary paragraph\n2. ~~~html\n   <!-- gtd:approved -->\n   ~~~' },
+      []
+    ),
+    true
+  );
+  assert.equal(
+    hasApprovedHumanGateMarker(
+      { body: '> ordinary quote\n> 2. ~~~html\n>    <!-- gtd:approved -->\n>    ~~~' },
+      []
+    ),
+    true
+  );
+  assert.equal(
+    hasApprovedHumanGateMarker(
+      { body: '1. first\n   2. ~~~html\n      <!-- gtd:approved -->\n      ~~~' },
+      []
+    ),
+    true
+  );
+  assert.equal(
+    hasApprovedHumanGateMarker(
+      { body: '1. first\nlazy line\n2. ~~~html\n   <!-- gtd:approved -->\n   ~~~' },
+      []
+    ),
+    false
+  );
+  assert.equal(
+    hasApprovedHumanGateMarker(
+      { body: '1. first\n2.\n   ~~~html\n   <!-- gtd:approved -->\n   ~~~' },
+      []
+    ),
+    false
+  );
+  assert.equal(
+    hasApprovedHumanGateMarker({ body: '1. first\n2. <!-- gtd:approved -->' }, []),
+    true
+  );
+
+  // Full evaluateAndDispatchRepo integration across all 42 matrix cases + steady-poll dedup
+  const env = makeTempEnv('gtd-hg-ol-matrix-');
+  try {
+    const db = new DispatchDb(env.dbPath);
+    const { cfg } = setupControlRepo(env, 'acme/app');
+    const scopeKey = 'github.com|default|acme/app';
+    const { posted, fetchFn } = createSlackMockFetch();
+
+    let nextIssueNum = 100;
+    const expectedSent = [];
+    let sampleExampleNum = 0;
+    let sampleFencedRevokeNum = 0;
+
+    for (const variant of listVariants) {
+      for (const fenceChar of ['`', '~']) {
+        // Scenario 1: example only -> expect 1 card
+        const n1 = nextIssueNum++;
+        if (!sampleExampleNum) sampleExampleNum = n1;
+        db.upsertRepoItem({
+          scopeKey,
+          repo: 'acme/app',
+          number: n1,
+          kind: 'issue',
+          title: `${variant.name}-${fenceChar}-example`,
+          body: '',
+          state: 'open',
+          stage: 'stage:human-gate',
+          labels: ['stage:human-gate', 'P1'],
+          updated_at_iso: '2026-12-28T05:00:00Z',
+          updated_at_ms: 5_000_000 + n1,
+        });
+        db.upsertRepoEvents(scopeKey, n1, [
+          {
+            event_uid: `c-${n1}-1`,
+            event_type: 'comment',
+            author_login: 'reviewer',
+            body: buildListCase({ ...variant, fenceChar, fenceBody: '<!-- gtd:approved -->' }),
+            created_at_ms: 1000,
+          },
+        ]);
+        expectedSent.push(`${n1}:stage:human-gate:sent`);
+
+        // Scenario 2: body approved + fenced revocation demo -> expect 0 cards
+        const n2 = nextIssueNum++;
+        if (!sampleFencedRevokeNum) sampleFencedRevokeNum = n2;
+        db.upsertRepoItem({
+          scopeKey,
+          repo: 'acme/app',
+          number: n2,
+          kind: 'issue',
+          title: `${variant.name}-${fenceChar}-fenced-revoke`,
+          body: '<!-- gtd:approved {"by":"lead"} -->',
+          state: 'open',
+          stage: 'stage:human-gate',
+          labels: ['stage:human-gate', 'P1'],
+          updated_at_iso: '2026-12-28T05:00:00Z',
+          updated_at_ms: 5_000_000 + n2,
+        });
+        db.upsertRepoEvents(scopeKey, n2, [
+          {
+            event_uid: `c-${n2}-1`,
+            event_type: 'comment',
+            author_login: 'reviewer',
+            body: buildListCase({
+              ...variant,
+              fenceChar,
+              fenceBody: '<!-- gtd:approved {"status":"revoked"} -->',
+            }),
+            created_at_ms: 1000,
+          },
+        ]);
+
+        // Scenario 3: closed fence + real approval -> expect 0 cards
+        const n3 = nextIssueNum++;
+        db.upsertRepoItem({
+          scopeKey,
+          repo: 'acme/app',
+          number: n3,
+          kind: 'issue',
+          title: `${variant.name}-${fenceChar}-after-fence`,
+          body: '',
+          state: 'open',
+          stage: 'stage:human-gate',
+          labels: ['stage:human-gate', 'P1'],
+          updated_at_iso: '2026-12-28T05:00:00Z',
+          updated_at_ms: 5_000_000 + n3,
+        });
+        db.upsertRepoEvents(scopeKey, n3, [
+          {
+            event_uid: `c-${n3}-1`,
+            event_type: 'comment',
+            author_login: 'reviewer',
+            body: buildListCase({
+              ...variant,
+              fenceChar,
+              fenceBody: 'example',
+              trailing: '\n<!-- gtd:approved -->',
+            }),
+            created_at_ms: 1000,
+          },
+        ]);
+      }
+    }
+
+    // Round 1: exactly the 14 example-only items push 1 card each; 28 approved items stay silent
+    const r1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: 80_000,
+      execFn: mockExecFn,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    assert.deepEqual(
+      r1.escalations.map((e) => `${e.number}:${e.stage}:${e.status}`).sort(),
+      expectedSent.sort()
+    );
+    assert.equal(posted.length, 14);
+
+    // Round 2: steady poll with updated_at change must NOT resend any of the 14 or push any of the 28
+    db.upsertRepoItem({
+      ...db.getRepoItem(scopeKey, sampleExampleNum),
+      updated_at_iso: '2026-12-28T05:01:00Z',
+      updated_at_ms: 5_100_000,
+    });
+    db.upsertRepoItem({
+      ...db.getRepoItem(scopeKey, sampleFencedRevokeNum),
+      updated_at_iso: '2026-12-28T05:01:00Z',
+      updated_at_ms: 5_100_001,
+    });
+    const r2 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: 90_000,
+      execFn: mockExecFn,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    assert.equal(r2.escalations.length, 0);
+    assert.equal(posted.length, 14);
+
+    // Round 3: append a real non-fenced revocation to sampleFencedRevokeNum -> pushes once, then dedupes
+    db.upsertRepoEvents(scopeKey, sampleFencedRevokeNum, [
+      {
+        event_uid: `c-${sampleFencedRevokeNum}-2`,
+        event_type: 'comment',
+        author_login: 'lead',
+        body: '<!-- gtd:approved {"status":"revoked"} -->',
+        created_at_ms: 2000,
+      },
+    ]);
+    const r3 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: 100_000,
+      execFn: mockExecFn,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    assert.deepEqual(
+      r3.escalations.map((e) => `${e.number}:${e.stage}:${e.status}`),
+      [`${sampleFencedRevokeNum}:stage:human-gate:sent`]
+    );
+    assert.equal(posted.length, 15);
+
+    const r4 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: 110_000,
+      execFn: mockExecFn,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    assert.equal(r4.escalations.length, 0);
+    assert.equal(posted.length, 15);
+  } finally {
+    env.cleanup();
+  }
+});
