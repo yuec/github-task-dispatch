@@ -13,6 +13,7 @@ import { getKv } from '../shared/db/coordination.mjs';
 import { getRepoItem, getRepoSyncState, listIssueDependencies, listRepoItems } from '../shared/db/layer1-repos.mjs';
 import { listActiveOccupancy, listDispatchLogs, listLabelEpochsForItem, listQueuedBusyDispatches } from '../shared/db/layer2-subscriptions.mjs';
 import { getLatestExplicitDecisionAtForThread, getLatestHumanReplyAtForThread, getTaskChannelThread, listTaskChannelThreads } from '../shared/db/task-threads.mjs';
+import { projectSanitizedPendingRebinds } from '../shared/operations/pending-rebinds.mjs';
 import { normalizeCenterHostId, resolveEffectiveBoundHostId, resolveSubscriptionBoundHostId } from '../shared/cluster/target-binding.mjs';
 import { collectControlPathPrefixes } from '../shared/dispatch-routing.mjs';
 import { redactSensitiveText } from '../shared/github-projects-helpers.mjs';
@@ -68,18 +69,12 @@ export function readControlConfig(configPath) {
   if (!cleanPath) return null;
   const fail = (msg) => Object.assign(new Error(msg), { code: 'CONFIG_READ_ERROR', status: 500 });
   let rawText = null;
-  try {
-    rawText = fs.readFileSync(cleanPath, 'utf8');
-  } catch (err) {
+  try { rawText = fs.readFileSync(cleanPath, 'utf8'); } catch (err) {
     if (err?.code === 'ENOENT') return null;
     throw fail('Failed to read config file');
   }
   let rawCfg;
-  try {
-    rawCfg = JSON.parse(rawText);
-  } catch {
-    throw fail('Failed to parse config file');
-  }
+  try { rawCfg = JSON.parse(rawText); } catch { throw fail('Failed to parse config file'); }
   if (!isPlainObject(rawCfg)) throw fail('Invalid config JSON root: expected object');
   return rawCfg;
 }
@@ -230,7 +225,7 @@ function readCachedAvatarSafe(avatarUrl, configPath = '', conn = null) {
  * When `scopeKey` is specified, filters top-level directory collections strictly to that scope
  * while keeping `directoryHash` derived from the full normalized directory.
  */
-export function buildSanitizedDirectoryProjection(connOrDb, configPath = '', { scopeKey = '', nowMs = Date.now(), rawCfg: providedCfg } = {}) {
+export function buildSanitizedDirectoryProjection(connOrDb, configPath = '', { scopeKey = '', nowMs = Date.now(), rawCfg: providedCfg, senderNodeId = '', centerNodeId = '' } = {}) {
   const conn = connOrDb?.conn || connOrDb;
   const rawCfg = providedCfg !== undefined ? providedCfg : readControlConfig(configPath);
   const extraPrefixes = collectProjectionPathPrefixes(conn, configPath, rawCfg);
@@ -309,12 +304,17 @@ export function buildSanitizedDirectoryProjection(connOrDb, configPath = '', { s
     ? Object.fromEntries(Object.entries(rawAuthMap).filter(([k, v]) => allowedGithubAuthIds.has(k) && isPlainObject(v)).map(([k, v]) => [k, sanitizeGhAuthEntry(v, extraPrefixes)]))
     : {};
   const pairedRow = conn.prepare('SELECT COUNT(*) AS cnt FROM trusted_peers WHERE revoked_at IS NULL').get();
+  const effectiveCenterNodeId = String(centerNodeId || getClusterState(conn)?.centerNodeId || '').trim();
+  const pendingRebinds = projectSanitizedPendingRebinds(conn, {
+    scopeKey: cleanScopeKey, allowedScopeKeys: cleanScopeKey ? null : new Set(allRepos.map((r) => r.scopeKey)),
+    senderNodeId, centerNodeId: effectiveCenterNodeId, sanitizeReasonFn: (text) => sanitizeProjectionText(text, { extraPrefixes }),
+  });
 
   return {
     directoryHash, configuredScopeKeys, repos, dispatchEnabled, pollIntervalSec, channelPollIntervalSec,
     channelProviders: listChannelProviders(), channelAccounts, channelAccountAvatars, channelScopeGaps,
     githubAccounts, sidecar: buildSanitizedSidecar(conn, rawCfg, extraPrefixes, nowMs),
-    auth, githubAccountsAuth, pairedPeersCount: Number(pairedRow?.cnt || 0),
+    auth, githubAccountsAuth, pairedPeersCount: Number(pairedRow?.cnt || 0), pendingRebinds,
   };
 }
 

@@ -202,7 +202,7 @@ function resolveClusterStateOrInit(db, conn, identity, clusterId) {
   return existing;
 }
 
-function buildRouteTable(conn, instanceBootId, routes, { db = null, events, configPath, keepaliveIntervalMs, centerHostId = '', liveness = null }) {
+function buildRouteTable(conn, instanceBootId, routes, { db = null, events, configPath, keepaliveIntervalMs, centerHostId = '', liveness = null, centerLivenessProbe = 'none' }) {
   const routeTable = new Map();
 
   routeTable.set('GET /v1/health', {
@@ -495,6 +495,8 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
           scopeKey: requestedScopeKey,
           nowMs,
           rawCfg,
+          senderNodeId: ctx.senderNodeId,
+          centerNodeId: ctx.clusterState.centerNodeId,
         });
         const scope = requestedScopeKey
           ? buildSanitizedScopeProjection(connOrDb, configPath, requestedScopeKey, nowMs, {
@@ -558,7 +560,12 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
     handler: createScopesCheckHandler({ configPath }),
   });
 
-  registerControlMutationRoutes(routeTable, { conn, db, events, configPath, instanceBootId, centerHostId, getLivenessSnapshot: liveness ? () => liveness.getCachedSnapshot() : null });
+  registerControlMutationRoutes(routeTable, {
+    conn, db, events, configPath, instanceBootId, centerHostId,
+    getLivenessSnapshot: liveness ? () => liveness.getCachedSnapshot() : null,
+    getLiveLivenessSnapshot: liveness ? () => liveness.getSnapshot() : null,
+    centerLivenessProbe,
+  });
 
   const extraEntries = routes instanceof Map ? [...routes.entries()] : Object.entries(routes || {});
   for (const [rawKey, entry] of extraEntries) {
@@ -646,6 +653,7 @@ export async function createControlServer({
     keepaliveIntervalMs,
     centerHostId: cleanCenterHostId,
     liveness,
+    centerLivenessProbe: hostAdapter?.capabilities?.livenessProbe || 'none',
   });
 
   let boundPort = 0;
