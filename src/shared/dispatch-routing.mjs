@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { HOST_ID_RE, resolveTargetScope } from './cluster/target-binding.mjs';
 import { loadConfig, normalizeConversationId } from './config.mjs';
+import { isTrustedPeerRevoked } from './db/cluster-state.mjs';
 import { MAX_HOST_RUNTIME_TTL_MS } from './db/host-runtimes.mjs';
 import { redactSensitiveText } from './github-projects-helpers.mjs';
 import { getDefaultHostRegistry } from './hosts/index.mjs';
@@ -259,13 +260,16 @@ export function resolveDispatchRouteTarget({
   subscription = null,
   target = null,
   controlNodeId = '',
+  db = null,
+  conn = null,
   env = process.env,
   hostRegistry = getDefaultHostRegistry(),
 } = {}) {
   const routeMode = String(target?.routeMode || subscription?.routeMode || 'per-role').trim();
-  const targetNodeId = String(target?.nodeId ?? subscription?.nodeId ?? '').trim();
-  const targetHostId = String(target?.hostId ?? subscription?.hostId ?? '').trim();
+  const targetNodeId = String(target?.nodeId || subscription?.nodeId || '').trim();
+  const targetHostId = String(target?.hostId || subscription?.hostId || '').trim();
   const cleanControlNodeId = String(controlNodeId || '').trim();
+  const sqlConn = conn || db?.conn || null;
 
   if (routeMode === 'notify-only') {
     return {
@@ -281,6 +285,24 @@ export function resolveDispatchRouteTarget({
   }
 
   const localActiveAdapter = resolveLocalActiveAdapter(hostRegistry, env);
+
+  if (
+    targetNodeId &&
+    targetNodeId !== cleanControlNodeId &&
+    isTrustedPeerRevoked(sqlConn, targetNodeId)
+  ) {
+    return {
+      mode: 'revoked',
+      directLocal: false,
+      revoked: true,
+      effectiveRouteMode: 'revoked',
+      degradedReason: 'target_node_revoked',
+      targetNodeId,
+      targetHostId,
+      targetAdapter: targetHostId ? hostRegistry.get(targetHostId) : localActiveAdapter,
+      localActiveAdapter,
+    };
+  }
 
   if (routeMode === 'active-pane') {
     return {
@@ -374,5 +396,46 @@ export function resolveDispatchRouteTarget({
     hostAdapter: targetAdapter,
     targetAdapter,
     localActiveAdapter,
+  };
+}
+
+/**
+ * Persist a terminal pre-send dispatch failure (revoked peer, scoped GitHub auth failure, etc.)
+ * without entering `pending_pane`, acquiring occupancy, or triggering retries.
+ */
+export function failDispatchBeforeSend(
+  db,
+  effectiveEventKey,
+  { code, detail, unit, slot, routeMode, targetNodeId = '', targetHostId = '', prompt, accountId = '', nowMs }
+) {
+  db.updateDispatchStatus(
+    effectiveEventKey,
+    'failed',
+    {
+      detail,
+      unit,
+      slot,
+      routeMode,
+      targetNodeId,
+      targetHostId,
+      promptPreview: prompt,
+      retryCount: 0,
+      nextRetryAt: 0,
+    },
+    nowMs
+  );
+  return {
+    dispatched: false,
+    status: 'failed',
+    code,
+    ...(accountId ? { accountId } : {}),
+    reason: detail,
+    detail,
+    routeMode,
+    ...(targetNodeId ? { targetNodeId } : {}),
+    ...(targetHostId ? { targetHostId } : {}),
+    unit,
+    slot,
+    eventKey: effectiveEventKey,
   };
 }

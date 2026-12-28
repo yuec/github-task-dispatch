@@ -1,5 +1,29 @@
+import { isTrustedPeerRevoked } from './db/cluster-state.mjs';
 import { normalizeLabels } from './factory-protocol.mjs';
 import { getPendingRebind } from './pending-rebinds-store.mjs';
+
+function isRevokedNodeTarget(db, targetNodeId, centerNodeId = '') {
+  const cleanTarget = String(targetNodeId || '').trim();
+  const cleanCenter = String(centerNodeId || '').trim();
+  if (!cleanTarget || (cleanCenter && cleanTarget === cleanCenter)) return false;
+  if (typeof db?.isTrustedPeerRevoked === 'function') {
+    return Boolean(db.isTrustedPeerRevoked(cleanTarget));
+  }
+  return isTrustedPeerRevoked(db?.conn, cleanTarget);
+}
+
+function buildRevokedTargetResult({ slot, routeMode, unit, memberId = '', nodeId = '', hostId = '' }) {
+  return {
+    status: 'failed',
+    slot,
+    routeMode,
+    unit,
+    ...(memberId ? { memberId } : {}),
+    nodeId,
+    hostId,
+    reason: 'target_node_revoked',
+  };
+}
 
 function hasPendingRebind(db, subscriptionId, memberId = '') {
   if (typeof db?.getKv !== 'function') return false;
@@ -44,10 +68,24 @@ export function selectDispatchTargets(
   const activeLeases = signals?.activeLeases || {};
   const subNodeId = String(subscription.nodeId || '').trim();
   const subHostId = String(subscription.hostId || '').trim();
+  const centerNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
 
   // Non-pool single-target modes
   if (mode === 'notify-only' || mode === 'active-pane') {
     const slot = slotOverride || 'default';
+    if (mode === 'active-pane' && isRevokedNodeTarget(db, subNodeId, centerNodeId)) {
+      return {
+        targets: [
+          buildRevokedTargetResult({
+            slot,
+            routeMode: mode,
+            unit: subscription.unit,
+            nodeId: subNodeId,
+            hostId: subHostId,
+          }),
+        ],
+      };
+    }
     const draining = buildPendingRebindDrainingResult(db, subscription, slot, mode, force);
     if (draining) return draining;
     return {
@@ -103,6 +141,19 @@ export function selectDispatchTargets(
             unit: existingLocal[0].unit || subscription.unit,
             reason: `occupied_locally:${existingLocal[0].unit || existingLocal[0].member_id}`,
           },
+        ],
+      };
+    }
+    if (isRevokedNodeTarget(db, subNodeId, centerNodeId)) {
+      return {
+        targets: [
+          buildRevokedTargetResult({
+            slot,
+            routeMode: 'ephemeral',
+            unit: subscription.unit,
+            nodeId: subNodeId,
+            hostId: subHostId,
+          }),
         ],
       };
     }
@@ -175,6 +226,19 @@ export function selectDispatchTargets(
             unit: existingLocal[0].unit || subscription.unit,
             reason: `occupied_locally:${existingLocal[0].unit}`,
           },
+        ],
+      };
+    }
+    if (isRevokedNodeTarget(db, subNodeId, centerNodeId)) {
+      return {
+        targets: [
+          buildRevokedTargetResult({
+            slot,
+            routeMode: 'per-role',
+            unit: subscription.unit,
+            nodeId: subNodeId,
+            hostId: subHostId,
+          }),
         ],
       };
     }
@@ -332,7 +396,26 @@ export function selectDispatchTargets(
       continue;
     }
 
-    const candidates = enabledBound
+    const nonRevokedMembers = enabledBound.filter(
+      (m) => !isRevokedNodeTarget(db, String(m.nodeId || '').trim() || subNodeId, centerNodeId)
+    );
+    if (nonRevokedMembers.length === 0) {
+      const firstRevoked = enabledBound[0];
+      const useEph = firstRevoked.windowMode === 'ephemeral' || !firstRevoked.conversationId;
+      targets.push(
+        buildRevokedTargetResult({
+          slot,
+          routeMode: useEph ? 'ephemeral' : 'pool',
+          unit: firstRevoked.unit || subscription.unit,
+          memberId: firstRevoked.memberId,
+          nodeId: String(firstRevoked.nodeId || '').trim() || subNodeId,
+          hostId: String(firstRevoked.hostId || '').trim() || subHostId,
+        })
+      );
+      continue;
+    }
+
+    const candidates = nonRevokedMembers
       .filter((m) => {
         if (selectedIdsInCall.has(m.memberId)) return false;
         if (slots.length > 1 && takenUnitsOnItem.has(String(m.unit).toLowerCase())) {
