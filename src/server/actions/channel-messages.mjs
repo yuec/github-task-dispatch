@@ -3,6 +3,7 @@ import {
   MAX_OUTGOING_FILES,
   decodePanelFiles,
   deleteChannelSecret,
+  evaluateControlReplyWindowGate,
   getChannelProvider,
   getChannelSecret,
   isChannelScopedSlackError,
@@ -12,6 +13,7 @@ import {
   listPanelChannelMessages,
   readControlChannelAttachment,
   relayAssistantChannelReply,
+  resolveReplyAuthTargetFromDb,
   sendControlChannelMessage,
   slackTeamId,
   slackUserSecretKey,
@@ -27,29 +29,7 @@ import {
 } from '../channel-runtime.mjs';
 import { APP_ONLY_META, jsonToolResponse } from '../mcp-utils.mjs';
 
-function checkControlReplyWindowGate(db, cfg, sub, callerConvId) {
-  if (isThinClientConfig(cfg)) {
-    return { allowed: false, hint: '当前为只读视图，仅 Control 绑定窗口可回复' };
-  }
-  if (!sub) {
-    return { allowed: false, hint: '未找到目标角色订阅，面板发送已拦截' };
-  }
-  if (sub.role !== 'control') return { allowed: true, hint: '' };
-  const cleanCallerConvId = String(callerConvId || '').trim();
-  const boundConvId = String(sub.conversationId || '').trim();
-  const localNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
-  const subNodeId = String(sub.boundNodeId || sub.nodeId || '').trim();
-  const hostLabel = String(sub.boundHostId || sub.hostId || '').trim();
-  const otherHint = hostLabel
-    ? `当前为只读视图，仅 ${hostLabel} 的 Control 绑定窗口可回复`
-    : '当前为只读视图，仅 Control 绑定窗口可回复';
-  if (subNodeId && (!localNodeId || subNodeId !== localNodeId)) return { allowed: false, hint: otherHint };
-  if (!boundConvId) return { allowed: false, hint: 'Control 尚未绑定窗口，请先绑定 Control 窗口后再回复' };
-  if (!cleanCallerConvId || boundConvId !== cleanCallerConvId) return { allowed: false, hint: otherHint };
-  return { allowed: true, hint: '' };
-}
-
-export function registerChannelMessageActions(registerUiAction, { stateRuntime }) {
+export function registerChannelMessageActions(registerUiAction, { stateRuntime, hostAdapter = null }) {
   registerUiAction(
     'ui_channel_list_messages',
     {
@@ -111,7 +91,7 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
         ? (cfg.subscriptions || []).find((s) => String(s?.id || '').trim() === cleanSubId) || null
         : null;
       const files = decodePanelFiles(args.files);
-      const { convId: callerConvId } = stateRuntime.resolveCallConversationIdentity(db, extra);
+      const { convId: callerConvId, identifiedSession } = stateRuntime.resolveCallConversationIdentity(db, extra);
       const workspaceContext = await stateRuntime.detectWorkspaceContext(db, {
         extra,
         conversationId: callerConvId,
@@ -119,13 +99,41 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
       });
       const sendSource = extra?._gtdIdentifyNonce ? 'ui_sent' : 'agent_sent';
       if (sendSource === 'ui_sent') {
-        const replyGate = checkControlReplyWindowGate(db, cfg, sub, callerConvId);
-        if (!replyGate.allowed) {
+        if (isThinClientConfig(cfg)) {
           return jsonToolResponse({
             ok: false,
             code: 'CONTROL_WINDOW_REQUIRED',
             errorCode: 'CONTROL_WINDOW_REQUIRED',
-            error: replyGate.hint,
+            error: '当前为只读视图，仅 Control 绑定窗口可回复',
+            state: await stateRuntime.buildStateForCall(db, cfg, extra, { workspaceContext }),
+          });
+        }
+        const authTarget = resolveReplyAuthTargetFromDb({
+          db,
+          cfg,
+          sub,
+          channelId: args.channelId || '',
+          threadId: args.threadId || '',
+        });
+        const localHostId = String(hostAdapter?.id || stateRuntime?.hostAdapterId || '').trim();
+        const callerHostId = String(identifiedSession?.host || identifiedSession?.hostId || '').trim();
+        const localNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
+        const replyGate = evaluateControlReplyWindowGate({
+          subFound: authTarget.found,
+          requiresControlGate: authTarget.requiresControlGate,
+          authSub: authTarget.authSub,
+          callerConvId,
+          localNodeId,
+          localHostId,
+          callerHostId,
+          isClusterWrite: false,
+        });
+        if (!replyGate.allowed) {
+          return jsonToolResponse({
+            ok: false,
+            code: replyGate.code || 'CONTROL_WINDOW_REQUIRED',
+            errorCode: replyGate.code || 'CONTROL_WINDOW_REQUIRED',
+            error: replyGate.error,
             state: await stateRuntime.buildStateForCall(db, cfg, extra, { workspaceContext }),
           });
         }

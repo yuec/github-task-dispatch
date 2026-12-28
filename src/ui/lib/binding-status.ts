@@ -19,6 +19,8 @@ export interface WindowBindingLike {
   conversationId?: string;
   boundNodeId?: string;
   nodeId?: string;
+  boundHostId?: string;
+  hostId?: string;
   windowBound?: boolean;
 }
 
@@ -276,7 +278,8 @@ export function isBoundToLocalWindow(
   binding: WindowBindingLike | null | undefined,
   convId = '',
   localNodeId = '',
-  isThinClient = false
+  isThinClient = false,
+  localHostId = ''
 ): boolean {
   const cleanConvId = String(convId || '').trim();
   const bindingConvId = String(binding?.conversationId || '').trim();
@@ -289,6 +292,11 @@ export function isBoundToLocalWindow(
     return false;
   }
   if (isThinClient && boundNode && !localNode) {
+    return false;
+  }
+  const boundHost = String(binding?.boundHostId || binding?.hostId || '').trim().toLowerCase();
+  const localHost = String(localHostId || '').trim().toLowerCase();
+  if (boundHost && localHost && boundHost !== localHost) {
     return false;
   }
   return true;
@@ -478,7 +486,8 @@ export function findWindowAssignments(
   subs: SubscriptionConfig[],
   convId: string,
   localNodeId = '',
-  isThinClient = false
+  isThinClient = false,
+  localHostId = ''
 ): WindowAssignment[] {
   if (!convId) return [];
   const results: WindowAssignment[] = [];
@@ -487,16 +496,22 @@ export function findWindowAssignments(
       for (const m of sub.poolMembers || []) {
         if (
           isBoundToLocalWindow(
-            { conversationId: m.conversationId, boundNodeId: m.boundNodeId || sub.boundNodeId },
+            {
+              conversationId: m.conversationId,
+              boundNodeId: m.boundNodeId || sub.boundNodeId,
+              boundHostId: m.boundHostId || sub.boundHostId,
+              hostId: m.hostId || sub.hostId,
+            },
             convId,
             localNodeId,
-            isThinClient
+            isThinClient,
+            localHostId
           )
         ) {
           results.push({ sub, member: m, label: `${sub.name} / ${m.unit}` });
         }
       }
-    } else if (isBoundToLocalWindow(sub, convId, localNodeId, isThinClient)) {
+    } else if (isBoundToLocalWindow(sub, convId, localNodeId, isThinClient, localHostId)) {
       results.push({ sub, label: sub.name });
     }
   }
@@ -513,6 +528,7 @@ export interface ControlReplyGate {
 export interface ControlReplyWindowContext {
   convId?: string;
   localNodeId?: string;
+  localHostId?: string;
   centerNodeId?: string;
   centerHostId?: string;
   hostRuntimes?: HostRuntimeItem[];
@@ -547,6 +563,7 @@ export function canReplyInControlChannel({
   controlSub,
   convId = '',
   localNodeId = '',
+  localHostId = '',
   centerNodeId = '',
   centerHostId = '',
   hostRuntimes,
@@ -568,7 +585,7 @@ export function canReplyInControlChannel({
     hostRuntimes,
     controlOnline,
   }).label;
-  if (isBoundToLocalWindow(controlSub, convId, localNodeId, isThinClient)) {
+  if (isBoundToLocalWindow(controlSub, convId, localNodeId, isThinClient, localHostId)) {
     return { allowed: true, reason: 'ok', targetHostLabel, hint: '' };
   }
   if (!isRoleWindowBound(controlSub)) {

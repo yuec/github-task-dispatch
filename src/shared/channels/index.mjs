@@ -99,6 +99,15 @@ export {
 } from './panel-messages.mjs';
 
 export {
+  evaluateControlReplyWindowGate,
+  matchesBossTodoThread,
+  normalizeGateHostId,
+  resolveReplyAuthTargetFromDb,
+  resolveReplyAuthTargetFromScope,
+  resolveScopedControlSubscription,
+} from './control-reply-gate.mjs';
+
+export {
   SLACK_BOT_SCOPES,
   SLACK_SOCKET_BOT_EVENTS,
   SLACK_APP_LEVEL_SCOPES,

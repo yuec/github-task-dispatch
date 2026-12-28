@@ -787,14 +787,10 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
   }
 
   return {
-    extractCallConversationId,
-    resolveCallConversationIdentity,
-    detectWorkspaceContext,
-    resolveLocalPathForRepo,
-    resolveHostSessionsSnapshot,
-    resolveConversationTitles,
-    registerPullOnlyPaneOwner,
-    buildUiState,
-    buildStateForCall,
+    hostAdapterId: String(hostAdapter?.id || '').trim().toLowerCase(),
+    extractCallConversationId, resolveCallConversationIdentity,
+    detectWorkspaceContext, resolveLocalPathForRepo,
+    resolveHostSessionsSnapshot, resolveConversationTitles,
+    registerPullOnlyPaneOwner, buildUiState, buildStateForCall,
   };
 }

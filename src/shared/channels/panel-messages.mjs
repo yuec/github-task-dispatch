@@ -9,11 +9,13 @@ import {
   listChannelMessagePage,
   listChannelMessages,
   listChannelUsers,
+  listPendingQuickReplyThreads,
   upsertChannelCursor,
   upsertChannelMessages,
 } from '../db/channels.mjs';
 import { getKv, setKv } from '../db/coordination.mjs';
-import { getRepoItem } from '../db/layer1-repos.mjs';
+import { getRepoItem, listIssueDependencies, listRepoItems } from '../db/layer1-repos.mjs';
+import { listActiveOccupancy } from '../db/layer2-subscriptions.mjs';
 import {
   deleteTaskChannelThread,
   getTaskByChannelThread,
@@ -94,6 +96,10 @@ export function createChannelDbFacade(conn, db = null) {
     getKv: (k, fb = null) => getKv(targetConn, k, fb),
     setKv: (k, v, ts) => setKv(targetConn, k, v, ts),
     getRepoItem: (sk, n) => getRepoItem(targetConn, sk, n),
+    listRepoItems: (opts) => listRepoItems(targetConn, opts),
+    listIssueDependencies: (opts) => listIssueDependencies(targetConn, opts),
+    listActiveOccupancy: (opts) => listActiveOccupancy(targetConn, opts),
+    listPendingQuickReplyThreads: (opts) => listPendingQuickReplyThreads(targetConn, opts),
     getChannelCursor: (subId, prov, chId) => getChannelCursor(targetConn, subId, prov, chId),
     upsertChannelCursor: (subId, prov, chId, patch) =>
       upsertChannelCursor(targetConn, subId, prov, chId, patch),

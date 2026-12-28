@@ -1,4 +1,8 @@
 import {
+  evaluateControlReplyWindowGate,
+  resolveReplyAuthTargetFromScope,
+} from '../shared/channels/index.mjs';
+import {
   DEFAULT_WRITE_TIMEOUT_MS,
   stripThinClientLocalFields,
 } from '../client/control-client-mutations.mjs';
@@ -538,7 +542,7 @@ export async function handleThinClientChannelAction({
           ? clientState.config.repos.map((r) => String(r?.scopeKey || '').trim()).filter(Boolean)
           : [];
       for (const sk of scopeCandidates) {
-        if (!sk || sk === clientState?.activeScopeKey) continue;
+        if (!sk || clientState?.scope?.scopeKey === sk) continue;
         const nextCs = await resolveThinClientState(cfg, { scopeKey: sk, hostAdapter });
         const found = findSubscriptionInClientState(nextCs, subId);
         if (found) {
@@ -567,45 +571,48 @@ export async function handleThinClientChannelAction({
 
   const identifyNonce = normalizeIdentifyNonce(args?.identifyNonce || extra?._gtdIdentifyNonce || '');
   if (action === 'ui_channel_send_message' && identifyNonce) {
-    let convId = stateRuntime.extractCallConversationId(extra, args?.conversationId);
-    if (!convId && client && typeof client.getHandshakeStatus === 'function') {
-      try {
-        const statusRes = await client.getHandshakeStatus({ action: 'identify', nonce: identifyNonce });
-        convId = normalizeConversationId(statusRes?.identifiedSession?.conversationId || '');
-      } catch {
-        convId = '';
+    const authTarget = resolveReplyAuthTargetFromScope({
+      clientState,
+      sub,
+      channelId: rawParams.channelId || '',
+      threadId: rawParams.threadId || '',
+    });
+    if (authTarget.requiresControlGate) {
+      let convId = stateRuntime.extractCallConversationId(extra, args?.conversationId);
+      let callerHostId = '';
+      if (!convId && client && typeof client.getHandshakeStatus === 'function') {
+        try {
+          const statusRes = await client.getHandshakeStatus({ action: 'identify', nonce: identifyNonce });
+          convId = normalizeConversationId(statusRes?.identifiedSession?.conversationId || '');
+          callerHostId = String(
+            statusRes?.identifiedSession?.host || statusRes?.identifiedSession?.hostId || ''
+          ).trim();
+        } catch {
+          convId = '';
+        }
       }
-    }
-    const localNodeId = String(clientState?.localNodeId || '').trim();
-    const boundNodeId = String(sub?.boundNodeId || sub?.nodeId || '').trim();
-    const boundConvId = normalizeConversationId(sub?.conversationId || '');
-    const hostLabel = String(sub?.boundHostId || sub?.hostId || '').trim();
-    const otherHint = hostLabel
-      ? `当前为只读视图，仅 ${hostLabel} 的 Control 绑定窗口可回复`
-      : '当前为只读视图，仅 Control 绑定窗口可回复';
-    const isLocalControlBound = Boolean(
-      sub &&
-        sub.role === 'control' &&
-        convId &&
-        boundConvId &&
-        boundConvId === convId &&
-        (!boundNodeId || (localNodeId && boundNodeId === localNodeId))
-    );
-    if (!sub || sub.role === 'control') {
-      if (!isLocalControlBound) {
+      const localNodeId = String(clientState?.localNodeId || '').trim();
+      const localHostId = String(hostAdapter?.id || stateRuntime?.hostAdapterId || '').trim();
+      const gate = evaluateControlReplyWindowGate({
+        subFound: authTarget.found,
+        requiresControlGate: true,
+        authSub: authTarget.authSub,
+        callerConvId: convId,
+        localNodeId,
+        localHostId,
+        callerHostId,
+        isClusterWrite: true,
+      });
+      if (!gate.allowed) {
         return jsonToolResponse(
           {
             ok: false,
-            code: 'CONTROL_WINDOW_REQUIRED',
-            errorCode: 'CONTROL_WINDOW_REQUIRED',
+            code: gate.code || 'CONTROL_WINDOW_REQUIRED',
+            errorCode: gate.code || 'CONTROL_WINDOW_REQUIRED',
             action,
-            error: !sub
-              ? '未找到目标角色订阅，面板发送已拦截'
-              : sub.windowBound
-                ? otherHint
-                : 'Control 尚未绑定窗口，请先绑定 Control 窗口后再回复',
+            error: gate.error,
           },
-          'CONTROL_WINDOW_REQUIRED (ui_channel_send_message)'
+          `${gate.code || 'CONTROL_WINDOW_REQUIRED'} (ui_channel_send_message)`
         );
       }
       if (!client || typeof client.sendControlChannelMessage !== 'function') {
@@ -616,6 +623,7 @@ export async function handleThinClientChannelAction({
         const sendRes = await client.sendControlChannelMessage({
           ...rawParams,
           subscriptionId: sub.id,
+          ...(localHostId ? { hostId: localHostId } : {}),
           ...(targetScopeKey ? { scopeKey: targetScopeKey } : {}),
           conversationId: convId,
           identifyNonce,

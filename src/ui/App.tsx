@@ -522,6 +522,7 @@ export function App() {
   const officeActions = {
     thisWindow,
     localNodeId: state?.localNodeId || '',
+    localHostId: state?.hostInfo?.id || '',
     centerNodeId,
     centerHostId: state?.centerHostId || '',
     controlOnline,
@@ -849,7 +850,7 @@ export function App() {
                 bossTodos={bossTodos}
                 active
                 readonly={isReadonlyOffline}
-                replyWindowContext={{ convId: thisWindow.convId, localNodeId: state.localNodeId || '', centerNodeId, centerHostId: state.centerHostId || '', hostRuntimes: state.hostRuntimes || [], controlOnline, isThinClient }}
+                replyWindowContext={{ convId: thisWindow.convId, localNodeId: state.localNodeId || '', localHostId: state.hostInfo?.id || '', centerNodeId, centerHostId: state.centerHostId || '', hostRuntimes: state.hostRuntimes || [], controlOnline, isThinClient }}
                 onBack={() => setHistoryOpen(false)}
                 onOpenExternalUrl={openExternalUrl}
                 requestedThread={requestedThread}
@@ -1003,6 +1004,7 @@ export function App() {
         centerNodeId={centerNodeId}
         centerHostId={state.centerHostId || ''}
         localNodeId={state.localNodeId || ''}
+        localHostId={state.hostInfo?.id || ''}
         controlOnline={controlOnline}
         isThinClient={isThinClient}
         readonly={isReadonlyOffline}
@@ -1156,7 +1158,7 @@ export function App() {
             : bossThreadTarget.fallbackContext
           : null;
         const controlAuthSub = (targetSub?.role === 'control' ? targetSub : null) || activeControlSub;
-        const bossReplyGate = canReplyInControlChannel({ controlSub: controlAuthSub, convId: thisWindow.convId, localNodeId: state.localNodeId || '', centerNodeId, centerHostId: state.centerHostId || '', hostRuntimes: state.hostRuntimes || [], controlOnline, isThinClient });
+        const bossReplyGate = canReplyInControlChannel({ controlSub: controlAuthSub, convId: thisWindow.convId, localNodeId: state.localNodeId || '', localHostId: state.hostInfo?.id || '', centerNodeId, centerHostId: state.centerHostId || '', hostRuntimes: state.hostRuntimes || [], controlOnline, isThinClient });
         return (
           <ChannelThreadSheet
             open={Boolean(bossThreadTarget)}

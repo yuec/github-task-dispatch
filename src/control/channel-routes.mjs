@@ -3,11 +3,14 @@ import {
   createChannelDbFacade,
   decodePanelFiles,
   deleteChannelSecret,
+  evaluateControlReplyWindowGate,
   getChannelSecret,
   isChannelScopedSlackError,
   isSharedChannelLevelError,
   lacksFileWriteScope,
   listPanelChannelMessages,
+  normalizeGateHostId,
+  resolveReplyAuthTargetFromDb,
   sendControlChannelMessage,
   slackTeamId,
   slackUserSecretKey,
@@ -169,7 +172,14 @@ export function registerControlChannelRoutes(
             },
           };
         }
-        if (sub.role !== 'control') {
+        const authTarget = resolveReplyAuthTargetFromDb({
+          db: dbFacade,
+          cfg,
+          sub,
+          channelId: typeof payload.channelId === 'string' ? payload.channelId : '',
+          threadId: typeof payload.threadId === 'string' ? payload.threadId : '',
+        });
+        if (!authTarget.requiresControlGate) {
           return {
             status: 403,
             body: {
@@ -182,6 +192,8 @@ export function registerControlChannelRoutes(
         }
 
         let callerConvId = normalizeConversationId(payload.conversationId);
+        let nonceHostId = '';
+        const payloadHostId = normalizeGateHostId(typeof payload.hostId === 'string' ? payload.hostId : '');
         const rawNonce = payload.identifyNonce !== undefined && payload.identifyNonce !== null
           ? String(payload.identifyNonce).trim()
           : '';
@@ -212,6 +224,18 @@ export function registerControlChannelRoutes(
                 },
               };
             }
+            nonceHostId = normalizeGateHostId(nonceRec.host || nonceRec.hostId || '');
+            if (nonceHostId && payloadHostId && nonceHostId !== payloadHostId) {
+              return {
+                status: 403,
+                body: {
+                  ok: false,
+                  code: 'CONTROL_WINDOW_REQUIRED',
+                  errorCode: 'CONTROL_WINDOW_REQUIRED',
+                  error: '当前为只读视图，仅 Control 绑定窗口可回复',
+                },
+              };
+            }
             const recConv = normalizeConversationId(nonceRec.conversationId);
             if (!callerConvId) {
               callerConvId = recConv;
@@ -229,31 +253,26 @@ export function registerControlChannelRoutes(
           }
         }
 
-        const boundNodeId = String(sub.nodeId || centerNodeId || '').trim();
-        const boundConvId = normalizeConversationId(sub.conversationId);
-        const hostLabel = String(sub.hostId || '').trim();
-        const otherHint = hostLabel
-          ? `当前为只读视图，仅 ${hostLabel} 的 Control 绑定窗口可回复`
-          : '当前为只读视图，仅 Control 绑定窗口可回复';
-        if (!boundConvId) {
+        const gate = evaluateControlReplyWindowGate({
+          subFound: true,
+          requiresControlGate: true,
+          authSub: authTarget.authSub,
+          callerConvId,
+          localNodeId: ctx.senderNodeId,
+          localHostId: payloadHostId,
+          callerHostId: nonceHostId,
+          centerNodeId,
+          centerHostId,
+          isClusterWrite: true,
+        });
+        if (!gate.allowed) {
           return {
             status: 403,
             body: {
               ok: false,
-              code: 'CONTROL_WINDOW_REQUIRED',
-              errorCode: 'CONTROL_WINDOW_REQUIRED',
-              error: 'Control 尚未绑定窗口，请先绑定 Control 窗口后再回复',
-            },
-          };
-        }
-        if (boundNodeId !== ctx.senderNodeId || !callerConvId || callerConvId !== boundConvId) {
-          return {
-            status: 403,
-            body: {
-              ok: false,
-              code: 'CONTROL_WINDOW_REQUIRED',
-              errorCode: 'CONTROL_WINDOW_REQUIRED',
-              error: otherHint,
+              code: gate.code || 'CONTROL_WINDOW_REQUIRED',
+              errorCode: gate.code || 'CONTROL_WINDOW_REQUIRED',
+              error: gate.error,
             },
           };
         }
