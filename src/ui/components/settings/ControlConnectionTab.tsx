@@ -192,7 +192,7 @@ export function validateControlConnectionDraft({
   };
 }
 
-function sanitizeMessageSecret(msg: string, secret: string): string {
+export function sanitizeMessageSecret(msg: string, secret: string): string {
   const raw = String(msg || '');
   const cleanSecret = String(secret || '').trim();
   const redacted = cleanSecret ? raw.replaceAll(cleanSecret, '[REDACTED]') : raw;

@@ -302,7 +302,7 @@ export function ControlCenterCard({
         if (mountedRef.current) setCopied(false);
       }, 2000);
       toast({ title: '配对码已复制' });
-    } catch {
+    } catch (err: any) {
       if (!mountedRef.current) return;
       setCopied(false);
       if (copiedTimerRef.current) {
@@ -315,7 +315,12 @@ export function ControlCenterCard({
         inputEl.select?.();
         inputEl.setSelectionRange?.(0, activePair.pairingCode.length);
       }
-      const fallbackMsg = '自动复制失败，已为您选中下方配对码，请按 Cmd+C（或 Ctrl+C）手动复制';
+      const rawMessage = err instanceof Error && err.message ? err.message.trim() : '';
+      const rawDetail =
+        rawMessage && rawMessage !== '复制失败' ? rawMessage.replace(/^复制失败[：:]\s*/, '') : '';
+      const safeDetail = rawDetail.replace(/gtd-pair:\/\/v1\/[A-Za-z0-9_-]{8,}/gi, '[REDACTED]').trim();
+      const baseMsg = '自动复制失败，已为您选中下方配对码，请按 Cmd+C（或 Ctrl+C）手动复制';
+      const fallbackMsg = safeDetail ? `${baseMsg}（${safeDetail}）` : baseMsg;
       setCopyError(fallbackMsg);
       toast({
         variant: 'destructive',

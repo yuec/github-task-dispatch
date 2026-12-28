@@ -51,32 +51,42 @@ export interface ThinClientPairCardProps {
 }
 
 const PAIRING_CODE_PREFIX = 'gtd-pair://v1/';
-const MAX_PAIRING_CODE_BYTES = 4096;
+export const MAX_PAIRING_CODE_BYTES = 2048;
 
 /**
  * Inspect trimmed pairing code input for common paste/corruption defects without echoing the secret.
  */
-export function diagnosePairingCodeInput(trimmed: string): string | null {
+export function diagnosePairingCodeInput(trimmed: string, isPlaintext = false): string | null {
   if (!trimmed) {
     return '请先粘贴 Center 生成的配对码';
   }
-  if (trimmed.indexOf(PAIRING_CODE_PREFIX, PAIRING_CODE_PREFIX.length) !== -1) {
+  const firstPrefixIdx = trimmed.indexOf(PAIRING_CODE_PREFIX);
+  if (
+    firstPrefixIdx !== -1 &&
+    trimmed.indexOf(PAIRING_CODE_PREFIX, firstPrefixIdx + PAIRING_CODE_PREFIX.length) !== -1
+  ) {
     return '检测到包含多段配对码（出现多个 gtd-pair://v1/），请清空后仅粘贴一次最新的配对码';
   }
+  const inspectOrClearCopy = isPlaintext
+    ? '请检查上方明文内容或清空后重新复制'
+    : '请点击眼睛图标排查或清空后重新复制';
+  const inspectOrClearPaste = isPlaintext
+    ? '请检查上方明文内容或清空后重新粘贴'
+    : '请点击眼睛图标排查或清空后重新粘贴';
   if (trimmed.includes('\u00b7')) {
-    return '配对码中包含非法中点符号（U+00B7），请点击眼睛图标排查或清空后重新复制';
+    return `配对码中包含非法中点符号（U+00B7），${inspectOrClearCopy}`;
   }
   if (/[\r\n]/.test(trimmed)) {
-    return '配对码中包含换行符（可能误粘贴了多行内容），请点击眼睛图标排查或清空后重新粘贴';
+    return `配对码中包含换行符（可能误粘贴了多行内容），${inspectOrClearPaste}`;
   }
   if (/\s/.test(trimmed)) {
-    return '配对码中包含内部空格或制表符（可能混入了多余文本），请点击眼睛图标排查或清空后重新粘贴';
+    return `配对码中包含内部空格或制表符（可能混入了多余文本），${inspectOrClearPaste}`;
   }
   if (/[\x00-\x1f\x7f]/.test(trimmed)) {
     return '配对码中包含非法控制字符，请清空后重新复制粘贴';
   }
   if (new TextEncoder().encode(trimmed).length > MAX_PAIRING_CODE_BYTES) {
-    return '配对码长度超过 4096 字节上限（可能误粘贴了其他内容），请清空后重新粘贴';
+    return `配对码长度超过 ${MAX_PAIRING_CODE_BYTES} 字节上限（可能误粘贴了其他内容），请清空后重新粘贴`;
   }
   if (!trimmed.startsWith(PAIRING_CODE_PREFIX)) {
     return '配对码格式无效：必须以 gtd-pair://v1/ 开头，请确认复制了完整配对码';
@@ -90,20 +100,25 @@ export function diagnosePairingCodeInput(trimmed: string): string | null {
 export function formatPairingCodeFailure(
   rawError: string,
   submittedInput: string,
-  sanitizeMessageSecret: (msg: string, secret: string) => string
+  sanitizeMessageSecret: (msg: string, secret: string) => string,
+  isPlaintext = false
 ): string {
   const safeRaw = sanitizeMessageSecret(rawError, submittedInput);
   if (/Invalid pairing code:/i.test(safeRaw)) {
-    const inputDiag = diagnosePairingCodeInput(submittedInput);
+    const inputDiag = diagnosePairingCodeInput(submittedInput, isPlaintext);
     if (inputDiag) return inputDiag;
     if (/forbidden whitespace or control characters/i.test(safeRaw)) {
-      return '配对码包含非法空白字符、换行、控制字符或中点符号（U+00B7），请点击眼睛图标排查或清空后重新粘贴';
+      return isPlaintext
+        ? '配对码包含非法空白字符、换行、控制字符或中点符号（U+00B7），请检查上方明文内容或清空后重新粘贴'
+        : '配对码包含非法空白字符、换行、控制字符或中点符号（U+00B7），请点击眼睛图标排查或清空后重新粘贴';
     }
     if (/expected gtd-pair:\/\/v1\/ prefix/i.test(safeRaw)) {
       return '配对码格式无效：必须以 gtd-pair://v1/ 开头，请确认复制了完整配对码';
     }
-    if (/exceeds \d+ UTF-8 bytes/i.test(safeRaw)) {
-      return '配对码长度超过 4096 字节上限（可能误粘贴了其他内容），请清空后重新粘贴';
+    const exceedsMatch = safeRaw.match(/exceeds (\d+) UTF-8 bytes/i);
+    if (exceedsMatch) {
+      const limitBytes = Number(exceedsMatch[1]) || MAX_PAIRING_CODE_BYTES;
+      return `配对码长度超过 ${limitBytes} 字节上限（可能误粘贴了其他内容），请清空后重新粘贴`;
     }
     if (/malformed unpadded base64url|non-canonical base64url/i.test(safeRaw)) {
       return '配对码载荷编码损坏（非标准 Base64URL），请确认复制完整且未截断，或重新生成配对码';
@@ -117,7 +132,9 @@ export function formatPairingCodeFailure(
     if (/malformed url|url must not|url is required|pubKeyFp is required/i.test(safeRaw)) {
       return '配对码缺少有效的 Center 地址或公钥指纹，请在 Center 重新生成配对码';
     }
-    return '配对码校验未通过，请点击眼睛图标检查内容或清空后在 Center 重新生成';
+    return isPlaintext
+      ? '配对码校验未通过，请检查上方明文内容或清空后在 Center 重新生成'
+      : '配对码校验未通过，请点击眼睛图标检查内容或清空后在 Center 重新生成';
   }
   return safeRaw;
 }
@@ -176,7 +193,7 @@ export function ThinClientPairCard({
     e.preventDefault();
     if (!canEditLocal || inFlightRef.current) return;
     const trimmed = pairingCode.trim();
-    const localDiag = diagnosePairingCodeInput(trimmed);
+    const localDiag = diagnosePairingCodeInput(trimmed, showPairingCode);
     if (localDiag) {
       setErrorMsg(localDiag);
       return;
@@ -221,11 +238,16 @@ export function ThinClientPairCard({
       }
 
       const rawErr = formatControlFailureMessage(res, '配对接入失败');
-      setErrorMsg(formatPairingCodeFailure(rawErr, trimmed, sanitizeMessageSecret));
+      setErrorMsg(formatPairingCodeFailure(rawErr, trimmed, sanitizeMessageSecret, showPairingCode));
     } catch (err: any) {
       if (!mountedRef.current) return;
       setErrorMsg(
-        formatPairingCodeFailure(err?.message || '配对接入失败', trimmed, sanitizeMessageSecret)
+        formatPairingCodeFailure(
+          err?.message || '配对接入失败',
+          trimmed,
+          sanitizeMessageSecret,
+          showPairingCode
+        )
       );
     } finally {
       inFlightRef.current = false;

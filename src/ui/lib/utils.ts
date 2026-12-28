@@ -184,11 +184,12 @@ export async function copyTextToClipboard(text: string): Promise<void> {
   textarea.style.top = '-9999px';
   textarea.style.left = '-9999px';
   textarea.style.opacity = '0';
-  document.body.appendChild(textarea);
-
+  let appended = false;
   let copied = false;
   let execReason = '';
   try {
+    document.body.appendChild(textarea);
+    appended = true;
     textarea.focus?.();
     textarea.select?.();
     textarea.setSelectionRange?.(0, text.length);
@@ -196,17 +197,37 @@ export async function copyTextToClipboard(text: string): Promise<void> {
   } catch (err) {
     execReason = extractClipboardErrorReason(err);
   } finally {
-    document.body.removeChild(textarea);
+    if (appended) {
+      try {
+        document.body.removeChild(textarea);
+      } catch (rmErr) {
+        if (copied && typeof console !== 'undefined') {
+          console.debug?.('clipboard textarea cleanup skipped', rmErr);
+        }
+      }
+    }
     if (selection && typeof selection.removeAllRanges === 'function') {
-      selection.removeAllRanges();
-      if (typeof selection.addRange === 'function') {
-        for (const range of savedRanges) {
-          selection.addRange(range);
+      try {
+        selection.removeAllRanges();
+        if (typeof selection.addRange === 'function') {
+          for (const range of savedRanges) {
+            selection.addRange(range);
+          }
+        }
+      } catch (restoreErr) {
+        if (copied && typeof console !== 'undefined') {
+          console.debug?.('clipboard selection restore skipped', restoreErr);
         }
       }
     }
     if (prevActive && typeof prevActive.focus === 'function' && prevActive !== textarea) {
-      prevActive.focus();
+      try {
+        prevActive.focus();
+      } catch (focusErr) {
+        if (copied && typeof console !== 'undefined') {
+          console.debug?.('clipboard focus restore skipped', focusErr);
+        }
+      }
     }
   }
   if (!copied) {

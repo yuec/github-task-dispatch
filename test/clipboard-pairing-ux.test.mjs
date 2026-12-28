@@ -1,15 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import esbuild from 'esbuild';
-import { decodePairingCode } from '../src/shared/cluster/pairing.mjs';
+import { fileURLToPath } from 'node:url';
+import {
+  MAX_PAIRING_CODE_BYTES as SERVER_MAX_PAIRING_CODE_BYTES,
+  decodePairingCode,
+} from '../src/shared/cluster/pairing.mjs';
 import {
   bundleUiModule,
-  createRadixInlineStubPlugin,
   makeTempDir,
   readSrc,
 } from './helpers/host-target-ui-harness.mjs';
@@ -245,176 +244,68 @@ test('AC-2: copyTextToClipboard preserves selection/focus on fallback, throws di
       /剪贴板不可用/.test(err.message) &&
       !err.message.includes(SYNTHETIC_SECRET_FRAG)
   );
+
+  // 5. Cleanup/restoration exception in finally must not mask original execCommand failure
+  globalThis.document = {
+    activeElement: {
+      focus() {
+        throw new Error('focus restore blocked');
+      },
+    },
+    body: {
+      appendChild(node) {
+        bodyChildren.push(node);
+      },
+      removeChild(node) {
+        const idx = bodyChildren.indexOf(node);
+        if (idx >= 0) bodyChildren.splice(idx, 1);
+      },
+    },
+    getSelection() {
+      return {
+        rangeCount: 1,
+        getRangeAt() {
+          return savedRange;
+        },
+        removeAllRanges() {},
+        addRange() {
+          throw new Error('selection restore blocked');
+        },
+      };
+    },
+    createElement() {
+      return {
+        value: '',
+        style: {},
+        setAttribute() {},
+        focus() {},
+        select() {},
+        setSelectionRange() {},
+      };
+    },
+    execCommand() {
+      return false;
+    },
+  };
+  await assert.rejects(
+    () => ui.copyTextToClipboard(SYNTHETIC_PAIR_CODE),
+    (err) =>
+      err instanceof Error &&
+      /复制失败/.test(err.message) &&
+      /NotAllowedError/.test(err.message) &&
+      !err.message.includes('selection restore blocked') &&
+      !err.message.includes('focus restore blocked') &&
+      !err.message.includes(SYNTHETIC_SECRET_FRAG)
+  );
 });
 
 test('AC-2: ControlCenterCard writes activePair.pairingCode on writeText success and selects input + shows Cmd+C guidance on double failure', async (t) => {
-  // Use a ref-forwarding harness so pairCodeInputRef.current.focus()/select()/setSelectionRange() are directly observed
-  const dir = makeTempDir(t, 'gtd-cc-ref-');
-  const entryPath = path.join(dir, 'entry.ts');
-  const outPath = path.join(dir, 'bundle.mjs');
-  fs.writeFileSync(
-    entryPath,
+  const ui = await bundleUiModule(
+    t,
     `export { __mount, createElement } from 'react';
      export { ToastProvider } from '@/components/ui/toaster';
-     export { ControlCenterCard } from '@/components/settings/ControlCenterCard';`,
-    'utf8'
+     export { ControlCenterCard } from '@/components/settings/ControlCenterCard';`
   );
-  const reactShimWithRef = `
-export const Fragment = Symbol.for('react.fragment');
-const ELEMENT_TYPE = Symbol.for('react.transitional.element');
-let currentCtx = null;
-let rootState = null;
-function areDepsEqual(a, b) { return a && b && a.length === b.length && a.every((v, i) => Object.is(v, b[i])); }
-export function createElement(type, props, ...children) {
-  const finalProps = { ...(props || {}) };
-  if (children.length === 1) finalProps.children = children[0];
-  else if (children.length > 1) finalProps.children = children;
-  return { $$typeof: ELEMENT_TYPE, type, props: finalProps, key: finalProps.key ?? null };
-}
-export function isValidElement(n) { return Boolean(n && typeof n === 'object' && n.$$typeof === ELEMENT_TYPE); }
-export function cloneElement(el, extraProps = {}, ...children) {
-  const merged = { ...el.props, ...extraProps };
-  if (children.length === 1) merged.children = children[0];
-  else if (children.length > 1) merged.children = children;
-  return { ...el, props: merged };
-}
-export function forwardRef(renderFn) { return (props) => renderFn(props, props?.ref ?? null); }
-export const memo = (c) => c;
-export function createContext(d) {
-  const ctx = { _currentValue: d };
-  ctx.Provider = ({ value, children }) => ({ $$typeof: ELEMENT_TYPE, type: '__CTX__', props: { ctx, value, children }, key: null });
-  return ctx;
-}
-export const useContext = (c) => c?._currentValue;
-export function useState(init) {
-  const c = currentCtx; const idx = c.hookIdx++;
-  if (idx >= c.hooks.length) c.hooks[idx] = typeof init === 'function' ? init() : init;
-  const set = (u) => { const next = typeof u === 'function' ? u(c.hooks[idx]) : u; if (!Object.is(c.hooks[idx], next)) { c.hooks[idx] = next; if (rootState) rootState.dirty = true; } };
-  return [c.hooks[idx], set];
-}
-export function useRef(init) {
-  const c = currentCtx; const idx = c.hookIdx++;
-  if (idx >= c.hooks.length) c.hooks[idx] = { current: init };
-  return c.hooks[idx];
-}
-export function useMemo(f, d) {
-  const c = currentCtx; const idx = c.hookIdx++; const p = c.hooks[idx];
-  if (p && areDepsEqual(p.deps, d)) return p.value;
-  const v = f(); c.hooks[idx] = { deps: d, value: v }; return v;
-}
-export const useCallback = (fn, d) => useMemo(() => fn, d);
-export function useEffect(effect, d) {
-  const c = currentCtx; const idx = c.hookIdx++; const p = c.hooks[idx];
-  if (!p || !d || !areDepsEqual(p.deps, d)) {
-    const rec = { deps: d, cleanup: p?.cleanup || null, effect };
-    c.hooks[idx] = rec; if (rootState) rootState.pendingEffects.push(rec);
-  }
-}
-export function useId() { return 'id-cc-ref'; }
-export const Children = { toArray: (c) => (c == null ? [] : Array.isArray(c) ? c.flat(Infinity) : [c]) };
-export function __mount(Component, initialProps = {}) {
-  const instances = new Map();
-  let props = initialProps;
-  const state = { dirty: false, pendingEffects: [] };
-  const flat = (v) => (v == null ? [] : Array.isArray(v) ? v.flatMap(flat) : [v]);
-  function renderNode(node, pk, parent = null) {
-    if (node == null || typeof node === 'boolean') return null;
-    if (typeof node === 'string' || typeof node === 'number') return String(node);
-    if (Array.isArray(node)) return node.map((c, i) => renderNode(c, pk + '.' + i, parent));
-    if (!isValidElement(node)) return null;
-    if (node.type === Fragment) return renderNode(node.props?.children, pk + '.f', parent);
-    if (node.type === '__CTX__') {
-      const { ctx, value, children } = node.props;
-      const prev = ctx._currentValue; ctx._currentValue = value;
-      try { return renderNode(children, pk + '.c', parent); } finally { ctx._currentValue = prev; }
-    }
-    if (typeof node.type === 'function') {
-      const key = node.key !== null ? pk + ':' + String(node.key) : pk;
-      let inst = instances.get(key);
-      if (!inst || inst.type !== node.type) { inst = { type: node.type, hooks: [], hookIdx: 0 }; instances.set(key, inst); }
-      inst.hookIdx = 0; const prev = currentCtx; currentCtx = inst;
-      let r; try { r = node.type(node.props); } finally { currentCtx = prev; }
-      return renderNode(r, key + '>', parent);
-    }
-    const prevRefEl = node.props?.ref && typeof node.props.ref === 'object' ? node.props.ref.current : null;
-    const domEl = {
-      tag: String(node.type),
-      props: { ...(node.props || {}) },
-      parent,
-      children: [],
-      focusCalls: prevRefEl?.focusCalls ?? 0,
-      selectCalls: prevRefEl?.selectCalls ?? 0,
-      selectionRanges: prevRefEl?.selectionRanges ?? [],
-      focus() { this.focusCalls += 1; },
-      select() { this.selectCalls += 1; },
-      setSelectionRange(s, e) { this.selectionRanges.push([s, e]); },
-    };
-    if (node.props?.ref && typeof node.props.ref === 'object') {
-      node.props.ref.current = domEl;
-    }
-    domEl.children = flat(renderNode(node.props?.children, pk + '/' + domEl.tag, domEl));
-    return domEl;
-  }
-  function flush() {
-    let rounds = 0;
-    while (state.pendingEffects.length > 0 && rounds++ < 10) {
-      const q = state.pendingEffects.splice(0, state.pendingEffects.length);
-      for (const r of q) { if (typeof r.cleanup === 'function') r.cleanup(); r.cleanup = r.effect(); }
-      if (state.dirty) renderNow();
-    }
-  }
-  let tree = null;
-  function renderNow() { rootState = state; state.dirty = false; tree = renderNode(createElement(Component, props), 'root'); }
-  function settle() { if (state.dirty) renderNow(); flush(); if (state.dirty) { renderNow(); flush(); } }
-  renderNow(); flush();
-  return {
-    settle,
-    findAll(pred, n = tree, out = []) {
-      if (!n || typeof n === 'string') return out;
-      if (Array.isArray(n)) { for (const c of n) this.findAll(pred, c, out); return out; }
-      if (pred(n)) out.push(n);
-      for (const c of n.children || []) this.findAll(pred, c, out);
-      return out;
-    },
-    textOf(n = tree) {
-      if (n == null) return '';
-      if (typeof n === 'string') return n;
-      if (Array.isArray(n)) return n.map((c) => this.textOf(c)).join('');
-      return (n.children || []).map((c) => this.textOf(c)).join('');
-    },
-    clickElement(el) { el.props?.onClick?.({ preventDefault() {}, stopPropagation() {} }); settle(); },
-    unmount() { for (const inst of instances.values()) for (const h of inst.hooks) if (typeof h?.cleanup === 'function') h.cleanup(); },
-  };
-}
-export default { Fragment, createElement, isValidElement, cloneElement, forwardRef, memo, createContext, useContext, useState, useRef, useMemo, useCallback, useEffect, useId, Children };
-`;
-  await esbuild.build({
-    entryPoints: [entryPath],
-    outfile: outPath,
-    bundle: true,
-    format: 'esm',
-    platform: 'node',
-    target: ['node22'],
-    jsx: 'automatic',
-    tsconfig: path.join(PROJECT_ROOT, 'tsconfig.json'),
-    alias: { '@': path.join(PROJECT_ROOT, 'src', 'ui') },
-    plugins: [
-      {
-        name: 'ref-shim',
-        setup(build) {
-          build.onResolve({ filter: /^react$/ }, () => ({ path: 'r', namespace: 'r' }));
-          build.onResolve({ filter: /^react\/jsx-runtime$|^react\/jsx-dev-runtime$/ }, () => ({ path: 'j', namespace: 'j' }));
-          build.onLoad({ filter: /.*/, namespace: 'r' }, () => ({ contents: reactShimWithRef, loader: 'js' }));
-          build.onLoad({ filter: /.*/, namespace: 'j' }, () => ({
-            contents: `import { Fragment, createElement } from 'react'; export { Fragment }; export const jsx = (t, p, k) => createElement(t, k !== undefined ? { ...p, key: k } : p); export const jsxs = jsx; export const jsxDEV = jsx;`,
-            loader: 'js',
-          }));
-        },
-      },
-      createRadixInlineStubPlugin(),
-    ],
-  });
-  const ui = await import(pathToFileURL(outPath).href);
 
   const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   const prevDocument = globalThis.document;
@@ -535,8 +426,13 @@ test('AC-3 & AC-4: ThinClientPairCard supports mask toggle, conditional clear bu
     t,
     `export { __mount, createElement } from 'react';
      export { ToastProvider } from '@/components/ui/toaster';
-     export { ThinClientPairCard, diagnosePairingCodeInput, formatPairingCodeFailure } from '@/components/settings/ThinClientPairCard';`
+     export { ControlConnectionTab, sanitizeMessageSecret } from '@/components/settings/ControlConnectionTab';
+     export { ThinClientPairCard, MAX_PAIRING_CODE_BYTES, diagnosePairingCodeInput, formatPairingCodeFailure } from '@/components/settings/ThinClientPairCard';`
   );
+
+  // Align frontend MAX_PAIRING_CODE_BYTES with backend source of truth (pairing.mjs)
+  assert.equal(ui.MAX_PAIRING_CODE_BYTES, SERVER_MAX_PAIRING_CODE_BYTES);
+  assert.equal(SERVER_MAX_PAIRING_CODE_BYTES, 2048);
 
   const calls = [];
   const m = ui.__mount(
@@ -558,8 +454,7 @@ test('AC-3 & AC-4: ThinClientPairCard supports mask toggle, conditional clear bu
       onPairSuccess: async () => {},
       onDisconnectSuccess: () => {},
       formatControlFailureMessage: (r, fb) => r?.error || fb,
-      sanitizeMessageSecret: (msg, secret) =>
-        String(msg || '').replaceAll(String(secret || '').trim(), '[REDACTED]').replace(/gtd-pair:\/\/v1\/[A-Za-z0-9_-]{8,}/gi, '[REDACTED]'),
+      sanitizeMessageSecret: ui.sanitizeMessageSecret,
       formatShortFp: (fp) => String(fp || '').slice(0, 8),
     }
   );
@@ -584,11 +479,30 @@ test('AC-3 & AC-4: ThinClientPairCard supports mask toggle, conditional clear bu
 
   // Dirty submissions -> clear Chinese diagnosis & zero secret echo
   const secretTokenFrag = 'SuperSecretTokenPart888';
+  const exact2048Code = `gtd-pair://v1/${'A'.repeat(SERVER_MAX_PAIRING_CODE_BYTES - 'gtd-pair://v1/'.length)}`;
+  assert.equal(Buffer.byteLength(exact2048Code, 'utf8'), 2048);
+  assert.equal(ui.diagnosePairingCodeInput(exact2048Code), null, '2048-byte input must pass length check');
+
+  const exact2049PrefixLen = 'gtd-pair://v1/'.length + secretTokenFrag.length;
+  const exact2049Code = `gtd-pair://v1/${secretTokenFrag}${'A'.repeat(2049 - exact2049PrefixLen)}`;
+  assert.equal(Buffer.byteLength(exact2049Code, 'utf8'), 2049);
+
   const dirtyCases = [
     {
       name: 'duplicate gtd-pair://v1/',
       value: `gtd-pair://v1/${secretTokenFrag} gtd-pair://v1/SecondSegment999`,
       expectedRe: /多段配对码/,
+    },
+    {
+      name: 'duplicate gtd-pair://v1/ after prefix junk',
+      value: `junk-prefix-12345:gtd-pair://v1/${secretTokenFrag}gtd-pair://v1/SecondSegment999`,
+      expectedRe: /多段配对码/,
+    },
+    {
+      name: 'long prefix junk >= 14 chars + single gtd-pair://v1/ must not misreport multi-segment',
+      value: `copied-from-log:gtd-pair://v1/${secretTokenFrag}`,
+      expectedRe: /必须以 gtd-pair:\/\/v1\/ 开头/,
+      forbiddenRe: /多段配对码/,
     },
     {
       name: 'newline',
@@ -616,9 +530,9 @@ test('AC-3 & AC-4: ThinClientPairCard supports mask toggle, conditional clear bu
       expectedRe: /必须以 gtd-pair:\/\/v1\/ 开头/,
     },
     {
-      name: 'oversized',
-      value: `gtd-pair://v1/${secretTokenFrag}${'A'.repeat(4200)}`,
-      expectedRe: /4096 字节/,
+      name: 'oversized 2049 bytes (exact boundary +1)',
+      value: exact2049Code,
+      expectedRe: /2048 字节/,
     },
   ];
 
@@ -630,16 +544,30 @@ test('AC-3 & AC-4: ThinClientPairCard supports mask toggle, conditional clear bu
     m.settle();
     const text = m.textOf();
     assert.match(text, tc.expectedRe, `Expected Chinese error for ${tc.name}`);
+    if (tc.forbiddenRe) {
+      assert.equal(tc.forbiddenRe.test(text), false, `Must not match ${tc.forbiddenRe} for ${tc.name}`);
+    }
     assert.equal(text.includes(secretTokenFrag), false, `Must never echo secret for ${tc.name}`);
     assert.equal(text.includes('Invalid pairing code:'), false, `Must localize error for ${tc.name}`);
   }
   assert.equal(calls.length, 0, 'Pre-validated dirty inputs must not send broken pairing code over RPC');
 
+  // Plaintext mode adapts inspection hint without telling user to click eye icon again
+  m.clickElement(getToggleBtn());
+  m.changeValue(getInput(), `gtd-pair://v1/${secretTokenFrag}\nextra-line`);
+  m.submitForm(m.findAll((n) => n.tag === 'form')[0]);
+  await new Promise((r) => setTimeout(r, 10));
+  m.settle();
+  const plaintextErrText = m.textOf();
+  assert.match(plaintextErrText, /检查上方明文内容/);
+  assert.equal(/点击眼睛图标/.test(plaintextErrText), false);
+  m.clickElement(getToggleBtn());
+
   // Clear button clears both value & errorMsg and hides itself
   m.clickElement(getClearBtn());
   assert.equal(getInput().props.value, '');
   assert.equal(getClearBtn(), undefined);
-  assert.equal(/4096 字节/.test(m.textOf()), false);
+  assert.equal(/换行符/.test(m.textOf()), false);
 
   // Server-returned English decodePairingCode error is also localized with zero echo
   m.changeValue(getInput(), `gtd-pair://v1/${secretTokenFrag}`);
@@ -652,20 +580,83 @@ test('AC-3 & AC-4: ThinClientPairCard supports mask toggle, conditional clear bu
   assert.equal(afterRpcText.includes(secretTokenFrag), false);
   assert.equal(afterRpcText.includes('Invalid pairing code:'), false);
 
-  // Direct formatter coverage for remaining decodePairingCode errors + fail-closed verify
-  const sanitize = (msg, sec) => String(msg || '').replaceAll(sec, '[REDACTED]');
+  // Direct formatter coverage for remaining decodePairingCode errors + dynamic byte limit extraction
   assert.match(
-    ui.formatPairingCodeFailure('Invalid pairing code: malformed unpadded base64url payload', SYNTHETIC_PAIR_CODE, sanitize),
+    ui.formatPairingCodeFailure(
+      'Invalid pairing code: exceeds 2048 UTF-8 bytes',
+      SYNTHETIC_PAIR_CODE,
+      ui.sanitizeMessageSecret
+    ),
+    /2048 字节/
+  );
+  assert.match(
+    ui.formatPairingCodeFailure(
+      'Invalid pairing code: exceeds 1024 UTF-8 bytes',
+      SYNTHETIC_PAIR_CODE,
+      ui.sanitizeMessageSecret
+    ),
+    /1024 字节/
+  );
+  assert.match(
+    ui.formatPairingCodeFailure('Invalid pairing code: malformed unpadded base64url payload', SYNTHETIC_PAIR_CODE, ui.sanitizeMessageSecret),
     /Base64URL/
   );
   assert.match(
-    ui.formatPairingCodeFailure('Invalid pairing code: unsupported version', SYNTHETIC_PAIR_CODE, sanitize),
+    ui.formatPairingCodeFailure('Invalid pairing code: unsupported version', SYNTHETIC_PAIR_CODE, ui.sanitizeMessageSecret),
     /版本不受支持/
   );
   assert.match(
-    ui.formatPairingCodeFailure('Invalid pairing code: wildcard listen host is forbidden', SYNTHETIC_PAIR_CODE, sanitize),
+    ui.formatPairingCodeFailure('Invalid pairing code: wildcard listen host is forbidden', SYNTHETIC_PAIR_CODE, ui.sanitizeMessageSecret),
     /通配符监听地址/
   );
+
+  // Real ControlConnectionTab.sanitizeMessageSecret coverage: partial/unrelated pairing token fragment without Invalid pairing code prefix
+  const partialTokenFrag = 'PartialSecretFrag987654';
+  const redactedDirect = ui.sanitizeMessageSecret(
+    `Center rejected request containing gtd-pair://v1/${partialTokenFrag} in upstream log`,
+    SYNTHETIC_PAIR_CODE
+  );
+  assert.equal(redactedDirect.includes(partialTokenFrag), false);
+  assert.match(redactedDirect, /\[REDACTED\]/);
+
+  // Real ControlConnectionTab mounted path: non-"Invalid pairing code:" RPC failure containing embedded gtd-pair://v1/... fragment is redacted in UI
+  const tabMount = ui.__mount(
+    (props) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ControlConnectionTab, props)),
+    {
+      open: true,
+      controlMode: 'control',
+      connectionState: 'online',
+      controlServer: { enabled: false, host: '', port: 0, displayName: '' },
+      controlRuntime: null,
+      diagnostics: [],
+      callUiTool: async (name) => {
+        if (name === 'ui_control_pair_accept') {
+          return {
+            ok: false,
+            code: 'PAIR_REJECTED',
+            error: `Voucher check failed for gtd-pair://v1/${partialTokenFrag}`,
+          };
+        }
+        return { ok: true };
+      },
+      onStateUpdated: () => {},
+    }
+  );
+  t.after(() => tabMount.unmount());
+  const tabInputBefore = tabMount.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith('-pairing-code'))[0];
+  assert.ok(tabInputBefore, 'ControlConnectionTab must render ThinClientPairCard pairing input');
+  tabMount.changeValue(tabInputBefore, SYNTHETIC_PAIR_CODE);
+  const tabInputAfter = tabMount.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith('-pairing-code'))[0];
+  let tabPairForm = tabInputAfter.parent;
+  while (tabPairForm && tabPairForm.tag !== 'form') tabPairForm = tabPairForm.parent;
+  assert.equal(tabPairForm?.tag, 'form');
+  tabMount.submitForm(tabPairForm);
+  await new Promise((r) => setTimeout(r, 15));
+  tabMount.settle();
+  const tabText = tabMount.textOf();
+  assert.match(tabText, /\[REDACTED\]/);
+  assert.equal(tabText.includes(partialTokenFrag), false);
+  assert.equal(tabText.includes(SYNTHETIC_SECRET_FRAG), false);
 
   // decodePairingCode fail-closed contract check (AC-4)
   assert.throws(() => decodePairingCode(`gtd-pair://v1/${secretTokenFrag} bad`), /forbidden whitespace or control characters/);
