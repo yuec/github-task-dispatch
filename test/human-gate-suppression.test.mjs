@@ -1153,3 +1153,152 @@ test('AC-3 code boundaries & event validity: indented code, blockquoted tilde fe
     env.cleanup();
   }
 });
+
+test('AC-1 & AC-3 list-container fences: first-line fences in lists/blockquotes do not leak markers while post-fence and list-continuation approvals work', async () => {
+  const ulFenceMd = '- ```html\n  <!-- gtd:approved -->\n  ```';
+  const olFenceMd = '1. ~~~html\n   <!-- gtd:approved -->\n   ~~~';
+  const bqOlFenceMd = '> 1. ~~~html\n>    <!-- gtd:approved -->\n>    ~~~';
+  const afterClosedListFenceMd =
+    '- ```html\n  example text\n  ```\n\n<!-- gtd:approved -->';
+  const listFenceRevokeDemoMd =
+    '- ```html\n  <!-- gtd:approved {"status":"revoked"} -->\n  ```';
+
+  // Unit assertions
+  assert.equal(hasApprovedHumanGateMarker({ body: ulFenceMd }, []), false);
+  assert.equal(hasApprovedHumanGateMarker({ body: olFenceMd }, []), false);
+  assert.equal(hasApprovedHumanGateMarker({ body: 'Spec-Rev: r1' }, [{ body: bqOlFenceMd }]), false);
+  assert.equal(hasApprovedHumanGateMarker({ body: afterClosedListFenceMd }, []), true);
+  assert.equal(
+    hasApprovedHumanGateMarker({ body: '<!-- gtd:approved -->' }, [{ body: listFenceRevokeDemoMd }]),
+    true
+  );
+  // Nested containers, 5-space list indented code, and inline-backtick isolation across items
+  assert.equal(hasApprovedHumanGateMarker({ body: '-     <!-- gtd:approved -->' }, []), false);
+  assert.equal(
+    hasApprovedHumanGateMarker({ body: '- > ```\n  > <!-- gtd:approved -->\n  > ```' }, []),
+    false
+  );
+  assert.equal(
+    hasApprovedHumanGateMarker({ body: '- item `unclosed\n- <!-- gtd:approved --> `ok`' }, []),
+    true
+  );
+  assert.equal(
+    hasApprovedHumanGateMarker({ body: '1. Approved:\n   <!-- gtd:approved -->' }, []),
+    true
+  );
+
+  // Full evaluateAndDispatchRepo integration for all 5 cases
+  const env = makeTempEnv('gtd-hg-list-fence-');
+  try {
+    const db = new DispatchDb(env.dbPath);
+    const { cfg } = setupControlRepo(env, 'acme/app');
+    const scopeKey = 'github.com|default|acme/app';
+    const { posted, fetchFn } = createSlackMockFetch();
+
+    // Case 1: Unordered list first-line backtick fence -> expect 1 card
+    db.upsertRepoItem({
+      scopeKey,
+      repo: 'acme/app',
+      number: 91,
+      kind: 'issue',
+      title: 'UL fence example',
+      body: ulFenceMd,
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P1'],
+      updated_at_iso: '2026-12-28T04:00:00Z',
+    });
+
+    // Case 2: Ordered list first-line tilde fence -> expect 1 card
+    db.upsertRepoItem({
+      scopeKey,
+      repo: 'acme/app',
+      number: 92,
+      kind: 'issue',
+      title: 'OL tilde fence example',
+      body: olFenceMd,
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P1'],
+      updated_at_iso: '2026-12-28T04:00:00Z',
+    });
+
+    // Case 3: Blockquote wrapping ordered list tilde fence in comment -> expect 1 card
+    db.upsertRepoItem({
+      scopeKey,
+      repo: 'acme/app',
+      number: 93,
+      kind: 'issue',
+      title: 'Blockquoted OL tilde fence in comment',
+      body: 'Spec-Rev: r1',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P1'],
+      updated_at_iso: '2026-12-28T04:00:00Z',
+    });
+    db.upsertRepoEvents(scopeKey, 93, [
+      {
+        event_uid: 'c-93-1',
+        event_type: 'comment',
+        author_login: 'reviewer',
+        body: bqOlFenceMd,
+        created_at_ms: 1000,
+      },
+    ]);
+
+    // Case 4: Real approval after closed list fence -> expect 0 cards
+    db.upsertRepoItem({
+      scopeKey,
+      repo: 'acme/app',
+      number: 94,
+      kind: 'issue',
+      title: 'Real approval after closed list fence',
+      body: afterClosedListFenceMd,
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P1'],
+      updated_at_iso: '2026-12-28T04:00:00Z',
+    });
+
+    // Case 5: Body approved, comment demonstrates revocation inside list fence -> expect 0 cards
+    db.upsertRepoItem({
+      scopeKey,
+      repo: 'acme/app',
+      number: 95,
+      kind: 'issue',
+      title: 'Body approved with revocation demo in list fence',
+      body: '<!-- gtd:approved {"by":"lead"} -->',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P1'],
+      updated_at_iso: '2026-12-28T04:00:00Z',
+    });
+    db.upsertRepoEvents(scopeKey, 95, [
+      {
+        event_uid: 'c-95-1',
+        event_type: 'comment',
+        author_login: 'lead',
+        body: listFenceRevokeDemoMd,
+        created_at_ms: 1000,
+      },
+    ]);
+
+    const res = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: 70_000,
+      execFn: mockExecFn,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    assert.deepEqual(
+      res.escalations.map((e) => `${e.number}:${e.stage}:${e.status}`).sort(),
+      [
+        '91:stage:human-gate:sent',
+        '92:stage:human-gate:sent',
+        '93:stage:human-gate:sent',
+      ]
+    );
+    assert.equal(posted.length, 3);
+  } finally {
+    env.cleanup();
+  }
+});

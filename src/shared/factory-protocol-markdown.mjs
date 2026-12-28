@@ -36,152 +36,280 @@ function stripInlineBackticksInParagraph(para) {
 }
 
 const LIST_MARKER_RE = /^([-+*]|\d{1,9}[.)])(?:([ \t]+)(.*))?$/;
+const THEMATIC_BREAK_RE = /^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const ATX_HEADING_RE = /^#{1,6}(?:[ \t]+.*|[ \t]*)$/;
+const SETEXT_UNDERLINE_RE = /^(?:=+|-+)[ \t]*$/;
 
-function measureIndent(line) {
-  let col = 0;
-  let i = 0;
-  while (i < line.length) {
-    if (line[i] === ' ') {
-      col += 1;
-      i += 1;
-    } else if (line[i] === '\t') {
-      col += 4 - (col % 4);
-      i += 1;
+function createCursor(str) {
+  return { str, pos: 0, col: 0, virtualSpaces: 0 };
+}
+
+function peekIndent(cur) {
+  let cols = cur.virtualSpaces;
+  let p = cur.pos;
+  let c = cur.col;
+  while (p < cur.str.length) {
+    const ch = cur.str[p];
+    if (ch === ' ') {
+      cols += 1;
+      c += 1;
+      p += 1;
+    } else if (ch === '\t') {
+      const step = 4 - (c % 4);
+      cols += step;
+      c += step;
+      p += 1;
     } else {
       break;
     }
   }
-  return { indent: col, rest: line.slice(i) };
+  return { availCols: cols, endPos: p, endCol: c, isBlank: p >= cur.str.length };
 }
 
-function parseBlockquoteLine(line) {
-  let rest = line;
-  let depth = 0;
-  while (true) {
-    const m = /^[ ]{0,3}>(.*)$/.exec(rest);
-    if (!m) break;
-    depth += 1;
-    const afterGt = m[1];
-    if (afterGt.startsWith(' ')) {
-      rest = afterGt.slice(1);
-    } else if (afterGt.startsWith('\t')) {
-      rest = '  ' + afterGt.slice(1);
+function consumeColumns(cur, count) {
+  if (count <= 0) return cur;
+  if (count <= cur.virtualSpaces) {
+    return {
+      str: cur.str,
+      pos: cur.pos,
+      col: cur.col,
+      virtualSpaces: cur.virtualSpaces - count,
+    };
+  }
+  let rem = count - cur.virtualSpaces;
+  let p = cur.pos;
+  let c = cur.col;
+  while (rem > 0 && p < cur.str.length) {
+    const ch = cur.str[p];
+    if (ch === ' ') {
+      rem -= 1;
+      c += 1;
+      p += 1;
+    } else if (ch === '\t') {
+      const step = 4 - (c % 4);
+      if (step <= rem) {
+        rem -= step;
+        c += step;
+        p += 1;
+      } else {
+        return {
+          str: cur.str,
+          pos: p + 1,
+          col: c + step,
+          virtualSpaces: step - rem,
+        };
+      }
     } else {
-      rest = afterGt;
+      break;
     }
   }
-  return { depth, content: rest };
+  return { str: cur.str, pos: p, col: c, virtualSpaces: 0 };
 }
 
-function computeListContentCol(indent, rest) {
-  const m = LIST_MARKER_RE.exec(rest);
-  if (!m) return null;
-  const markerLen = m[1].length;
-  const spacesRaw = m[2] || '';
-  const after = m[3] || '';
-  if (!spacesRaw || !after) {
-    return indent + markerLen + 1;
+function consumeBlockquoteMarker(cur, info) {
+  let next = { str: cur.str, pos: info.endPos + 1, col: info.endCol + 1, virtualSpaces: 0 };
+  const afterGt = peekIndent(next);
+  if (afterGt.availCols >= 1) {
+    next = consumeColumns(next, 1);
   }
-  let spaceCols = 0;
-  let col = indent + markerLen;
-  for (const ch of spacesRaw) {
-    const step = ch === '\t' ? 4 - (col % 4) : 1;
-    spaceCols += step;
-    col += step;
-  }
-  return indent + markerLen + (spaceCols >= 5 ? 1 : spaceCols);
+  return next;
 }
 
 /**
- * Strip Markdown fenced blocks, indented code blocks, blockquote-wrapped fences,
- * unclosed fences (fail-closed to blockquote/document end), and inline code spans.
+ * Strip Markdown fenced blocks, indented code blocks, blockquote/list-wrapped fences,
+ * unclosed fences (fail-closed to container/document end), and inline code spans.
  */
 export function stripMarkdownCodeRegionsStrict(text = '') {
   const normalized = String(text || '').replace(/\r\n?/g, '\n');
   if (!normalized) return '';
   const lines = normalized.split('\n');
-  const kept = [];
-  const listStack = [];
-  let fence = null; // { char, len, depth }
+  const blocks = [];
+  let currentBlock = null;
+  const flushBlock = () => {
+    if (currentBlock && currentBlock.length > 0) {
+      blocks.push(currentBlock.join('\n'));
+    }
+    currentBlock = null;
+  };
+  const pushLine = (lineText) => {
+    if (!currentBlock) currentBlock = [];
+    currentBlock.push(lineText);
+  };
+
+  const stack = []; // { type: 'bq' } | { type: 'list', width: number }
+  let fence = null; // { char, len, containerDepth }
+  let inParagraph = false;
+  let inHtmlComment = false;
 
   for (const rawLine of lines) {
-    const { depth, content } = parseBlockquoteLine(rawLine);
-    const isBlankContent = /^[ \t]*$/.test(content);
+    let cur = createCursor(rawLine);
+    let matched = 0;
+
+    for (let i = 0; i < stack.length; i += 1) {
+      const container = stack[i];
+      const info = peekIndent(cur);
+      if (container.type === 'bq') {
+        if (info.availCols <= 3 && cur.str[info.endPos] === '>') {
+          cur = consumeBlockquoteMarker(cur, info);
+          matched += 1;
+        } else {
+          break;
+        }
+      } else if (info.isBlank) {
+        matched += 1;
+      } else if (info.availCols >= container.width) {
+        cur = consumeColumns(cur, container.width);
+        matched += 1;
+      } else {
+        break;
+      }
+    }
+
+    const allMatched = matched === stack.length;
+    if (fence && matched < fence.containerDepth) {
+      fence = null;
+      inParagraph = false;
+      inHtmlComment = false;
+      flushBlock();
+    }
 
     if (fence) {
-      if (depth < fence.depth) {
-        fence = null;
-      } else {
-        if (depth === fence.depth) {
-          const { indent, rest } = measureIndent(content);
-          const curCol =
-            listStack.length > 0 && listStack[listStack.length - 1].depth === depth
-              ? listStack[listStack.length - 1].contentCol
-              : 0;
-          const closeMatch = /^(`{3,}|~{3,})[ \t]*$/.exec(rest);
-          if (
-            closeMatch &&
-            indent - curCol <= 3 &&
-            closeMatch[1][0] === fence.char &&
-            closeMatch[1].length >= fence.len
-          ) {
-            fence = null;
-          }
+      const info = peekIndent(cur);
+      if (!info.isBlank && info.availCols <= 3) {
+        const closeMatch = /^(`{3,}|~{3,})[ \t]*$/.exec(cur.str.slice(info.endPos));
+        if (closeMatch && closeMatch[1][0] === fence.char && closeMatch[1].length >= fence.len) {
+          fence = null;
+          inParagraph = false;
         }
-        kept.push('');
+      }
+      flushBlock();
+      continue;
+    }
+
+    if (!allMatched) {
+      stack.length = matched;
+      inHtmlComment = false;
+    }
+
+    const initialInfo = peekIndent(cur);
+    if (initialInfo.isBlank) {
+      inParagraph = false;
+      inHtmlComment = false;
+      flushBlock();
+      continue;
+    }
+
+    if (inHtmlComment) {
+      const textAfter = cur.str.slice(initialInfo.endPos);
+      pushLine(textAfter);
+      if (textAfter.includes('-->')) {
+        inHtmlComment = false;
+        inParagraph = false;
+        flushBlock();
+      }
+      continue;
+    }
+
+    while (true) {
+      const info = peekIndent(cur);
+      if (info.isBlank) {
+        inParagraph = false;
+        flushBlock();
+        break;
+      }
+
+      if (info.availCols >= 4) {
+        if (inParagraph) {
+          pushLine(cur.str.slice(info.endPos));
+          inParagraph = true;
+        } else {
+          inParagraph = false;
+          flushBlock();
+        }
+        break;
+      }
+
+      const afterWs = cur.str.slice(info.endPos);
+
+      if (afterWs.startsWith('>')) {
+        cur = consumeBlockquoteMarker(cur, info);
+        stack.push({ type: 'bq' });
+        inParagraph = false;
+        flushBlock();
         continue;
       }
-    }
 
-    if (isBlankContent) {
-      while (listStack.length > 0 && listStack[listStack.length - 1].depth > depth) {
-        listStack.pop();
+      const openMatch = /^(`{3,}|~{3,})(.*)$/.exec(afterWs);
+      if (openMatch && (openMatch[1][0] !== '`' || !openMatch[2].includes('`'))) {
+        fence = { char: openMatch[1][0], len: openMatch[1].length, containerDepth: stack.length };
+        inParagraph = false;
+        flushBlock();
+        break;
       }
-      kept.push('');
-      continue;
+
+      if (THEMATIC_BREAK_RE.test(afterWs)) {
+        inParagraph = false;
+        flushBlock();
+        break;
+      }
+
+      const listMatch = LIST_MARKER_RE.exec(afterWs);
+      if (listMatch) {
+        const marker = listMatch[1];
+        const hasContent = Boolean(listMatch[3] && !/^[ \t]*$/.test(listMatch[3]));
+        const isOrdered = /^\d+[.)]$/.test(marker);
+        const canInterruptPara = !inParagraph || (hasContent && (!isOrdered || Number(marker.slice(0, -1)) === 1));
+        if (canInterruptPara) {
+          cur = {
+            str: cur.str,
+            pos: info.endPos + marker.length,
+            col: info.endCol + marker.length,
+            virtualSpaces: 0,
+          };
+          const afterSpaces = peekIndent(cur);
+          const consumedCols = afterSpaces.isBlank || afterSpaces.availCols >= 5 ? 1 : afterSpaces.availCols;
+          const width = info.availCols + marker.length + consumedCols;
+          if (!afterSpaces.isBlank) {
+            cur = consumeColumns(cur, consumedCols);
+          } else {
+            cur = { str: cur.str, pos: cur.str.length, col: cur.col, virtualSpaces: 0 };
+          }
+          stack.push({ type: 'list', width });
+          inParagraph = false;
+          flushBlock();
+          continue;
+        }
+      }
+
+      if (ATX_HEADING_RE.test(afterWs) || (inParagraph && SETEXT_UNDERLINE_RE.test(afterWs))) {
+        inParagraph = false;
+        flushBlock();
+        pushLine(afterWs);
+        flushBlock();
+        break;
+      }
+
+      if (afterWs.startsWith('<!--')) {
+        flushBlock();
+        pushLine(afterWs);
+        if (afterWs.includes('-->')) {
+          inParagraph = false;
+          flushBlock();
+        } else {
+          inHtmlComment = true;
+          inParagraph = false;
+        }
+        break;
+      }
+
+      pushLine(afterWs);
+      inParagraph = true;
+      break;
     }
-
-    const { indent, rest } = measureIndent(content);
-    while (
-      listStack.length > 0 &&
-      (listStack[listStack.length - 1].depth > depth ||
-        (listStack[listStack.length - 1].depth === depth &&
-          indent < listStack[listStack.length - 1].contentCol))
-    ) {
-      listStack.pop();
-    }
-
-    const curCol =
-      listStack.length > 0 && listStack[listStack.length - 1].depth === depth
-        ? listStack[listStack.length - 1].contentCol
-        : 0;
-    const relIndent = indent - curCol;
-
-    if (relIndent >= 4) {
-      kept.push('');
-      continue;
-    }
-
-    const openMatch = /^(`{3,}|~{3,})(.*)$/.exec(rest);
-    if (openMatch && (openMatch[1][0] !== '`' || !openMatch[2].includes('`'))) {
-      fence = { char: openMatch[1][0], len: openMatch[1].length, depth };
-      kept.push('');
-      continue;
-    }
-
-    const nextListCol = computeListContentCol(indent, rest);
-    if (nextListCol !== null) {
-      listStack.push({ depth, contentCol: nextListCol });
-    }
-
-    kept.push(content);
   }
 
-  return kept
-    .join('\n')
-    .split(/(\n[ \t]*\n)/)
-    .map((part, idx) => (idx % 2 === 1 ? part : stripInlineBackticksInParagraph(part)))
-    .join('');
+  flushBlock();
+  return blocks.map((part) => stripInlineBackticksInParagraph(part)).join('\n\n');
 }
 
 /** Strip Markdown fenced blocks (3+ backticks/tildes; unclosed left intact) & inline code spans. */
