@@ -732,6 +732,7 @@ export function App() {
             isReadonlyOffline={isReadonlyOffline}
             hasScope={hasMatchingScope}
             activeRepo={activeRepo}
+            offlineReason={state.offlineReason}
             busy={Boolean(busyMsg) || isReadonlyOffline}
             checkingHealth={repoOps.checkingHealth}
             onRetryHealth={() => void repoOps.handleCheckHealth()}

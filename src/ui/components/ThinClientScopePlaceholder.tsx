@@ -1,4 +1,5 @@
-import { RefreshCw, WifiOff } from 'lucide-react';
+import { RefreshCw, Settings2, ShieldOff, WifiOff } from 'lucide-react';
+import { isControlRevokedOfflineReason } from '@/components/ControlStatusBanner';
 import { resolveEmptySubsViewMode } from '@/lib/scope';
 import { cn } from '@/lib/utils';
 import { ModeSetupView } from '@/components/ModeSetupView';
@@ -12,6 +13,7 @@ export interface ThinClientScopePlaceholderProps {
   isReadonlyOffline: boolean;
   hasScope: boolean;
   activeRepo: string;
+  offlineReason?: string;
   busy: boolean;
   checkingHealth: boolean;
   onRetryHealth: () => void;
@@ -26,6 +28,7 @@ export function ThinClientScopePlaceholder({
   isReadonlyOffline,
   hasScope,
   activeRepo,
+  offlineReason,
   busy,
   checkingHealth,
   onRetryHealth,
@@ -64,6 +67,34 @@ export function ThinClientScopePlaceholder({
   }
 
   if (viewMode === 'thin_client_offline') {
+    const cleanOfflineReason = String(offlineReason || '').trim();
+    const isRevoked = isControlRevokedOfflineReason(cleanOfflineReason);
+    if (isRevoked) {
+      const displayCode = cleanOfflineReason || 'PEER_REVOKED';
+      return (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto w-full max-w-lg p-4">
+            <EmptyState
+              icon={<ShieldOff className="h-7 w-7 text-destructive" />}
+              title="当前设备已被原 Control 撤销或移除"
+              description={`错误码：${displayCode}。为防止误操作已保留本地绑定配置，请前往连接诊断重新配对或断开返回单机。`}
+              action={
+                <Button
+                  type="button"
+                  variant="default"
+                  size="sm"
+                  onClick={onOpenConnectionSettings}
+                >
+                  <Settings2 className="h-3.5 w-3.5" />
+                  <span>前往连接诊断</span>
+                </Button>
+              }
+            />
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto w-full max-w-lg p-4">
