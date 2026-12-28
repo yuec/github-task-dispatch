@@ -8,6 +8,7 @@ import { getChannelSecret } from '../secret-store.mjs';
 import { extractLinkedIssueNumbers, isSharedTaskThread, resolveTaskThreadAnchor } from './anchoring.mjs';
 import { resolveThreadHumanTargetMessageIds, trySetReactionState } from './assistant-state.mjs';
 import { getDefaultDecisionOptions, resolveDecisionSplitLabel } from './decision-options.mjs';
+import { evaluateHumanGateSuppression } from './human-gate-suppression.mjs';
 import { sendControlChannelMessage } from './messaging.mjs';
 
 export const PROGRESS_CARD_STAGES = new Set([
@@ -314,6 +315,20 @@ export async function pushControlEscalationsForRepo(
         }
 
         if (prev.is_active) {
+          continue;
+        }
+
+        if (
+          s === 'stage:human-gate' &&
+          evaluateHumanGateSuppression({
+            item,
+            events,
+            allRepoItems: items,
+            scopeKey: itemScopeKey,
+          }).suppressed
+        ) {
+          const nextEpoch = Number(prev.epoch || 0) + 1;
+          db.setLabelEpoch(sub.id, itemScope, num, ruleKey, { isActive: true, epoch: nextEpoch }, nowMs);
           continue;
         }
 
