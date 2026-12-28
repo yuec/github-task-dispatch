@@ -2324,7 +2324,7 @@ test('Issue #316 AC-3/AC-4: isBindingTargetBusy ignores revoked-peer orphans whi
 test('Issue #316 Judge regressions: fail-closed Center liveness on CLI/UI revoke, custom configPath, and skip bound-to-revoked-peer promotion', async (t) => {
   const { centerDir, cfgPath, db, center, nodeA, nodeB, initialCfg } = seedFixture(t);
   useIsolatedDataDir(t, centerDir);
-  const { executeBindWithPendingRebind, promoteIdlePendingRebinds } = await loadPendingRebindsModule();
+  const { executeBindWithPendingRebind, promotePendingRebind, promoteReadyPendingRebinds } = await loadPendingRebindsModule();
   const baseMs = Date.now();
 
   const plannerSub = initialCfg.subscriptions.find((s) => s.id === 'sub:alpha:planner');
@@ -2420,8 +2420,51 @@ test('Issue #316 Judge regressions: fail-closed Center liveness on CLI/UI revoke
   });
   assert.equal(qBoundToPeerE.pending, true);
 
+  // Queue a valid sibling pending_rebind on w-b to verify it still promotes when w-a is rejected
+  const memberB = poolSub.poolMembers.find((m) => m.memberId === 'w-b');
+  seedDispatchRow(db, {
+    eventKey: 'ev:316:wb-sibling',
+    subscriptionId: poolSub.id,
+    number: 417,
+    unit: memberB.unit,
+    routeMode: 'pool',
+    targetConvId: memberB.conversationId,
+    status: 'pending_pane',
+    nowMs: baseMs + 145,
+  });
+  db.conn.prepare('UPDATE dispatch_log SET target_node_id = ? WHERE event_key = ?').run(nodeA.nodeId, 'ev:316:wb-sibling');
+  const qValidSibling = await executeBindWithPendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: poolSub.id,
+    memberId: memberB.memberId,
+    conversationId: '',
+    windowMode: 'ephemeral',
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    nowMs: baseMs + 155,
+  });
+  assert.equal(qValidSibling.pending, true);
+  db.conn.prepare('UPDATE dispatch_log SET status = ? WHERE event_key = ?').run('sent', 'ev:316:wb-sibling');
+
   db.revokePeerAndRotateSalt(peerE.nodeId, { nowMs: baseMs + 200 });
-  const promoAfterE = await promoteIdlePendingRebinds({
+  const singleRejected = await promotePendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: poolSub.id,
+    memberId: memberA.memberId,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    livenessProbe: 'api',
+    livenessAvailable: false,
+    nowMs: baseMs + 205,
+    dataDir: centerDir,
+  });
+  assert.equal(singleRejected.promoted, false);
+  assert.equal(singleRejected.deferred, false);
+  assert.equal(singleRejected.reason, 'target_node_revoked');
+
+  const promoAfterE = await promoteReadyPendingRebinds({
     db,
     configPath: cfgPath,
     centerNodeId: center.nodeId,
@@ -2431,13 +2474,14 @@ test('Issue #316 Judge regressions: fail-closed Center liveness on CLI/UI revoke
     nowMs: baseMs + 210,
     dataDir: centerDir,
   });
-  assert.equal(promoAfterE.promotedCount, 0, 'bound pending_rebind targeting revoked peerE must NOT promote');
-  const skippedEntry = promoAfterE.results.find((r) => r.subscriptionId === poolSub.id && r.memberId === memberA.memberId);
-  assert.equal(skippedEntry?.promoted, false);
-  assert.equal(skippedEntry?.reason, 'target_node_revoked');
+  assert.equal(promoAfterE.promoted.length, 1, 'valid sibling w-b must promote while revoked-target w-a is skipped');
+  assert.equal(promoAfterE.promoted[0].subscriptionId, poolSub.id);
+  assert.equal(promoAfterE.promoted[0].memberId, memberB.memberId);
   const memberAAfter = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === poolSub.id).poolMembers.find((m) => m.memberId === memberA.memberId);
   assert.equal(memberAAfter.conversationId, 'conv-wa-old', 'revoked peerE conversation must NOT be written to config.json');
   assert.notEqual(memberAAfter.nodeId, peerE.nodeId);
+  const memberBAfter = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === poolSub.id).poolMembers.find((m) => m.memberId === memberB.memberId);
+  assert.equal(memberBAfter.windowMode, 'ephemeral', 'valid sibling must finish promoting');
 
   // Finding #5: CLI `control peers revoke` with custom configPath outside dataDir uses that configPath
   const customCfgDir = makeTmpDir(t, 'gtd-custom-cfg-');

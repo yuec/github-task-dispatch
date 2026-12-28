@@ -15,7 +15,7 @@ import { applyGlobalConfigPatch, loadConfig, saveConfig, withConfigLock } from '
 import { getSharedDb } from '../../shared/db.mjs';
 import { isProcessAlive, readSidecarLockMetadata } from '../../shared/hosts/sidecar-launcher.mjs';
 import { getSidecarHealth } from '../../shared/operations.mjs';
-import { getPendingRebindsMap, promoteIdlePendingRebinds } from '../../shared/operations/pending-rebinds.mjs';
+import { getPendingRebindsMap, promoteReadyPendingRebinds } from '../../shared/operations/pending-rebinds.mjs';
 import { getConfigPath, getDataDir } from '../../shared/paths.mjs';
 import { parseScopeKey, resolveScopeComponents } from '../../shared/scope-key.mjs';
 import { collectLanCandidateUrls, parseExplicitControlHost, parseExplicitControlPort, resolveDefaultControlDisplayName } from '../../sidecar/control-host.mjs';
@@ -444,7 +444,7 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
         } else if (livenessProbe === 'api') {
           livenessAvailable = false;
         }
-        const promoRes = await promoteIdlePendingRebinds({
+        const promoRes = await promoteReadyPendingRebinds({
           db,
           configPath: getConfigPath(),
           centerNodeId: localNodeId,
@@ -455,7 +455,7 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
           nowMs: res.revokedAt || Date.now(),
           dataDir,
         });
-        promotedRebindCount = Number(promoRes?.promotedCount || 0);
+        promotedRebindCount = Array.isArray(promoRes?.promoted) ? promoRes.promoted.length : 0;
       }
       return jsonToolResponse({
         ok: true, status: res.status, nodeId,

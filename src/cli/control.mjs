@@ -19,7 +19,7 @@ import {
   stopManagedSidecar,
   waitForManagedSidecarStopped,
 } from '../shared/hosts/sidecar-launcher.mjs';
-import { getPendingRebindsMap, promoteIdlePendingRebinds } from '../shared/operations/pending-rebinds.mjs';
+import { getPendingRebindsMap, promoteReadyPendingRebinds } from '../shared/operations/pending-rebinds.mjs';
 import { getDataDir } from '../shared/paths.mjs';
 import {
   collectLanCandidateUrls,
@@ -362,7 +362,7 @@ async function handlePeersRevoke({ flags, extraPos, env, configPath = '' }) {
       Object.keys(getPendingRebindsMap(db)).length > 0
     ) {
       const centerNodeId = String(getClusterState(db.conn)?.centerNodeId || '').trim();
-      const promoRes = await promoteIdlePendingRebinds({
+      const promoRes = await promoteReadyPendingRebinds({
         db,
         configPath: resolvedConfigPath,
         centerNodeId,
@@ -371,7 +371,7 @@ async function handlePeersRevoke({ flags, extraPos, env, configPath = '' }) {
         nowMs: res.revokedAt || Date.now(),
         dataDir,
       });
-      promotedRebindCount = Number(promoRes?.promotedCount || 0);
+      promotedRebindCount = Array.isArray(promoRes?.promoted) ? promoRes.promoted.length : 0;
     }
     return {
       ok: true,
