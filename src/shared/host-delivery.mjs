@@ -131,7 +131,7 @@ export function classifyDeliveryError(err, errText = '') {
 }
 
 const watching = new Set();
-const RECEIPT_TIMEOUT_MS = 10 * 60_000;
+export const RECEIPT_TIMEOUT_MS = 10 * 60_000;
 
 export function trackHostDelivery(db, receipt) {
   if (!receipt?.completion) return;
@@ -144,14 +144,33 @@ export function trackHostDelivery(db, receipt) {
     .finally(() => watching.delete(deliveryId));
 }
 
+function isCenterOwnedDelivery(item, centerNodeId, adapterId) {
+  const ownerNodeId = String(item?.claimedNodeId || item?.targetNodeId || '').trim();
+  const isLocalNode = !ownerNodeId || (Boolean(centerNodeId) && ownerNodeId === centerNodeId);
+  const ownerHostId = String(item?.claimedHostId || item?.targetHostId || '').trim();
+  const isLocalHost = !ownerHostId || !adapterId || ownerHostId === adapterId;
+  return isLocalNode && isLocalHost;
+}
+
 // Run on the existing sidecar tick. No per-message timers or per-thread processes.
-export async function refreshHostDeliveries(db, adapter, nowMs = Date.now()) {
-  if (adapter?.capabilities?.receiptProbe !== 'api' || typeof adapter?.checkDeliveries !== 'function') return;
+export async function refreshHostDeliveries(db, adapter, nowMs = Date.now(), opts = {}) {
   const pending = db.listPendingDeliveries().filter((row) => !watching.has(row.deliveryId));
   if (!pending.length) return;
-  const results = await adapter.checkDeliveries(pending).catch(() => new Map());
+
+  const isApiProbe =
+    adapter?.capabilities?.receiptProbe === 'api' && typeof adapter?.checkDeliveries === 'function';
+  const centerNodeId = String(opts?.centerNodeId || db?.getClusterState?.()?.centerNodeId || '').trim();
+  const adapterId = String(adapter?.id || '').trim();
+  const localPending = isApiProbe
+    ? pending.filter((item) => isCenterOwnedDelivery(item, centerNodeId, adapterId))
+    : [];
+  const localIds = new Set(localPending.map((item) => item.deliveryId));
+  const results = localPending.length
+    ? await adapter.checkDeliveries(localPending).catch(() => new Map())
+    : new Map();
+
   for (const item of pending) {
-    const observed = results.get(item.deliveryId);
+    const observed = localIds.has(item.deliveryId) ? results.get(item.deliveryId) : undefined;
     const status = observed && observed !== item.status
       ? observed
       : nowMs - item.updatedAt >= RECEIPT_TIMEOUT_MS ? 'unconfirmed' : null;

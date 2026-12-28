@@ -10,6 +10,7 @@ import { drainChannelInbox } from '../src/shared/channels/index.mjs';
 import { buildChannelInboxSummary } from '../src/shared/operations.mjs';
 import {
   DELIVERY_OUTCOMES,
+  RECEIPT_TIMEOUT_MS,
   classifyDeliveryError,
   classifyDeliveryResult,
   refreshHostDeliveries,
@@ -151,9 +152,10 @@ test('a failed receipt releases only its slot and an explicit retry uses a fresh
 test('receipt support is optional and existing dispatch history migrates in place', async t => {
   assert.throws(() => validateHostAdapterContract({ ...codexAdapter, checkDeliveries: true }), /checkDeliveries/);
   assert.throws(() => validateHostAdapterContract({ ...codexAdapter, checkDeliveries: undefined }), /checkDeliveries/);
-  await refreshHostDeliveries({ listPendingDeliveries() { assert.fail('unexpected DB poll'); } }, antigravityAdapter);
+  assert.equal(RECEIPT_TIMEOUT_MS, 10 * 60_000);
+  await refreshHostDeliveries({ listPendingDeliveries() { return []; } }, antigravityAdapter);
   await refreshHostDeliveries(
-    { listPendingDeliveries() { assert.fail('unexpected DB poll when receiptProbe is none'); } },
+    { listPendingDeliveries() { return []; } },
     {
       ...antigravityAdapter,
       capabilities: { ...antigravityAdapter.capabilities, receiptProbe: 'none' },
@@ -262,4 +264,83 @@ test('generic delivery classification contract protects unconfirmed results/erro
     execFn: async () => { throw new Error('Must not resend unconfirmed channel message'); },
   });
   assert.equal(secondDrain.launchedCount, 0);
+});
+
+test('AC-3: refreshHostDeliveries reconciles expired remote & non-api queued/started rows without probing remote deliveries locally', async t => {
+  const db = new DispatchDb(':memory:');
+  t.after(() => db.close());
+  const centerNodeId = 'node:center-main';
+  const peerNodeId = 'node:peer-codex';
+  db.initOrGetClusterState({ clusterId: 'cluster-311', centerNodeId });
+
+  const baseMs = 1_760_000_000_000;
+  const seed = (eventKey, { status, deliveryId, targetNodeId = '', targetHostId = 'codex', claimedNodeId = '', claimedHostId = '', updatedAt }) => {
+    db.claimDispatchEvent({
+      eventKey,
+      subscriptionId: 'sub:acme__app:worker',
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'acme/app',
+      number: 311,
+      unit: 'Worker-A',
+      routeMode: 'per-role',
+      targetNodeId,
+      targetHostId,
+      nowMs: updatedAt,
+    });
+    db.updateDispatchStatus(eventKey, status, { deliveryId, detail: status, targetConversationId: '11111111-1111-4222-8333-444444444444' }, updatedAt);
+    if (claimedNodeId || claimedHostId) {
+      db.conn.prepare('UPDATE dispatch_log SET claimed_node_id = ?, claimed_host_id = ? WHERE event_key = ?')
+        .run(claimedNodeId, claimedHostId, eventKey);
+    }
+  };
+
+  // Seed 1 fresh local, 1 expired remote queued, 1 expired remote started (with channel_inbox), and 1 fresh remote queued
+  seed('evt:local-fresh', { status: 'queued', deliveryId: 'deliv-local-1', targetNodeId: centerNodeId, targetHostId: 'codex', updatedAt: baseMs - 60_000 });
+  seed('evt:remote-expired-q', { status: 'queued', deliveryId: 'deliv-rem-exp-q', targetNodeId: peerNodeId, targetHostId: 'codex', claimedNodeId: peerNodeId, claimedHostId: 'codex', updatedAt: baseMs - RECEIPT_TIMEOUT_MS });
+  seed('evt:remote-expired-s', { status: 'started', deliveryId: 'deliv-rem-exp-s', targetNodeId: peerNodeId, targetHostId: 'codex', claimedNodeId: peerNodeId, claimedHostId: 'codex', updatedAt: baseMs - RECEIPT_TIMEOUT_MS - 5000 });
+  seed('evt:remote-fresh-q', { status: 'queued', deliveryId: 'deliv-rem-fresh', targetNodeId: peerNodeId, targetHostId: 'codex', claimedNodeId: peerNodeId, claimedHostId: 'codex', updatedAt: baseMs - RECEIPT_TIMEOUT_MS + 1 });
+
+  db.enqueueChannelInbox({
+    eventKey: 'evt:remote-expired-s',
+    subscriptionId: 'sub:acme__app:worker',
+    scopeKey: 'github.com|default|acme/app',
+    provider: 'slack',
+    channelId: 'C1',
+    messageId: 'm1',
+    prompt: 'hi',
+    status: 'started',
+  }, baseMs - RECEIPT_TIMEOUT_MS - 5000);
+
+  // 1) Local api-probe adapter MUST ONLY receive local pending delivery, never remote deliveries
+  const probedIds = [];
+  const localApiAdapter = {
+    ...codexAdapter,
+    async checkDeliveries(items) {
+      for (const item of items) probedIds.push(item.deliveryId);
+      // Even if a buggy probe returns a status for a remote ID, host-delivery must ignore it
+      return new Map([['deliv-rem-fresh', 'failed']]);
+    },
+  };
+  await refreshHostDeliveries(db, localApiAdapter, baseMs);
+  assert.deepEqual(probedIds, ['deliv-local-1']);
+  assert.equal(db.getDispatchByEventKey('evt:local-fresh').status, 'queued');
+  assert.equal(db.getDispatchByEventKey('evt:remote-fresh-q').status, 'queued');
+  assert.equal(db.getDispatchByEventKey('evt:remote-expired-q').status, 'unconfirmed');
+  assert.equal(db.getDispatchByEventKey('evt:remote-expired-s').status, 'unconfirmed');
+  assert.equal(db.getChannelInboxByEventKey('evt:remote-expired-s').status, 'unconfirmed');
+
+  // 2) Non-api adapter (receiptProbe='none') still reconciles expired rows once fresh remote row times out
+  let nonApiCheckCalled = false;
+  const nonApiAdapter = {
+    ...antigravityAdapter,
+    checkDeliveries: async () => { nonApiCheckCalled = true; return new Map(); },
+  };
+  await refreshHostDeliveries(db, nonApiAdapter, baseMs + 1);
+  assert.equal(nonApiCheckCalled, false);
+  assert.equal(db.getDispatchByEventKey('evt:remote-fresh-q').status, 'unconfirmed');
+  assert.equal(db.getDispatchByEventKey('evt:local-fresh').status, 'queued');
+
+  await refreshHostDeliveries(db, nonApiAdapter, baseMs + RECEIPT_TIMEOUT_MS);
+  assert.equal(db.getDispatchByEventKey('evt:local-fresh').status, 'unconfirmed');
+  assert.deepEqual(db.listPendingDeliveries(), []);
 });

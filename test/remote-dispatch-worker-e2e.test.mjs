@@ -900,6 +900,205 @@ test('AC-5: offline pauses timers & keeps pendingAck (flush before claim on reco
   assert.ok(dir);
 });
 
+test('Issue #311 AC-1/AC-2: remote worker settles queued/started completion acks without blocking drain loop, handles ephemeral/reject/stop, and drops late 409', async (t) => {
+  const { db, center, peerA, server } = await setupCluster(t);
+  const deferreds = new Map();
+  const makeDeferred = (key) => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    deferreds.set(key, { promise, resolve, reject });
+    return promise;
+  };
+
+  const calls = [];
+  const asyncAdapter = {
+    id: 'codex',
+    name: 'Mock Async Codex',
+    capabilities: {
+      dispatchTransport: 'cli-session',
+      livenessProbe: 'api',
+      uiSurface: 'mcp-apps-sidebar',
+      lifecycleHooks: 'none',
+      sidecarHost: 'managed-child',
+      sidecarControl: 'panel-managed',
+      receiptProbe: 'api',
+      replyRelay: 'none',
+      sessionCleanup: 'archive-and-delete',
+    },
+    getRuntimeStatus: () => ({ id: 'codex', found: true, available: true, bin: '/mock/codex' }),
+    async checkDeliveries() { return new Map(); },
+    async sendMessage(args) {
+      calls.push({ op: 'sendMessage', ...args });
+      if (args.eventKey === 'evt:311-started-sent') return { status: 'started', completion: makeDeferred(args.eventKey) };
+      if (args.eventKey === 'evt:311-queued-fail') return { status: 'queued', completion: makeDeferred(args.eventKey) };
+      if (args.eventKey === 'evt:311-reject-unconf') return { status: 'started', completion: makeDeferred(args.eventKey) };
+      if (args.eventKey === 'evt:311-late-409') return { status: 'started', completion: makeDeferred(args.eventKey) };
+      return { status: 'sent' };
+    },
+    async createSession(args) {
+      calls.push({ op: 'createSession', ...args });
+      return { status: 'started', sessionId: CONV_NEW, completion: makeDeferred(args.eventKey) };
+    },
+  };
+
+  const client = createControlClient({
+    identity: peerA,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: server.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: server.url, expectedPubKeyFp: server.pubKeyFp },
+    hostAdapter: asyncAdapter,
+    eventMode: 'sse',
+    heartbeatIntervalMs: 60_000,
+  });
+  const worker = createRemoteDispatchWorker({
+    client,
+    hostAdapter: asyncAdapter,
+    identity: peerA,
+    fallbackScanIntervalMs: 0,
+    backoffStepsMs: [15, 30, 60],
+  });
+  t.after(() => {
+    worker.stop();
+    client.stop();
+  });
+
+  worker.start();
+  await client.start();
+
+  // 1. Seed started->sent, immediate non-blocking second task, queued->failed (occupancy release), ephemeral started->sent, and reject->unconfirmed
+  seedPending(db, {
+    eventKey: 'evt:311-started-sent',
+    subscriptionId: 'sub:acme__app:worker',
+    targetNodeId: peerA.nodeId,
+    targetHostId: 'codex',
+    targetConversationId: CONV_A,
+    number: 301,
+  });
+  seedPending(db, {
+    eventKey: 'evt:311-immediate-next',
+    subscriptionId: 'sub:acme__app:worker',
+    targetNodeId: peerA.nodeId,
+    targetHostId: 'codex',
+    targetConversationId: CONV_A,
+    number: 302,
+  });
+  seedPending(db, {
+    eventKey: 'evt:311-queued-fail',
+    subscriptionId: 'sub:acme__app:worker',
+    targetNodeId: peerA.nodeId,
+    targetHostId: 'codex',
+    targetConversationId: CONV_A,
+    number: 303,
+    preOccupy: true,
+  });
+  seedPending(db, {
+    eventKey: 'evt:311-eph-started',
+    subscriptionId: 'sub:acme__app:eph77',
+    routeMode: 'ephemeral',
+    targetNodeId: peerA.nodeId,
+    targetHostId: 'codex',
+    targetConversationId: '',
+    number: 304,
+    preOccupy: true,
+  });
+  seedPending(db, {
+    eventKey: 'evt:311-reject-unconf',
+    subscriptionId: 'sub:acme__app:worker',
+    targetNodeId: peerA.nodeId,
+    targetHostId: 'codex',
+    targetConversationId: CONV_A,
+    number: 305,
+  });
+
+  // Verify drain loop is NOT blocked by pending completion promises
+  await waitFor(() =>
+    db.getDispatchByEventKey('evt:311-started-sent')?.status === 'started' &&
+    db.getDispatchByEventKey('evt:311-immediate-next')?.status === 'sent' &&
+    db.getDispatchByEventKey('evt:311-queued-fail')?.status === 'queued' &&
+    db.getDispatchByEventKey('evt:311-eph-started')?.status === 'started' &&
+    db.getDispatchByEventKey('evt:311-reject-unconf')?.status === 'started'
+  );
+  assert.equal(db.getDispatchByEventKey('evt:311-eph-started').target_conversation_id, CONV_NEW);
+
+  // Settle all 4 pending completions
+  deferreds.get('evt:311-started-sent').resolve('sent');
+  deferreds.get('evt:311-queued-fail').resolve('failed');
+  deferreds.get('evt:311-eph-started').resolve('sent');
+  deferreds.get('evt:311-reject-unconf').reject(new Error('stream dropped token=ghp_secret999'));
+
+  await waitFor(() =>
+    db.getDispatchByEventKey('evt:311-started-sent')?.status === 'sent' &&
+    db.getDispatchByEventKey('evt:311-queued-fail')?.status === 'failed' &&
+    db.getDispatchByEventKey('evt:311-eph-started')?.status === 'sent' &&
+    db.getDispatchByEventKey('evt:311-reject-unconf')?.status === 'unconfirmed'
+  );
+  assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 303 }).length, 0, 'queued->failed must release occupancy');
+  assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 304 }).length, 1, 'ephemeral sent keeps occupancy');
+  assert.equal(db.getDispatchByEventKey('evt:311-reject-unconf').detail.includes('ghp_secret999'), false);
+
+  // 2. Center already timed-out to unconfirmed -> late completion='sent' gets 409 ACK_REJECTED and drops cleanly
+  seedPending(db, {
+    eventKey: 'evt:311-late-409',
+    subscriptionId: 'sub:acme__app:worker',
+    targetNodeId: peerA.nodeId,
+    targetHostId: 'codex',
+    targetConversationId: CONV_A,
+    number: 306,
+  });
+  publishDispatchQueued(server.events, {
+    scopeKey: SCOPE_A,
+    targetNodeId: peerA.nodeId,
+    targetHostId: 'codex',
+    routeMode: 'per-role',
+    eventKey: 'evt:311-late-409',
+  }, center.nodeId);
+  await waitFor(() => db.getDispatchByEventKey('evt:311-late-409')?.status === 'started');
+  const row409 = db.getDispatchByEventKey('evt:311-late-409');
+  db.settleDelivery(row409.delivery_id, 'unconfirmed', 'timeout reconciled');
+  deferreds.get('evt:311-late-409').resolve('sent');
+  await waitFor(() => worker.getStatus().pendingCompletionCount === 0);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(db.getDispatchByEventKey('evt:311-late-409').status, 'unconfirmed');
+  assert.equal(worker.getStatus().pendingAckCount, 0);
+
+  // 3. stop() while completion is pending must not emit unhandledRejection or send after stop
+  let stopListener = null;
+  let ackCountAfterStop = 0;
+  let stopDeferred;
+  const stopClient = {
+    getState: () => ({ connectionState: 'online', localNodeId: peerA.nodeId, configuredScopeKeys: [SCOPE_A] }),
+    subscribeEvents: (fn) => { stopListener = fn; return () => { stopListener = null; }; },
+    async claimPendingDispatch() {
+      const next = stopDeferred ? null : {
+        eventKey: 'e:stop-comp', deliveryId: 'd-stop', scopeKey: SCOPE_A,
+        routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit',
+      };
+      return { dispatch: next, dispatches: next ? [next] : [] };
+    },
+    async ackPendingDispatch(payload) {
+      if (payload.status !== 'started') ackCountAfterStop += 1;
+      return { ok: true };
+    },
+  };
+  const stopAdapter = {
+    id: 'codex',
+    capabilities: { dispatchTransport: 'cli-session' },
+    async sendMessage() {
+      stopDeferred = makeDeferred('e:stop-comp');
+      return { status: 'started', completion: stopDeferred };
+    },
+  };
+  const stopWorker = createRemoteDispatchWorker({ client: stopClient, hostAdapter: stopAdapter, identity: peerA, fallbackScanIntervalMs: 0 });
+  stopWorker.start();
+  await waitFor(() => Boolean(stopDeferred));
+  stopWorker.stop();
+  deferreds.get('e:stop-comp').reject(new Error('late reject after stop'));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(ackCountAfterStop, 0);
+  assert.equal(stopWorker.getStatus().pendingAckCount, 0);
+  assert.equal(Boolean(stopListener), false);
+});
+
 test('AC-6: file line ratchets, zero U+00B7, zero hardcoded host IDs, zero SQLite coupling, and 3 prod deps', () => {
   const workerSrc = fs.readFileSync(path.join(WORKTREE_ROOT, 'src/client/remote-dispatch-worker.mjs'), 'utf8');
   const clientSrc = fs.readFileSync(path.join(WORKTREE_ROOT, 'src/client/control-client.mjs'), 'utf8');
