@@ -6,6 +6,7 @@ import { createRemoteDispatchWorker } from '../client/remote-dispatch-worker.mjs
 import {
   createEmptyChannelInboxSummary,
   createEmptyDependencySummary,
+  normalizeInvalidationScopeKeys,
 } from '../client/control-client-state.mjs';
 import { deriveNodeId, loadOrCreateNodeIdentity } from '../shared/cluster/identity.mjs';
 import { createLanDiscovery } from '../shared/cluster/lan-discovery.mjs';
@@ -45,8 +46,13 @@ function setBoundedScopeSnapshot(scopeKey, snapshot, seq) {
   }
 }
 
+export function hasCachedScopeSnapshot(scopeKey = '') {
+  const clean = typeof scopeKey === 'string' ? scopeKey.trim() : '';
+  return Boolean(clean && scopeSnapshotCache.has(clean));
+}
+
 export function invalidateScopeSnapshotCache(scopeKey = '') {
-  const clean = String(scopeKey || '').trim();
+  const clean = typeof scopeKey === 'string' ? scopeKey.trim() : '';
   if (clean) {
     scopeSnapshotCache.delete(clean);
     scopeSnapshotInvalidationGen.set(clean, (scopeSnapshotInvalidationGen.get(clean) || 0) + 1);
@@ -284,7 +290,18 @@ async function ensureActiveThinClient(cfg, hostAdapter = null) {
       discovery,
       requestTimeoutMs: 1500,
       writeTimeoutMs: DEFAULT_WRITE_TIMEOUT_MS,
-      onStateInvalidated: ({ scopeKey: invScope }) => invalidateScopeSnapshotCache(invScope),
+      onStateInvalidated: ({ scopeKey: invScope, scopeKeys } = {}) => {
+        if (Array.isArray(scopeKeys)) {
+          const normScopes = normalizeInvalidationScopeKeys(scopeKeys);
+          if (normScopes.length > 0) {
+            for (const sk of normScopes) invalidateScopeSnapshotCache(sk);
+          } else {
+            invalidateScopeSnapshotCache('');
+          }
+          return;
+        }
+        invalidateScopeSnapshotCache(typeof invScope === 'string' ? invScope : '');
+      },
     });
     const shouldStartRemoteWorker =
       effectiveAdapter?.capabilities?.dispatchTransport === 'cli-session' &&

@@ -4460,3 +4460,571 @@ test('AC-1/AC-3/AC-4/AC-6: control-client validates centerHostId, preserves acro
   assert.equal(stStandalone.centerHostId, '');
   assert.equal(stStandalone.scope.control.boundHostId, '');
 });
+
+test('issue #288: agent_liveness helper normalizes scopeKeys, control-client invalidates targeted scopes without /v1/health or bare /v1/state, and handles offline catch-up', async (t) => {
+  const mods = await loadClusterModules();
+  const stateMod = await import(urlFor('src/client/control-client-state.mjs'));
+  const runtimeMod = await import(urlFor('src/server/thin-client-runtime.mjs'));
+
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  const SCOPE_B = 'github.com|default|acme/beta';
+  const SCOPE_C = 'github.com|default|acme/gamma';
+
+  // 1. Unit checks for normalizeInvalidationScopeKeys & resolveAgentLivenessInvalidation
+  assert.deepEqual(
+    stateMod.normalizeInvalidationScopeKeys([
+      ` ${SCOPE_A} `,
+      'malformed',
+      '',
+      null,
+      123,
+      SCOPE_B,
+      SCOPE_A,
+      'github.com|default|Acme/Alpha',
+    ]),
+    [SCOPE_A, SCOPE_B]
+  );
+  assert.deepEqual(stateMod.resolveAgentLivenessInvalidation({ scopeKeys: [SCOPE_A] }), {
+    scopeKeys: [SCOPE_A],
+    hasExplicitScopes: true,
+    scopeKey: SCOPE_A,
+  });
+  assert.deepEqual(stateMod.resolveAgentLivenessInvalidation({ scopeKeys: [SCOPE_A, SCOPE_B] }), {
+    scopeKeys: [SCOPE_A, SCOPE_B],
+    hasExplicitScopes: true,
+    scopeKey: '',
+  });
+  assert.deepEqual(stateMod.resolveAgentLivenessInvalidation({ scopeKeys: ['malformed', ''] }), {
+    scopeKeys: [],
+    hasExplicitScopes: false,
+    scopeKey: '',
+  });
+  assert.deepEqual(stateMod.resolveAgentLivenessInvalidation({}), {
+    scopeKeys: [],
+    hasExplicitScopes: false,
+    scopeKey: '',
+  });
+
+  // 2. Real HTTPS mock server tracking /v1/health, bare /v1/state, and scoped /v1/state calls
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-288-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-288-client-'));
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center.privKeyPem,
+    pubKeyPem: center.pubKeyPem,
+    nodeId: center.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+
+  let healthCalls = 0;
+  let bareStateCalls = 0;
+  const scopedCalls = new Map();
+  let sseRes = null;
+  let sseSeq = 10;
+  let serverOnline = true;
+  const statusByScope = {
+    [SCOPE_A]: 'busy',
+    [SCOPE_B]: 'idle',
+    [SCOPE_C]: 'idle',
+  };
+
+  const resetCounters = () => {
+    healthCalls = 0;
+    bareStateCalls = 0;
+    scopedCalls.clear();
+  };
+
+  const emitSse = (eventType, dataObj) => {
+    assert.ok(sseRes && !sseRes.destroyed, 'SSE stream must be connected');
+    sseSeq += 1;
+    const payload = { ...dataObj, seq: sseSeq, type: eventType, tsMs: Date.now() };
+    sseRes.write(`id: ${sseSeq}\nevent: ${eventType}\ndata: ${JSON.stringify(payload)}\n\n`);
+    return sseSeq;
+  };
+
+  const mockSrv = https.createServer({ key: center.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    if (!serverOnline) {
+      res.destroy();
+      return;
+    }
+    const url = new URL(req.url, 'https://127.0.0.1');
+    if (url.pathname === '/v1/health') {
+      healthCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 1 }));
+      return;
+    }
+    if (url.pathname === '/v1/clients/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, runtime: { nodeId: client.nodeId, hostId: 'custom.288' } }));
+      return;
+    }
+    if (url.pathname === '/v1/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(': ok\n\n');
+      sseRes = res;
+      req.on('close', () => {
+        if (sseRes === res) sseRes = null;
+      });
+      return;
+    }
+    if (url.pathname === '/v1/state') {
+      const sk = url.searchParams.get('scopeKey') || '';
+      if (!sk) bareStateCalls += 1;
+      else scopedCalls.set(sk, (scopedCalls.get(sk) || 0) + 1);
+      const agentStatus = statusByScope[sk] || 'idle';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          proto: 1,
+          centerNodeId: center.nodeId,
+          controlEpoch: 1,
+          saltEpoch: 1,
+          instanceBootId: 'boot-288',
+          hostRuntimes: [],
+          directoryHash: 'hash-288-stable',
+          configuredScopeKeys: [SCOPE_A, SCOPE_B, SCOPE_C],
+          repos: [
+            { id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true },
+            { id: 'rb', scopeKey: SCOPE_B, repo: 'acme/beta', enabled: true },
+            { id: 'rc', scopeKey: SCOPE_C, repo: 'acme/gamma', enabled: true },
+          ],
+          scope: sk
+            ? {
+                scopeKey: sk,
+                subscriptions: [],
+                tasks: [{ scope_key: sk, number: 1, title: `Task ${sk}` }],
+                occupancies: [],
+                agentStates: {
+                  'sub:ctrl': {
+                    subscriptionId: 'sub:ctrl',
+                    role: 'control',
+                    status: agentStatus,
+                    isConversationActive: agentStatus === 'busy',
+                    conversationRunState: agentStatus === 'busy' ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE',
+                  },
+                },
+              }
+            : null,
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `https://127.0.0.1:${mockSrv.address().port}`;
+  t.after(() => {
+    mockSrv.closeAllConnections?.();
+    return new Promise((resolve) => mockSrv.close(() => resolve()));
+  });
+
+  // 2A. createControlClient({ scopeKey: SCOPE_A }) mode
+  const invalidatedEvents = [];
+  const sseEvents = [];
+  const cc = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.288'),
+    scopeKey: SCOPE_A,
+    eventMode: 'sse',
+    heartbeatIntervalMs: 60_000,
+    onStateInvalidated: (info) => invalidatedEvents.push(info),
+  });
+  t.after(() => cc.stop());
+  const unsub = cc.subscribeEvents((evt) => sseEvents.push(evt));
+  t.after(unsub);
+
+  await cc.start();
+  await waitForCondition(() => Boolean(sseRes));
+  await cc.fetchScopeState(SCOPE_B);
+  assert.equal(cc.getState().scope.agentStates['sub:ctrl'].status, 'busy');
+  assert.equal(cc.getScopeSnapshot(SCOPE_B).scope.agentStates['sub:ctrl'].status, 'idle');
+
+  // Targeted agent_liveness for active SCOPE_A: refreshes SCOPE_A without /v1/health or bare /v1/state, keeps SCOPE_B cached
+  resetCounters();
+  invalidatedEvents.length = 0;
+  sseEvents.length = 0;
+  statusByScope[SCOPE_A] = 'idle';
+  const seq1 = emitSse('agent_liveness', { scopeKeys: [SCOPE_A] });
+  await waitForCondition(() => cc.getState().scope?.agentStates?.['sub:ctrl']?.status === 'idle');
+  assert.equal(healthCalls, 0, 'agent_liveness must NOT call /v1/health');
+  assert.equal(bareStateCalls, 0, 'agent_liveness must NOT clear bareDirectoryHash or pull bare /v1/state');
+  assert.equal(scopedCalls.get(SCOPE_A), 1, 'targeted agent_liveness must refresh activeScopeKey once');
+  assert.equal(scopedCalls.get(SCOPE_B) || 0, 0);
+  assert.ok(cc.getScopeSnapshot(SCOPE_B).scope, 'unrelated SCOPE_B cache must remain intact');
+  assert.deepEqual(invalidatedEvents, [
+    {
+      type: 'agent_liveness',
+      scopeKey: SCOPE_A,
+      scopeKeys: [SCOPE_A],
+      cacheGeneration: invalidatedEvents[0].cacheGeneration,
+    },
+  ]);
+  assert.ok(
+    sseEvents.some((e) => e.type === 'agent_liveness' && e.seq === seq1 && Array.isArray(e.data?.scopeKeys)),
+    'subscribeEvents must receive agent_liveness'
+  );
+
+  // Unrelated agent_liveness for SCOPE_B: evicts SCOPE_B only, does NOT evict or pull active SCOPE_A
+  resetCounters();
+  invalidatedEvents.length = 0;
+  statusByScope[SCOPE_A] = 'busy';
+  emitSse('agent_liveness', { scopeKeys: [SCOPE_B] });
+  await waitForCondition(() => invalidatedEvents.length === 1);
+  assert.equal(healthCalls, 0);
+  assert.equal(bareStateCalls, 0);
+  assert.equal(scopedCalls.get(SCOPE_A) || 0, 0, 'unrelated agent_liveness must NOT pull activeScopeKey');
+  assert.equal(cc.getState().scope.agentStates['sub:ctrl'].status, 'idle', 'activeScopeKey must keep cached state');
+  assert.equal(cc.getScopeSnapshot(SCOPE_B).scope, null, 'SCOPE_B must be evicted from scopeCache');
+  assert.equal(invalidatedEvents[0].scopeKey, SCOPE_B);
+  assert.deepEqual(invalidatedEvents[0].scopeKeys, [SCOPE_B]);
+
+  // Malformed scopeKeys: ['malformed'] -> hasExplicitScopes=false -> global cache clear + pulls activeScopeKey
+  await cc.fetchScopeState(SCOPE_B);
+  assert.ok(cc.getScopeSnapshot(SCOPE_B).scope);
+  resetCounters();
+  invalidatedEvents.length = 0;
+  emitSse('agent_liveness', { scopeKeys: ['malformed'] });
+  await waitForCondition(() => cc.getState().scope?.agentStates?.['sub:ctrl']?.status === 'busy');
+  assert.equal(healthCalls, 0);
+  assert.equal(bareStateCalls, 0);
+  assert.equal(scopedCalls.get(SCOPE_A), 1, 'all-malformed scopeKeys must refresh activeScopeKey instead of leaving stale scope');
+  assert.equal(cc.getScopeSnapshot(SCOPE_B).scope, null, 'all-malformed scopeKeys must clear all cached scopes');
+  assert.equal(invalidatedEvents[0].scopeKey, '');
+  assert.deepEqual(invalidatedEvents[0].scopeKeys, []);
+
+  // Boundary: control_offline -> reconnect via pullStateWithEpochSync catches up missed agent_liveness change
+  serverOnline = false;
+  sseRes?.destroy();
+  sseRes = null;
+  await waitForCondition(() => cc.getState().connectionState === 'control_offline');
+  statusByScope[SCOPE_A] = 'idle';
+  serverOnline = true;
+  await waitForCondition(() => cc.getState().connectionState === 'online', 6000);
+  assert.equal(
+    cc.getState().scope?.agentStates?.['sub:ctrl']?.status,
+    'idle',
+    'reconnect pullStateWithEpochSync must catch up missed liveness transition'
+  );
+  cc.stop();
+
+  // 2B. Production thin-client-runtime mode (activeScopeKey === ''): no bare /v1/state pull, multi-scope vs single-scope invalidation
+  const thinDir = makeTmpDir(t, 'gtd-288-rt-');
+  const idDir = path.join(thinDir, 'identity');
+  fs.mkdirSync(idDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(idDir, 'node.key'), client.privKeyPem, { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(path.join(idDir, 'node.pub'), client.pubKeyPem, { encoding: 'utf8', mode: 0o644 });
+
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = thinDir;
+  t.after(async () => {
+    await runtimeMod.detachActiveThinClient();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+  });
+
+  const rtCfg = {
+    version: 3,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp, registryUrl: '' },
+  };
+  statusByScope[SCOPE_A] = 'busy';
+  statusByScope[SCOPE_B] = 'busy';
+  statusByScope[SCOPE_C] = 'busy';
+
+  const sA1 = await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_A, hostAdapter: makeCustomHostAdapter('custom.288') });
+  const sB1 = await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_B, hostAdapter: makeCustomHostAdapter('custom.288') });
+  const sC1 = await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_C, hostAdapter: makeCustomHostAdapter('custom.288') });
+  assert.equal(sA1.agentStates['sub:ctrl'].status, 'busy');
+  assert.equal(sB1.agentStates['sub:ctrl'].status, 'busy');
+  assert.equal(sC1.agentStates['sub:ctrl'].status, 'busy');
+  await waitForCondition(() => Boolean(sseRes));
+
+  // Multi-scope agent_liveness [SCOPE_A, SCOPE_B, 'malformed'] with activeScopeKey === '':
+  // must NOT pull bare /v1/state or /v1/health, and must invalidate SCOPE_A & SCOPE_B individually without clearing SCOPE_C
+  const rtClient = runtimeMod.getActiveThinClient();
+  resetCounters();
+  statusByScope[SCOPE_A] = 'idle';
+  statusByScope[SCOPE_B] = 'idle';
+  statusByScope[SCOPE_C] = 'idle';
+  const genBefore = rtClient.getCacheGeneration();
+  emitSse('agent_liveness', { scopeKeys: [SCOPE_A, SCOPE_B, 'malformed', ''] });
+  await waitForCondition(() => rtClient.getCacheGeneration() > genBefore);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(healthCalls, 0, 'thin-client-runtime activeScopeKey="" must NOT call /v1/health');
+  assert.equal(bareStateCalls, 0, 'thin-client-runtime activeScopeKey="" must NOT pull bare /v1/state');
+  assert.equal(scopedCalls.size, 0, 'thin-client-runtime activeScopeKey="" must NOT eagerly pull scopes on SSE');
+  assert.equal(rtClient.getScopeSnapshot(SCOPE_A).scope, null);
+  assert.equal(rtClient.getScopeSnapshot(SCOPE_B).scope, null);
+  assert.equal(
+    rtClient.getScopeSnapshot(SCOPE_C).scope?.agentStates?.['sub:ctrl']?.status,
+    'busy',
+    'SCOPE_C must stay in client scopeCache (no global clear, no "a,b" key)'
+  );
+
+  // Verify thin-client-runtime snapshot cache invalidation directly via offline fallback:
+  // SCOPE_A and SCOPE_B were evicted from snapshot cache, while SCOPE_C snapshot remains cached.
+  serverOnline = false;
+  const offlineA = await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_A, hostAdapter: makeCustomHostAdapter('custom.288') });
+  const offlineC = await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_C, hostAdapter: makeCustomHostAdapter('custom.288') });
+  assert.deepEqual(offlineA.agentStates, {}, 'SCOPE_A snapshot must be evicted so offline fallback has empty agentStates');
+  assert.equal(offlineC.agentStates['sub:ctrl']?.status, 'busy', 'SCOPE_C snapshot must NOT be evicted by [SCOPE_A, SCOPE_B]');
+
+  // All-malformed scopeKeys: ['malformed'] on thin-client-runtime falls back to global snapshot cache clear
+  serverOnline = true;
+  await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_A, hostAdapter: makeCustomHostAdapter('custom.288') });
+  await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_C, hostAdapter: makeCustomHostAdapter('custom.288') });
+  const genBeforeMalformed = rtClient.getCacheGeneration();
+  emitSse('agent_liveness', { scopeKeys: ['malformed'] });
+  await waitForCondition(() => rtClient.getCacheGeneration() > genBeforeMalformed);
+  serverOnline = false;
+  const offMalformedA = await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_A, hostAdapter: makeCustomHostAdapter('custom.288') });
+  const offMalformedC = await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_C, hostAdapter: makeCustomHostAdapter('custom.288') });
+  assert.deepEqual(offMalformedA.agentStates, {}, 'all-malformed scopeKeys must clear SCOPE_A snapshot');
+  assert.deepEqual(offMalformedC.agentStates, {}, 'all-malformed scopeKeys must clear SCOPE_C snapshot');
+
+  // Single-repo scope_updated without scopeKeys must NOT degrade to global clear
+  serverOnline = true;
+  await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_A, hostAdapter: makeCustomHostAdapter('custom.288') });
+  await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_B, hostAdapter: makeCustomHostAdapter('custom.288') });
+  resetCounters();
+  const genBeforeScopeUpd = rtClient.getCacheGeneration();
+  emitSse('scope_updated', { scopeKey: SCOPE_A });
+  await waitForCondition(() => rtClient.getCacheGeneration() > genBeforeScopeUpd && bareStateCalls > 0);
+  serverOnline = false;
+  const afterSingleScopeOffB = await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_B, hostAdapter: makeCustomHostAdapter('custom.288') });
+  const afterSingleScopeOffA = await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_A, hostAdapter: makeCustomHostAdapter('custom.288') });
+  assert.deepEqual(afterSingleScopeOffA.agentStates, {}, 'SCOPE_A snapshot must be invalidated by scope_updated');
+  assert.equal(afterSingleScopeOffB.agentStates['sub:ctrl']?.status, 'idle', 'single-repo scope_updated must NOT clear SCOPE_B snapshot');
+});
+
+test('regression(#288): in-flight bare directory GET survives concurrent agent_liveness without duplicate bare pulls, while preserving resync/stop guards', async (t) => {
+  const mods = await loadClusterModules();
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-288r-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-288r-client-'));
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center.privKeyPem,
+    pubKeyPem: center.pubKeyPem,
+    nodeId: center.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  const SCOPE_B = 'github.com|default|acme/beta';
+
+  let healthCalls = 0;
+  let bareStateCalls = 0;
+  const scopedCalls = new Map();
+  let currentDirHash = 'hash-init';
+  let currentRepos = [
+    { id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true },
+    { id: 'rb', scopeKey: SCOPE_B, repo: 'acme/beta', enabled: true },
+  ];
+  let statusByScope = { [SCOPE_A]: 'busy', [SCOPE_B]: 'idle' };
+  let holdNextBare = false;
+  let heldBareResolve = null;
+  let sseRes = null;
+  let sseSeq = 10;
+
+  const resetCounters = () => {
+    healthCalls = 0;
+    bareStateCalls = 0;
+    scopedCalls.clear();
+  };
+
+  const emitSse = (eventType, dataObj) => {
+    assert.ok(sseRes && !sseRes.destroyed, 'SSE stream must be connected');
+    sseSeq += 1;
+    const payload = { ...dataObj, seq: sseSeq, type: eventType, tsMs: Date.now() };
+    sseRes.write(`id: ${sseSeq}\nevent: ${eventType}\ndata: ${JSON.stringify(payload)}\n\n`);
+    return sseSeq;
+  };
+
+  const mockSrv = https.createServer({ key: center.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    if (url.pathname === '/v1/health') {
+      healthCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 1 }));
+      return;
+    }
+    if (url.pathname === '/v1/clients/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, runtime: { nodeId: client.nodeId, hostId: 'custom.288r' } }));
+      return;
+    }
+    if (url.pathname === '/v1/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(': ok\n\n');
+      sseRes = res;
+      req.on('close', () => {
+        if (sseRes === res) sseRes = null;
+      });
+      return;
+    }
+    if (url.pathname === '/v1/state') {
+      const sk = url.searchParams.get('scopeKey') || '';
+      const buildStateBody = () => JSON.stringify({
+        ok: true,
+        proto: 1,
+        centerNodeId: center.nodeId,
+        controlEpoch: 1,
+        saltEpoch: 1,
+        instanceBootId: 'boot-288r',
+        hostRuntimes: [],
+        directoryHash: currentDirHash,
+        configuredScopeKeys: currentRepos.map((r) => r.scopeKey),
+        repos: currentRepos,
+        scope: sk
+          ? {
+              scopeKey: sk,
+              subscriptions: [],
+              tasks: [{ scope_key: sk, number: 1, title: `Task ${sk}` }],
+              occupancies: [],
+              agentStates: {
+                'sub:ctrl': {
+                  subscriptionId: 'sub:ctrl',
+                  role: 'control',
+                  status: statusByScope[sk] || 'idle',
+                  isConversationActive: (statusByScope[sk] || 'idle') === 'busy',
+                  conversationRunState: (statusByScope[sk] || 'idle') === 'busy' ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE',
+                },
+              },
+            }
+          : null,
+      });
+      if (!sk) {
+        bareStateCalls += 1;
+        if (holdNextBare) {
+          holdNextBare = false;
+          const captured = buildStateBody();
+          heldBareResolve = () => {
+            if (res.writableEnded || res.destroyed) return;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(captured);
+          };
+          return;
+        }
+      } else {
+        scopedCalls.set(sk, (scopedCalls.get(sk) || 0) + 1);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(buildStateBody());
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `https://127.0.0.1:${mockSrv.address().port}`;
+  t.after(() => {
+    heldBareResolve?.();
+    mockSrv.closeAllConnections?.();
+    return new Promise((resolve) => mockSrv.close(() => resolve()));
+  });
+
+  const invalidatedEvents = [];
+  const cc = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.288r'),
+    scopeKey: SCOPE_A,
+    eventMode: 'sse',
+    heartbeatIntervalMs: 60_000,
+    onStateInvalidated: (info) => invalidatedEvents.push(info),
+  });
+  t.after(() => cc.stop());
+
+  await cc.start();
+  await waitForCondition(() => Boolean(sseRes));
+
+  const cases = [
+    { label: 'unrelated [B]', payload: { scopeKeys: [SCOPE_B] }, expectsActiveRefresh: false },
+    { label: 'active [A]', payload: { scopeKeys: [SCOPE_A] }, expectsActiveRefresh: true },
+    { label: "all-malformed ['malformed']", payload: { scopeKeys: ['malformed'] }, expectsActiveRefresh: true },
+    { label: 'omitted scopeKeys {}', payload: {}, expectsActiveRefresh: true },
+  ];
+
+  for (let i = 0; i < cases.length; i += 1) {
+    const tc = cases[i];
+    statusByScope[SCOPE_A] = 'busy';
+    await cc.setScopeKey(SCOPE_A);
+    await cc.fetchScopeState(SCOPE_B);
+    assert.equal(cc.getState().scope?.agentStates?.['sub:ctrl']?.status, 'busy');
+
+    resetCounters();
+    invalidatedEvents.length = 0;
+    const nextHash = `hash-h2-${i}`;
+    currentDirHash = nextHash;
+    holdNextBare = true;
+    heldBareResolve = null;
+
+    const pFetch = cc.fetchScopeState(SCOPE_A);
+    await waitForCondition(() => bareStateCalls === 1 && typeof heldBareResolve === 'function');
+
+    statusByScope[SCOPE_A] = 'idle';
+    emitSse('agent_liveness', tc.payload);
+    if (tc.expectsActiveRefresh) {
+      await waitForCondition(() => cc.getState().scope?.agentStates?.['sub:ctrl']?.status === 'idle');
+    } else {
+      await waitForCondition(() => invalidatedEvents.some((e) => e.type === 'agent_liveness'));
+    }
+
+    const release = heldBareResolve;
+    heldBareResolve = null;
+    release();
+    await pFetch;
+    await cc.fetchScopeState(SCOPE_A);
+
+    assert.equal(bareStateCalls, 1, `${tc.label}: agent_liveness must NOT discard same-hash in-flight bare GET (expected 1 bare GET, got ${bareStateCalls})`);
+    assert.equal(healthCalls, 0, `${tc.label}: agent_liveness must NOT trigger /v1/health`);
+    assert.equal(cc.getState().directoryHash, nextHash, `${tc.label}: directoryHash must commit to ${nextHash}`);
+    if (tc.expectsActiveRefresh) {
+      assert.equal(cc.getState().scope?.agentStates?.['sub:ctrl']?.status, 'idle', `${tc.label}: active scope must keep refreshed idle state`);
+    } else {
+      assert.equal(cc.getScopeSnapshot(SCOPE_B).scope, null, `${tc.label}: unrelated SCOPE_B must still be evicted`);
+    }
+  }
+
+  // Negative/boundary: real directory invalidation (resync) during held bare GET MUST discard stale bare response and re-pull.
+  resetCounters();
+  currentDirHash = 'hash-before-resync';
+  holdNextBare = true;
+  heldBareResolve = null;
+  const pResyncRace = cc.fetchScopeState(SCOPE_A);
+  await waitForCondition(() => bareStateCalls === 1 && typeof heldBareResolve === 'function');
+
+  currentDirHash = 'hash-after-resync';
+  currentRepos = [
+    { id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true },
+    { id: 'rb', scopeKey: SCOPE_B, repo: 'acme/beta', enabled: true },
+    { id: 'rc', scopeKey: 'github.com|default|acme/gamma', repo: 'acme/gamma', enabled: true },
+  ];
+  emitSse('resync', { latestSeq: sseSeq + 1, controlEpoch: 1 });
+  await waitForCondition(() => cc.getState().directoryHash === 'hash-after-resync' && bareStateCalls === 2);
+
+  const releaseStaleBare = heldBareResolve;
+  heldBareResolve = null;
+  releaseStaleBare();
+  await pResyncRace;
+  assert.equal(cc.getState().directoryHash, 'hash-after-resync', 'late pre-resync bare response must NOT roll back directoryHash');
+  assert.equal(cc.getState().directory.repos.length, 3, 'late pre-resync bare response must NOT roll back repos');
+
+  // Negative/boundary: stop() during held bare GET must ignore late bare response.
+  currentDirHash = 'hash-during-stop';
+  holdNextBare = true;
+  heldBareResolve = null;
+  const pStopRace = cc.fetchScopeState(SCOPE_A);
+  await waitForCondition(() => typeof heldBareResolve === 'function');
+  cc.stop();
+  const releaseStoppedBare = heldBareResolve;
+  heldBareResolve = null;
+  releaseStoppedBare();
+  await pStopRace;
+  assert.equal(cc.getState().directoryHash, 'hash-after-resync', 'late post-stop bare response must NOT mutate directoryHash');
+});

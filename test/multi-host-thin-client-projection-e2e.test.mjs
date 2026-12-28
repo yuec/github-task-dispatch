@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { createControlClient } from '../src/client/control-client.mjs';
@@ -6,6 +7,12 @@ import { createControlServer } from '../src/control/server.mjs';
 import { pinnedHttpsRequest, pinnedHttpsStreamRequest } from '../src/control/tls-pin.mjs';
 import { buildClientUiState } from '../src/server/client-state.mjs';
 import { applyControlBindingProjection } from '../src/server/control-binding-projection.mjs';
+import {
+  detachActiveThinClient,
+  getActiveThinClient,
+  hasCachedScopeSnapshot,
+  resolveThinClientState,
+} from '../src/server/thin-client-runtime.mjs';
 import { signEnvelope } from '../src/shared/cluster/envelope.mjs';
 import { loadOrCreateNodeIdentity } from '../src/shared/cluster/identity.mjs';
 import { createDefaultConfig, saveConfig } from '../src/shared/config.mjs';
@@ -1015,4 +1022,405 @@ test('E2E: centerHostId="antigravity" unified host display across Center & Codex
     'RoleDetailSheet must show codex for Worker-A and antigravity for ephemeral Worker-B'
   );
   thinWorkerDetail.unmount();
+});
+
+test('E2E: Center (livenessProbe=api) agent_liveness SSE -> dual-mode Thin Client (scopeKey & thin-client-runtime) busy->idle projection and UI', async (t) => {
+  const controlDir = makeTmpDir(t, 'gtd-tc-live-ctrl-');
+  const codexDir = makeTmpDir(t, 'gtd-tc-live-codex-');
+  const ui = await bundleThinClientUiHarness(t);
+
+  const dbPath = path.join(controlDir, 'dispatch.db');
+  const configPath = path.join(controlDir, 'config.json');
+  const db = new DispatchDb(dbPath);
+  t.after(() => db.close());
+
+  const center = loadOrCreateNodeIdentity(controlDir);
+  const codex = loadOrCreateNodeIdentity(codexDir);
+  const idDir = path.join(codexDir, 'identity');
+  fs.mkdirSync(idDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(idDir, 'node.key'), codex.privKeyPem, { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(path.join(idDir, 'node.pub'), codex.pubKeyPem, { encoding: 'utf8', mode: 0o644 });
+
+  const clusterState = db.initOrGetClusterState({
+    clusterId: 'cluster-liveness-e2e',
+    centerNodeId: center.nodeId,
+  });
+  pairNode(db, clusterState.clusterId, center, codex, 'Codex-Thin-Client', 'local');
+
+  const nowMs = Date.now();
+  const cfg = createDefaultConfig();
+  cfg.dispatchEnabled = true;
+  cfg.repos = [
+    {
+      id: 'repo-alpha',
+      scopeKey: SCOPE_ALPHA,
+      gitHost: 'github.com',
+      accountId: 'default',
+      repo: 'acme/alpha',
+      alias: 'Alpha',
+      localPath: '/Users/secret/workspace/alpha',
+      enabled: true,
+      factoryConfigPath: '',
+      allowSelfWakeMarkers: true,
+    },
+  ];
+  cfg.subscriptions = [
+    {
+      id: 'sub:alpha:control',
+      scopeKey: SCOPE_ALPHA,
+      gitHost: 'github.com',
+      accountId: 'default',
+      repo: 'acme/alpha',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      routeMode: 'per-role',
+      conversationId: CONV_CENTER_CTRL,
+      nodeId: center.nodeId,
+      hostId: 'antigravity',
+      maxConcurrent: 1,
+      model: 'inherit',
+      fallbackModels: [],
+      rules: {
+        itemKinds: ['issue'],
+        allLabels: [],
+        anyLabels: [],
+        excludeLabels: [],
+        wakeAgentIds: [],
+        watchMentions: [],
+        allowSelfWakeMarkers: true,
+        respectLeases: true,
+        bestOf2Enabled: false,
+        bestOf2Slots: ['a', 'b'],
+      },
+      poolMembers: [],
+    },
+  ];
+  saveConfig(cfg, configPath);
+  db.upsertRepoSyncState(SCOPE_ALPHA, { last_poll_at: nowMs - 5_000, last_error: '', last_auth_login: 'center-bot' }, nowMs);
+  db.setKv('sidecar_heartbeat', { pid: process.pid, status: 'ok', lastTickAt: nowMs - 2_000, lastError: '', updatedAt: nowMs - 2_000 });
+
+  let currentRunState = 'RUN_STATE_RUNNING';
+  const baseAntigravity = getHostAdapter('antigravity');
+  const antigravityAdapter = {
+    ...baseAntigravity,
+    capabilities: { ...baseAntigravity.capabilities, livenessProbe: 'api' },
+    listSessions: async () => ({
+      available: true,
+      sessions: [
+        {
+          id: CONV_CENTER_CTRL,
+          title: 'SECRET_CONV_TITLE_288',
+          projectId: 'secret-project-288',
+          runState: currentRunState,
+          updateTime: Date.now(),
+        },
+      ],
+    }),
+  };
+
+  const server = await createControlServer({
+    db,
+    identity: center,
+    dataDir: controlDir,
+    configPath,
+    host: '127.0.0.1',
+    port: 0,
+    centerHostId: 'antigravity',
+    hostAdapter: antigravityAdapter,
+    livenessPollIntervalMs: 40,
+  });
+  t.after(() => server.close());
+
+  // Spy SSE stream to verify raw agent_liveness frame payload sanitization
+  const rawSseFrames = [];
+  const sseConn = await pinnedHttpsStreamRequest({
+    url: server.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    method: 'GET',
+    path: '/v1/events?mode=sse&sinceSeq=0',
+    envelope: signEnvelope({
+      senderNodeId: codex.nodeId,
+      targetNodeId: center.nodeId,
+      centerNodeId: center.nodeId,
+      controlEpoch: clusterState.controlEpoch,
+      privKeyPem: codex.privKeyPem,
+      method: 'GET',
+      path: '/v1/events?mode=sse&sinceSeq=0',
+    }),
+    timeoutMs: 5_000,
+  });
+  t.after(() => sseConn.destroy());
+  sseConn.stream.on('data', (chunk) => rawSseFrames.push(chunk.toString('utf8')));
+
+  const codexAdapter = {
+    ...getHostAdapter('codex'),
+    getRuntimeStatus: () => ({ id: 'codex', label: 'codex-cli', bin: 'codex', found: true, available: true }),
+  };
+
+  // Mode 1: Direct createControlClient({ scopeKey: SCOPE_ALPHA })
+  const directInvalidations = [];
+  const directEvents = [];
+  const directClient = createControlClient({
+    identity: codex,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: server.url, expectedPubKeyFp: center.pubKeyFp, registryUrl: '' },
+    hostAdapter: codexAdapter,
+    scopeKey: SCOPE_ALPHA,
+    eventMode: 'sse',
+    heartbeatIntervalMs: 60_000,
+    onStateInvalidated: (info) => directInvalidations.push(info),
+  });
+  t.after(() => directClient.stop());
+  const unsubDirect = directClient.subscribeEvents((evt) => directEvents.push(evt));
+  t.after(unsubDirect);
+
+  // Mode 2: Production thin-client-runtime (activeScopeKey === '')
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = codexDir;
+  t.after(async () => {
+    await detachActiveThinClient();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+  });
+
+  const thinClientCfg = {
+    version: 3,
+    dispatchEnabled: false,
+    repos: [],
+    subscriptions: [],
+    controlClient: { discoveryMode: 'manual', manualUrl: server.url, expectedPubKeyFp: center.pubKeyFp, registryUrl: '' },
+    controlServer: { enabled: false, host: '127.0.0.1', port: 0, displayName: '' },
+  };
+
+  await directClient.start();
+  let rtBusySnap = await resolveThinClientState(thinClientCfg, { scopeKey: SCOPE_ALPHA, hostAdapter: codexAdapter });
+  const initDeadline = Date.now() + 2_000;
+  while (Date.now() < initDeadline && !rtBusySnap?.scope) {
+    await new Promise((r) => setTimeout(r, 20));
+    rtBusySnap = await resolveThinClientState(thinClientCfg, { scopeKey: SCOPE_ALPHA, hostAdapter: codexAdapter });
+  }
+
+  const findCtrlAgent = (agentStatesObj) => {
+    const list = agentStatesObj?.[SCOPE_ALPHA];
+    return Array.isArray(list) ? list.find((a) => a.subscriptionId === 'sub:alpha:control') : null;
+  };
+
+  const assertBusyProjection = (agentStatesObj, label, extra = null) => {
+    const ctrl = findCtrlAgent(agentStatesObj);
+    assert.ok(ctrl, `${label}: Control agent state must exist (${JSON.stringify(extra || agentStatesObj)})`);
+    assert.equal(ctrl.status, 'busy', `${label}: Control must project status=busy`);
+    assert.equal(ctrl.isConversationActive, true, `${label}: Control must project isConversationActive=true`);
+    assert.equal(ctrl.conversationRunState, 'RUN_STATE_RUNNING', `${label}: Control must project RUN_STATE_RUNNING`);
+    assert.equal(ctrl.conversationId, '', `${label}: remote Control conversationId must stay redacted`);
+  };
+
+  assertBusyProjection(directClient.getState().agentStates, 'directClient(busy)');
+  assertBusyProjection(rtBusySnap.agentStates, 'thinClientRuntime(busy)', {
+    connectionState: rtBusySnap?.connectionState,
+    offlineReason: rtBusySnap?.offlineReason,
+    activeScopeKey: rtBusySnap?.activeScopeKey,
+    scope: Boolean(rtBusySnap?.scope),
+  });
+
+  const busyUiState = buildClientUiState({
+    clientState: rtBusySnap,
+    cfg: thinClientCfg,
+    hostAdapter: codexAdapter,
+    currentConversationId: CONV_CODEX_WORKER_A,
+    workspaceContext: { scopeKey: SCOPE_ALPHA, repo: 'acme/alpha', localPath: '' },
+  });
+  assert.deepEqual(busyUiState.localConversations, [], 'Thin Client top-level localConversations must remain []');
+  assertBusyProjection(busyUiState.agentStates, 'buildClientUiState(busy)');
+
+  // Mount real bundled UI and verify TeamOffice renders 对话中 / busy, then refreshes to idle after agent_liveness
+  let latestClientState = rtBusySnap;
+  ui.__mockAppControl.toolHandler = async ({ name }) => {
+    if (name === 'ui_get_state') {
+      const uiState = buildClientUiState({
+        clientState: latestClientState,
+        cfg: thinClientCfg,
+        hostAdapter: codexAdapter,
+        currentConversationId: CONV_CODEX_WORKER_A,
+        workspaceContext: { scopeKey: SCOPE_ALPHA, repo: 'acme/alpha', localPath: '' },
+      });
+      return { content: [{ type: 'text', text: JSON.stringify(uiState) }] };
+    }
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+
+  const appMounted = ui.__mount(
+    () =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+      ),
+    {}
+  );
+  t.after(() => appMounted.unmount());
+
+  const waitForUi = async (pred, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      appMounted.settle();
+      if (pred()) return;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    appMounted.settle();
+    assert.ok(pred(), `Timed out waiting for UI condition; current text: ${appMounted.textOf()}`);
+  };
+
+  await waitForUi(() => {
+    const desk = appMounted.findAll((el) => el.props?.['data-desk'] === 'sub:alpha:control')[0];
+    return desk?.props?.['data-status'] === 'busy' && appMounted.textOf(desk).includes('对话中');
+  });
+
+  // Switch Center Antigravity session to RUN_STATE_IDLE and wait for real throttled agent_liveness SSE
+  const parseLivenessFrames = () =>
+    rawSseFrames
+      .join('')
+      .split(/\r?\n\r?\n/)
+      .filter((b) => b.includes('event: agent_liveness'))
+      .map((block) => {
+        const dataLine = block.split(/\r?\n/).find((line) => line.startsWith('data: ')) || '';
+        return {
+          block,
+          dataLine,
+          payload: dataLine ? JSON.parse(dataLine.slice('data: '.length)) : null,
+        };
+      });
+
+  const rtClient = getActiveThinClient();
+  const rtIdleEvents = [];
+  const unsubRt = rtClient.subscribeEvents((evt) => {
+    if (evt?.type === 'agent_liveness') rtIdleEvents.push(evt);
+  });
+  t.after(unsubRt);
+  assert.equal(hasCachedScopeSnapshot(SCOPE_ALPHA), true, 'thin-client-runtime snapshot cache must be warm before idle transition');
+  assert.ok(rtClient.getScopeSnapshot(SCOPE_ALPHA).scope, 'thin-client-runtime control-client scopeCache must be warm before idle transition');
+
+  const livenessFramesBeforeIdle = parseLivenessFrames().length;
+  const directEventsBeforeIdle = directEvents.length;
+  const directInvalidationsBeforeIdle = directInvalidations.length;
+  const rtGenBeforeIdle = rtClient.getCacheGeneration();
+  const rtIdleEventsBeforeIdle = rtIdleEvents.length;
+
+  currentRunState = 'RUN_STATE_IDLE';
+
+  const findMatchedIdleDelivery = () => {
+    const newFrames = parseLivenessFrames().slice(livenessFramesBeforeIdle);
+    const matchingFrames = newFrames.filter(
+      (f) => Array.isArray(f.payload?.scopeKeys) && f.payload.scopeKeys.includes(SCOPE_ALPHA)
+    );
+    const newDirectEvents = directEvents
+      .slice(directEventsBeforeIdle)
+      .filter((e) => e.type === 'agent_liveness');
+    const newRtEvents = rtIdleEvents.slice(rtIdleEventsBeforeIdle);
+    const matchedFrame = matchingFrames.find((f) => {
+      const seq = f.payload?.seq;
+      return (
+        Number.isInteger(seq) &&
+        seq > 0 &&
+        newDirectEvents.some((e) => e.seq === seq) &&
+        newRtEvents.some((e) => e.seq === seq)
+      );
+    });
+    return { newFrames, matchingFrames, matchedFrame, newDirectEvents, newRtEvents };
+  };
+
+  const deadline = Date.now() + 6_000;
+  while (
+    Date.now() < deadline &&
+    (!findMatchedIdleDelivery().matchedFrame ||
+      findCtrlAgent(directClient.getState().agentStates)?.status !== 'idle' ||
+      rtClient.getCacheGeneration() <= rtGenBeforeIdle ||
+      rtClient.getScopeSnapshot(SCOPE_ALPHA).scope !== null ||
+      hasCachedScopeSnapshot(SCOPE_ALPHA))
+  ) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+
+  // Assert BEFORE any subsequent active resolveThinClientState() pull so missed SSE / cache invalidation cannot be masked!
+  const delivery = findMatchedIdleDelivery();
+  assert.ok(
+    delivery.matchingFrames.length >= 1,
+    `SSE stream must emit a new target-scope agent_liveness frame after switching to RUN_STATE_IDLE (newFrames=${delivery.newFrames.length})`
+  );
+  assert.ok(
+    delivery.matchedFrame,
+    `Both directClient and thin-client-runtime must receive the new agent_liveness seq before timeout (direct=${JSON.stringify(delivery.newDirectEvents)}, rt=${JSON.stringify(delivery.newRtEvents)})`
+  );
+  const { dataLine: lastLivenessDataLine, payload: parsedLivenessPayload } = delivery.matchedFrame;
+  const idleSeq = parsedLivenessPayload.seq;
+  assert.deepEqual(
+    Object.keys(parsedLivenessPayload).sort(),
+    ['scopeKeys', 'seq', 'tsMs', 'type'],
+    'agent_liveness SSE payload must contain strictly { scopeKeys, seq, type, tsMs }'
+  );
+  assert.deepEqual(parsedLivenessPayload.scopeKeys, [SCOPE_ALPHA]);
+  for (const forbidden of ['title', 'projectId', 'conversationId', 'localConversations', 'SECRET_CONV_TITLE_288', 'secret-project-288', CONV_CENTER_CTRL]) {
+    assert.equal(lastLivenessDataLine.includes(forbidden), false, `agent_liveness SSE leaked ${forbidden}`);
+  }
+
+  assert.ok(
+    rtClient.getCacheGeneration() > rtGenBeforeIdle,
+    `thin-client-runtime cacheGeneration must advance on idle SSE (before=${rtGenBeforeIdle}, after=${rtClient.getCacheGeneration()})`
+  );
+  assert.equal(
+    rtClient.getScopeSnapshot(SCOPE_ALPHA).scope,
+    null,
+    'thin-client-runtime control-client scopeCache for SCOPE_ALPHA must be evicted before next active read'
+  );
+  assert.equal(
+    hasCachedScopeSnapshot(SCOPE_ALPHA),
+    false,
+    'thin-client-runtime snapshot cache for SCOPE_ALPHA must be evicted before next active read'
+  );
+
+  // Verify direct client refreshed to idle
+  const directCtrlIdle = findCtrlAgent(directClient.getState().agentStates);
+  assert.equal(directCtrlIdle?.status, 'idle');
+  assert.equal(directCtrlIdle?.isConversationActive, false);
+  assert.equal(directCtrlIdle?.conversationRunState, 'RUN_STATE_IDLE');
+  assert.ok(
+    directInvalidations
+      .slice(directInvalidationsBeforeIdle)
+      .some((inv) => inv.type === 'agent_liveness' && inv.scopeKey === SCOPE_ALPHA),
+    'directClient must emit targeted onStateInvalidated for agent_liveness after idle switch'
+  );
+  assert.ok(
+    delivery.newDirectEvents.some((e) => e.seq === idleSeq),
+    `directClient subscribeEvents must receive agent_liveness seq=${idleSeq}`
+  );
+  assert.ok(
+    delivery.newRtEvents.some((e) => e.seq === idleSeq),
+    `thin-client-runtime subscribeEvents must receive agent_liveness seq=${idleSeq}`
+  );
+
+  // Verify thin-client-runtime refreshed to idle & UI reflects idle
+  let rtIdleSnap = await resolveThinClientState(thinClientCfg, { scopeKey: SCOPE_ALPHA, hostAdapter: codexAdapter });
+  const rtIdleDeadline = Date.now() + 2_000;
+  while (Date.now() < rtIdleDeadline && !rtIdleSnap?.scope) {
+    await new Promise((r) => setTimeout(r, 20));
+    rtIdleSnap = await resolveThinClientState(thinClientCfg, { scopeKey: SCOPE_ALPHA, hostAdapter: codexAdapter });
+  }
+  assert.equal(findCtrlAgent(rtIdleSnap.agentStates)?.status, 'idle');
+  assert.equal(findCtrlAgent(rtIdleSnap.agentStates)?.isConversationActive, false);
+  latestClientState = rtIdleSnap;
+  const idleUiState = buildClientUiState({
+    clientState: latestClientState,
+    cfg: thinClientCfg,
+    hostAdapter: codexAdapter,
+    currentConversationId: CONV_CODEX_WORKER_A,
+    workspaceContext: { scopeKey: SCOPE_ALPHA, repo: 'acme/alpha', localPath: '' },
+  });
+  assert.deepEqual(idleUiState.localConversations, []);
+  assert.equal(findCtrlAgent(idleUiState.agentStates)?.status, 'idle');
+  await waitForUi(() => {
+    const desk = appMounted.findAll((el) => el.props?.['data-desk'] === 'sub:alpha:control')[0];
+    return desk?.props?.['data-status'] === 'idle' && !appMounted.textOf(desk).includes('对话中');
+  }, 5500);
 });
