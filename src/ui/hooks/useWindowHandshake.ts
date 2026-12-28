@@ -4,6 +4,7 @@ import type {
   AppState,
   BindWindowTarget,
   BindingWaitState,
+  PendingRebindRecord,
 } from '@/types';
 import {
   buildMemberBindTarget,
@@ -22,11 +23,14 @@ import {
   MAX_HANDSHAKE_TRANSIENT_RETRIES,
   HANDSHAKE_TRANSIENT_RETRY_DELAYS_MS,
   type HandshakeWaitResponse,
+  type MatchBindingResult,
   buildBindHandshakePrompt,
   buildIdentifyHandshakePrompt,
   createCancelableSleep,
+  executeResolvePendingRebind,
   matchBindingFromState,
   notifyHandshakeWaitCancelled,
+  notifyPendingOrNoopBind,
   runHandshakeWaitLoop,
   startSlowHintTimer,
 } from './handshakeWaitHelpers';
@@ -240,7 +244,14 @@ export function useWindowHandshake({
       () => cancelled
     );
 
-    const completeMatchedBinding = async (next: AppState, finalId: string): Promise<boolean> => {
+    const completeMatchedBinding = async (next: AppState, match: MatchBindingResult): Promise<boolean> => {
+      if (match.pending || match.noop) {
+        setBindingWait(null);
+        applyNextState(next);
+        notifyPendingOrNoopBind(match, toast);
+        return true;
+      }
+      const finalId = match.conversationId;
       let finalState = next;
       if (finalId && !verifiedConvIdRef.current) {
         const nextIdentified = {
@@ -306,12 +317,19 @@ export function useWindowHandshake({
             next,
             bindingWait,
             Boolean(res.matched),
-            res.conversationId || ''
+            res.conversationId || '',
+            Boolean(res.pending),
+            res.pendingRebind || null,
+            Boolean(res.noop)
           );
           if (match.matched) {
-            return completeMatchedBinding(next, match.conversationId);
+            return completeMatchedBinding(next, match);
           }
           applyNextState(next, { fromPoll: true });
+        } else if (res?.matched && (res.pending || res.noop)) {
+          setBindingWait(null);
+          notifyPendingOrNoopBind(res, toast);
+          return true;
         }
         return false;
       },
@@ -324,7 +342,7 @@ export function useWindowHandshake({
         if (fresh?.config) {
           const match = matchBindingFromState(fresh, bindingWait);
           if (match.matched) {
-            return completeMatchedBinding(fresh, match.conversationId);
+            return completeMatchedBinding(fresh, match);
           }
           applyNextState(fresh, { fromPoll: true });
         }
@@ -537,6 +555,7 @@ export function useWindowHandshake({
         if (res?.state) applyNextState(res.state as AppState);
         setBindTarget(null);
         setBindPaneUnavailable(false);
+        if (notifyPendingOrNoopBind(res, toast)) return;
         const resolvedTitle =
           convTitle ||
           res?.state?.conversationTitles?.[conversationId] ||
@@ -585,6 +604,7 @@ export function useWindowHandshake({
           throw new Error(res?.error || res?.message || '解除窗口绑定失败');
         }
         if (res?.state) applyNextState(res.state as AppState);
+        if (notifyPendingOrNoopBind(res, toast)) return;
         toast(`已解除 ${target.label} 的窗口绑定`);
       } catch (err: any) {
         const msg = err?.message || '解除窗口绑定失败';
@@ -594,6 +614,15 @@ export function useWindowHandshake({
         endBusy(opId);
       }
     },
+    [beginBusy, endBusy, callUiTool, applyNextState, toast]
+  );
+
+  const handleResolvePendingRebind = React.useCallback(
+    (record: PendingRebindRecord, action: 'apply' | 'cancel') =>
+      executeResolvePendingRebind({
+        record, action, callUiTool, applyNextState, toast,
+        setErrorMsg: setErrorMsgRef.current, beginBusy, endBusy,
+      }),
     [beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
@@ -749,6 +778,7 @@ export function useWindowHandshake({
     openBindForSubscription,
     handleSwitchWindowMode,
     handleUnbind,
+    handleResolvePendingRebind,
     handleSwitchThisWindowRole,
     startIdentifyWindow,
     recheckIdentifyWindow,

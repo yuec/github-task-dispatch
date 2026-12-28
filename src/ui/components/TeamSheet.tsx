@@ -9,6 +9,7 @@ import type {
   GithubAccountConfig,
   HostRuntimeItem,
   IdentityMismatchEntry,
+  PendingRebindRecord,
   RepoConfig,
   SubscriptionConfig,
 } from '@/types';
@@ -26,7 +27,7 @@ import {
   resolveRoleBotAvatar,
   type ThisWindowInfo,
 } from '@/lib/status';
-import { resolveRoleHostDisplay } from '@/lib/binding-status';
+import { resolveRoleHostDisplay, summarizePendingRebindsForRole } from '@/lib/binding-status';
 import { cn } from '@/lib/utils';
 import { RoleAvatar, type AvatarStatus } from '@/components/RoleAvatar';
 import { Badge } from '@/components/ui/badge';
@@ -70,6 +71,7 @@ interface TeamSheetProps {
   channelAccounts?: ChannelAccountConfig[];
   channelAccountAvatars?: Record<string, string>;
   hostRuntimes?: HostRuntimeItem[];
+  pendingRebinds?: PendingRebindRecord[];
   controlNodeId?: string;
   centerNodeId?: string;
   centerHostId?: string;
@@ -110,6 +112,7 @@ export function TeamSheet({
   channelAccounts = [],
   channelAccountAvatars = {},
   hostRuntimes = [],
+  pendingRebinds = [],
   controlNodeId = '',
   centerNodeId = '',
   centerHostId = '',
@@ -178,6 +181,7 @@ export function TeamSheet({
                   hostRuntimes,
                   controlOnline,
                 });
+                const pendingSummary = summarizePendingRebindsForRole(pendingRebinds, sub.id);
                 const chHealth =
                   sub.role === 'control'
                     ? getControlChannelHealth(
@@ -261,6 +265,16 @@ export function TeamSheet({
                             <span className="min-w-0 truncate">
                               {hostDisplay.offline ? `离线: ${hostDisplay.label}` : hostDisplay.label}
                             </span>
+                          </Badge>
+                        )}
+                        {pendingSummary.label && (
+                          <Badge
+                            variant="info"
+                            title={pendingSummary.label}
+                            data-pending-rebind={pendingSummary.label}
+                            className="max-w-full min-w-0 shrink-0 overflow-hidden text-[10px]"
+                          >
+                            <span className="min-w-0 truncate">{pendingSummary.label}</span>
                           </Badge>
                         )}
                         {roleEff.authFailed ? (

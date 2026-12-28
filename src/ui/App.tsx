@@ -151,53 +151,19 @@ export function App() {
 
   const session = useMcpSession({ onInitialFocus, toast });
   const {
-    state,
-    activeScopeKey,
-    setActiveScopeKey,
-    activeScopeKeyRef,
-    activeRepo,
-    setActiveRepo,
-    activeRepoRef,
-    errorMsg,
-    setErrorMsg,
-    busyMsg,
-    beginBusy,
-    endBusy,
-    retryingConnect,
-    handleRetryConnect,
-    repos,
-    hasRepos,
-    canMessageConversation,
-    thisWindow,
-    isNativeSidebar,
-    appRef,
-    stateRef,
-    paneNonceRef,
-    paneIdentifiedConvRef,
-    setPaneIdentifiedConv,
-    verifiedConvIdRef,
-    stateEpochRef,
-    dispatchTogglingRef,
-    busyOpsCountRef,
-    pollInFlightRef, connectInFlightRef,
-    callUiTool,
-    openExternalUrl,
-    applyNextState,
-    refreshState,
-    handleChannelHealthSync,
-    workspaceLocalPathForRepo,
+    state, activeScopeKey, setActiveScopeKey, activeScopeKeyRef, activeRepo, setActiveRepo,
+    activeRepoRef, errorMsg, setErrorMsg, busyMsg, beginBusy, endBusy, retryingConnect,
+    handleRetryConnect, repos, hasRepos, canMessageConversation, thisWindow, isNativeSidebar,
+    appRef, stateRef, paneNonceRef, paneIdentifiedConvRef, setPaneIdentifiedConv,
+    verifiedConvIdRef, stateEpochRef, dispatchTogglingRef, busyOpsCountRef, pollInFlightRef,
+    connectInFlightRef, callUiTool, openExternalUrl, applyNextState, refreshState,
+    handleChannelHealthSync, workspaceLocalPathForRepo,
   } = session;
 
   // Derived active-repo slices (scoped by activeScopeKey)
   const {
-    activeRepoConfig,
-    effectiveScopeKey,
-    activeSubs,
-    activeTasks,
-    activeOccupancies,
-    activeDispatchLogs,
-    activeIdentityMismatches,
-    activeFactoryDrift,
+    activeRepoConfig, effectiveScopeKey, activeSubs, activeTasks, activeOccupancies,
+    activeDispatchLogs, activeIdentityMismatches, activeFactoryDrift, activePendingRebinds,
     activeWorkspaceLocalPath,
   } = React.useMemo(
     () => deriveScopedWorkspaceSlice(state, activeScopeKey, activeRepo),
@@ -524,6 +490,7 @@ export function App() {
     controlOnline,
     isThinClient,
     conversationTitles: state?.conversationTitles || {},
+    pendingRebinds: activePendingRebinds,
     identifying: Boolean(handshake.identifyWait),
     onOpenTeam: () => setTeamSheetOpen(true),
     onIdentify: () => void handshake.startIdentifyWindow(),
@@ -1003,6 +970,7 @@ export function App() {
         channelAccounts={state.config.channelAccounts || []}
         channelAccountAvatars={state.channelAccountAvatars || {}}
         hostRuntimes={state.hostRuntimes || []}
+        pendingRebinds={activePendingRebinds}
         controlNodeId={centerNodeId}
         centerNodeId={centerNodeId}
         centerHostId={state.centerHostId || ''}
@@ -1045,6 +1013,7 @@ export function App() {
         isThinClient={isThinClient}
         hostRuntimes={state.hostRuntimes || []}
         availableHostAdapters={state.availableHostAdapters || []}
+        pendingRebinds={activePendingRebinds}
         readonly={isReadonlyOffline}
         thisWindowConvId={thisWindow.convId}
         channelAccounts={state.config.channelAccounts || []}
@@ -1057,6 +1026,7 @@ export function App() {
         onClose={roleMgr.closeRoleDetail}
         onOpenBindDialog={handshake.openBindDialog}
         onUnbind={handshake.handleUnbind}
+        onResolvePendingRebind={handshake.handleResolvePendingRebind}
         onOpenHumanChannel={(sub) => openSettings({ tab: 'accounts', channelSubId: sub.id })}
         onSaveSub={roleMgr.handleSaveSub}
         onDeleteSub={roleMgr.handleDeleteSub}

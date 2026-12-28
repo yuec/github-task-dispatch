@@ -1,10 +1,10 @@
 export type RouteMode = 'pool' | 'per-role' | 'ephemeral' | 'active-pane' | 'notify-only';
 export type RoleKind = 'control' | 'planner' | 'sensor' | 'worker' | 'judge' | 'custom';
 export type EphemeralSessionCleanupMode = 'archive' | 'keep' | 'delete';
-import type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostAdapterCapabilities, HostAdapterInfo, HostRuntimeItem, HostRuntimeStatus } from './types-cluster';
+import type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostAdapterCapabilities, HostAdapterInfo, HostRuntimeItem, HostRuntimeStatus, PendingRebindRecord } from './types-cluster';
 import type { PendingQuickReplyThread } from '@/lib/boss-todos';
 export type { PendingQuickReplyThread };
-export type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostAdapterCapabilities, HostAdapterInfo, HostRuntimeItem, HostRuntimeStatus, HostTargetOption, PairedPeerItem } from './types-cluster';
+export type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostAdapterCapabilities, HostAdapterInfo, HostRuntimeItem, HostRuntimeStatus, HostTargetOption, PairedPeerItem, PendingRebindRecord } from './types-cluster';
 
 export interface PoolMemberConfig {
   memberId: string;
@@ -624,6 +624,7 @@ export interface BindEventRecord {
   memberId?: string;
   conversationId?: string;
   windowMode?: string;
+  noop?: boolean;
   boundAt: number;
 }
 
@@ -867,6 +868,7 @@ export interface AppState {
   dispatchLogs: DispatchLogItem[];
   pendingPaneCount?: number;
   agentStates?: Record<string, AgentRoleState[]>;
+  pendingRebinds?: PendingRebindRecord[];
   syncSummary?: Record<string, RepoSyncSummary>;
   dependencySummary?: Record<string, unknown>;
   localConversations?: unknown[];

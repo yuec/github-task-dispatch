@@ -112,3 +112,20 @@ export interface HostRuntimeStatus {
   found: boolean;
   source?: string;
 }
+
+export interface PendingRebindRecord {
+  subscriptionId: string;
+  memberId: string;
+  scopeKey: string;
+  targetNodeId: string;
+  targetHostId: string;
+  targetConversationId: string;
+  windowMode: 'ephemeral' | 'bound' | 'unbind' | string;
+  model?: string;
+  fallbackModels?: string[];
+  requestedByNodeId?: string;
+  requestedByHostId?: string;
+  requestedAtMs: number;
+  revision: number;
+  reason: string;
+}

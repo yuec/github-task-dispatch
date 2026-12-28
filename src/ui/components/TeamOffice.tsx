@@ -19,12 +19,13 @@ import type {
   AgentRuntimeStatus,
   BindWindowTarget,
   HostRuntimeItem,
+  PendingRebindRecord,
   PoolMemberConfig,
   PoolMemberRuntimeState,
   RoleKind,
   SubscriptionConfig,
 } from '@/types';
-import { resolveRoleHostDisplay } from '@/lib/binding-status';
+import { findPendingRebind, formatPendingRebindLabel, resolveRoleHostDisplay } from '@/lib/binding-status';
 import {
   buildMemberBindTarget,
   buildRoleBindTarget,
@@ -52,6 +53,7 @@ export interface OfficeActions {
   controlOnline?: boolean;
   isThinClient?: boolean;
   conversationTitles?: Record<string, string>;
+  pendingRebinds?: PendingRebindRecord[];
   identifying?: boolean;
   onOpenTeam?: () => void;
   onIdentify?: () => void;
@@ -429,11 +431,13 @@ function MemberDesk({
   office,
   menuHandlers,
   reserveHostSlot,
+  reservePendingSlot,
 }: {
   desk: Desk;
   office: OfficeProps;
   menuHandlers: DeskMenuHandlers;
   reserveHostSlot: boolean;
+  reservePendingSlot: boolean;
 }) {
   const { agent, member, name, status, portrait, tasks } = desk;
   const { label, Icon } = statusMeta[status];
@@ -494,6 +498,9 @@ function MemberDesk({
 
   const detail = (isThisWindow ? '当前窗口，' : '') + name + '，' + label + hostNote + '，' + action.label;
   const avatar = resolveRoleBotAvatar(sub, office.channelAccountAvatars);
+  const pendingLabel = formatPendingRebindLabel(
+    findPendingRebind(office.pendingRebinds, agent.subscriptionId, member?.memberId || '')
+  );
   const hasQueue = !member && (agent.pendingTasks.length > 0 || (agent.role === 'control' && agent.pendingInboxCount > 0));
   const queue = hasQueue && <PendingBubble agent={agent} compact={tasks.length > 0} office={office} />;
 
@@ -570,6 +577,17 @@ function MemberDesk({
                 />
               )
             )}
+            {reservePendingSlot && (
+              pendingLabel ? (
+                <span className="gtd-office-host-slot mt-0.5 flex h-4 max-w-full min-w-0 items-center justify-center">
+                  <Badge variant="info" title={pendingLabel} data-pending-rebind={pendingLabel} className="h-4 max-w-full min-w-0 overflow-hidden px-1 py-0 text-[9px] leading-none">
+                    <span className="min-w-0 truncate">{pendingLabel}</span>
+                  </Badge>
+                </span>
+              ) : (
+                <span aria-hidden="true" data-pending-slot="placeholder" className="gtd-office-host-slot mt-0.5 block h-4 max-w-full" />
+              )
+            )}
           </span>
         </Button>
 
@@ -621,6 +639,9 @@ export function TeamOffice(props: OfficeProps) {
   };
   const hasAnyTargetHost = visible.some((desk) =>
     Boolean(resolveDeskHostTarget(desk, props.subscriptions, props.hostRuntimes, targetCtx).targetHostLabel)
+  );
+  const hasAnyPendingRebind = visible.some((desk) =>
+    Boolean(findPendingRebind(props.pendingRebinds, desk.agent.subscriptionId, desk.member?.memberId || ''))
   );
   const counts = (Object.keys(statusMeta) as AgentRuntimeStatus[])
     .map(status => ({ status, count: desks.filter(d => d.status === status).length }))
@@ -735,6 +756,7 @@ export function TeamOffice(props: OfficeProps) {
                 office={props}
                 menuHandlers={menuHandlers}
                 reserveHostSlot={hasAnyTargetHost}
+                reservePendingSlot={hasAnyPendingRebind}
               />
             ))}
           </div>

@@ -3,6 +3,7 @@ import type {
   DispatchLogItem,
   FactoryConfigDriftInfo,
   IdentityMismatchEntry,
+  PendingRebindRecord,
   RepoConfig,
   SubscriptionConfig,
   TaskItem,
@@ -289,6 +290,7 @@ export interface ScopedWorkspaceSlice {
   activeDispatchLogs: DispatchLogItem[];
   activeIdentityMismatches: Record<string, IdentityMismatchEntry>;
   activeFactoryDrift?: FactoryConfigDriftInfo;
+  activePendingRebinds: PendingRebindRecord[];
   activeWorkspaceLocalPath: string;
 }
 
@@ -325,6 +327,18 @@ export function deriveScopedWorkspaceSlice(
     effectiveScopeKey || targetRepo,
     state
   );
+  const cleanEffectiveScope =
+    parseScopeKeyUi(effectiveScopeKey)?.scopeKey || String(effectiveScopeKey || '').trim().toLowerCase();
+  const cleanTargetRepo = String(targetRepo || '').trim().toLowerCase();
+  const activePendingRebinds = (state?.pendingRebinds || []).filter((p) => {
+    if (!p || typeof p !== 'object') return false;
+    const pScope = parseScopeKeyUi(p.scopeKey)?.scopeKey || String(p.scopeKey || '').trim().toLowerCase();
+    if (cleanEffectiveScope) return Boolean(pScope && pScope === cleanEffectiveScope);
+    if (!isAmbig && cleanTargetRepo) {
+      return (parseScopeKeyUi(pScope)?.repo || '') === cleanTargetRepo;
+    }
+    return false;
+  });
   const ws = state?.workspaceContext;
   let activeWorkspaceLocalPath = '';
   if (ws && targetRepo) {
@@ -346,6 +360,7 @@ export function deriveScopedWorkspaceSlice(
     activeDispatchLogs: dispatchLogs,
     activeIdentityMismatches,
     activeFactoryDrift,
+    activePendingRebinds,
     activeWorkspaceLocalPath,
   };
 }
