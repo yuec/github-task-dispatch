@@ -586,4 +586,27 @@ test('plugin splits into 5 valid scenario skills and rules/AGENTS.md covers all 
   assert.equal(diagSkill.includes('--repo <owner/repo>'), true);
   assert.equal(channelSkill.includes('--repo <owner/repo>'), true);
   assert.equal(tasksSkill.includes('--repo <owner/repo>'), true);
+
+  // Control dispatches only (code & non-code) rule assertions: positive, negative, and order
+  assert.equal(
+    rulesContent.includes('is an active work request'),
+    false,
+    'rules/AGENTS.md must replace legacy blanket "is an active work request" wording'
+  );
+  assert.match(rulesContent, /Control dispatches only/);
+  assert.match(rulesContent, /Allowed directly in Control.*Q&A.*read-only troubleshooting.*Spec-Rev.*blocked_by.*stage:merge-queue/s);
+  assert.match(rulesContent, /Must delegate via GitHub Issue.*> 2`?\s*minutes.*non-code work.*docs.*scripts.*screenshots.*tutorials.*demo data.*config generation/s);
+  assert.match(rulesContent, /stage:plan.*stage:work/s);
+
+  const channelHeadingIdx = rulesContent.indexOf('## Control human channel messages');
+  const dispatchOnlyIdx = rulesContent.indexOf('Control dispatches only');
+  const channelSendIdx = rulesContent.indexOf('channel send');
+  const hostOnlyIdx = rulesContent.indexOf('host-only reply is incomplete');
+  assert.ok(
+    channelHeadingIdx >= 0 &&
+      dispatchOnlyIdx > channelHeadingIdx &&
+      channelSendIdx > dispatchOnlyIdx &&
+      hostOnlyIdx > channelSendIdx,
+    'rules/AGENTS.md must place dispatch-only rule inside Control channel section before channel send and completion check'
+  );
 });
