@@ -783,3 +783,129 @@ test('AC-4: stopSidecarFromLock verifies ownership against reused PIDs and exter
   assert.equal(isPidAlive(externalChild.pid), true, 'External unrelated process must remain untouched');
   assert.equal(isPidAlive(extDaemon.pid), true, 'External same-name daemon.mjs must remain untouched');
 });
+
+test('AC-4: early MCP exit refuses unverified lock PIDs (1s skew) while still cleaning up verified child Sidecar', async (t) => {
+  const dirA = makeTmpDir(t, 'gtd-early-unverified-a-');
+  const dirABeforeLock = makeTmpDir(t, 'gtd-early-before-lock-a-');
+  const dirAAlive = makeTmpDir(t, 'gtd-alive-unverified-a-');
+  const mcpA = startMcpStdioClient(t, { dataDir: dirA, hostId: 'codex' });
+  const mcpABeforeLock = startMcpStdioClient(t, { dataDir: dirABeforeLock, hostId: 'codex' });
+  const mcpAlive = startMcpStdioClient(t, { dataDir: dirAAlive, hostId: 'codex' });
+  await mcpA.init();
+  await mcpABeforeLock.init();
+  await mcpAlive.init();
+
+  // Wait >1s so B's daemon.mjs starts strictly after A's MCP initialization,
+  // allowing a spoofed lock in A with startedAt = B.startedAt - 1000 to still be >= A.createdAtMs.
+  await new Promise((r) => setTimeout(r, 1150));
+
+  const dirB = makeTmpDir(t, 'gtd-early-sidecar-b-');
+  saveConfig({ version: 1, dispatchEnabled: false, repos: [], subscriptions: [] }, path.join(dirB, 'config.json'));
+  const sidecarB = spawn(process.execPath, [DAEMON_SCRIPT_PATH], {
+    cwd: WORKTREE_ROOT,
+    detached: true,
+    stdio: 'ignore',
+    env: { ...process.env, GTD_HOST_ID: 'codex', GITHUB_TASK_DISPATCH_DATA_DIR: dirB },
+  });
+  registerOwnedSidecar(t, { dataDir: dirB, pid: sidecarB.pid, createdAtMs: Date.now() - 2000 });
+  const lockBPath = path.join(dirB, 'sidecar.lock');
+  const lockBDeadline = Date.now() + 5000;
+  while (!fs.existsSync(lockBPath) && Date.now() < lockBDeadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(fs.existsSync(lockBPath), true, 'Sidecar B must create sidecar.lock');
+  const lockB = JSON.parse(fs.readFileSync(lockBPath, 'utf8'));
+  assert.equal(Number(lockB.pid), sidecarB.pid);
+  const procB = inspectSidecarProcess(sidecarB.pid, { daemonScriptPath: DAEMON_SCRIPT_PATH });
+  assert.equal(procB.verified, true);
+  assert.notEqual(procB.ppid, mcpA.pid);
+  assert.notEqual(procB.ppid, mcpABeforeLock.pid);
+  assert.notEqual(procB.ppid, mcpAlive.pid);
+
+  const spoofedLock = (targetDir) => ({
+    pid: lockB.pid,
+    dataDir: targetDir,
+    startedAt: Number(lockB.startedAt) - 1000,
+    mode: 'host-managed',
+  });
+  fs.writeFileSync(path.join(dirA, 'sidecar.lock'), JSON.stringify(spoofedLock(dirA)));
+  fs.writeFileSync(path.join(dirAAlive, 'sidecar.lock'), JSON.stringify(spoofedLock(dirAAlive)));
+
+  // Kill mcpA and mcpABeforeLock BEFORE close() so mcpAliveCheck() is false and both spawnedPids & verifiedPids are empty.
+  // mcpABeforeLock also exits before sidecar.lock is written so blockedPids remains completely empty.
+  process.kill(mcpA.pid, 'SIGKILL');
+  process.kill(mcpABeforeLock.pid, 'SIGKILL');
+  const mcpExitDeadline = Date.now() + 3000;
+  while ((isPidAlive(mcpA.pid) || isPidAlive(mcpABeforeLock.pid)) && Date.now() < mcpExitDeadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(isPidAlive(mcpA.pid), false, 'mcpA must have exited before close()');
+  assert.equal(isPidAlive(mcpABeforeLock.pid), false, 'mcpABeforeLock must have exited before close()');
+  fs.writeFileSync(path.join(dirABeforeLock, 'sidecar.lock'), JSON.stringify(spoofedLock(dirABeforeLock)));
+
+  const dirUnverified = makeTmpDir(t, 'gtd-unverified-empty-');
+  registerOwnedSidecar(t, { dataDir: dirUnverified, createdAtMs: Number(lockB.startedAt) - 5000 });
+  fs.writeFileSync(
+    path.join(dirUnverified, 'sidecar.lock'),
+    JSON.stringify({ pid: lockB.pid, dataDir: dirUnverified, startedAt: Number(lockB.startedAt) - 1000, mode: 'host-managed' })
+  );
+
+  const dirVerifiedReuse = makeTmpDir(t, 'gtd-verified-reuse-');
+  const regReuse = registerOwnedSidecar(t, { dataDir: dirVerifiedReuse, createdAtMs: Number(lockB.startedAt) - 10_000 });
+  regReuse.verifiedPids.add(lockB.pid);
+  regReuse.verifiedInstances.set(lockB.pid, { pid: lockB.pid, startedAtMs: Number(lockB.startedAt) - 5000 });
+  fs.writeFileSync(
+    path.join(dirVerifiedReuse, 'sidecar.lock'),
+    JSON.stringify({ pid: lockB.pid, dataDir: dirVerifiedReuse, startedAt: Number(lockB.startedAt), mode: 'host-managed' })
+  );
+
+  const signalsToB = [];
+  const realProcessKill = process.kill;
+  process.kill = (pid, sig = 'SIGTERM') => {
+    if (sig !== 0 && pid === lockB.pid) {
+      signalsToB.push({ pid, sig });
+      return true;
+    }
+    return realProcessKill.call(process, pid, sig);
+  };
+  let unverifiedRes;
+  let reuseRes;
+  try {
+    await mcpA.close();
+    await mcpABeforeLock.close();
+    await mcpAlive.close();
+    unverifiedRes = await stopSidecarFromLock(dirUnverified);
+    reuseRes = await stopSidecarFromLock(dirVerifiedReuse);
+  } finally {
+    process.kill = realProcessKill;
+  }
+  assert.equal(unverifiedRes.stopped, false);
+  assert.equal(unverifiedRes.reason, 'pid_not_owned_by_client');
+  assert.equal(reuseRes.stopped, false);
+  assert.equal(reuseRes.reason, 'process_start_mismatch');
+  assert.equal(signalsToB.length, 0, 'Must send zero non-zero signals to unowned Sidecar B when MCP exited or remained alive');
+  assert.equal(isPidAlive(lockB.pid), true, 'Sidecar B must remain untouched');
+
+  // Positive control: a verified child Sidecar created by this test's MCP must still be cleaned up if MCP exits early.
+  const dirC = makeTmpDir(t, 'gtd-early-verified-c-');
+  const mcpC = startMcpStdioClient(t, { dataDir: dirC, hostId: 'codex' });
+  await mcpC.init();
+  const toggleC = parseToolPayload(await mcpC.rpc('tools/call', {
+    name: 'ui_action',
+    arguments: { action: 'ui_control_server_toggle', params: { enabled: true, scope: 'local' } },
+  }, 15_000));
+  assert.equal(toggleC.body?.ok, true);
+  const lockC = JSON.parse(fs.readFileSync(path.join(dirC, 'sidecar.lock'), 'utf8'));
+  assert.ok(Number.isInteger(lockC.pid) && isPidAlive(lockC.pid));
+
+  process.kill(mcpC.pid, 'SIGKILL');
+  const mcpCDeadline = Date.now() + 3000;
+  while (isPidAlive(mcpC.pid) && Date.now() < mcpCDeadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(isPidAlive(mcpC.pid), false, 'mcpC must have exited before close()');
+  assert.equal(isPidAlive(lockC.pid), true, 'Detached Sidecar C remains alive after MCP early exit until cleanup');
+
+  await mcpC.close();
+  assert.equal(isPidAlive(lockC.pid), false, 'Verified Sidecar C must still be terminated even when MCP exited early');
+});

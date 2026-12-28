@@ -131,9 +131,11 @@ export function registerOwnedSidecar(
       daemonScriptPath,
       spawnedPids: new Set(),
       verifiedPids: new Set(),
+      verifiedInstances: new Map(),
       blockedPids: new Set(),
       mcpAliveCheck: null,
       mcpPid: null,
+      activeClientToken: null,
     };
     ownedSidecarRegistry.set(resolvedDataDir, entry);
     if (t) {
@@ -154,6 +156,33 @@ export function registerOwnedSidecar(
   return entry;
 }
 
+async function terminateVerifiedSidecarPid(pid, dataDir, { killFn, isPidAliveFn }) {
+  try {
+    killFn(pid, 'SIGTERM');
+  } catch (err) {
+    if (err?.code === 'ESRCH') return { stopped: false, reason: 'not_alive', pid };
+    throw err;
+  }
+
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && isPidAliveFn(pid)) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  if (isPidAliveFn(pid)) {
+    try {
+      killFn(pid, 'SIGKILL');
+    } catch (err) {
+      if (err?.code !== 'ESRCH') throw err;
+    }
+    const killDeadline = Date.now() + 1000;
+    while (Date.now() < killDeadline && isPidAliveFn(pid)) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  assert.equal(isPidAliveFn(pid), false, `Managed daemon.mjs PID ${pid} for ${dataDir} must exit on cleanup`);
+  return { stopped: true, pid };
+}
+
 export async function stopSidecarFromLock(
   dataDir,
   {
@@ -165,8 +194,35 @@ export async function stopSidecarFromLock(
 ) {
   if (!dataDir) return { stopped: false, reason: 'missing_data_dir' };
   const resolvedDataDir = path.resolve(dataDir);
+  const owned = ownedSidecarRegistry.get(resolvedDataDir);
   const lockPath = path.join(resolvedDataDir, 'sidecar.lock');
-  if (!fs.existsSync(lockPath)) return { stopped: false, reason: 'no_lock' };
+  if (!fs.existsSync(lockPath)) {
+    // daemon.mjs deletes sidecar.lock just before process.exit(0); drain any tracked child PID still exiting.
+    if (owned) {
+      const trackedPids = [...new Set([...owned.spawnedPids, ...owned.verifiedPids])];
+      for (const trackedPid of trackedPids) {
+        if (!isPidAliveFn(trackedPid)) continue;
+        const proc = inspectProcessFn(trackedPid, {
+          daemonScriptPath: owned.daemonScriptPath || daemonScriptPath,
+        });
+        if (!proc?.verified || !Number.isFinite(proc.startedAtMs) || proc.startedAtMs < owned.createdAtMs - 2000) {
+          continue;
+        }
+        const verifiedRecord = owned.verifiedInstances?.get(trackedPid);
+        if (verifiedRecord && Math.abs(proc.startedAtMs - verifiedRecord.startedAtMs) > 2000) {
+          continue;
+        }
+        const exitWaitDeadline = Date.now() + 1500;
+        while (Date.now() < exitWaitDeadline && isPidAliveFn(trackedPid)) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        if (isPidAliveFn(trackedPid)) {
+          return terminateVerifiedSidecarPid(trackedPid, dataDir, { killFn, isPidAliveFn });
+        }
+      }
+    }
+    return { stopped: false, reason: 'no_lock' };
+  }
 
   let lockMeta = null;
   try {
@@ -194,7 +250,6 @@ export async function stopSidecarFromLock(
   }
 
   // Strictly limit cleanup to Sidecar instances created by this test for this dataDir.
-  const owned = ownedSidecarRegistry.get(resolvedDataDir);
   if (!owned) {
     return { stopped: false, reason: 'not_owned_by_test', pid };
   }
@@ -227,40 +282,34 @@ export async function stopSidecarFromLock(
   if (proc.startedAtMs > startedAt + 2000 || startedAt - proc.startedAtMs > 15_000) {
     return { stopped: false, reason: 'process_start_mismatch', pid };
   }
-  if (owned.spawnedPids.size === 0 && owned.verifiedPids.size > 0 && !owned.verifiedPids.has(pid)) {
+  const spawnedByTest = owned.spawnedPids.has(pid);
+  const verifiedRecord = owned.verifiedInstances?.get(pid) || null;
+  if (
+    owned.verifiedPids.has(pid) &&
+    verifiedRecord &&
+    Math.abs(proc.startedAtMs - verifiedRecord.startedAtMs) > 2000
+  ) {
+    return { stopped: false, reason: 'process_start_mismatch', pid };
+  }
+  const verifiedByTest = owned.verifiedPids.has(pid);
+  if (owned.spawnedPids.size === 0 && owned.verifiedPids.size > 0 && !verifiedByTest) {
     return { stopped: false, reason: 'pid_not_owned_by_client', pid };
   }
-  if (typeof owned.mcpAliveCheck === 'function' && owned.mcpAliveCheck()) {
+  const mcpAlive = typeof owned.mcpAliveCheck === 'function' && owned.mcpAliveCheck();
+  if (mcpAlive) {
     const parentPid = typeof owned.mcpPid === 'function' ? owned.mcpPid() : 0;
     if (!parentPid || proc.ppid !== parentPid) {
       return { stopped: false, reason: 'pid_not_owned_by_client', pid };
     }
+    if (!spawnedByTest && !verifiedByTest) {
+      owned.verifiedPids.add(pid);
+      owned.verifiedInstances?.set(pid, { pid, startedAtMs: proc.startedAtMs });
+    }
+  } else if (!spawnedByTest && !verifiedByTest) {
+    return { stopped: false, reason: 'pid_not_owned_by_client', pid };
   }
 
-  try {
-    killFn(pid, 'SIGTERM');
-  } catch (err) {
-    if (err?.code === 'ESRCH') return { stopped: false, reason: 'not_alive', pid };
-    throw err;
-  }
-
-  const deadline = Date.now() + 2000;
-  while (Date.now() < deadline && isPidAliveFn(pid)) {
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  if (isPidAliveFn(pid)) {
-    try {
-      killFn(pid, 'SIGKILL');
-    } catch (err) {
-      if (err?.code !== 'ESRCH') throw err;
-    }
-    const killDeadline = Date.now() + 1000;
-    while (Date.now() < killDeadline && isPidAliveFn(pid)) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
-  }
-  assert.equal(isPidAliveFn(pid), false, `Managed daemon.mjs PID ${pid} for ${dataDir} must exit on cleanup`);
-  return { stopped: true, pid };
+  return terminateVerifiedSidecarPid(pid, dataDir, { killFn, isPidAliveFn });
 }
 
 export function makeTmpDir(t, prefix = 'gtd-ctrl-act-') {
@@ -284,8 +333,11 @@ export function startMcpStdioClient(t, { dataDir, hostId = 'antigravity', extraE
     createdAtMs: Date.now(),
     daemonScriptPath: DAEMON_SCRIPT_PATH,
   });
+  const clientToken = Symbol('mcpClient');
   owned.verifiedPids.clear();
+  owned.verifiedInstances?.clear();
   owned.blockedPids.clear();
+  owned.activeClientToken = clientToken;
 
   const child = spawn(process.execPath, [MCP_SERVER_PATH], {
     cwd: WORKTREE_ROOT,
@@ -303,8 +355,74 @@ export function startMcpStdioClient(t, { dataDir, hostId = 'antigravity', extraE
   owned.mcpAliveCheck = () => child.exitCode === null && child.signalCode === null;
   owned.mcpPid = () => child.pid;
   onCleanup(t, () => {
-    ownedSidecarRegistry.delete(resolvedDataDir);
+    if (ownedSidecarRegistry.get(resolvedDataDir)?.activeClientToken === clientToken) {
+      ownedSidecarRegistry.delete(resolvedDataDir);
+    }
   });
+
+  let watcher = null;
+  const stopWatcher = () => {
+    if (watcher) {
+      try {
+        watcher.close();
+      } catch (err) {
+        assert.match(String(err?.code || err), /ENOENT|EBADF/);
+      }
+      watcher = null;
+    }
+  };
+  // Record child-owned Sidecar identity while MCP is still alive so cleanup still succeeds if MCP exits early,
+  // while refusing to signal any unverified lock PID once MCP is already dead.
+  const captureVerifiedSidecar = () => {
+    if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
+    const lockPath = path.join(resolvedDataDir, 'sidecar.lock');
+    if (!fs.existsSync(lockPath)) return;
+    try {
+      const lockMeta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      const lockPid = Number(lockMeta?.pid);
+      if (!Number.isInteger(lockPid) || lockPid <= 0 || lockPid === process.pid) return;
+      if (typeof lockMeta.dataDir !== 'string' || !lockMeta.dataDir.trim()) return;
+      if (path.resolve(lockMeta.dataDir) !== resolvedDataDir) return;
+      const startedAt = Number(lockMeta.startedAt);
+      if (!Number.isFinite(startedAt) || startedAt < owned.createdAtMs - 2000) return;
+      if (!isPidAlive(lockPid)) return;
+      const proc = inspectSidecarProcess(lockPid, { daemonScriptPath: DAEMON_SCRIPT_PATH });
+      if (!proc.verified) return;
+      if (proc.ppid === child.pid) {
+        if (
+          Number.isFinite(proc.startedAtMs) &&
+          proc.startedAtMs >= owned.createdAtMs - 2000 &&
+          proc.startedAtMs <= startedAt + 2000 &&
+          startedAt - proc.startedAtMs <= 15_000
+        ) {
+          owned.verifiedPids.add(lockPid);
+          owned.verifiedInstances?.set(lockPid, { pid: lockPid, startedAtMs: proc.startedAtMs });
+        }
+      } else if (proc.ppid && proc.ppid !== child.pid) {
+        owned.blockedPids.add(lockPid);
+      }
+    } catch (err) {
+      assert.ok(
+        err instanceof SyntaxError || err?.code === 'ENOENT',
+        `Unexpected sidecar.lock read error: ${err?.message || err}`
+      );
+    }
+  };
+  const ensureWatcher = () => {
+    if (watcher || child.exitCode !== null || child.signalCode !== null) return;
+    if (!fs.existsSync(resolvedDataDir)) return;
+    try {
+      watcher = fs.watch(resolvedDataDir, (_event, filename) => {
+        if (!filename || filename === 'sidecar.lock') captureVerifiedSidecar();
+      });
+      watcher.on('error', () => stopWatcher());
+      watcher.unref?.();
+    } catch {
+      watcher = null;
+    }
+  };
+  ensureWatcher();
+  child.once('exit', stopWatcher);
 
   let stdoutBuf = '';
   const pending = new Map();
@@ -322,6 +440,8 @@ export function startMcpStdioClient(t, { dataDir, hostId = 'antigravity', extraE
         const entry = pending.get(msg.id);
         pending.delete(msg.id);
         clearTimeout(entry.timer);
+        ensureWatcher();
+        captureVerifiedSidecar();
         entry.resolve(msg);
       }
     }
@@ -332,28 +452,7 @@ export function startMcpStdioClient(t, { dataDir, hostId = 'antigravity', extraE
     if (!closePromise) {
       closePromise = (async () => {
         // Capture child-to-daemon parentship before terminating MCP (detached daemon reparents to PID 1 on MCP exit).
-        if (child.exitCode === null && child.signalCode === null && child.pid) {
-          const lockPath = path.join(resolvedDataDir, 'sidecar.lock');
-          if (fs.existsSync(lockPath)) {
-            try {
-              const lockMeta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-              const lockPid = Number(lockMeta?.pid);
-              if (Number.isInteger(lockPid) && lockPid > 0 && isPidAlive(lockPid)) {
-                const proc = inspectSidecarProcess(lockPid, { daemonScriptPath: DAEMON_SCRIPT_PATH });
-                if (proc.verified && proc.ppid === child.pid) {
-                  owned.verifiedPids.add(lockPid);
-                } else if (proc.verified && proc.ppid && proc.ppid !== child.pid) {
-                  owned.blockedPids.add(lockPid);
-                }
-              }
-            } catch (err) {
-              assert.ok(
-                err instanceof SyntaxError || err?.code === 'ENOENT',
-                `Unexpected sidecar.lock read error: ${err?.message || err}`
-              );
-            }
-          }
-        }
+        captureVerifiedSidecar();
         await new Promise((resolve) => {
           if (child.exitCode !== null || child.signalCode !== null) return resolve();
           const timer = setTimeout(() => {
@@ -363,6 +462,7 @@ export function startMcpStdioClient(t, { dataDir, hostId = 'antigravity', extraE
           child.once('exit', () => { clearTimeout(timer); resolve(); });
           try { child.stdin.end(); child.kill('SIGTERM'); } catch { resolve(); }
         });
+        stopWatcher();
         await stopSidecarFromLock(resolvedDataDir);
       })();
     }
@@ -379,6 +479,7 @@ export function startMcpStdioClient(t, { dataDir, hostId = 'antigravity', extraE
     });
 
   return {
+    pid: child.pid,
     rpc,
     close,
     async init() {
