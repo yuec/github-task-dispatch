@@ -247,9 +247,12 @@ export function listRepoItems(conn, opts = {}) {
     );
     params.push(cleanAssignee);
   }
+  const unlimited = limit === null || limit === Infinity;
   const sql = `SELECT * FROM repo_items ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-    ORDER BY priority_rank ASC, updated_at_ms DESC LIMIT ?`;
-  params.push(Math.max(1, Math.min(500, Number(limit) || 200)));
+    ORDER BY priority_rank ASC, updated_at_ms DESC${unlimited ? '' : ' LIMIT ?'}`;
+  if (!unlimited) {
+    params.push(Math.max(1, Math.min(500, Number(limit) || 200)));
+  }
   return conn.prepare(sql).all(...params).map((r) => hydrateItem(r));
 }
 
@@ -299,17 +302,17 @@ export function upsertRepoEvents(conn, scopeInput, number, events = []) {
 
 export function listRepoEvents(conn, scopeInput, number, { limit = 200 } = {}) {
   const scope = requireScopeParts(scopeInput, 'listRepoEvents');
-  return conn
-    .prepare(
-      `SELECT * FROM repo_events WHERE scope_key = ? AND number = ?
-       ORDER BY created_at_ms ASC, event_uid ASC LIMIT ?`
-    )
-    .all(scope.scopeKey, Number(number), limit)
-    .map((r) => ({
-      ...r,
-      is_bot: Boolean(r.is_bot),
-      metadata: parseJsonSafe(r.metadata_json, {}),
-    }));
+  const unlimited = limit === null || limit === Infinity;
+  const sql = `SELECT * FROM repo_events WHERE scope_key = ? AND number = ?
+       ORDER BY created_at_ms ASC, event_uid ASC${unlimited ? '' : ' LIMIT ?'}`;
+  const rows = unlimited
+    ? conn.prepare(sql).all(scope.scopeKey, Number(number))
+    : conn.prepare(sql).all(scope.scopeKey, Number(number), Math.max(1, Number(limit) || 200));
+  return rows.map((r) => ({
+    ...r,
+    is_bot: Boolean(r.is_bot),
+    metadata: parseJsonSafe(r.metadata_json, {}),
+  }));
 }
 
 // ---------- GitHub Project Mirrors ----------

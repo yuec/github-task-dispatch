@@ -8,7 +8,10 @@ import { getChannelSecret } from '../secret-store.mjs';
 import { extractLinkedIssueNumbers, isSharedTaskThread, resolveTaskThreadAnchor } from './anchoring.mjs';
 import { resolveThreadHumanTargetMessageIds, trySetReactionState } from './assistant-state.mjs';
 import { getDefaultDecisionOptions, resolveDecisionSplitLabel } from './decision-options.mjs';
-import { evaluateHumanGateSuppression } from './human-gate-suppression.mjs';
+import {
+  clearHumanGateSuppressedEpoch,
+  evaluateHumanGateEscalationState,
+} from './human-gate-suppression.mjs';
 import { sendControlChannelMessage } from './messaging.mjs';
 
 export const PROGRESS_CARD_STAGES = new Set([
@@ -263,10 +266,11 @@ export async function pushControlEscalationsForRepo(
 
   const items = Array.isArray(allRepoItems)
     ? allRepoItems
-    : db.listRepoItems({ scopeKey, limit: 300 });
+    : db.listRepoItems({ scopeKey, limit: null });
   if (items.length === 0) {
     return [];
   }
+  const prsByScopeCache = new Map();
 
   const itemsByRepoNum = new Map();
   for (const item of items) {
@@ -302,33 +306,32 @@ export async function pushControlEscalationsForRepo(
 
         if (!eligible) {
           if (prev.is_active) {
-            db.setLabelEpoch(
-              sub.id,
-              itemScope,
-              num,
-              ruleKey,
-              { isActive: false, epoch: prev.epoch },
-              nowMs
-            );
+            db.setLabelEpoch(sub.id, itemScope, num, ruleKey, { isActive: false, epoch: prev.epoch }, nowMs);
+          }
+          if (s === 'stage:human-gate') {
+            clearHumanGateSuppressedEpoch(db, sub.id, itemScope, num, nowMs);
           }
           continue;
         }
 
-        if (prev.is_active) {
-          continue;
-        }
-
-        if (
-          s === 'stage:human-gate' &&
-          evaluateHumanGateSuppression({
+        let nextEpoch = Number(prev.epoch || 0) + 1;
+        let escalationEvents = events;
+        if (s === 'stage:human-gate') {
+          const gateState = evaluateHumanGateEscalationState({
+            db,
+            subId: sub.id,
+            itemScope,
             item,
-            events,
-            allRepoItems: items,
-            scopeKey: itemScopeKey,
-          }).suppressed
-        ) {
-          const nextEpoch = Number(prev.epoch || 0) + 1;
-          db.setLabelEpoch(sub.id, itemScope, num, ruleKey, { isActive: true, epoch: nextEpoch }, nowMs);
+            items,
+            fallbackEvents: events,
+            prevEpoch: prev,
+            nowMs,
+            prsByScopeCache,
+          });
+          if (gateState.action === 'skip') continue;
+          nextEpoch = gateState.nextEpoch;
+          escalationEvents = gateState.events;
+        } else if (prev.is_active) {
           continue;
         }
 
@@ -365,7 +368,6 @@ export async function pushControlEscalationsForRepo(
           }
         }
 
-        const nextEpoch = Number(prev.epoch || 0) + 1;
         const eventMarker = String(item.updated_at_iso || item.updated_at_ms || `e${nextEpoch}`);
         const dedupKey = `esc:${sub.id}:${itemScopeKey}#${num}:${s}:e${nextEpoch}:${eventMarker}`;
 
@@ -411,7 +413,7 @@ export async function pushControlEscalationsForRepo(
               s === 'stage:human-gate' || s === 'stage:blocked'
                 ? getDefaultDecisionOptions(s, { item, signals })
                 : [],
-            text: formatControlEscalationMessage(item, signals, events),
+            text: formatControlEscalationMessage(item, signals, escalationEvents),
             nowMs,
             fetchFn,
             secretsPath,
@@ -427,14 +429,10 @@ export async function pushControlEscalationsForRepo(
                 },
                 nowMs
               );
-              db.setLabelEpoch(
-                sub.id,
-                itemScope,
-                num,
-                ruleKey,
-                { isActive: true, epoch: nextEpoch },
-                nowMs
-              );
+              db.setLabelEpoch(sub.id, itemScope, num, ruleKey, { isActive: true, epoch: nextEpoch }, nowMs);
+              if (s === 'stage:human-gate') {
+                clearHumanGateSuppressedEpoch(db, sub.id, itemScope, num, nowMs, nextEpoch);
+              }
             },
           });
           const finalThreadId = String(
@@ -451,14 +449,10 @@ export async function pushControlEscalationsForRepo(
               },
               nowMs
             );
-            db.setLabelEpoch(
-              sub.id,
-              itemScope,
-              num,
-              ruleKey,
-              { isActive: true, epoch: nextEpoch },
-              nowMs
-            );
+            db.setLabelEpoch(sub.id, itemScope, num, ruleKey, { isActive: true, epoch: nextEpoch }, nowMs);
+            if (s === 'stage:human-gate') {
+              clearHumanGateSuppressedEpoch(db, sub.id, itemScope, num, nowMs, nextEpoch);
+            }
           }
           results.push({
             subscriptionId: sub.id,

@@ -16,6 +16,7 @@ import {
   renderControlPlaybook,
   renderJudgePlaybook,
 } from '../src/shared/factory-init.mjs';
+import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
 
 function makeTempEnv(prefix = 'gtd-hg-suppress-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -574,5 +575,581 @@ test('AC-4: Control and Judge playbook templates forbid re-attaching stage:human
 
   for (const md of [controlMd, judgeMd]) {
     assert.equal(md.includes('\u00b7'), false);
+  }
+});
+
+const mockExecFn = async () => ({
+  stdout: JSON.stringify({ conversationId: 'conv-ctrl' }),
+  stderr: '',
+});
+
+test('AC-1/2/3 boundary: evaluateAndDispatchRepo reads >200 events and >300 repo items without truncation', async () => {
+  const scopeKey = 'github.com|default|acme/app';
+
+  // Case 1a & 1b: Body approved; 200th vs 201st comment revokes -> both must push 1 card
+  for (const totalComments of [200, 201]) {
+    const env = makeTempEnv(`gtd-hg-ev-revoke-${totalComments}-`);
+    try {
+      const db = new DispatchDb(env.dbPath);
+      const { cfg } = setupControlRepo(env, 'acme/app');
+      const { posted, fetchFn } = createSlackMockFetch();
+      db.upsertRepoItem({
+        scopeKey,
+        repo: 'acme/app',
+        number: 1,
+        kind: 'issue',
+        title: `Revoked at #${totalComments}`,
+        body: '<!-- gtd:approved {"by":"lead"} -->',
+        state: 'open',
+        stage: 'stage:human-gate',
+        priority: 'P0',
+        priority_rank: 0,
+        labels: ['stage:human-gate', 'P0'],
+        updated_at_iso: '2026-12-28T04:00:00Z',
+        updated_at_ms: 4_000_000,
+      });
+      const events = [];
+      for (let i = 1; i <= totalComments; i += 1) {
+        events.push({
+          event_uid: `c-${i}`,
+          event_type: 'comment',
+          author_login: 'reviewer',
+          body: i === totalComments ? '<!-- gtd:approved {"status":"revoked"} -->' : `Chatter ${i}`,
+          created_at_ms: 1000 + i,
+        });
+      }
+      db.upsertRepoEvents(scopeKey, 1, events);
+
+      const res = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+        nowMs: 50_000,
+        execFn: mockExecFn,
+        fetchFn,
+        secretsPath: env.secretsPath,
+      });
+      const humanGatePushes = res.escalations.filter(
+        (e) => e.number === 1 && e.stage === 'stage:human-gate' && e.status === 'sent'
+      );
+      assert.equal(humanGatePushes.length, 1, `Expected 1 push when comment #${totalComments} revokes`);
+      assert.equal(posted.length, 1);
+      assert.match(posted[0].text, /\[需要人工审批\]/);
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // Case 2a & 2b: 200th vs 201st comment first approves -> both must push 0 cards
+  for (const totalComments of [200, 201]) {
+    const env = makeTempEnv(`gtd-hg-ev-approve-${totalComments}-`);
+    try {
+      const db = new DispatchDb(env.dbPath);
+      const { cfg } = setupControlRepo(env, 'acme/app');
+      const { posted, fetchFn } = createSlackMockFetch();
+      db.upsertRepoItem({
+        scopeKey,
+        repo: 'acme/app',
+        number: 1,
+        kind: 'issue',
+        title: `Approved at #${totalComments}`,
+        body: 'Spec-Rev: r1',
+        state: 'open',
+        stage: 'stage:human-gate',
+        priority: 'P0',
+        priority_rank: 0,
+        labels: ['stage:human-gate', 'P0'],
+        updated_at_iso: '2026-12-28T04:00:00Z',
+        updated_at_ms: 4_000_000,
+      });
+      const events = [];
+      for (let i = 1; i <= totalComments; i += 1) {
+        events.push({
+          event_uid: `c-${i}`,
+          event_type: 'comment',
+          author_login: 'reviewer',
+          body: i === totalComments ? '<!-- gtd:approved {"by":"lead"} -->' : `Chatter ${i}`,
+          created_at_ms: 1000 + i,
+        });
+      }
+      db.upsertRepoEvents(scopeKey, 1, events);
+
+      const res = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+        nowMs: 50_000,
+        execFn: mockExecFn,
+        fetchFn,
+        secretsPath: env.secretsPath,
+      });
+      assert.equal(res.escalations.length, 0, `Expected 0 pushes when comment #${totalComments} approves`);
+      assert.equal(posted.length, 0);
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // Case 3a & 3b: Merged PR + open linked PR at position 300 vs 301 -> both must push 1 card
+  for (const totalItems of [300, 301]) {
+    const env = makeTempEnv(`gtd-hg-pr-open-${totalItems}-`);
+    try {
+      const db = new DispatchDb(env.dbPath);
+      const { cfg } = setupControlRepo(env, 'acme/app');
+      const { posted, fetchFn } = createSlackMockFetch();
+      // Issue #1 is always ranked 1st (P0, newest)
+      db.upsertRepoItem({
+        scopeKey,
+        repo: 'acme/app',
+        number: 1,
+        kind: 'issue',
+        title: 'Target issue with merged + open PR',
+        body: 'Spec-Rev: r1',
+        state: 'open',
+        stage: 'stage:human-gate',
+        priority: 'P0',
+        priority_rank: 0,
+        labels: ['stage:human-gate', 'P0'],
+        updated_at_iso: '2026-12-28T05:00:00Z',
+        updated_at_ms: 5_000_000,
+      });
+      // Merged linked PR at rank 2
+      db.upsertRepoItem({
+        scopeKey,
+        repo: 'acme/app',
+        number: 2,
+        kind: 'pr',
+        title: 'Part 1 (#1)',
+        body: 'Closes #1',
+        state: 'closed',
+        is_merged: true,
+        priority: 'P1',
+        priority_rank: 1,
+        labels: ['P1'],
+        updated_at_iso: '2026-12-28T04:59:00Z',
+        updated_at_ms: 4_999_000,
+      });
+      // Filler closed items from 3 .. totalItems - 1
+      for (let i = 3; i < totalItems; i += 1) {
+        db.upsertRepoItem({
+          scopeKey,
+          repo: 'acme/app',
+          number: i,
+          kind: 'pr',
+          title: `Unrelated PR #${i}`,
+          body: 'Unrelated',
+          state: 'closed',
+          is_merged: false,
+          priority: 'P2',
+          priority_rank: 2,
+          labels: ['P2'],
+          updated_at_iso: '2026-12-28T03:00:00Z',
+          updated_at_ms: 3_000_000 - i,
+        });
+      }
+      // Open linked PR at exact rank = totalItems
+      db.upsertRepoItem({
+        scopeKey,
+        repo: 'acme/app',
+        number: totalItems,
+        kind: 'pr',
+        title: 'Part 2 (#1)',
+        body: 'Closes #1',
+        state: 'open',
+        is_merged: false,
+        priority: 'P3',
+        priority_rank: 3,
+        labels: ['P3'],
+        updated_at_iso: '2026-12-28T01:00:00Z',
+        updated_at_ms: 1_000_000,
+      });
+
+      const res = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+        nowMs: 50_000,
+        execFn: mockExecFn,
+        fetchFn,
+        secretsPath: env.secretsPath,
+      });
+      const humanGatePushes = res.escalations.filter(
+        (e) => e.number === 1 && e.stage === 'stage:human-gate' && e.status === 'sent'
+      );
+      assert.equal(
+        humanGatePushes.length,
+        1,
+        `Expected 1 push when open linked PR is at position ${totalItems}`
+      );
+      assert.equal(posted.length, 1);
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // Case 4a & 4b: Sole merged linked PR at position 300 vs 301 -> both must push 0 cards
+  for (const totalItems of [300, 301]) {
+    const env = makeTempEnv(`gtd-hg-pr-merged-${totalItems}-`);
+    try {
+      const db = new DispatchDb(env.dbPath);
+      const { cfg } = setupControlRepo(env, 'acme/app');
+      const { posted, fetchFn } = createSlackMockFetch();
+      db.upsertRepoItem({
+        scopeKey,
+        repo: 'acme/app',
+        number: 1,
+        kind: 'issue',
+        title: 'Target issue with sole merged PR at tail',
+        body: 'Spec-Rev: r1',
+        state: 'open',
+        stage: 'stage:human-gate',
+        priority: 'P0',
+        priority_rank: 0,
+        labels: ['stage:human-gate', 'P0'],
+        updated_at_iso: '2026-12-28T05:00:00Z',
+        updated_at_ms: 5_000_000,
+      });
+      for (let i = 2; i < totalItems; i += 1) {
+        db.upsertRepoItem({
+          scopeKey,
+          repo: 'acme/app',
+          number: i,
+          kind: 'pr',
+          title: `Unrelated PR #${i}`,
+          body: 'Unrelated',
+          state: 'closed',
+          is_merged: false,
+          priority: 'P2',
+          priority_rank: 2,
+          labels: ['P2'],
+          updated_at_iso: '2026-12-28T03:00:00Z',
+          updated_at_ms: 3_000_000 - i,
+        });
+      }
+      db.upsertRepoItem({
+        scopeKey,
+        repo: 'acme/app',
+        number: totalItems,
+        kind: 'pr',
+        title: 'Sole merged PR (#1)',
+        body: 'Closes #1',
+        state: 'closed',
+        is_merged: true,
+        priority: 'P3',
+        priority_rank: 3,
+        labels: ['P3'],
+        updated_at_iso: '2026-12-28T01:00:00Z',
+        updated_at_ms: 1_000_000,
+      });
+
+      const res = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+        nowMs: 50_000,
+        execFn: mockExecFn,
+        fetchFn,
+        secretsPath: env.secretsPath,
+      });
+      assert.equal(
+        res.escalations.length,
+        0,
+        `Expected 0 pushes when sole merged PR is at position ${totalItems}`
+      );
+      assert.equal(posted.length, 0);
+    } finally {
+      env.cleanup();
+    }
+  }
+});
+
+test('AC-3 dynamic re-evaluation: unsuppressing via revocation or new open PR pushes once, steady polls stay quiet, and done/blocked keep working', async () => {
+  const env = makeTempEnv('gtd-hg-unsuppress-');
+  try {
+    const db = new DispatchDb(env.dbPath);
+    const { cfg } = setupControlRepo(env, 'acme/app');
+    const scopeKey = 'github.com|default|acme/app';
+    const { posted, fetchFn } = createSlackMockFetch();
+
+    // Issue #60: initially suppressed by body approval
+    db.upsertRepoItem({
+      scopeKey,
+      repo: 'acme/app',
+      number: 60,
+      kind: 'issue',
+      title: 'Body-approved issue later revoked',
+      body: '<!-- gtd:approved {"by":"lead"} -->',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P1'],
+      updated_at_iso: '2026-12-28T01:00:00Z',
+      updated_at_ms: 1_000_000,
+    });
+
+    // Issue #70: initially suppressed by sole merged linked PR #71
+    db.upsertRepoItem({
+      scopeKey,
+      repo: 'acme/app',
+      number: 70,
+      kind: 'issue',
+      title: 'Merged-PR issue later gets new open PR',
+      body: 'Spec-Rev: r1',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P1'],
+      updated_at_iso: '2026-12-28T01:00:00Z',
+      updated_at_ms: 1_000_000,
+    });
+    db.upsertRepoItem({
+      scopeKey,
+      repo: 'acme/app',
+      number: 71,
+      kind: 'pr',
+      title: 'Merged PR (#70)',
+      body: 'Closes #70',
+      state: 'closed',
+      is_merged: true,
+      labels: [],
+      updated_at_iso: '2026-12-28T01:00:00Z',
+      updated_at_ms: 1_000_000,
+    });
+
+    // Round 1: both suppressed -> 0 pushes
+    const r1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: 10_000,
+      execFn: mockExecFn,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    assert.equal(r1.escalations.length, 0);
+    assert.equal(posted.length, 0);
+
+    // Append revocation comment to #60 (keeping stage:human-gate) and open PR #72 for #70 (without changing #70 updated_at)
+    db.upsertRepoEvents(scopeKey, 60, [
+      {
+        event_uid: 'c-60-revoke',
+        event_type: 'comment',
+        author_login: 'lead',
+        body: 'Needs another look\n<!-- gtd:approved {"status":"revoked"} -->',
+        created_at_ms: 20_000,
+      },
+    ]);
+    db.upsertRepoItem({
+      ...db.getRepoItem(scopeKey, 60),
+      updated_at_iso: '2026-12-28T01:02:00Z',
+      updated_at_ms: 1_020_000,
+    });
+    db.upsertRepoItem({
+      scopeKey,
+      repo: 'acme/app',
+      number: 72,
+      kind: 'pr',
+      title: 'Follow-up open PR (#70)',
+      body: 'Fixes #70',
+      state: 'open',
+      is_merged: false,
+      labels: [],
+      updated_at_iso: '2026-12-28T01:02:00Z',
+      updated_at_ms: 1_020_000,
+    });
+
+    // Round 2: both unsuppressed -> 1 card each
+    const r2 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: 30_000,
+      execFn: mockExecFn,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    assert.deepEqual(
+      r2.escalations.map((e) => `${e.number}:${e.stage}:${e.status}`).sort(),
+      ['60:stage:human-gate:sent', '70:stage:human-gate:sent']
+    );
+    assert.equal(posted.length, 2);
+
+    // Round 3: steady poll (still stage:human-gate, even with new chatter) -> 0 additional cards
+    db.upsertRepoItem({
+      ...db.getRepoItem(scopeKey, 60),
+      updated_at_iso: '2026-12-28T01:03:00Z',
+      updated_at_ms: 1_030_000,
+    });
+    const r3 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: 40_000,
+      execFn: mockExecFn,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    assert.equal(r3.escalations.length, 0);
+    assert.equal(posted.length, 2);
+
+    // Round 4: #60 -> stage:done (closed), #70 -> stage:blocked (open) -> both notify normally
+    db.upsertRepoItem({
+      ...db.getRepoItem(scopeKey, 60),
+      state: 'closed',
+      stage: 'stage:done',
+      labels: ['stage:done', 'P1'],
+      updated_at_iso: '2026-12-28T01:05:00Z',
+      updated_at_ms: 1_050_000,
+    });
+    db.upsertRepoItem({
+      ...db.getRepoItem(scopeKey, 70),
+      state: 'open',
+      stage: 'stage:blocked',
+      labels: ['stage:blocked', 'P1'],
+      updated_at_iso: '2026-12-28T01:05:00Z',
+      updated_at_ms: 1_050_000,
+    });
+    const r4 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: 50_000,
+      execFn: mockExecFn,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    assert.deepEqual(
+      r4.escalations.map((e) => `${e.number}:${e.stage}:${e.status}`).sort(),
+      ['60:stage:done:sent', '70:stage:blocked:sent']
+    );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('AC-3 code boundaries & event validity: indented code, blockquoted tilde fences, unclosed fences, and DISMISSED reviews do not suppress', async () => {
+  // Unit assertions for strict code-region stripping and event filtering
+  assert.equal(
+    hasApprovedHumanGateMarker({ body: 'Example:\n\n    <!-- gtd:approved -->' }, []),
+    false
+  );
+  assert.equal(
+    hasApprovedHumanGateMarker({ body: '    <!-- gtd:approved {"by":"lead"} -->' }, []),
+    false
+  );
+  assert.equal(
+    hasApprovedHumanGateMarker({ body: '\t<!-- gtd:approved -->' }, []),
+    false
+  );
+  assert.equal(
+    hasApprovedHumanGateMarker(
+      { body: '> ~~~\n> <!-- gtd:approved {"by":"lead"} -->\n> ~~~' },
+      []
+    ),
+    false
+  );
+  assert.equal(
+    hasApprovedHumanGateMarker({ body: '```md\n<!-- gtd:approved -->' }, []),
+    false
+  );
+  assert.equal(
+    hasApprovedHumanGateMarker({ body: '> ~~~\n> <!-- gtd:approved -->' }, []),
+    false
+  );
+  // Real approval inside list continuation still works
+  assert.equal(
+    hasApprovedHumanGateMarker({ body: '- Approved:\n  <!-- gtd:approved -->' }, []),
+    true
+  );
+  // DISMISSED and PENDING reviews must be ignored; APPROVED/COMMENTED reviews work
+  assert.equal(
+    hasApprovedHumanGateMarker(
+      { body: 'Spec-Rev: r1' },
+      [{ event_type: 'review', review_state: 'DISMISSED', body: '<!-- gtd:approved -->' }]
+    ),
+    false
+  );
+  assert.equal(
+    hasApprovedHumanGateMarker(
+      { body: 'Spec-Rev: r1' },
+      [{ event_type: 'review', review_state: 'PENDING', body: '<!-- gtd:approved -->' }]
+    ),
+    false
+  );
+  assert.equal(
+    hasApprovedHumanGateMarker(
+      { body: 'Spec-Rev: r1' },
+      [{ event_type: 'review', review_state: 'APPROVED', body: '<!-- gtd:approved -->' }]
+    ),
+    true
+  );
+
+  // Full evaluateAndDispatchRepo integration for all 4 cases
+  const env = makeTempEnv('gtd-hg-md-events-');
+  try {
+    const db = new DispatchDb(env.dbPath);
+    const { cfg } = setupControlRepo(env, 'acme/app');
+    const scopeKey = 'github.com|default|acme/app';
+    const { posted, fetchFn } = createSlackMockFetch();
+
+    // 1. 4-space indented code block
+    db.upsertRepoItem({
+      scopeKey,
+      repo: 'acme/app',
+      number: 81,
+      kind: 'issue',
+      title: 'Indented code example',
+      body: 'Usage:\n\n    <!-- gtd:approved {"by":"example"} -->',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P1'],
+      updated_at_iso: '2026-12-28T03:00:00Z',
+    });
+
+    // 2. Blockquoted tilde fence
+    db.upsertRepoItem({
+      scopeKey,
+      repo: 'acme/app',
+      number: 82,
+      kind: 'issue',
+      title: 'Blockquoted tilde fence',
+      body: '> ~~~md\n> <!-- gtd:approved -->\n> ~~~',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P1'],
+      updated_at_iso: '2026-12-28T03:00:00Z',
+    });
+
+    // 3. Unclosed fence extending to EOF
+    db.upsertRepoItem({
+      scopeKey,
+      repo: 'acme/app',
+      number: 83,
+      kind: 'issue',
+      title: 'Unclosed fence to EOF',
+      body: '```md\nconst x = 1;\n<!-- gtd:approved -->',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P1'],
+      updated_at_iso: '2026-12-28T03:00:00Z',
+    });
+
+    // 4. DISMISSED review carrying marker
+    db.upsertRepoItem({
+      scopeKey,
+      repo: 'acme/app',
+      number: 84,
+      kind: 'pr',
+      title: 'PR with dismissed review',
+      body: 'Fixes #80',
+      state: 'open',
+      is_merged: false,
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P1'],
+      updated_at_iso: '2026-12-28T03:00:00Z',
+    });
+    db.upsertRepoEvents(scopeKey, 84, [
+      {
+        event_uid: 'review:84-1',
+        event_type: 'review',
+        review_state: 'DISMISSED',
+        author_login: 'reviewer',
+        body: '<!-- gtd:approved {"by":"reviewer"} -->',
+        created_at_ms: 1000,
+      },
+    ]);
+
+    const res = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: 60_000,
+      execFn: mockExecFn,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    assert.deepEqual(
+      res.escalations.map((e) => `${e.number}:${e.stage}:${e.status}`).sort(),
+      [
+        '81:stage:human-gate:sent',
+        '82:stage:human-gate:sent',
+        '83:stage:human-gate:sent',
+        '84:stage:human-gate:sent',
+      ]
+    );
+    assert.equal(posted.length, 4);
+  } finally {
+    env.cleanup();
   }
 });
