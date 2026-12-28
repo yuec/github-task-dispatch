@@ -1198,7 +1198,9 @@ test('Session isolation 4: UI aux_pane gate ignores legacy identifiedWindow and 
         0,
         'Unbound conv-b-new must not mark any TeamOffice desk as this-window'
       );
-      assert.ok(lockedText.includes('绑定本窗口为 Control-B'), 'TeamOffice menu must offer 绑定本窗口为 Control-B for unbound identified window');
+      assert.equal(lockedText.includes('绑定本窗口为 Control-B'), false, 'Bound per-role Control-B must not offer overwrite bind menu item');
+      assert.match(lockedText, /已绑定至.+请先解绑/, 'Bound per-role Control-B menu must show unbind-first guidance');
+      assert.ok(lockedText.includes('解除绑定'), 'Bound per-role Control-B menu must expose 解除绑定');
     } finally {
       auxMounted.unmount();
     }

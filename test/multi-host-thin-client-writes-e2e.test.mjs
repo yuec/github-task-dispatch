@@ -766,7 +766,7 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
     (el) => el.tag === 'button' && el.props?.['data-value'] === 'ephemeral'
   )[0];
   if (judgeEphemeralItem) judgeMaskedMount.clickElement(judgeEphemeralItem);
-  assert.match(judgeMaskedMount.textOf(), /请先前往「概览」通过「更换 \/ 解除」解除绑定后再切换路由模式/);
+  assert.match(judgeMaskedMount.textOf(), /请先前往「概览」通过「解除」解除绑定后再切换路由模式/);
   await judgeMaskedMount.findAll((el) => el.tag === 'form')[0].props.onSubmit({ preventDefault() {} });
   assert.equal(savedJudgeMaskedPayload?.routeMode, 'per-role', 'Non-Control remote masked per-role must not switch to ephemeral');
   judgeMaskedMount.unmount();

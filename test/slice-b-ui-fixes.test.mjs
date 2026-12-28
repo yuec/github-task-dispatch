@@ -660,12 +660,32 @@ test('P1-2: RoleSettingsForm syncs background conversationId and poolMembers bin
     assert.equal(saved[0].name, 'Control Edited');
     assert.equal(saved[0].conversationId, 'conv-live-1');
 
-    // User now manually edits conversationId -> subsequent polling must NOT overwrite user's edit
-    const convInput = mounted.findAll((el) => el.tag === 'input' && el.props?.value === 'conv-live-1')[0];
-    mounted.changeValue(convInput, 'conv-manual-override');
+    // Bound per-role sub locks conversationId as readOnly; manual dirty protection applies to unbound per-role edits
+    const boundConvInput = mounted.findAll((el) => el.tag === 'input' && el.props?.value === 'conv-live-1')[0];
+    assert.equal(Boolean(boundConvInput?.props?.readOnly), true, 'Bound per-role conversationId must be readOnly');
+    mounted.unmount();
 
-    mounted.update({
-      sub: { ...structuredClone(perRoleInitial), conversationId: 'conv-polled-other' },
+    const perRoleUnbound = makeSub('acme/alpha', 'Planner', 'planner', {
+      id: 'sub:acme__alpha:planner',
+      routeMode: 'per-role',
+      conversationId: '',
+      rules: { allLabels: ['stage:plan'] },
+    });
+    const unboundMounted = ui.__mount((props) => ui.createElement(ui.RoleSettingsForm, props), {
+      sub: perRoleUnbound,
+      repos: ['acme/alpha'],
+      onSave: async (payload) => {
+        saved.push(payload);
+      },
+      onDelete: async () => {},
+    });
+    const convInput = unboundMounted.findAll(
+      (el) => el.tag === 'input' && el.props?.placeholder === 'UUID / conversation_id'
+    )[0];
+    unboundMounted.changeValue(convInput, 'conv-manual-override');
+
+    unboundMounted.update({
+      sub: { ...structuredClone(perRoleUnbound), conversationId: 'conv-polled-other' },
       repos: ['acme/alpha'],
       onSave: async (payload) => {
         saved.push(payload);
@@ -673,10 +693,10 @@ test('P1-2: RoleSettingsForm syncs background conversationId and poolMembers bin
       onDelete: async () => {},
     });
     assert.ok(
-      mounted.findAll((el) => el.tag === 'input' && el.props?.value === 'conv-manual-override').length === 1,
+      unboundMounted.findAll((el) => el.tag === 'input' && el.props?.value === 'conv-manual-override').length === 1,
       'Manually edited conversationId must not be overwritten by polling'
     );
-    mounted.unmount();
+    unboundMounted.unmount();
 
     // 2. pool: user edits Worker-A caps while Worker-B binds in background
     const poolInitial = makeSub('acme/alpha', 'Worker Pool', 'worker', {

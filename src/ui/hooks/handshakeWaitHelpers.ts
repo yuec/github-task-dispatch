@@ -1,5 +1,6 @@
 import type { AppState, BindWindowTarget, BindingWaitState, PendingRebindRecord } from '@/types';
 import { formatPendingRebindLabel } from '@/lib/pending-rebinds';
+import { createStructuredBindError, PENDING_UNBIND_TOAST_DESC } from '@/lib/per-role-bind-guard';
 import { isControlWritePending, WAVE2_READONLY_HINT } from '@/lib/utils';
 
 export const HANDSHAKE_WAIT_WINDOW_MS = 20_000;
@@ -267,6 +268,118 @@ export async function executeResolvePendingRebind({
     const msg = err?.message || '处理待生效切换失败';
     setErrorMsg(msg);
     toast({ variant: 'destructive', title: '操作失败', description: msg });
+  } finally {
+    endBusy(opId);
+  }
+}
+
+export async function executeSwitchWindowMode({
+  target,
+  windowMode,
+  conversationId = '',
+  convTitle = '',
+  callUiTool,
+  applyNextState,
+  toast,
+  setErrorMsg,
+  clearBindTarget,
+}: {
+  target: BindWindowTarget;
+  windowMode: 'ephemeral' | 'bound';
+  conversationId?: string;
+  convTitle?: string;
+  callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
+  applyNextState: (next: AppState) => void;
+  toast: (opts: any) => void;
+  setErrorMsg: (msg: string) => void;
+  clearBindTarget: () => void;
+}) {
+  setErrorMsg('');
+  try {
+    const res = await callUiTool('ui_bind_conversation', {
+      subscriptionId: target.subscriptionId,
+      memberId: target.memberId,
+      windowMode,
+      conversationId: conversationId || undefined,
+      model: target.model || undefined,
+      fallbackModels: target.fallbackModels,
+    });
+    if (isControlWritePending(res)) {
+      toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+      clearBindTarget();
+      return;
+    }
+    if (res?.ok === false) {
+      throw createStructuredBindError(res, '设置窗口失败');
+    }
+    if (res?.state) applyNextState(res.state as AppState);
+    clearBindTarget();
+    if (notifyPendingOrNoopBind(res, toast)) return;
+    const resolvedTitle =
+      convTitle || res?.state?.conversationTitles?.[conversationId] || conversationId.slice(0, 8);
+    const displacedLabels =
+      Array.isArray(res?.displaced) && res.displaced.length > 0
+        ? res.displaced.map((d: { label: string }) => d.label).join('、')
+        : '';
+    const titleText =
+      windowMode === 'ephemeral'
+        ? `「${target.label}」已设为自动新开窗口`
+        : `「${target.label}」已绑定到窗口「${resolvedTitle}」`;
+    toast(displacedLabels ? { title: titleText, description: `${displacedLabels} 已变为待绑定` } : titleText);
+  } catch (err: any) {
+    const msg = err?.message || '设置窗口失败';
+    toast({ variant: 'destructive', title: '设置窗口失败', description: msg });
+    throw err;
+  }
+}
+
+export async function executeUnbindWindow({
+  target,
+  callUiTool,
+  applyNextState,
+  toast,
+  setErrorMsg,
+  beginBusy,
+  endBusy,
+}: {
+  target: BindWindowTarget;
+  callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
+  applyNextState: (next: AppState) => void;
+  toast: (opts: any) => void;
+  setErrorMsg: (msg: string) => void;
+  beginBusy: (label: string) => number;
+  endBusy: (id: number) => void;
+}) {
+  if (!target?.subscriptionId) return;
+  setErrorMsg('');
+  const opId = beginBusy('解除绑定...');
+  try {
+    const res = await callUiTool('ui_bind_conversation', {
+      subscriptionId: target.subscriptionId,
+      memberId: target.memberId,
+      windowMode: 'unbind',
+    });
+    if (isControlWritePending(res)) {
+      toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+      return;
+    }
+    if (res?.ok === false) {
+      throw createStructuredBindError(res, '解除窗口绑定失败');
+    }
+    if (res?.state) applyNextState(res.state as AppState);
+    if (res?.pending === true) {
+      toast({
+        title: '已加入待解绑队列',
+        description: `${target.label} ${PENDING_UNBIND_TOAST_DESC}`,
+      });
+      return;
+    }
+    if (notifyPendingOrNoopBind(res, toast)) return;
+    toast(`已解除 ${target.label} 的窗口绑定`);
+  } catch (err: any) {
+    const msg = err?.message || '解除窗口绑定失败';
+    setErrorMsg(msg);
+    toast({ variant: 'destructive', title: '解除失败', description: msg });
   } finally {
     endBusy(opId);
   }

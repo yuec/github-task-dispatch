@@ -987,6 +987,7 @@ export { TeamOffice } from '@/components/TeamOffice';
   m.clickElement(findButtonByText(m, /^解除绑定$/)[0]);
   m.clickElement(findButtonByText(m, /^确认解绑$/)[0]);
   await flushPromises();
+  m.settle();
   assert.equal(unbindCalls.length, 1);
   assert.equal(unbindCalls[0].subscriptionId, 'sub:ctrl');
   assert.equal(switchCalls.length, 0);
@@ -1419,10 +1420,25 @@ export { useWindowHandshake } from '@/hooks/useWindowHandshake';
   assert.equal(latestApi.bindingWait, null, 'startBindCurrentHandshake must not enter bindingWait when blocked');
   assert.equal(sendCalls.length, 0, 'Must not send handshake message on ROLE_ALREADY_BOUND rejection');
 
-  // 3. handleUnbind with pending: true must NOT toast 「已解除」
+  // 3. handleUnbind with pending: true (with or without pendingRebind) must NOT toast 「已解除」 or 「自动切换」
   toasts.length = 0;
   errors.length = 0;
-  toolImpl = async () => ({ ok: true, pending: true });
+  toolImpl = async () => ({
+    ok: true,
+    pending: true,
+    pendingRebind: {
+      subscriptionId: 'sub:ctrl',
+      memberId: '',
+      scopeKey: SCOPE_ALPHA,
+      targetNodeId: '',
+      targetHostId: '',
+      targetConversationId: '',
+      windowMode: 'unbind',
+      requestedAtMs: Date.now(),
+      revision: 1,
+      reason: 'busy',
+    },
+  });
   await latestApi.handleUnbind(target);
   m.settle();
   const pendingToastText =
@@ -1430,7 +1446,56 @@ export { useWindowHandshake } from '@/hooks/useWindowHandshake';
       ? toasts.at(-1)
       : `${toasts.at(-1)?.title || ''} ${toasts.at(-1)?.description || ''}`;
   assert.doesNotMatch(pendingToastText, /已解除/, 'Pending unbind must not falsely report 已解除');
+  assert.doesNotMatch(pendingToastText, /空闲后自动切换/, 'Pending unbind must use unbind copy, not switch copy');
   assert.match(pendingToastText, new RegExp(PENDING_UNBIND_COPY));
+
+  // 3b. handleUnbind with noop: true preserves pending-rebind clear toast
+  toasts.length = 0;
+  toolImpl = async () => ({ ok: true, pending: false, noop: true });
+  await latestApi.handleUnbind(target);
+  m.settle();
+  const unbindNoopText =
+    typeof toasts.at(-1) === 'string'
+      ? toasts.at(-1)
+      : `${toasts.at(-1)?.title || ''} ${toasts.at(-1)?.description || ''}`;
+  assert.match(unbindNoopText, /目标绑定未变化，已清除待生效切换/);
+  assert.doesNotMatch(unbindNoopText, /已解除/);
+
+  // 3c. handleSwitchWindowMode preserves pending:true and noop:true toasts alongside ROLE_ALREADY_BOUND
+  toasts.length = 0;
+  toolImpl = async () => ({
+    ok: true,
+    pending: true,
+    pendingRebind: {
+      subscriptionId: 'sub:ctrl',
+      memberId: '',
+      scopeKey: SCOPE_ALPHA,
+      targetNodeId: THIN_NODE_ID,
+      targetHostId: 'codex',
+      targetConversationId: 'conv-current-9999',
+      windowMode: 'bound',
+      requestedAtMs: Date.now(),
+      revision: 2,
+      reason: 'busy',
+    },
+  });
+  await latestApi.handleSwitchWindowMode(target, 'bound', 'conv-current-9999');
+  m.settle();
+  const switchPendingText =
+    typeof toasts.at(-1) === 'string'
+      ? toasts.at(-1)
+      : `${toasts.at(-1)?.title || ''} ${toasts.at(-1)?.description || ''}`;
+  assert.match(switchPendingText, /「待生效 -> codex」已进入待生效队列，空闲后自动切换/);
+
+  toasts.length = 0;
+  toolImpl = async () => ({ ok: true, pending: false, noop: true });
+  await latestApi.handleSwitchWindowMode(target, 'bound', 'conv-current-9999');
+  m.settle();
+  const switchNoopText =
+    typeof toasts.at(-1) === 'string'
+      ? toasts.at(-1)
+      : `${toasts.at(-1)?.title || ''} ${toasts.at(-1)?.description || ''}`;
+  assert.match(switchNoopText, /目标绑定未变化，已清除待生效切换/);
 
   // 4. handleUnbind immediate success keeps 「已解除」
   toasts.length = 0;
