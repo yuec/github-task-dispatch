@@ -606,9 +606,7 @@ export function createControlHost({
       const discoveryToStop = activeDiscovery;
       const serverToClose = activeServer;
       const hadStarted = Boolean(serverToClose || activeRuntime || discoveryToStop);
-      activeEventsUnsub?.();
-    activeEventsUnsub = null;
-    activeDiscovery = null;
+      activeDiscovery = null;
       activeServer = null;
       activeRuntime = null;
       activeTuple = null;

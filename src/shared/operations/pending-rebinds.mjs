@@ -322,7 +322,7 @@ export async function executeBindWithPendingRebind({
     return {
       pending: false,
       noop: false,
-      clearedPending: false,
+      clearedPending: Boolean(committed.clearedPendingRevision > 0),
       clearedPendingRevision: committed.clearedPendingRevision || 0,
       pendingRebind: null,
       subscription: committed.nextBound.subscription,

@@ -163,7 +163,7 @@ async function executeRoleBind({
 
   if (result.clearedPending && result.subscription?.role === 'control' && typeof onRebindSettled === 'function') {
     await onRebindSettled({
-      action: 'noop_clear',
+      action: result.noop ? 'noop_clear' : 'direct_bind_clear',
       subscriptionId: result.subscription.id,
       memberId: result.resolvedMemberId || '',
       scopeKey: result.targetScopeKey,

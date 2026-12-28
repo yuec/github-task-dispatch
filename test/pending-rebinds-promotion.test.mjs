@@ -1498,3 +1498,170 @@ test('AC-2 & AC-3: API host missing snapshot queries listSessions or fails close
   assert.equal(getPendingRebind(db, { subscriptionId: sub.id }), null);
   assert.equal(loadConfig(configPath).subscriptions.find((s) => s.id === sub.id).conversationId, CONV_NEW);
 });
+
+test('AC-1 & AC-3: non-noop direct bind and noop bind clearing control pendingRebind emit single SSE and trigger drainChannelsFn once each', async (t) => {
+  const ctrlSub = makeSub({
+    id: 'sub:alpha:direct-clear-ctrl',
+    unit: 'Control',
+    role: 'control',
+    hostId: 'codex',
+    conversationId: CONV_A,
+    humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-1', channelId: 'C999', channelName: 'ctrl' },
+  });
+  const ctx = setupDbAndConfig(t, [ctrlSub]);
+  const center = loadOrCreateNodeIdentity(ctx.dir);
+  const peer = loadOrCreateNodeIdentity(path.join(ctx.dir, 'peer-id'));
+  const clusterId = 'cluster:direct-clear-298';
+  ctx.db.initOrGetClusterState({ clusterId, centerNodeId: center.nodeId });
+  pairNode(ctx.db, clusterId, center, peer, 'Remote-Peer');
+  const updatedCfg = loadConfig(ctx.configPath);
+  updatedCfg.subscriptions[0].nodeId = peer.nodeId;
+  saveConfig(updatedCfg, ctx.configPath);
+
+  let hostRunState = RUN_BUSY;
+  let sidecarRunState = RUN_BUSY;
+  const controlHostAdapter = {
+    ...getHostAdapter('codex'),
+    listSessions: async () => ({ available: true, sessions: [{ id: CONV_A, runState: hostRunState }, { id: CONV_C, runState: RUN_IDLE }] }),
+  };
+
+  const settledEvents = [];
+  let drainCount = 0;
+  const controlHost = createControlHost({
+    getDbFn: () => ctx.db,
+    getDataDirFn: () => ctx.dir,
+    configPath: ctx.configPath,
+    hostAdapter: controlHostAdapter,
+    forceEnable: true,
+    host: '127.0.0.1',
+    port: 0,
+    createDiscoveryFn: null,
+    onRebindSettled: (evt) => { settledEvents.push(evt); },
+  });
+  t.after(() => controlHost.stop());
+  const started = await controlHost.start();
+  assert.equal(started.started, true);
+
+  let initialTickDone = false;
+  const runner = createSidecarRunner({
+    configPath: ctx.configPath,
+    getDbFn: () => ctx.db,
+    loadConfigFn: () => loadConfig(ctx.configPath),
+    hostAdapter: controlHostAdapter,
+    listLocalConversationsFn: async () => ({ available: true, sessions: [{ id: CONV_A, runState: sidecarRunState }] }),
+    drainChannelsFn: async () => { drainCount += 1; },
+    runTickFn: async () => { initialTickDone = true; },
+    controlHost,
+    configWatchIntervalMs: 30,
+    sleepWatchIntervalMs: 0,
+    unrefTimers: true,
+  });
+  runner.start();
+  t.after(() => runner.stop({ closeDb: false }));
+  assert.ok(await waitUntil(() => initialTickDone, 1500));
+
+  const client = await startPairedClient(t, { server: started.server, center, peer, hostAdapter: controlHostAdapter });
+  await client.fetchScopeState(SCOPE_ALPHA);
+  const receivedSse = [];
+  const unsub = client.subscribeEvents((evt) => {
+    if (evt?.type === 'binding_updated') receivedSse.push(evt);
+  });
+  t.after(unsub);
+  const thinCfg = normalizeConfig({
+    controlClient: { discoveryMode: 'manual', manualUrl: started.server.url, expectedPubKeyFp: center.pubKeyFp },
+  });
+
+  // 1. Queue rev 1 (CONV_A -> CONV_B) while busy
+  seedOccupancy(ctx.db, ctrlSub.id, 940, { unit: 'Control', conversationId: CONV_A });
+  const queueRes1 = parseToolBody(
+    await handleThinClientUiAction({
+      action: 'ui_bind_conversation',
+      args: { params: { subscriptionId: ctrlSub.id, conversationId: CONV_B, windowMode: 'bound', hostId: 'codex' } },
+      extra: { _meta: {} },
+      cfg: thinCfg,
+      hostAdapter: controlHostAdapter,
+      getActiveThinClient: () => client,
+    })
+  );
+  assert.equal(queueRes1.pending, true);
+  assert.equal(queueRes1.pendingRebind?.revision, 1);
+  assert.ok(await waitUntil(() => receivedSse.some((e) => e.data?.pending === true && e.data?.revision === 1), 1500));
+
+  // 2. Release occupancy & make host idle while sidecar watcher keeps polling; direct non-noop bind to CONV_C must clear rev 1 and trigger drain once
+  ctx.db.releaseOccupancy({ scopeKey: SCOPE_ALPHA, subscriptionId: ctrlSub.id });
+  hostRunState = RUN_IDLE;
+  const directBindRes = parseToolBody(
+    await handleThinClientUiAction({
+      action: 'ui_bind_conversation',
+      args: { params: { subscriptionId: ctrlSub.id, conversationId: CONV_C, windowMode: 'bound', hostId: 'codex' } },
+      extra: { _meta: {} },
+      cfg: thinCfg,
+      hostAdapter: controlHostAdapter,
+      getActiveThinClient: () => client,
+    })
+  );
+  assert.equal(directBindRes.pending, false);
+  assert.equal(directBindRes.noop, false);
+  assert.equal(directBindRes.pendingRebind, null);
+  assert.equal(loadConfig(ctx.configPath).subscriptions[0].conversationId, CONV_C);
+  assert.equal(getPendingRebind(ctx.db, { subscriptionId: ctrlSub.id }), null);
+
+  sidecarRunState = RUN_IDLE;
+  assert.ok(await waitUntil(() => drainCount >= 1, 1500), 'non-noop direct bind clearing control pendingRebind must trigger drainChannelsFn');
+  await new Promise((r) => setTimeout(r, 150));
+
+  assert.equal(drainCount, 1, 'non-noop direct bind clearing control pendingRebind must trigger drainChannelsFn exactly once');
+  assert.equal(settledEvents.length, 1);
+  assert.equal(settledEvents[0].action, 'direct_bind_clear');
+  const clearedEvents1 = receivedSse.filter((e) => e.data?.clearedRevision === 1);
+  assert.equal(clearedEvents1.length, 1, 'must emit exactly 1 clearedRevision=1 SSE across watcher ticks');
+  assert.notEqual(clearedEvents1[0].data?.noop, true);
+  assert.notEqual(clearedEvents1[0].data?.cancelled, true);
+  assert.equal(receivedSse.length, 2, `expected 2 SSE events after queue + direct bind clear, got ${receivedSse.length}`);
+
+  // 3. Control comparison: queue rev 2 (CONV_C -> CONV_B), then noop bind back to CONV_C -> clears rev 2 with noop_clear + 1 more drain
+  hostRunState = RUN_BUSY;
+  sidecarRunState = RUN_BUSY;
+  seedOccupancy(ctx.db, ctrlSub.id, 941, { unit: 'Control', conversationId: CONV_C });
+  const queueRes2 = parseToolBody(
+    await handleThinClientUiAction({
+      action: 'ui_bind_conversation',
+      args: { params: { subscriptionId: ctrlSub.id, conversationId: CONV_B, windowMode: 'bound', hostId: 'codex' } },
+      extra: { _meta: {} },
+      cfg: thinCfg,
+      hostAdapter: controlHostAdapter,
+      getActiveThinClient: () => client,
+    })
+  );
+  assert.equal(queueRes2.pending, true);
+  assert.equal(queueRes2.pendingRebind?.revision, 2);
+  assert.ok(await waitUntil(() => receivedSse.some((e) => e.data?.pending === true && e.data?.revision === 2), 1500));
+
+  ctx.db.releaseOccupancy({ scopeKey: SCOPE_ALPHA, subscriptionId: ctrlSub.id });
+  hostRunState = RUN_IDLE;
+  const noopBindRes = parseToolBody(
+    await handleThinClientUiAction({
+      action: 'ui_bind_conversation',
+      args: { params: { subscriptionId: ctrlSub.id, conversationId: CONV_C, windowMode: 'bound', hostId: 'codex' } },
+      extra: { _meta: {} },
+      cfg: thinCfg,
+      hostAdapter: controlHostAdapter,
+      getActiveThinClient: () => client,
+    })
+  );
+  assert.equal(noopBindRes.pending, false);
+  assert.equal(noopBindRes.noop, true);
+  assert.equal(getPendingRebind(ctx.db, { subscriptionId: ctrlSub.id }), null);
+
+  sidecarRunState = RUN_IDLE;
+  assert.ok(await waitUntil(() => drainCount >= 2, 1500));
+  await new Promise((r) => setTimeout(r, 150));
+
+  assert.equal(drainCount, 2, 'noop bind clearing control pendingRebind must trigger drainChannelsFn once more');
+  assert.equal(settledEvents.length, 2);
+  assert.equal(settledEvents[1].action, 'noop_clear');
+  const clearedEvents2 = receivedSse.filter((e) => e.data?.clearedRevision === 2);
+  assert.equal(clearedEvents2.length, 1);
+  assert.equal(clearedEvents2[0].data?.noop, true);
+  assert.equal(receivedSse.length, 4, `expected 4 total SSE events across both rounds, got ${receivedSse.length}`);
+});
