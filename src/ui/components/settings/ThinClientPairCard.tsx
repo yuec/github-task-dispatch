@@ -36,6 +36,7 @@ export interface ThinClientPairCardProps {
   open: boolean;
   isOffline: boolean;
   isReadonly: boolean;
+  canEditLocalConnection?: boolean;
   isThinClient: boolean;
   centerNodeId: string;
   inFlightRef: React.MutableRefObject<boolean>;
@@ -54,6 +55,7 @@ export function ThinClientPairCard({
   open,
   isOffline,
   isReadonly,
+  canEditLocalConnection,
   isThinClient,
   centerNodeId,
   inFlightRef,
@@ -67,6 +69,7 @@ export function ThinClientPairCard({
   formatShortFp,
 }: ThinClientPairCardProps) {
   const { toast } = useToast();
+  const canEditLocal = canEditLocalConnection ?? !isReadonly;
   const [pairingCode, setPairingCode] = React.useState('');
   const [pairing, setPairing] = React.useState(false);
   const [disconnecting, setDisconnecting] = React.useState(false);
@@ -89,14 +92,14 @@ export function ThinClientPairCard({
   }, [open]);
 
   React.useEffect(() => {
-    if (!isThinClient || isOffline) {
+    if (!isThinClient) {
       setDisconnectOpen(false);
     }
-  }, [isThinClient, isOffline]);
+  }, [isThinClient]);
 
   const handlePairSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isReadonly || inFlightRef.current) return;
+    if (!canEditLocal || inFlightRef.current) return;
     const trimmed = pairingCode.trim();
     if (!trimmed) {
       setErrorMsg('请先粘贴 Center 生成的配对码');
@@ -188,7 +191,7 @@ export function ThinClientPairCard({
   };
 
   const handleDisconnectThinClient = async () => {
-    if (isReadonly || !isThinClient || inFlightRef.current) return;
+    if (!canEditLocal || !isThinClient || inFlightRef.current) return;
     inFlightRef.current = true;
     setDisconnecting(true);
     setErrorMsg('');
@@ -259,20 +262,26 @@ export function ThinClientPairCard({
                 type="password"
                 autoComplete="off"
                 value={pairingCode}
-                disabled={isReadonly || pairing || disconnecting}
+                disabled={!canEditLocal || pairing || disconnecting}
                 onChange={(e) => setPairingCode(e.target.value)}
                 placeholder="gtd-pair://v1/..."
                 className="w-full min-w-0 font-mono"
               />
             </div>
 
+            {isThinClient && centerNodeId && (
+              <div className="text-[10px] text-muted-foreground [overflow-wrap:anywhere]">
+                当前 Center: {formatShortFp(centerNodeId)}
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2">
-              {!isOffline && isThinClient ? (
+              {isThinClient ? (
                 <Button
                   type="button"
                   size="xs"
                   variant="outline"
-                  disabled={isReadonly || pairing || disconnecting}
+                  disabled={!canEditLocal || pairing || disconnecting}
                   onClick={() => setDisconnectOpen(true)}
                   className="shrink-0"
                 >
@@ -281,16 +290,14 @@ export function ThinClientPairCard({
                 </Button>
               ) : (
                 <span className="text-[10px] text-muted-foreground">
-                  {centerNodeId && isThinClient
-                    ? `当前 Center: ${formatShortFp(centerNodeId)}`
-                    : '输入一次性配对码自动完成双向信任握手'}
+                  输入一次性配对码自动完成双向信任握手
                 </span>
               )}
 
               <Button
                 type="submit"
                 size="sm"
-                disabled={isReadonly || pairing || disconnecting || !pairingCode.trim()}
+                disabled={!canEditLocal || pairing || disconnecting || !pairingCode.trim()}
                 className="shrink-0"
               >
                 {pairing ? <Spinner className="h-3 w-3" /> : <Link2 className="h-3 w-3" />}

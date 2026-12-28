@@ -43,6 +43,7 @@ export interface ControlCenterCardProps {
   open: boolean;
   isOffline: boolean;
   isReadonly: boolean;
+  canEditLocalConnection?: boolean;
   isThinClient: boolean;
   isCenterRunning: boolean;
   controlRuntime: ControlRuntimeSummary | null;
@@ -76,6 +77,7 @@ export function ControlCenterCard({
   open,
   isOffline,
   isReadonly,
+  canEditLocalConnection,
   isThinClient,
   isCenterRunning,
   controlRuntime,
@@ -97,6 +99,7 @@ export function ControlCenterCard({
   formatShortFp,
 }: ControlCenterCardProps) {
   const { toast } = useToast();
+  const canEditLocal = canEditLocalConnection ?? !isReadonly;
   const [activePair, setActivePair] = React.useState<ActivePairingState | null>(null);
   const [pairLoading, setPairLoading] = React.useState(false);
   const [pairNotice, setPairNotice] = React.useState('');
@@ -194,7 +197,7 @@ export function ControlCenterCard({
   }, [open, isOffline, isThinClient, isCenterRunning, pairedPeersCount, controlRuntime?.url, fetchPeersList]);
 
   const handleRequestStart = () => {
-    if (isReadonly || inFlightRef.current) return;
+    if (!canEditLocal || inFlightRef.current) return;
     if (isThinClient && !isOffline) {
       setThinClientConfirmOpen(true);
       return;
@@ -347,12 +350,12 @@ export function ControlCenterCard({
                 <Label htmlFor={`${baseId}-center-scope`}>监听范围</Label>
                 <Select
                   value={scope}
-                  disabled={isReadonly || toggling}
+                  disabled={!canEditLocal || toggling}
                   onValueChange={(val) => onScopeChange(val === 'lan' ? 'lan' : 'local')}
                 >
                   <SelectTrigger
                     id={`${baseId}-center-scope`}
-                    disabled={isReadonly || toggling}
+                    disabled={!canEditLocal || toggling}
                     className="w-full min-w-0"
                   >
                     <SelectValue />
@@ -371,14 +374,16 @@ export function ControlCenterCard({
 
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[10px] text-muted-foreground">
-                  {isThinClient && !isOffline
-                    ? '当前已接入远程 Center，启动前将确认断开现有连接。'
-                    : '自动生成本机节点证书与集群身份'}
+                  {isThinClient && isOffline
+                    ? '将清除失效远程绑定并启动本机 Control 中心。'
+                    : isThinClient
+                      ? '当前已接入远程 Center，启动前将确认断开现有连接。'
+                      : '自动生成本机节点证书与集群身份'}
                 </span>
                 <Button
                   type="button"
                   size="sm"
-                  disabled={isReadonly || toggling}
+                  disabled={!canEditLocal || toggling}
                   onClick={handleRequestStart}
                   className="shrink-0"
                 >
