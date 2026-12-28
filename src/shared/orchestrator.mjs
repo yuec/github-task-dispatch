@@ -118,14 +118,27 @@ function resolveStageRuleEnterWatermarkMs(db, subscriptionId, scopeKey, number) 
     typeof db.listDispatchLogs === 'function'
   ) {
     const epochPrefix = `rule:${subscriptionId}:${scopeKey}#${number}:e${Number(stageRuleRow.epoch)}`;
-    const logs = db.listDispatchLogs({ subscriptionId, scopeKey, number, limit: 20 });
+    const logs = db.listDispatchLogs({
+      subscriptionId,
+      scopeKey,
+      number,
+      eventKeyPrefix: epochPrefix,
+      limit: 1000,
+    });
     for (const log of logs) {
       const key = String(log?.event_key || '');
       if (key !== epochPrefix && !key.startsWith(`${epochPrefix}:`)) continue;
       if (
-        ['sent', 'notified', 'pending_pane', 'queued_busy', 'queued', 'started', 'unconfirmed'].includes(
-          log?.status
-        )
+        [
+          'sent',
+          'notified',
+          'pending_pane',
+          'pane_claimed',
+          'queued_busy',
+          'queued',
+          'started',
+          'unconfirmed',
+        ].includes(log?.status)
       ) {
         watermark = Math.max(watermark, Number(log?.created_at || 0));
       }

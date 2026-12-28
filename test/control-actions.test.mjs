@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { createControlServer } from '../src/control/server.mjs';
 import { registerControlActions } from '../src/server/actions/control.mjs';
 import { watchManagedSidecar } from '../src/server/managed-sidecar.mjs';
@@ -17,9 +16,18 @@ import { loadConfig, saveConfig } from '../src/shared/config.mjs';
 import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import { getHostAdapter } from '../src/shared/hosts/index.mjs';
 import { acquireManagedSidecarLock, releaseManagedSidecarLock } from '../src/shared/hosts/sidecar-launcher.mjs';
+import {
+  DAEMON_SCRIPT_PATH,
+  WORKTREE_ROOT,
+  inspectSidecarProcess,
+  isPidAlive,
+  makeTmpDir,
+  onCleanup,
+  registerOwnedSidecar,
+  startMcpStdioClient,
+  stopSidecarFromLock,
+} from './helpers/sidecar-cleanup.mjs';
 
-const WORKTREE_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
-const MCP_SERVER_PATH = path.join(WORKTREE_ROOT, 'src/server/mcp-server.mjs');
 const CONTROL_ACTIONS = [
   'ui_control_server_toggle',
   'ui_control_pair_create',
@@ -27,202 +35,6 @@ const CONTROL_ACTIONS = [
   'ui_control_peers_list',
   'ui_control_peers_revoke',
 ];
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
-}
-
-function isSidecarDaemonPid(pid) {
-  if (process.platform === 'win32') return true;
-  try {
-    const cmd = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).trim();
-    if (!cmd) return false;
-    return cmd.includes('daemon.mjs');
-  } catch {
-    return false;
-  }
-}
-
-async function stopSidecarFromLock(dataDir) {
-  if (!dataDir) return { stopped: false, reason: 'missing_data_dir' };
-  const lockPath = path.join(dataDir, 'sidecar.lock');
-  if (!fs.existsSync(lockPath)) return { stopped: false, reason: 'no_lock' };
-  let lockMeta = null;
-  try {
-    lockMeta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-  } catch {
-    return { stopped: false, reason: 'invalid_json' };
-  }
-  if (!lockMeta || typeof lockMeta !== 'object') {
-    return { stopped: false, reason: 'invalid_lock' };
-  }
-  const pid = Number(lockMeta.pid);
-  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
-    return { stopped: false, reason: 'invalid_pid' };
-  }
-  if (typeof lockMeta.dataDir !== 'string' || !lockMeta.dataDir.trim()) {
-    return { stopped: false, reason: 'missing_lock_data_dir' };
-  }
-  if (path.resolve(lockMeta.dataDir) !== path.resolve(dataDir)) {
-    return { stopped: false, reason: 'data_dir_mismatch' };
-  }
-  const startedAt = Number(lockMeta.startedAt);
-  if (!Number.isFinite(startedAt) || startedAt <= 0) {
-    return { stopped: false, reason: 'missing_started_at' };
-  }
-  if (!isPidAlive(pid)) return { stopped: false, reason: 'not_alive', pid };
-  if (!isSidecarDaemonPid(pid)) {
-    return { stopped: false, reason: 'not_sidecar_process', pid };
-  }
-  try {
-    process.kill(pid, 'SIGTERM');
-  } catch (err) {
-    if (err?.code === 'ESRCH') return { stopped: false, reason: 'not_alive', pid };
-    throw err;
-  }
-  const deadline = Date.now() + 2000;
-  while (Date.now() < deadline && isPidAlive(pid)) {
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  if (isPidAlive(pid)) {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch (err) {
-      if (err?.code !== 'ESRCH') throw err;
-    }
-    const killDeadline = Date.now() + 1000;
-    while (Date.now() < killDeadline && isPidAlive(pid)) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
-  }
-  assert.equal(isPidAlive(pid), false, `Managed daemon.mjs PID ${pid} for ${dataDir} must exit on cleanup`);
-  return { stopped: true, pid };
-}
-
-const cleanupStacks = new WeakMap();
-
-function onCleanup(t, fn) {
-  let stack = cleanupStacks.get(t);
-  if (!stack) {
-    stack = [];
-    cleanupStacks.set(t, stack);
-    // Node's t.after runs in FIFO registration order; drain a per-test stack in LIFO
-    // order so MCP clients and Sidecar locks stop before temporary directories are removed.
-    t.after(async () => {
-      while (stack.length > 0) {
-        const cb = stack.pop();
-        await cb();
-      }
-    });
-  }
-  stack.push(fn);
-}
-
-function makeTmpDir(t, prefix = 'gtd-ctrl-act-') {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  onCleanup(t, async () => {
-    await stopSidecarFromLock(dir);
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-  return dir;
-}
-
-function parseToolPayload(rpcResponse) {
-  assert.ok(rpcResponse && typeof rpcResponse === 'object', 'Expected RPC response');
-  const result = rpcResponse.result ?? rpcResponse;
-  const text = result?.content?.[0]?.text || '';
-  let body = result?.structuredContent ?? null;
-  if (!body && text) {
-    try { body = JSON.parse(text); } catch { body = null; }
-  }
-  return { raw: result, text, body };
-}
-
-function startMcpStdioClient(t, { dataDir, hostId = 'antigravity', extraEnv = {} }) {
-  const child = spawn(process.execPath, [MCP_SERVER_PATH], {
-    cwd: WORKTREE_ROOT,
-    env: {
-      ...process.env,
-      GTD_HOST_ID: hostId,
-      GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
-      GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
-      GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT: '1',
-      GTD_NO_SIDECAR_AUTOSTART: '1',
-      ...extraEnv,
-    },
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-
-  let stdoutBuf = '';
-  const pending = new Map();
-  let nextId = 1;
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (chunk) => {
-    stdoutBuf += chunk;
-    let nl;
-    while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
-      const line = stdoutBuf.slice(0, nl).trim();
-      stdoutBuf = stdoutBuf.slice(nl + 1);
-      if (!line) continue;
-      const msg = JSON.parse(line);
-      if (msg.id && pending.has(msg.id)) {
-        const entry = pending.get(msg.id);
-        pending.delete(msg.id);
-        clearTimeout(entry.timer);
-        entry.resolve(msg);
-      }
-    }
-  });
-
-  let closePromise = null;
-  const close = () => {
-    if (!closePromise) {
-      closePromise = (async () => {
-        await new Promise((resolve) => {
-          if (child.exitCode !== null || child.signalCode !== null) return resolve();
-          const timer = setTimeout(() => {
-            try { child.kill('SIGKILL'); } catch (err) { assert.match(String(err?.code || err), /ESRCH|EPERM/); }
-            resolve();
-          }, 1500);
-          child.once('exit', () => { clearTimeout(timer); resolve(); });
-          try { child.stdin.end(); child.kill('SIGTERM'); } catch { resolve(); }
-        });
-        await stopSidecarFromLock(dataDir);
-      })();
-    }
-    return closePromise;
-  };
-  onCleanup(t, close);
-
-  const rpc = (method, params = {}, timeoutMs = 15_000) =>
-    new Promise((resolve, reject) => {
-      const id = nextId++;
-      const timer = setTimeout(() => { pending.delete(id); reject(new Error(`RPC timeout: ${method}`)); }, timeoutMs);
-      pending.set(id, { resolve, reject, timer });
-      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-    });
-
-  return {
-    rpc,
-    close,
-    async init() {
-      const res = await rpc('initialize', {
-        protocolVersion: '2024-11-05',
-        capabilities: {},
-        clientInfo: { name: 'control-actions-test', version: '1.0.0' },
-      });
-      assert.ok(res.result, 'Expected initialize result');
-      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
-      return res;
-    },
-  };
-}
 
 function createInProcessControlRegistry(t, { dataDir, hostId = 'codex', startManagedSidecar, detachThinClient, listInterfacesFn } = {}) {
   closeSharedDb();
@@ -784,7 +596,18 @@ test('BLCK-2 & BLCK-4: discoveryMode=lan switch detaches UDP discovery & module 
   assert.equal(isPidAlive(lanSidecarPid), false, 'Managed daemon.mjs from gtd-lan-detach-* must be terminated on close');
 });
 
-test('AC-4: stopSidecarFromLock guards incomplete/foreign locks and onCleanup stops MCP + daemon.mjs before removing tmpDir on abnormal exit', async (t) => {
+function parseToolPayload(rpcResponse) {
+  assert.ok(rpcResponse && typeof rpcResponse === 'object', 'Expected RPC response');
+  const result = rpcResponse.result ?? rpcResponse;
+  const text = result?.content?.[0]?.text || '';
+  let body = result?.structuredContent ?? null;
+  if (!body && text) {
+    try { body = JSON.parse(text); } catch { body = null; }
+  }
+  return { raw: result, text, body };
+}
+
+test('AC-4: stopSidecarFromLock verifies ownership against reused PIDs and external daemon.mjs, and LIFO cleanup stops MCP + daemon.mjs on abnormal exit', async (t) => {
   const externalChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
     stdio: 'ignore',
   });
@@ -799,69 +622,146 @@ test('AC-4: stopSidecarFromLock guards incomplete/foreign locks and onCleanup st
   });
   assert.ok(Number.isInteger(externalChild.pid) && isPidAlive(externalChild.pid));
 
-  // 1. Incomplete or foreign lock metadata must never signal an unrelated PID
+  // 0. Windows process verification must fail closed when process ownership cannot be verified
+  assert.equal(
+    inspectSidecarProcess(externalChild.pid, {
+      platform: 'win32',
+      execFileSyncFn: () => { throw new Error('powershell unavailable'); },
+    }).verified,
+    false
+  );
+  assert.equal(
+    inspectSidecarProcess(externalChild.pid, {
+      platform: 'win32',
+      execFileSyncFn: () => JSON.stringify({ ParentProcessId: 1, CommandLine: 'node other.mjs', CreationDate: '/Date(1798428792000)/' }),
+    }).verified,
+    false
+  );
+
+  // 1. Incomplete, unregistered, or non-daemon lock metadata must never signal an unrelated PID
   const guardDir = makeTmpDir(t, 'gtd-lock-guard-');
-  const lockPath = path.join(guardDir, 'sidecar.lock');
+  const guardLockPath = path.join(guardDir, 'sidecar.lock');
   for (const [label, meta, expectedReason] of [
     ['missing dataDir', { pid: externalChild.pid, startedAt: Date.now() }, 'missing_lock_data_dir'],
     ['missing startedAt', { pid: externalChild.pid, dataDir: guardDir }, 'missing_started_at'],
     ['mismatched dataDir', { pid: externalChild.pid, dataDir: path.join(guardDir, 'other'), startedAt: Date.now() }, 'data_dir_mismatch'],
-    ['non-daemon process', { pid: externalChild.pid, dataDir: guardDir, startedAt: Date.now() }, 'not_sidecar_process'],
+    ['unregistered dataDir', { pid: externalChild.pid, dataDir: guardDir, startedAt: Date.now() }, 'not_owned_by_test'],
   ]) {
-    fs.writeFileSync(lockPath, JSON.stringify(meta));
+    fs.writeFileSync(guardLockPath, JSON.stringify(meta));
     const res = await stopSidecarFromLock(guardDir);
     assert.equal(res.stopped, false, `Expected stopSidecarFromLock to reject ${label}`);
     assert.equal(res.reason, expectedReason);
     assert.equal(isPidAlive(externalChild.pid), true, `External PID must remain alive for ${label}`);
   }
-  fs.rmSync(lockPath, { force: true });
+  registerOwnedSidecar(t, { dataDir: guardDir, createdAtMs: Date.now() - 5000 });
+  fs.writeFileSync(guardLockPath, JSON.stringify({ pid: externalChild.pid, dataDir: guardDir, startedAt: Date.now() }));
+  const nonDaemonRes = await stopSidecarFromLock(guardDir);
+  assert.equal(nonDaemonRes.stopped, false);
+  assert.equal(nonDaemonRes.reason, 'not_sidecar_process');
+  assert.equal(isPidAlive(externalChild.pid), true);
+  fs.rmSync(guardLockPath, { force: true });
 
-  // 2. LIFO cleanup stops MCP & managed daemon.mjs before deleting dataDir even when a test fails before mcp.close()
+  // 2. Stale lock in dir A reusing live Sidecar B's PID (same daemon.mjs path) AND external same-name daemon.mjs
+  // must receive ZERO non-zero signals from stopSidecarFromLock(A).
+  const dirB = makeTmpDir(t, 'gtd-sidecar-b-');
+  saveConfig({ version: 1, dispatchEnabled: false, repos: [], subscriptions: [] }, path.join(dirB, 'config.json'));
+  const sidecarB = spawn(process.execPath, [DAEMON_SCRIPT_PATH], {
+    cwd: WORKTREE_ROOT,
+    detached: true,
+    stdio: 'ignore',
+    env: { ...process.env, GTD_HOST_ID: 'codex', GITHUB_TASK_DISPATCH_DATA_DIR: dirB },
+  });
+  registerOwnedSidecar(t, { dataDir: dirB, pid: sidecarB.pid, createdAtMs: Date.now() - 2000 });
+  const lockBPath = path.join(dirB, 'sidecar.lock');
+  const lockBDeadline = Date.now() + 5000;
+  while (!fs.existsSync(lockBPath) && Date.now() < lockBDeadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(fs.existsSync(lockBPath), true, 'Sidecar B must create sidecar.lock');
+  const lockB = JSON.parse(fs.readFileSync(lockBPath, 'utf8'));
+  assert.equal(Number(lockB.pid), sidecarB.pid);
+
+  // External same-name daemon.mjs in another path
+  const extHostDir = makeTmpDir(t, 'gtd-ext-host-');
+  const extDaemonScript = path.join(extHostDir, 'daemon.mjs');
+  fs.writeFileSync(extDaemonScript, 'setInterval(() => {}, 1000);\n', 'utf8');
+  const extDaemon = spawn(process.execPath, [extDaemonScript], { stdio: 'ignore' });
+  onCleanup(t, () => {
+    if (isPidAlive(extDaemon.pid)) {
+      try { extDaemon.kill('SIGKILL'); } catch (err) { if (err?.code !== 'ESRCH') throw err; }
+    }
+  });
+  assert.ok(Number.isInteger(extDaemon.pid) && isPidAlive(extDaemon.pid));
+
+  const dirA = makeTmpDir(t, 'gtd-stale-a-');
+  const lockAPath = path.join(dirA, 'sidecar.lock');
+  const interceptedSignals = [];
+  const realProcessKill = process.kill;
+  process.kill = (pid, sig = 'SIGTERM') => {
+    if (sig !== 0) interceptedSignals.push({ pid, sig });
+    return realProcessKill.call(process, pid, sig);
+  };
+  try {
+    // 2a. Unregistered dir A with stale startedAt (1h before B) pointing to B's live PID
+    fs.writeFileSync(
+      lockAPath,
+      JSON.stringify({ pid: lockB.pid, dataDir: dirA, startedAt: Number(lockB.startedAt) - 3_600_000, mode: 'host-managed' })
+    );
+    const resUnowned = await stopSidecarFromLock(dirA);
+    assert.equal(resUnowned.stopped, false);
+    assert.equal(resUnowned.reason, 'not_owned_by_test');
+
+    // 2b. Even if dir A had a registered session, startedAt predating B's OS start time is rejected
+    registerOwnedSidecar(t, { dataDir: dirA, createdAtMs: Number(lockB.startedAt) - 7_200_000 });
+    const resReusedPid = await stopSidecarFromLock(dirA);
+    assert.equal(resReusedPid.stopped, false);
+    assert.equal(resReusedPid.reason, 'process_start_mismatch');
+
+    // 2c. External same-name daemon.mjs with matching current startedAt is also rejected
+    fs.writeFileSync(
+      lockAPath,
+      JSON.stringify({ pid: extDaemon.pid, dataDir: dirA, startedAt: Date.now(), mode: 'host-managed' })
+    );
+    const resExtDaemon = await stopSidecarFromLock(dirA);
+    assert.equal(resExtDaemon.stopped, false);
+    assert.equal(resExtDaemon.reason, 'not_sidecar_process');
+    assert.equal(interceptedSignals.length, 0, 'Must never send any non-zero signal to reused or external daemon PIDs');
+  } finally {
+    process.kill = realProcessKill;
+    fs.rmSync(lockAPath, { force: true });
+  }
+  assert.equal(isPidAlive(sidecarB.pid), true, 'Sidecar B must remain untouched until its own cleanup');
+  assert.equal(isPidAlive(extDaemon.pid), true, 'External same-name daemon.mjs must remain untouched');
+
+  // 3. Fault-injected subtest directly reuses the actual sidecar-cleanup helpers (makeTmpDir + startMcpStdioClient)
   const scriptDir = makeTmpDir(t, 'gtd-lifo-fault-');
   const pidRecordFile = path.join(scriptDir, 'daemon-pid.txt');
   const workDir = path.join(scriptDir, 'work-data');
+  fs.mkdirSync(workDir, { recursive: true });
+  const cleanupHelperUrl = pathToFileURL(path.join(WORKTREE_ROOT, 'test/helpers/sidecar-cleanup.mjs')).href;
   const faultScript = `
     import assert from 'node:assert/strict';
     import fs from 'node:fs';
     import path from 'node:path';
     import test from 'node:test';
-    import { spawn } from 'node:child_process';
-    const workDir = ${JSON.stringify(workDir)};
+    import { makeTmpDir, onCleanup, startMcpStdioClient, isPidAlive } from ${JSON.stringify(cleanupHelperUrl)};
+    const baseWorkDir = ${JSON.stringify(workDir)};
     const pidRecordFile = ${JSON.stringify(pidRecordFile)};
-    const mcpPath = ${JSON.stringify(MCP_SERVER_PATH)};
-    const daemonPath = ${JSON.stringify(path.join(WORKTREE_ROOT, 'src/sidecar/daemon.mjs'))};
-    const isAlive = (p) => { try { process.kill(p, 0); return true; } catch { return false; } };
-    const stack = [];
-    const addCleanup = (t, fn) => {
-      if (stack.length === 0) t.after(async () => { while (stack.length) await stack.pop()(); });
-      stack.push(fn);
-    };
     test('fault before close', async (t) => {
-      fs.mkdirSync(workDir, { recursive: true });
-      addCleanup(t, async () => { fs.rmSync(workDir, { recursive: true, force: true }); });
-      const mcp = spawn(process.execPath, [mcpPath], {
-        env: { ...process.env, GTD_HOST_ID: 'codex', GITHUB_TASK_DISPATCH_DATA_DIR: workDir, GTD_NO_SIDECAR_AUTOSTART: '1' },
-        stdio: ['pipe', 'pipe', 'pipe'],
+      const dataDir = makeTmpDir(t, 'gtd-fault-sub-');
+      fs.writeFileSync(path.join(baseWorkDir, 'sub-dir.txt'), dataDir, 'utf8');
+      const mcp = startMcpStdioClient(t, { dataDir, hostId: 'codex' });
+      await mcp.init();
+      const res = await mcp.rpc('tools/call', {
+        name: 'ui_action',
+        arguments: { action: 'ui_control_server_toggle', params: { enabled: true, scope: 'local' } },
       });
-      const daemon = spawn(process.execPath, [daemonPath], {
-        detached: true,
-        stdio: 'ignore',
-        env: { ...process.env, GTD_HOST_ID: 'codex', GITHUB_TASK_DISPATCH_DATA_DIR: workDir },
-      });
-      daemon.unref();
-      const lockPath = path.join(workDir, 'sidecar.lock');
-      const deadline = Date.now() + 5000;
-      while (!fs.existsSync(lockPath) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
-      assert.equal(fs.existsSync(lockPath), true);
-      const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-      fs.writeFileSync(pidRecordFile, String(lock.pid));
-      addCleanup(t, async () => {
-        try { mcp.kill('SIGTERM'); } catch (err) { if (err?.code !== 'ESRCH') throw err; }
-        const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-        assert.equal(path.resolve(meta.dataDir), path.resolve(workDir));
-        process.kill(meta.pid, 'SIGTERM');
-        const d = Date.now() + 2000;
-        while (Date.now() < d && isAlive(meta.pid)) await new Promise((r) => setTimeout(r, 25));
+      assert.ok(res.result);
+      const lock = JSON.parse(fs.readFileSync(path.join(dataDir, 'sidecar.lock'), 'utf8'));
+      assert.equal(isPidAlive(lock.pid), true);
+      fs.writeFileSync(pidRecordFile, String(lock.pid), 'utf8');
+      onCleanup(t, () => {
+        // Ensure test fails before any manual mcp.close()
       });
       assert.fail('Simulated assertion failure before explicit close');
     });
@@ -876,8 +776,10 @@ test('AC-4: stopSidecarFromLock guards incomplete/foreign locks and onCleanup st
   });
   assert.notEqual(childRun, 0, 'Fault-injected subtest must exit non-zero');
   const leakedPid = Number(fs.readFileSync(pidRecordFile, 'utf8').trim());
+  const subDataDir = fs.readFileSync(path.join(workDir, 'sub-dir.txt'), 'utf8').trim();
   assert.ok(Number.isInteger(leakedPid) && leakedPid > 0);
-  assert.equal(isPidAlive(leakedPid), false, 'daemon.mjs must be dead after LIFO cleanup on abnormal exit');
-  assert.equal(fs.existsSync(workDir), false, 'workDir must be deleted after stopping daemon.mjs');
+  assert.equal(isPidAlive(leakedPid), false, 'daemon.mjs must be dead after actual LIFO cleanup on abnormal exit');
+  assert.equal(fs.existsSync(subDataDir), false, 'subDataDir must be deleted after stopping daemon.mjs');
   assert.equal(isPidAlive(externalChild.pid), true, 'External unrelated process must remain untouched');
+  assert.equal(isPidAlive(extDaemon.pid), true, 'External same-name daemon.mjs must remain untouched');
 });

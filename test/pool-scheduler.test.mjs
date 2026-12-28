@@ -855,3 +855,197 @@ test('AC-3: Control exiting stage:spec to stage:work still delivers post-enter c
     }
   }
 });
+
+test('AC-1 & AC-2 upgrade boundary: legacy DB without stage_rule_enter suppresses delayed wake:worker even after 20+ followups across default and slot-suffixed event keys', async () => {
+  for (const useSlotSuffix of [false, true]) {
+    const { db, cleanup } = createTempDb();
+    const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    try {
+      const scopeKey = 'github.com|default|acme/app';
+      const workerSub = {
+        ...makeWorkerPoolSub(),
+        routeMode: 'pool',
+        rules: {
+          itemKinds: ['issue'],
+          allLabels: ['stage:work'],
+          anyLabels: [],
+          excludeLabels: ['stage:blocked'],
+          wakeAgentIds: ['worker'],
+          respectLeases: false,
+        },
+        poolMembers: makeWorkerPoolSub().poolMembers.map((m) => ({
+          ...m,
+          windowMode: 'ephemeral',
+          conversationId: '',
+        })),
+      };
+      const judgeSub = {
+        id: 'sub:judge',
+        repo: 'acme/app',
+        name: 'Judge',
+        unit: 'Judge',
+        role: 'judge',
+        enabled: true,
+        routeMode: 'ephemeral',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue'],
+          allLabels: ['stage:judge'],
+          anyLabels: [],
+          excludeLabels: ['stage:blocked'],
+          wakeAgentIds: ['judge'],
+          respectLeases: false,
+        },
+      };
+      const controlSub = {
+        id: 'sub:control',
+        repo: 'acme/app',
+        name: 'Control',
+        unit: 'Control',
+        role: 'control',
+        enabled: true,
+        routeMode: 'per-role',
+        conversationId: 'conv-ctrl-legacy',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue', 'pr'],
+          allLabels: ['stage:spec'],
+          anyLabels: [],
+          excludeLabels: ['叫停'],
+          wakeAgentIds: ['control'],
+          respectLeases: false,
+        },
+      };
+      const cfg = normalizeConfig({
+        dispatchEnabled: true,
+        notifyDesktop: false,
+        repos: [{ repo: 'acme/app', enabled: true }],
+        subscriptions: [workerSub, judgeSub, controlSub],
+      });
+
+      let callSeq = 0;
+      const execFn = async () => {
+        callSeq += 1;
+        return { stdout: JSON.stringify({ conversationId: `conv-${callSeq}` }), stderr: '' };
+      };
+
+      const setItem = (labels, ts) => {
+        const stage = labels.find((l) => l.startsWith('stage:')) || '';
+        db.upsertRepoItem(
+          {
+            scopeKey,
+            repo: 'acme/app',
+            number: 291,
+            kind: 'issue',
+            title: 'Legacy DB upgrade watermark beyond 20 followups',
+            state: 'open',
+            labels,
+            stage,
+            priority: 'P2',
+            priority_rank: 2,
+            updated_at_ms: ts,
+          },
+          ts
+        );
+      };
+
+      const t0 = 1_798_427_000_000;
+      // Control enters stage:spec at t0, then exits to stage:work
+      setItem(['stage:spec', 'P2'], t0);
+      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0, execFn });
+
+      // Worker e1 -> Judge -> Worker e2 reentry
+      const tWork1 = t0 + 10_000;
+      setItem(['stage:work', 'P2'], tWork1);
+      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tWork1, execFn });
+
+      const tJudge1 = tWork1 + 60_000;
+      setItem(['stage:judge', 'P2'], tJudge1);
+      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tJudge1, execFn });
+
+      const tReentry = tJudge1 + 60_250;
+      const tReentrySec = Math.floor(tReentry / 1000) * 1000;
+      setItem(['stage:work', 'P2'], tReentry);
+      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tReentry, execFn });
+
+      if (useSlotSuffix) {
+        // Rewrite e2 event_key to slot-suffixed variant (as produced by Best-of-2 / multi-slot)
+        db.conn
+          .prepare('UPDATE dispatch_log SET event_key = ?, slot = ? WHERE event_key = ?')
+          .run(
+            'rule:sub:worker-pool:github.com|default|acme/app#291:e2:worker-b',
+            'worker-b',
+            'rule:sub:worker-pool:github.com|default|acme/app#291:e2'
+          );
+      }
+
+      // Simulate 25 subsequent follow-up dispatches under the same subscription + issue
+      // so the e2 entry row falls outside the newest 20 rows.
+      for (let i = 1; i <= 25; i += 1) {
+        const tFollow = tReentry + i * 60_000;
+        db.releaseOccupancy({ subscriptionId: 'sub:worker-pool', scopeKey, number: 291 });
+        db.upsertRepoEvents(scopeKey, 291, [
+          {
+            event_uid: `comment:followup-${i}`,
+            event_type: 'comment',
+            author_login: 'human-user',
+            body: `<!-- wake:worker:followup-${i} from=Control -->\nfollowup ${i}`,
+            created_at_iso: new Date(tFollow).toISOString(),
+            created_at_ms: tFollow,
+          },
+        ]);
+        const followTick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tFollow + 500, execFn });
+        assert.equal(
+          followTick.dispatched.filter((d) => d.subscriptionId === 'sub:worker-pool').length,
+          1
+        );
+      }
+
+      // Move back to stage:judge and strip stage_rule_enter to mimic an un-upgraded legacy DB
+      const tJudge2 = tReentry + 26 * 60_000;
+      setItem(['stage:judge', 'P2'], tJudge2);
+      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tJudge2, execFn });
+      db.conn.prepare("DELETE FROM label_epochs WHERE rule_key = 'stage_rule_enter'").run();
+
+      // Now sync a delayed rework comment created in the exact same second as e2 reentry
+      // AND a new post-spec Control wake comment: Worker must NOT re-dispatch, Control MUST deliver.
+      db.upsertRepoEvents(scopeKey, 291, [
+        {
+          event_uid: 'comment:delayed-rework-e2',
+          event_type: 'comment',
+          author_login: 'judge-bot',
+          body: '<!-- wake:worker:rework from=Judge -->\ndelayed rework from e2',
+          created_at_iso: new Date(tReentrySec).toISOString(),
+          created_at_ms: tReentrySec,
+        },
+        {
+          event_uid: 'comment:post-exit-ctrl',
+          event_type: 'comment',
+          author_login: 'worker-user',
+          body: '<!-- wake:control:clarify from=Worker-A -->\npost-spec clarification',
+          created_at_iso: new Date(tJudge2 + 5_000).toISOString(),
+          created_at_ms: tJudge2 + 5_000,
+        },
+      ]);
+
+      const postUpgradeTick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+        nowMs: tJudge2 + 10_000,
+        execFn,
+      });
+      assert.equal(
+        postUpgradeTick.dispatched.filter((d) => d.subscriptionId === 'sub:worker-pool').length,
+        0,
+        `Legacy DB must suppress same-second delayed wake:worker even with 25 followups (slotSuffix=${useSlotSuffix})`
+      );
+      assert.equal(
+        postUpgradeTick.dispatched.filter((d) => d.subscriptionId === 'sub:control' && d.status === 'sent').length,
+        1,
+        'Legacy DB must still deliver post-enter cross-stage wake:control'
+      );
+    } finally {
+      if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+      else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+      cleanup();
+    }
+  }
+});
