@@ -96,6 +96,7 @@ test('channel-engine.mjs facade preserves all exports and engine/*.mjs remain ac
       'assistant-state.mjs',
       'coordinator.mjs',
       'decision-options.mjs',
+      'human-gate-suppression.mjs',
       'inbound.mjs',
       'messaging.mjs',
       'notifications.mjs',
