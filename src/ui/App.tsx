@@ -30,7 +30,6 @@ import { ConnectRepoFooter, ConnectRepoView } from '@/components/ConnectRepoView
 import { ControlStatusBanner } from '@/components/ControlStatusBanner';
 import { FactoryInitDialog } from '@/components/FactoryInitDialog';
 import type { SlackDialogFocus } from '@/components/slack/types';
-import { ModeSetupView } from '@/components/ModeSetupView';
 import { NextStepCard } from '@/components/NextStepCard';
 import { SettingsDialog } from '@/components/settings/SettingsDialog';
 import type { OpenSettingsOptions, SettingsTabId } from '@/components/settings/types';
@@ -39,6 +38,7 @@ import { SessionGateView } from '@/components/SessionGateView';
 import { TaskSheet } from '@/components/TaskSheet';
 import { TasksView } from '@/components/TasksView';
 import { TeamSheet } from '@/components/TeamSheet';
+import { ThinClientScopePlaceholder } from '@/components/ThinClientScopePlaceholder';
 import { WindowBindDialog } from '@/components/WindowBindDialog';
 import { Alert } from '@/components/ui/alert';
 import { BossDesk } from '@/components/BossDesk';
@@ -55,8 +55,11 @@ import { useRoleManager } from '@/hooks/useRoleManager';
 import { useTaskInspector } from '@/hooks/useTaskInspector';
 import {
   deriveScopedWorkspaceSlice,
+  hasMatchingWorkspaceScope,
   resolveEntryScopeKey,
   resolveFactoryInitTarget,
+  shouldEnableLivePolling,
+  shouldHideOfflineBannerActions,
 } from '@/lib/scope';
 
 export function App() {
@@ -176,7 +179,7 @@ export function App() {
     stateEpochRef,
     dispatchTogglingRef,
     busyOpsCountRef,
-    pollInFlightRef,
+    pollInFlightRef, connectInFlightRef,
     callUiTool,
     openExternalUrl,
     applyNextState,
@@ -362,18 +365,11 @@ export function App() {
 
   const showRepoWorkspace = Boolean(activeRepo) && !repoOps.changingRepo;
   hasActiveRepoRef.current = showRepoWorkspace && Boolean(activeRepoConfig);
-  const isNeedsIdentifyGate =
-    !showRepoWorkspace && !thisWindow.convId && !isNativeSidebar && canMessageConversation;
-  const shouldIdentifyRecoveryPoll =
-    Boolean(state) &&
-    isNeedsIdentifyGate &&
-    Boolean(handshake.pendingIdentifyNonce) &&
-    !handshake.identifyWait &&
-    !handshake.bindingWait;
-  const shouldLivePoll =
-    Boolean(state) &&
-    ((showRepoWorkspace && !handshake.bindingWait && !handshake.identifyWait) ||
-      shouldIdentifyRecoveryPoll);
+  const shouldLivePoll = shouldEnableLivePolling({
+    state, showRepoWorkspace, hasWindowConvId: Boolean(thisWindow.convId), isNativeSidebar,
+    canMessageConversation, pendingIdentifyNonce: Boolean(handshake.pendingIdentifyNonce),
+    identifyWait: Boolean(handshake.identifyWait), bindingWait: Boolean(handshake.bindingWait),
+  });
 
   useWorkspacePolling({
     state,
@@ -389,7 +385,7 @@ export function App() {
     activeRepoRef,
     verifiedConvIdRef,
     stateEpochRef,
-    pollInFlightRef,
+    pollInFlightRef, connectInFlightRef,
     busyOpsCountRef,
     dispatchTogglingRef,
     callUiTool,
@@ -588,6 +584,11 @@ export function App() {
   }
 
   const isReadonlyOffline = Boolean(state.readonlySnapshot || state.connectionState === 'control_offline');
+  const hasMatchingScope = hasMatchingWorkspaceScope(state, effectiveScopeKey, activeRepo);
+  const hideBannerActions = shouldHideOfflineBannerActions({
+    isThinClient, isReadonlyOffline, hasScope: hasMatchingScope, activeSubsCount: activeSubs.length,
+    showRepoWorkspace, hasWindowConvId: Boolean(thisWindow.convId), isNativeSidebar, showConnectView: repoOps.showConnectView,
+  });
   const clusterDiagnostics = state.networkDiagnostics || state.discoveryDiagnostics || [];
 
   return (
@@ -620,8 +621,8 @@ export function App() {
         offlineReason={state.offlineReason}
         diagnostics={clusterDiagnostics}
         retrying={repoOps.checkingHealth}
-        onRetryHealth={() => void repoOps.handleCheckHealth()}
-        onOpenSettings={() => openSettings({ tab: 'connection' })}
+        onRetryHealth={hideBannerActions ? undefined : () => void repoOps.handleCheckHealth()}
+        onOpenSettings={hideBannerActions ? undefined : () => openSettings({ tab: 'connection' })}
       />
 
       {showRepoWorkspace && activeSubs.length > 0 && !thisWindow.convId && (
@@ -759,17 +760,19 @@ export function App() {
             />
           </>
         ) : activeSubs.length === 0 ? (
-          <div className="min-h-0 flex-1 overflow-y-auto">
-            <div className="mx-auto w-full max-w-lg p-3">
-              <ModeSetupView
-                repo={activeRepo}
-                busy={Boolean(busyMsg) || isReadonlyOffline}
-                onApplySimple={() => void repoOps.handleApplySimplePreset()}
-                onOpenFactoryInit={() => setFactoryInitRepo(effectiveScopeKey || activeRepo)}
-                onOpenCreateCustom={roleMgr.openCreateCustomRole}
-              />
-            </div>
-          </div>
+          <ThinClientScopePlaceholder
+            isThinClient={isThinClient}
+            isReadonlyOffline={isReadonlyOffline}
+            hasScope={hasMatchingScope}
+            activeRepo={activeRepo}
+            busy={Boolean(busyMsg) || isReadonlyOffline}
+            checkingHealth={repoOps.checkingHealth}
+            onRetryHealth={() => void repoOps.handleCheckHealth()}
+            onOpenConnectionSettings={() => openSettings({ tab: 'connection' })}
+            onApplySimple={() => void repoOps.handleApplySimplePreset()}
+            onOpenFactoryInit={() => setFactoryInitRepo(effectiveScopeKey || activeRepo)}
+            onOpenCreateCustom={roleMgr.openCreateCustomRole}
+          />
         ) : (
           <>
             <div

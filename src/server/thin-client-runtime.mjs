@@ -401,18 +401,28 @@ export async function resolveThinClientState(cfg, { scopeKey = '', repo = '', ho
       const wasInvalidated =
         currentInvToken !== startInvToken ||
         (currentCacheGen !== startCacheGen && scopedState?.scope == null);
+      const scopeMissing = scopedState?.scope == null;
       const prevCompleted = scopeCompletedSeq.get(targetScopeKey) || 0;
-      if (wasInvalidated || mySeq < prevCompleted) {
+      if (wasInvalidated || mySeq < prevCompleted || scopeMissing) {
         const cachedSnap = scopeSnapshotCache.get(targetScopeKey)?.snapshot;
         if (cachedSnap) return cachedSnap;
-        if (wasInvalidated && attempt === 0 && clientAtCall.getState()?.connectionState === 'online') {
+        if (
+          (wasInvalidated || scopeMissing) &&
+          attempt === 0 &&
+          clientAtCall.getState()?.connectionState === 'online'
+        ) {
           continue;
         }
         const latestBase = clientAtCall.getState();
-        if (latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope) {
+        if (latestBase && latestBase.connectionState !== 'online') {
+          return buildOfflineCachedScopeState(latestBase, targetScopeKey);
+        }
+        if (latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope?.scopeKey === targetScopeKey) {
           return latestBase;
         }
-        return wasInvalidated ? buildEmptyScopedState(latestBase, targetScopeKey) : scopedState;
+        return wasInvalidated || scopeMissing
+          ? buildEmptyScopedState(latestBase, targetScopeKey)
+          : scopedState;
       }
       scopeCompletedSeq.set(targetScopeKey, mySeq);
       setBoundedScopeSnapshot(targetScopeKey, scopedState, mySeq);
@@ -428,7 +438,7 @@ export async function resolveThinClientState(cfg, { scopeKey = '', repo = '', ho
         if (mySeq < prevCompleted) {
           const cachedSnap = scopeSnapshotCache.get(targetScopeKey)?.snapshot;
           if (cachedSnap) return cachedSnap;
-          if (latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope) {
+          if (latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope?.scopeKey === targetScopeKey) {
             return latestBase;
           }
           return buildEmptyScopedState(latestBase, targetScopeKey);

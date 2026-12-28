@@ -874,7 +874,7 @@ export interface AppState {
   controlMode?: string; connectionState?: ControlConnectionState; readonlySnapshot?: boolean; controlOnline?: boolean;
   controlServer?: ControlServerConfig; controlRuntime?: ControlRuntimeSummary | null; pairedPeersCount?: number;
   lastSyncedAt?: number; offlineReason?: string; localNodeId?: string; centerNodeId?: string; centerHostId?: string; controlNodeId?: string; controlEpoch?: number;
-  activeScopeKey?: string; scopeKey?: string; directoryHash?: string;
+  activeScopeKey?: string; scopeKey?: string; scope?: { scopeKey?: string } | null; directoryHash?: string;
   hostRuntimes?: HostRuntimeItem[]; availableHostAdapters?: HostAdapterInfo[];
   networkDiagnostics?: ClusterDiagnosticItem[]; discoveryDiagnostics?: ClusterDiagnosticItem[];
 }

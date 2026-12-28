@@ -17,6 +17,7 @@ export interface UseWorkspacePollingParams {
   verifiedConvIdRef: React.MutableRefObject<string>;
   stateEpochRef: React.MutableRefObject<number>;
   pollInFlightRef: React.MutableRefObject<boolean>;
+  connectInFlightRef?: React.MutableRefObject<boolean>;
   busyOpsCountRef: React.MutableRefObject<number>;
   dispatchTogglingRef: React.MutableRefObject<boolean>;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
@@ -41,6 +42,7 @@ export function useWorkspacePolling({
   verifiedConvIdRef,
   stateEpochRef,
   pollInFlightRef,
+  connectInFlightRef,
   busyOpsCountRef,
   dispatchTogglingRef,
   callUiTool,
@@ -210,7 +212,7 @@ export function useWorkspacePolling({
     let cancelled = false;
 
     const pollOnce = async () => {
-      if (cancelled || pollInFlightRef.current) return;
+      if (cancelled || pollInFlightRef.current || connectInFlightRef?.current) return;
       if (typeof document !== 'undefined' && document.hidden) return;
       if (busyOpsCountRef.current > 0 || dispatchTogglingRef.current) return;
 
@@ -232,6 +234,16 @@ export function useWorkspacePolling({
         pollInFlightRef.current = false;
       }
     };
+
+    if (
+      !pollInFlightRef.current &&
+      !connectInFlightRef?.current &&
+      stateRef.current?.controlMode === 'thin-client' &&
+      stateRef.current?.scope === null &&
+      (activeScopeKeyRef?.current || latestScopeKeyRef.current)
+    ) {
+      void pollOnce();
+    }
 
     const interval = setInterval(() => {
       void pollOnce();
@@ -281,15 +293,20 @@ export function useWorkspacePolling({
     const probeOnce = async () => {
       if (cancelled) return;
       if (typeof document !== 'undefined' && document.hidden) return;
-      if (pollInFlightRef.current) {
+      if (pollInFlightRef.current || connectInFlightRef?.current) {
         scheduleNext();
         return;
       }
 
       pollInFlightRef.current = true;
       const pollEpoch = stateEpochRef.current;
+      const probeScopeKey = activeScopeKeyRef?.current || latestScopeKeyRef.current || '';
+      const probeParams =
+        stateRef.current?.controlMode === 'thin-client' && probeScopeKey
+          ? { scopeKey: probeScopeKey }
+          : {};
       try {
-        const res = (await callUiTool('ui_check_health', {})) as {
+        const res = (await callUiTool('ui_check_health', probeParams)) as {
           connectionState?: string;
           readonlySnapshot?: boolean;
           state?: AppState;
@@ -304,6 +321,7 @@ export function useWorkspacePolling({
             next.offlineReason !== prev?.offlineReason ||
             Number(next.lastSyncedAt || 0) !== Number(prev?.lastSyncedAt || 0);
           if (recovered || metaChanged) {
+            pollInFlightRef.current = false;
             applyNextState(next, { fromPoll: true });
           }
           if (recovered) return;
