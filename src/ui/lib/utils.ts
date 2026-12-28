@@ -142,13 +142,20 @@ export function formatTriggerSummary(sub: SubscriptionConfig): string {
   return '未设触发规则';
 }
 
+function extractClipboardErrorReason(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === 'string' && err) return err;
+  return '';
+}
+
 export async function copyTextToClipboard(text: string): Promise<void> {
+  let clipboardReason = '';
   if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
     try {
       await navigator.clipboard.writeText(text);
       return;
-    } catch {
-      // Fall through to execCommand fallback
+    } catch (err) {
+      clipboardReason = extractClipboardErrorReason(err);
     }
   }
   if (
@@ -157,26 +164,74 @@ export async function copyTextToClipboard(text: string): Promise<void> {
     typeof document.createElement !== 'function' ||
     typeof document.execCommand !== 'function'
   ) {
-    throw new Error('剪贴板不可用');
+    throw new Error(clipboardReason ? `复制失败：剪贴板不可用（${clipboardReason}）` : '复制失败：剪贴板不可用');
   }
+
+  const prevActive = document.activeElement as { focus?: () => void } | null;
+  const selection = typeof document.getSelection === 'function' ? document.getSelection() : null;
+  const savedRanges: Range[] = [];
+  if (selection && selection.rangeCount > 0 && typeof selection.getRangeAt === 'function') {
+    for (let i = 0; i < selection.rangeCount; i += 1) {
+      savedRanges.push(selection.getRangeAt(i));
+    }
+  }
+
   const textarea = document.createElement('textarea');
   textarea.value = text;
   textarea.setAttribute('readonly', '');
+  textarea.setAttribute('aria-hidden', 'true');
   textarea.style.position = 'fixed';
   textarea.style.top = '-9999px';
   textarea.style.left = '-9999px';
   textarea.style.opacity = '0';
-  document.body.appendChild(textarea);
+  let appended = false;
   let copied = false;
+  let execReason = '';
   try {
+    document.body.appendChild(textarea);
+    appended = true;
     textarea.focus?.();
     textarea.select?.();
     textarea.setSelectionRange?.(0, text.length);
     copied = Boolean(document.execCommand('copy'));
+  } catch (err) {
+    execReason = extractClipboardErrorReason(err);
   } finally {
-    document.body.removeChild(textarea);
+    if (appended) {
+      try {
+        document.body.removeChild(textarea);
+      } catch (rmErr) {
+        if (copied && typeof console !== 'undefined') {
+          console.debug?.('clipboard textarea cleanup skipped', rmErr);
+        }
+      }
+    }
+    if (selection && typeof selection.removeAllRanges === 'function') {
+      try {
+        selection.removeAllRanges();
+        if (typeof selection.addRange === 'function') {
+          for (const range of savedRanges) {
+            selection.addRange(range);
+          }
+        }
+      } catch (restoreErr) {
+        if (copied && typeof console !== 'undefined') {
+          console.debug?.('clipboard selection restore skipped', restoreErr);
+        }
+      }
+    }
+    if (prevActive && typeof prevActive.focus === 'function' && prevActive !== textarea) {
+      try {
+        prevActive.focus();
+      } catch (focusErr) {
+        if (copied && typeof console !== 'undefined') {
+          console.debug?.('clipboard focus restore skipped', focusErr);
+        }
+      }
+    }
   }
   if (!copied) {
-    throw new Error('复制失败');
+    const detail = execReason || clipboardReason;
+    throw new Error(detail ? `复制失败：${detail}` : '复制失败');
   }
 }

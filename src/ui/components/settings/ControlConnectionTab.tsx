@@ -192,11 +192,11 @@ export function validateControlConnectionDraft({
   };
 }
 
-function sanitizeMessageSecret(msg: string, secret: string): string {
+export function sanitizeMessageSecret(msg: string, secret: string): string {
   const raw = String(msg || '');
   const cleanSecret = String(secret || '').trim();
-  if (!cleanSecret) return raw;
-  return raw.replaceAll(cleanSecret, '[REDACTED]');
+  const redacted = cleanSecret ? raw.replaceAll(cleanSecret, '[REDACTED]') : raw;
+  return redacted.replace(/gtd-pair:\/\/v1\/[A-Za-z0-9_-]{8,}/gi, '[REDACTED]');
 }
 
 function formatControlFailureMessage(res: any, fallback: string): string {

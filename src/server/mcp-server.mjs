@@ -144,6 +144,14 @@ server.registerResource(
     title: 'GitHub Task Dispatch UI',
     description: 'Interactive Factory v3 stage kanban, worker pool configurator, and task inspector.',
     mimeType: APP_MIME_TYPE,
+    _meta: {
+      ui: {
+        prefersBorder: true,
+        permissions: {
+          clipboardWrite: {},
+        },
+      },
+    },
   },
   async () => ({
     contents: [
@@ -154,6 +162,9 @@ server.registerResource(
         _meta: {
           ui: {
             prefersBorder: true,
+            permissions: {
+              clipboardWrite: {},
+            },
           },
         },
       },

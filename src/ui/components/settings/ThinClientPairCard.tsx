@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Link2, Unplug } from 'lucide-react';
+import { Eye, EyeOff, Link2, Unplug, X } from 'lucide-react';
 import type { AppState } from '@/types';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
@@ -50,6 +50,95 @@ export interface ThinClientPairCardProps {
   formatShortFp: (fp?: string) => string;
 }
 
+const PAIRING_CODE_PREFIX = 'gtd-pair://v1/';
+export const MAX_PAIRING_CODE_BYTES = 2048;
+
+/**
+ * Inspect trimmed pairing code input for common paste/corruption defects without echoing the secret.
+ */
+export function diagnosePairingCodeInput(trimmed: string, isPlaintext = false): string | null {
+  if (!trimmed) {
+    return '请先粘贴 Center 生成的配对码';
+  }
+  const firstPrefixIdx = trimmed.indexOf(PAIRING_CODE_PREFIX);
+  if (
+    firstPrefixIdx !== -1 &&
+    trimmed.indexOf(PAIRING_CODE_PREFIX, firstPrefixIdx + PAIRING_CODE_PREFIX.length) !== -1
+  ) {
+    return '检测到包含多段配对码（出现多个 gtd-pair://v1/），请清空后仅粘贴一次最新的配对码';
+  }
+  const inspectOrClearCopy = isPlaintext
+    ? '请检查上方明文内容或清空后重新复制'
+    : '请点击眼睛图标排查或清空后重新复制';
+  const inspectOrClearPaste = isPlaintext
+    ? '请检查上方明文内容或清空后重新粘贴'
+    : '请点击眼睛图标排查或清空后重新粘贴';
+  if (trimmed.includes('\u00b7')) {
+    return `配对码中包含非法中点符号（U+00B7），${inspectOrClearCopy}`;
+  }
+  if (/[\r\n]/.test(trimmed)) {
+    return `配对码中包含换行符（可能误粘贴了多行内容），${inspectOrClearPaste}`;
+  }
+  if (/\s/.test(trimmed)) {
+    return `配对码中包含内部空格或制表符（可能混入了多余文本），${inspectOrClearPaste}`;
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    return '配对码中包含非法控制字符，请清空后重新复制粘贴';
+  }
+  if (new TextEncoder().encode(trimmed).length > MAX_PAIRING_CODE_BYTES) {
+    return `配对码长度超过 ${MAX_PAIRING_CODE_BYTES} 字节上限（可能误粘贴了其他内容），请清空后重新粘贴`;
+  }
+  if (!trimmed.startsWith(PAIRING_CODE_PREFIX)) {
+    return '配对码格式无效：必须以 gtd-pair://v1/ 开头，请确认复制了完整配对码';
+  }
+  return null;
+}
+
+/**
+ * Map pairing errors (including English decodePairingCode messages) to actionable Chinese hints without echoing secrets.
+ */
+export function formatPairingCodeFailure(
+  rawError: string,
+  submittedInput: string,
+  sanitizeMessageSecret: (msg: string, secret: string) => string,
+  isPlaintext = false
+): string {
+  const safeRaw = sanitizeMessageSecret(rawError, submittedInput);
+  if (/Invalid pairing code:/i.test(safeRaw)) {
+    const inputDiag = diagnosePairingCodeInput(submittedInput, isPlaintext);
+    if (inputDiag) return inputDiag;
+    if (/forbidden whitespace or control characters/i.test(safeRaw)) {
+      return isPlaintext
+        ? '配对码包含非法空白字符、换行、控制字符或中点符号（U+00B7），请检查上方明文内容或清空后重新粘贴'
+        : '配对码包含非法空白字符、换行、控制字符或中点符号（U+00B7），请点击眼睛图标排查或清空后重新粘贴';
+    }
+    if (/expected gtd-pair:\/\/v1\/ prefix/i.test(safeRaw)) {
+      return '配对码格式无效：必须以 gtd-pair://v1/ 开头，请确认复制了完整配对码';
+    }
+    const exceedsMatch = safeRaw.match(/exceeds (\d+) UTF-8 bytes/i);
+    if (exceedsMatch) {
+      const limitBytes = Number(exceedsMatch[1]) || MAX_PAIRING_CODE_BYTES;
+      return `配对码长度超过 ${limitBytes} 字节上限（可能误粘贴了其他内容），请清空后重新粘贴`;
+    }
+    if (/malformed unpadded base64url|non-canonical base64url/i.test(safeRaw)) {
+      return '配对码载荷编码损坏（非标准 Base64URL），请确认复制完整且未截断，或重新生成配对码';
+    }
+    if (/invalid UTF-8|malformed JSON|payload must be a JSON object|unsupported payload field|unsupported version/i.test(safeRaw)) {
+      return '配对码内容解析失败或版本不受支持，请在 Center 重新生成最新配对码';
+    }
+    if (/wildcard listen host/i.test(safeRaw)) {
+      return '配对码中的 Center 地址无效（禁止通配符监听地址），请在 Center 切换具体网卡地址后重新生成';
+    }
+    if (/malformed url|url must not|url is required|pubKeyFp is required/i.test(safeRaw)) {
+      return '配对码缺少有效的 Center 地址或公钥指纹，请在 Center 重新生成配对码';
+    }
+    return isPlaintext
+      ? '配对码校验未通过，请检查上方明文内容或清空后在 Center 重新生成'
+      : '配对码校验未通过，请点击眼睛图标检查内容或清空后在 Center 重新生成';
+  }
+  return safeRaw;
+}
+
 export function ThinClientPairCard({
   baseId,
   open,
@@ -71,6 +160,7 @@ export function ThinClientPairCard({
   const { toast } = useToast();
   const canEditLocal = canEditLocalConnection ?? !isReadonly;
   const [pairingCode, setPairingCode] = React.useState('');
+  const [showPairingCode, setShowPairingCode] = React.useState(false);
   const [pairing, setPairing] = React.useState(false);
   const [disconnecting, setDisconnecting] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState('');
@@ -80,10 +170,12 @@ export function ThinClientPairCard({
   );
   const [confirmingMissingRepos, setConfirmingMissingRepos] = React.useState(false);
   const [disconnectOpen, setDisconnectOpen] = React.useState(false);
+  const pairingInputRef = React.useRef<HTMLInputElement | null>(null);
 
   React.useEffect(() => {
     if (!open) {
       setPairingCode('');
+      setShowPairingCode(false);
       setErrorMsg('');
       setTrustRegisteredNotice('');
       setMissingReposConfirm(null);
@@ -101,8 +193,9 @@ export function ThinClientPairCard({
     e.preventDefault();
     if (!canEditLocal || inFlightRef.current) return;
     const trimmed = pairingCode.trim();
-    if (!trimmed) {
-      setErrorMsg('请先粘贴 Center 生成的配对码');
+    const localDiag = diagnosePairingCodeInput(trimmed, showPairingCode);
+    if (localDiag) {
+      setErrorMsg(localDiag);
       return;
     }
     inFlightRef.current = true;
@@ -145,10 +238,17 @@ export function ThinClientPairCard({
       }
 
       const rawErr = formatControlFailureMessage(res, '配对接入失败');
-      setErrorMsg(sanitizeMessageSecret(rawErr, trimmed));
+      setErrorMsg(formatPairingCodeFailure(rawErr, trimmed, sanitizeMessageSecret, showPairingCode));
     } catch (err: any) {
       if (!mountedRef.current) return;
-      setErrorMsg(sanitizeMessageSecret(err?.message || '配对接入失败', trimmed));
+      setErrorMsg(
+        formatPairingCodeFailure(
+          err?.message || '配对接入失败',
+          trimmed,
+          sanitizeMessageSecret,
+          showPairingCode
+        )
+      );
     } finally {
       inFlightRef.current = false;
       if (mountedRef.current) setPairing(false);
@@ -257,16 +357,50 @@ export function ThinClientPairCard({
           <form noValidate onSubmit={(e) => void handlePairSubmit(e)} className="space-y-2.5">
             <div className="space-y-1">
               <Label htmlFor={`${baseId}-pairing-code`}>粘贴配对码</Label>
-              <Input
-                id={`${baseId}-pairing-code`}
-                type="password"
-                autoComplete="off"
-                value={pairingCode}
-                disabled={!canEditLocal || pairing || disconnecting}
-                onChange={(e) => setPairingCode(e.target.value)}
-                placeholder="gtd-pair://v1/..."
-                className="w-full min-w-0 font-mono"
-              />
+              <div className="flex items-center gap-1.5">
+                <Input
+                  ref={pairingInputRef}
+                  id={`${baseId}-pairing-code`}
+                  type={showPairingCode ? 'text' : 'password'}
+                  autoComplete="off"
+                  value={pairingCode}
+                  disabled={!canEditLocal || pairing || disconnecting}
+                  onChange={(e) => setPairingCode(e.target.value)}
+                  placeholder="gtd-pair://v1/..."
+                  className="min-w-0 flex-1 font-mono"
+                />
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="outline"
+                  aria-label={showPairingCode ? '隐藏配对码' : '显示配对码'}
+                  title={showPairingCode ? '隐藏配对码' : '显示配对码'}
+                  aria-pressed={showPairingCode}
+                  disabled={!canEditLocal || pairing || disconnecting}
+                  onClick={() => setShowPairingCode((prev) => !prev)}
+                  className="h-8 w-8 shrink-0"
+                >
+                  {showPairingCode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </Button>
+                {pairingCode.length > 0 && (
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="outline"
+                    aria-label="清空配对码"
+                    title="清空配对码"
+                    disabled={!canEditLocal || pairing || disconnecting}
+                    onClick={() => {
+                      setPairingCode('');
+                      setErrorMsg('');
+                      pairingInputRef.current?.focus?.();
+                    }}
+                    className="h-8 w-8 shrink-0"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </Button>
+                )}
+              </div>
             </div>
 
             {isThinClient && centerNodeId && (

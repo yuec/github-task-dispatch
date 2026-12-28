@@ -115,6 +115,7 @@ export function ControlCenterCard({
   const [revokeTarget, setRevokeTarget] = React.useState<PairedPeerItem | null>(null);
 
   const copiedTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pairCodeInputRef = React.useRef<HTMLInputElement | null>(null);
   const peersReqSeqRef = React.useRef(0);
   const suppressedPeersCountRef = React.useRef<number | null>(null);
 
@@ -301,9 +302,25 @@ export function ControlCenterCard({
         if (mountedRef.current) setCopied(false);
       }, 2000);
       toast({ title: '配对码已复制' });
-    } catch {
+    } catch (err: any) {
       if (!mountedRef.current) return;
-      const fallbackMsg = '自动复制失败，请手动选中下方输入框中的配对码复制';
+      setCopied(false);
+      if (copiedTimerRef.current) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+      const inputEl = pairCodeInputRef.current;
+      if (inputEl) {
+        inputEl.focus?.();
+        inputEl.select?.();
+        inputEl.setSelectionRange?.(0, activePair.pairingCode.length);
+      }
+      const rawMessage = err instanceof Error && err.message ? err.message.trim() : '';
+      const rawDetail =
+        rawMessage && rawMessage !== '复制失败' ? rawMessage.replace(/^复制失败[：:]\s*/, '') : '';
+      const safeDetail = rawDetail.replace(/gtd-pair:\/\/v1\/[A-Za-z0-9_-]{8,}/gi, '[REDACTED]').trim();
+      const baseMsg = '自动复制失败，已为您选中下方配对码，请按 Cmd+C（或 Ctrl+C）手动复制';
+      const fallbackMsg = safeDetail ? `${baseMsg}（${safeDetail}）` : baseMsg;
       setCopyError(fallbackMsg);
       toast({
         variant: 'destructive',
@@ -509,11 +526,15 @@ export function ControlCenterCard({
 
                   <div className="flex items-center gap-1.5">
                     <Input
+                      ref={pairCodeInputRef}
                       readOnly
                       value={activePair.pairingCode}
                       aria-label="一次性配对码"
+                      aria-invalid={Boolean(copyError)}
                       onFocus={(e) => e.currentTarget.select()}
-                      className="h-7 min-w-0 flex-1 font-mono text-[11px]"
+                      className={`h-7 min-w-0 flex-1 font-mono text-[11px] ${
+                        copyError ? 'border-amber-500 ring-2 ring-amber-500/40 focus-visible:ring-amber-500' : ''
+                      }`}
                     />
                     <Button
                       type="button"
@@ -526,6 +547,9 @@ export function ControlCenterCard({
                       <span>{copied ? '已复制' : '复制'}</span>
                     </Button>
                   </div>
+                  <p className="text-[10px] text-muted-foreground">
+                    若宿主限制自动复制，可点击输入框全选后按 Cmd+C 手动复制。
+                  </p>
                 </div>
               )}
 

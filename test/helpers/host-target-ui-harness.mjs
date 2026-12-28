@@ -297,7 +297,24 @@ export function __mount(Component, initialProps = {}) {
       finally { currentCtx = prevCtx; }
       return renderNode(rendered, key + '>', parentDom);
     }
-    const domEl = { tag: String(node.type), props: { ...(node.props || {}) }, parent: parentDom, children: [] };
+    const prevRefEl = node.props?.ref && typeof node.props.ref === 'object' ? node.props.ref.current : null;
+    const domEl = {
+      tag: String(node.type),
+      props: { ...(node.props || {}) },
+      parent: parentDom,
+      children: [],
+      focusCalls: prevRefEl?.focusCalls ?? 0,
+      selectCalls: prevRefEl?.selectCalls ?? 0,
+      selectionRanges: prevRefEl?.selectionRanges ?? [],
+      focus() { this.focusCalls += 1; },
+      select() { this.selectCalls += 1; },
+      setSelectionRange(s, e) { this.selectionRanges.push([s, e]); },
+    };
+    if (node.props?.ref && typeof node.props.ref === 'object') {
+      node.props.ref.current = domEl;
+    } else if (typeof node.props?.ref === 'function') {
+      node.props.ref(domEl);
+    }
     domEl.children = toFlatChildren(renderNode(node.props?.children, pathKey + '/' + domEl.tag, domEl));
     return domEl;
   }
