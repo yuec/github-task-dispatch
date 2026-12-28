@@ -169,7 +169,7 @@ function releaseRevokedDispatchOccupancy(conn, row, ownerNodeId) {
   return released;
 }
 
-function buildRevokedDispatchQueryParts({ nodeId = '', enforceCreatedBeforeRevoked = true } = {}) {
+function buildRevokedDispatchQueryParts({ nodeId = '' } = {}) {
   const cleanNodeId = String(nodeId || '').trim();
   const where = [
     'p.revoked_at IS NOT NULL',
@@ -180,15 +180,12 @@ function buildRevokedDispatchQueryParts({ nodeId = '', enforceCreatedBeforeRevok
     where.push('p.node_id = ?');
     params.push(cleanNodeId);
   }
-  if (enforceCreatedBeforeRevoked) {
-    where.push('d.created_at <= p.revoked_at');
-  }
   return { whereSql: where.join(' AND '), params };
 }
 
 function reconcileRevokedPeerDispatchesInTx(
   conn,
-  { nodeId = '', nowMs = Date.now(), enforceCreatedBeforeRevoked = true } = {}
+  { nodeId = '', nowMs = Date.now() } = {}
 ) {
   if (!hasTable(conn, 'trusted_peers') || !hasTable(conn, 'dispatch_log')) {
     return {
@@ -199,7 +196,7 @@ function reconcileRevokedPeerDispatchesInTx(
     };
   }
   const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
-  const { whereSql, params } = buildRevokedDispatchQueryParts({ nodeId, enforceCreatedBeforeRevoked });
+  const { whereSql, params } = buildRevokedDispatchQueryParts({ nodeId });
 
   const rows = conn
     .prepare(
@@ -274,8 +271,9 @@ function reconcileRevokedPeerDispatchesInTx(
 
 /**
  * Reconcile any lingering in-flight dispatch_log rows owned by currently-revoked peers.
- * Strictly guards on `trusted_peers.revoked_at IS NOT NULL` and `dispatch_log.created_at <= revoked_at`
- * so re-paired nodes and post-revocation dispatches are never affected.
+ * Strictly guards on `trusted_peers.revoked_at IS NOT NULL` so active and re-paired
+ * (`revoked_at IS NULL`) peers are never affected, while catching both pre- and
+ * post-revocation orphan rows for currently-revoked peers.
  */
 export function reconcileRevokedPeerDispatches(conn, { nodeId = '', nowMs = Date.now() } = {}) {
   if (!hasTable(conn, 'trusted_peers') || !hasTable(conn, 'dispatch_log')) {
@@ -286,10 +284,7 @@ export function reconcileRevokedPeerDispatches(conn, { nodeId = '', nowMs = Date
       releasedOccupancyCount: 0,
     };
   }
-  const { whereSql, params } = buildRevokedDispatchQueryParts({
-    nodeId,
-    enforceCreatedBeforeRevoked: true,
-  });
+  const { whereSql, params } = buildRevokedDispatchQueryParts({ nodeId });
   const candidate = conn
     .prepare(
       `SELECT 1 AS hit
@@ -312,7 +307,6 @@ export function reconcileRevokedPeerDispatches(conn, { nodeId = '', nowMs = Date
     reconcileRevokedPeerDispatchesInTx(conn, {
       nodeId,
       nowMs,
-      enforceCreatedBeforeRevoked: true,
     })
   );
 }
@@ -359,7 +353,6 @@ export function revokePeerAndRotateSalt(conn, nodeId, { nowMs = Date.now() } = {
     const reconciled = reconcileRevokedPeerDispatchesInTx(conn, {
       nodeId: cleanNodeId,
       nowMs,
-      enforceCreatedBeforeRevoked: false,
     });
 
     return {

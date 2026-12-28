@@ -345,7 +345,7 @@ test('AC-3: refreshHostDeliveries reconciles expired remote & non-api queued/sta
   assert.deepEqual(db.listPendingDeliveries(), []);
 });
 
-test('Issue #316 AC-2/AC-3: refreshHostDeliveries reconciles pre-existing revoked peer orphans without touching active, re-paired, or post-revocation rows', async (t) => {
+test('Issue #316/#323 AC-2/AC-3: refreshHostDeliveries reconciles pre- and post-revocation revoked peer orphans without touching active or re-paired peers', async (t) => {
   const db = new DispatchDb(':memory:');
   t.after(() => db.close());
   const baseMs = 1_760_000_000_000;
@@ -386,7 +386,7 @@ test('Issue #316 AC-2/AC-3: refreshHostDeliveries reconciles pre-existing revoke
     }
   };
 
-  // Historical orphans on already-revoked peer (created_at <= revoked_at), with NO healthy pending deliveries
+  // Pre-revocation orphans on already-revoked peer (created_at <= revoked_at), with NO healthy pending deliveries
   seed('evt:316-hd:pend', { number: 298, status: 'pending_pane', targetNodeId: revokedPeer, targetConvId: 'conv-j', createdAt: revokedAt - 5000 });
   db.acquireOccupancy({
     memberId: 'sub:acme__app:judge',
@@ -415,10 +415,28 @@ test('Issue #316 AC-2/AC-3: refreshHostDeliveries reconciles pre-existing revoke
     status: 'started',
   }, revokedAt);
 
-  // Boundary rows that MUST NOT be reconciled
-  seed('evt:316-hd:after-revoke', { number: 304, status: 'pending_pane', targetNodeId: revokedPeer, createdAt: revokedAt + 1 });
+  // Post-revocation orphans on currently-revoked peer (Issue #323: e.g. #2192/#2197 with created_at > revoked_at) MUST also reconcile
+  seed('evt:316-hd:after-revoke', { number: 304, status: 'pending_pane', targetNodeId: revokedPeer, targetConvId: 'conv-j', createdAt: revokedAt + 1 });
+  db.acquireOccupancy({
+    memberId: 'sub:acme__app:judge',
+    subscriptionId: 'sub:acme__app:judge',
+    scopeKey,
+    repo: 'acme/app',
+    number: 304,
+    slot: 'default',
+    conversationId: 'conv-j',
+    deliveryId: '',
+    unit: 'Judge',
+    targetNodeId: revokedPeer,
+    targetHostId: 'codex',
+    nowMs: revokedAt + 1,
+  });
+  seed('evt:316-hd:after-revoke-queued', { number: 307, status: 'queued', targetNodeId: revokedPeer, claimedNodeId: revokedPeer, deliveryId: '', createdAt: revokedAt + 50 });
+
+  // Active & re-paired peers (revoked_at IS NULL) MUST NOT be reconciled regardless of timestamp
   seed('evt:316-hd:active-peer', { number: 305, status: 'pending_pane', targetNodeId: activePeer, createdAt: revokedAt - 1000 });
   seed('evt:316-hd:repaired-peer', { number: 306, status: 'pending_pane', targetNodeId: repairedPeer, createdAt: revokedAt - 1000 });
+  seed('evt:316-hd:repaired-peer-new', { number: 308, status: 'pending_pane', targetNodeId: repairedPeer, createdAt: revokedAt + 2000 });
 
   await refreshHostDeliveries(db, antigravityAdapter, revokedAt + 20_000);
 
@@ -430,9 +448,15 @@ test('Issue #316 AC-2/AC-3: refreshHostDeliveries reconciles pre-existing revoke
   assert.equal(db.getChannelInboxByEventKey('evt:316-hd:started').status, 'unconfirmed');
   assert.equal(db.listActiveOccupancy({ scopeKey, number: 298, nowMs: revokedAt + 20_000 }).length, 0);
 
-  assert.equal(db.getDispatchByEventKey('evt:316-hd:after-revoke').status, 'pending_pane');
+  assert.equal(db.getDispatchByEventKey('evt:316-hd:after-revoke').status, 'failed');
+  assert.equal(db.getDispatchByEventKey('evt:316-hd:after-revoke').detail, 'target_node_revoked');
+  assert.equal(db.listActiveOccupancy({ scopeKey, number: 304, nowMs: revokedAt + 20_000 }).length, 0);
+  assert.equal(db.getDispatchByEventKey('evt:316-hd:after-revoke-queued').status, 'unconfirmed');
+  assert.equal(db.getDispatchByEventKey('evt:316-hd:after-revoke-queued').detail, 'target_node_revoked');
+
   assert.equal(db.getDispatchByEventKey('evt:316-hd:active-peer').status, 'pending_pane');
   assert.equal(db.getDispatchByEventKey('evt:316-hd:repaired-peer').status, 'pending_pane');
+  assert.equal(db.getDispatchByEventKey('evt:316-hd:repaired-peer-new').status, 'pending_pane');
 
   // Steady-state tick with no matching revoked-peer orphans must NOT enter BEGIN IMMEDIATE write tx
   const origExec = db.conn.exec.bind(db.conn);

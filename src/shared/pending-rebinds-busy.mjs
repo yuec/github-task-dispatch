@@ -7,7 +7,6 @@ const ACTIVE_DISPATCH_FILTER_SQL =
 const NOT_REVOKED_PEER_DISPATCH_SQL = `NOT EXISTS (
   SELECT 1 FROM trusted_peers tp
   WHERE tp.revoked_at IS NOT NULL
-    AND d.created_at <= tp.revoked_at
     AND tp.node_id = CASE WHEN d.claimed_node_id <> '' THEN d.claimed_node_id ELSE d.target_node_id END
 )`;
 const ACTIVE_INBOX_STATUSES = ['claimed', 'queued', 'started'];

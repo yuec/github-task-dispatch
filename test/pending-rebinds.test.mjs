@@ -2281,7 +2281,7 @@ test('Issue #316 AC-3/AC-4: isBindingTargetBusy ignores revoked-peer orphans whi
   db.conn.prepare('UPDATE trusted_peers SET revoked_at = ? WHERE node_id = ?').run(baseMs - 10_000, nodeB.nodeId);
   assert.equal(check({ subscription: plannerSub, member: null }), false, 'revoked peer orphan with created_at <= revoked_at must not block');
 
-  // Row created AFTER revoked_at MUST still block!
+  // Row created AFTER revoked_at on a currently-revoked peer MUST also NOT block (Issue #323 AC-3)!
   seedDispatchRow(db, {
     eventKey: 'ev:316:after-rev-nodeb',
     subscriptionId: plannerSub.id,
@@ -2291,8 +2291,7 @@ test('Issue #316 AC-3/AC-4: isBindingTargetBusy ignores revoked-peer orphans whi
     nowMs: baseMs - 5_000,
   });
   db.conn.prepare('UPDATE dispatch_log SET target_node_id = ? WHERE event_key = ?').run(nodeB.nodeId, 'ev:316:after-rev-nodeb');
-  assert.equal(check({ subscription: plannerSub, member: null }), true, 'row with created_at > revoked_at must still block');
-  db.conn.prepare('UPDATE dispatch_log SET status = ? WHERE event_key = ?').run('sent', 'ev:316:after-rev-nodeb');
+  assert.equal(check({ subscription: plannerSub, member: null }), false, 'revoked peer orphan with created_at > revoked_at must also not block');
 
   // Re-pair nodeB (revoked_at = NULL) -> pre-existing pending_pane becomes protected again
   db.conn.prepare('UPDATE trusted_peers SET revoked_at = NULL WHERE node_id = ?').run(nodeB.nodeId);

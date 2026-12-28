@@ -7,7 +7,7 @@ import {
   getDefaultHostRegistry,
   isQuotaOrCapacityError,
 } from './hosts/index.mjs';
-import { resolveDispatchRouteTarget } from './dispatch-routing.mjs';
+import { failDispatchBeforeSend, resolveDispatchRouteTarget } from './dispatch-routing.mjs';
 import {
   DELIVERY_DETAILS,
   classifyDeliveryError,
@@ -205,17 +205,23 @@ export async function executeDispatchTarget(
     subscription,
     target,
     controlNodeId: effectiveControlNodeId,
+    db,
     env,
     hostRegistry,
   });
   const { targetNodeId, targetHostId } = routeDecision;
   const isCliRoute = routeMode !== 'active-pane' && routeMode !== 'notify-only';
+  const isRevokedTarget = Boolean(routeDecision.revoked || target.status === 'failed');
+  const revokedDetail = routeDecision.revoked
+    ? 'target_node_revoked'
+    : String(target.reason || 'target_node_revoked').trim();
 
   if (dryRun) {
     return {
       dispatched: false,
       dryRun: true,
-      status: target.status,
+      status: isRevokedTarget ? 'failed' : target.status,
+      ...(isRevokedTarget ? { code: 'target_node_revoked', reason: revokedDetail, detail: revokedDetail } : {}),
       routeMode,
       targetNodeId,
       targetHostId,
@@ -400,34 +406,32 @@ export async function executeDispatchTarget(
     notifyFn || ((t, b) => sendDesktopNotification(t, b, { execFn: runExec }));
 
   let preDispatchResult = null;
-  if (scopedAuthErr) {
-    const authDetail = `github_account_auth_failed: ${scopedAuthErr.message}`;
-    db.updateDispatchStatus(
-      effectiveEventKey,
-      'failed',
-      {
-        detail: authDetail,
-        unit,
-        slot,
-        routeMode,
-        promptPreview: prompt,
-        retryCount: 0,
-        nextRetryAt: 0,
-      },
-      nowMs
-    );
-    return {
-      dispatched: false,
-      status: 'failed',
-      code: 'github_account_auth_failed',
-      accountId: scopedAuthErr.accountId || '',
-      reason: authDetail,
-      detail: authDetail,
-      routeMode,
+  if (isRevokedTarget) {
+    return failDispatchBeforeSend(db, effectiveEventKey, {
+      code: 'target_node_revoked',
+      detail: revokedDetail,
       unit,
       slot,
-      eventKey: effectiveEventKey,
-    };
+      routeMode,
+      targetNodeId,
+      targetHostId,
+      prompt,
+      nowMs,
+    });
+  }
+  if (scopedAuthErr) {
+    return failDispatchBeforeSend(db, effectiveEventKey, {
+      code: 'github_account_auth_failed',
+      detail: `github_account_auth_failed: ${scopedAuthErr.message}`,
+      accountId: scopedAuthErr.accountId || '',
+      unit,
+      slot,
+      routeMode,
+      targetNodeId,
+      targetHostId,
+      prompt,
+      nowMs,
+    });
   }
   if (typeof beforeDispatch === 'function') {
     preDispatchResult = await beforeDispatch({

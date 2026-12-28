@@ -141,6 +141,7 @@ import {
   getClusterState,
   getTrustedPeer,
   initOrGetClusterState,
+  isTrustedPeerRevoked,
   listTrustedPeers,
   reconcileRevokedPeerDispatches,
   revokePeerAndRotateSalt,
@@ -703,6 +704,10 @@ export class DispatchDb {
 
   listTrustedPeers(opts = {}) {
     return listTrustedPeers(this.conn, opts);
+  }
+
+  isTrustedPeerRevoked(nodeId) {
+    return isTrustedPeerRevoked(this.conn, nodeId);
   }
 
   revokePeerAndRotateSalt(nodeId, opts = {}) {
