@@ -226,6 +226,7 @@ export function createControlEventBus({
     getEventsSince,
     subscribe,
     registerPeerSession,
+    hasSubscribers: () => listeners.size > 0 || peerSessions.size > 0,
     closePeer,
     close,
   };

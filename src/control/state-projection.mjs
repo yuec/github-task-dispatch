@@ -18,6 +18,7 @@ import { collectControlPathPrefixes } from '../shared/dispatch-routing.mjs';
 import { redactSensitiveText } from '../shared/github-projects-helpers.mjs';
 import { matchesLabelCompoundRule } from '../shared/rule-engine.mjs';
 import { parseScopeKey, resolveScopeComponents } from '../shared/scope-key.mjs';
+import { resolveCenterOwnedConvScopes, selectCenterLocalConversations } from './session-liveness.mjs';
 
 const MAX_SCOPE_TASKS = 250;
 const MAX_DISPATCH_LOGS = 40;
@@ -213,14 +214,9 @@ function readCachedAvatarSafe(avatarUrl, configPath = '', conn = null) {
   if (configPath) candidates.add(path.dirname(path.resolve(configPath)));
   if (conn && typeof conn.prepare === 'function') {
     let rows = [];
-    try {
-      rows = conn.prepare('PRAGMA database_list').all() || [];
-    } catch (err) {
-      console.warn('[state-projection] failed to inspect PRAGMA database_list:', err?.message || err);
-    }
-    for (const row of rows) {
-      if (row?.file) candidates.add(path.dirname(row.file));
-    }
+    try { rows = conn.prepare('PRAGMA database_list').all() || []; }
+    catch (err) { console.warn('[state-projection] failed to inspect PRAGMA database_list:', err?.message || err); }
+    for (const row of rows) { if (row?.file) candidates.add(path.dirname(row.file)); }
   }
   for (const dataDir of candidates) {
     const dataUrl = readCachedAvatarDataUrl(cleanUrl, dataDir ? { dataDir } : undefined);
@@ -234,9 +230,9 @@ function readCachedAvatarSafe(avatarUrl, configPath = '', conn = null) {
  * When `scopeKey` is specified, filters top-level directory collections strictly to that scope
  * while keeping `directoryHash` derived from the full normalized directory.
  */
-export function buildSanitizedDirectoryProjection(connOrDb, configPath = '', { scopeKey = '', nowMs = Date.now() } = {}) {
+export function buildSanitizedDirectoryProjection(connOrDb, configPath = '', { scopeKey = '', nowMs = Date.now(), rawCfg: providedCfg } = {}) {
   const conn = connOrDb?.conn || connOrDb;
-  const rawCfg = readControlConfig(configPath);
+  const rawCfg = providedCfg !== undefined ? providedCfg : readControlConfig(configPath);
   const extraPrefixes = collectProjectionPathPrefixes(conn, configPath, rawCfg);
   const cleanScopeKey = scopeKey ? parseScopeKey(scopeKey)?.scopeKey || String(scopeKey).trim() : '';
 
@@ -664,7 +660,7 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
   const dbFacade = opts.db || (connOrDb && typeof connOrDb.getKv === 'function' ? connOrDb : createConnDbFacade(conn));
   const cleanScopeKey = parseScopeKey(scopeKey)?.scopeKey || String(scopeKey || '').trim();
   const parsedScope = parseScopeKey(cleanScopeKey) || { scopeKey: cleanScopeKey, gitHost: '', accountId: '', repo: '' };
-  const rawCfg = readControlConfig(configPath);
+  const rawCfg = opts.rawCfg !== undefined ? opts.rawCfg : readControlConfig(configPath);
   const extraPrefixes = collectProjectionPathPrefixes(conn, configPath, rawCfg);
   const effectiveCenterNodeId = String(opts.centerNodeId || getClusterState(conn)?.centerNodeId || '').trim();
   const effectiveCenterHostId = normalizeCenterHostId(opts.centerHostId);
@@ -706,12 +702,19 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
     : [];
   const sidecar = buildSanitizedSidecar(conn, rawCfg, extraPrefixes, nowMs);
 
+  const livenessProbe = String(opts.livenessProbe || '').trim().toLowerCase() === 'api' ? 'api' : 'none';
+  const rawLocalConvs = Array.isArray(opts.localConversations) ? opts.localConversations : [];
+  const { allowedConvIds } = livenessProbe === 'api' && rawLocalConvs.length > 0
+    ? resolveCenterOwnedConvScopes(rawCfg, { centerNodeId: effectiveCenterNodeId, centerHostId: effectiveCenterHostId, activeOccupancies: rawOccupancies, scopeKey: cleanScopeKey })
+    : { allowedConvIds: new Set() };
+  const localConversations = livenessProbe === 'api' ? selectCenterLocalConversations(rawLocalConvs, allowedConvIds) : [];
+
   const agentStateRes = buildAgentStatesForRepo({
     db: dbFacade, cfg: { ...(rawCfg || {}), repos: scopedRawRepo ? [scopedRawRepo] : [], subscriptions: rawSubs },
     scopeKey: cleanScopeKey, repo: parsedScope.repo, subscriptions: rawSubs, tasks: enrichedTasks,
     occupancies: rawOccupancies, dispatchLogs: rawDispatchLogs, queuedBusyLogs, channelInboxItems: inboxItemsForAgents,
     channelCursors: ch.rawCursors, channelRuntimeStatus: ch.channelRuntimeStatus, syncState: rawSyncState, sidecar,
-    localConversations: [], livenessProbe: 'none', livenessObservations: getKv(conn, 'lease_liveness_observations', {}) || {}, nowMs,
+    localConversations, livenessProbe, livenessObservations: getKv(conn, 'lease_liveness_observations', {}) || {}, nowMs,
   });
 
   const controlSub = rawSubs.find((s) => s.role === 'control' && s.enabled) || rawSubs.find((s) => s.role === 'control') || null;
@@ -775,10 +778,7 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
   const identityMismatches = isPlainObject(rawRepoMismatches)
     ? { [cleanScopeKey]: Object.fromEntries(Object.entries(rawRepoMismatches).map(([k, v]) => [k, sanitizeIdentityMismatchEntry(v, cleanScopeKey, parsedScope, extraPrefixes)]).filter(([, v]) => Boolean(v))) }
     : {};
-  const sanitizeDriftSource = (raw) => {
-    const s = String(raw || '').trim();
-    return !s ? '' : path.isAbsolute(s) || s.startsWith('/') || /^[A-Za-z]:[/\\]/.test(s) ? '[REDACTED_PATH]' : sanitizeProjectionText(s, { extraPrefixes });
-  };
+  const sanitizeDriftSource = (raw) => { const s = String(raw || '').trim(); return !s ? '' : path.isAbsolute(s) || s.startsWith('/') || /^[A-Za-z]:[/\\]/.test(s) ? '[REDACTED_PATH]' : sanitizeProjectionText(s, { extraPrefixes }); };
   const rawDrift = (getKv(conn, 'factory_config_sync', {}) || {})[cleanScopeKey];
   const factoryConfigDrift = isPlainObject(rawDrift)
     ? { [cleanScopeKey]: { scopeKey: cleanScopeKey, gitHost: String(rawDrift.gitHost || parsedScope.gitHost || ''), accountId: String(rawDrift.accountId || parsedScope.accountId || ''), repo: String(rawDrift.repo || parsedScope.repo || ''), lastImportedHash: String(rawDrift.lastImportedHash || ''), latestHash: String(rawDrift.latestHash || ''), latestSource: sanitizeDriftSource(rawDrift.latestSource), hasUpdate: Boolean(rawDrift.hasUpdate), dismissedHash: String(rawDrift.dismissedHash || ''), lastImportedAt: Number(rawDrift.lastImportedAt || 0), lastCheckedAt: Number(rawDrift.lastCheckedAt || 0) } }

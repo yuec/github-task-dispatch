@@ -11,35 +11,14 @@ import { ROUTE_MODES, normalizeConversationId } from '../shared/config.mjs';
 import { getClusterState, initOrGetClusterState } from '../shared/db/cluster-state.mjs';
 import { registerActivePaneOwner } from '../shared/db/coordination.mjs';
 import { listHostRuntimes, upsertHostRuntime } from '../shared/db/host-runtimes.mjs';
-import {
-  claimPendingPaneDispatch,
-  reclaimStalePaneDispatchClaimsWithRows,
-  settlePendingPaneDispatch,
-} from '../shared/db/pane-dispatch.mjs';
-import {
-  checkBodyNodeId,
-  formatSanitizedClaimedDispatch,
-  isValidControlHostId,
-  parseHeartbeatActivePanes,
-  resolveVerifiedWorkerConversationId,
-} from '../shared/dispatch-routing.mjs';
+import { claimPendingPaneDispatch, reclaimStalePaneDispatchClaimsWithRows, settlePendingPaneDispatch } from '../shared/db/pane-dispatch.mjs';
+import { checkBodyNodeId, formatSanitizedClaimedDispatch, isValidControlHostId, parseHeartbeatActivePanes, resolveVerifiedWorkerConversationId } from '../shared/dispatch-routing.mjs';
 import { parseScopeKey } from '../shared/scope-key.mjs';
-import {
-  DEFAULT_SSE_KEEPALIVE_MS,
-  createControlEventBus,
-  deriveLocalityFromRemoteAddress,
-  handleControlEventsRequest,
-  isAllowedHostHeader,
-  normalizeAllowedHostEntries,
-  publishDispatchQueued,
-} from './events.mjs';
+import { DEFAULT_SSE_KEEPALIVE_MS, createControlEventBus, deriveLocalityFromRemoteAddress, handleControlEventsRequest, isAllowedHostHeader, normalizeAllowedHostEntries, publishDispatchQueued } from './events.mjs';
 import { createScopesCheckHandler } from './scopes-check.mjs';
 import { registerControlMutationRoutes } from './mutations.mjs';
-import {
-  buildSanitizedDirectoryProjection,
-  buildSanitizedScopeProjection,
-  sanitizeProjectionText,
-} from './state-projection.mjs';
+import { setupControlSessionLiveness } from './session-liveness.mjs';
+import { buildSanitizedDirectoryProjection, buildSanitizedScopeProjection, readControlConfig, sanitizeProjectionText } from './state-projection.mjs';
 import { CONTROL_ENVELOPE_HEADER } from './tls-pin.mjs';
 
 export { deriveLocalityFromRemoteAddress };
@@ -223,7 +202,7 @@ function resolveClusterStateOrInit(db, conn, identity, clusterId) {
   return existing;
 }
 
-function buildRouteTable(conn, instanceBootId, routes, { db = null, events, configPath, keepaliveIntervalMs, centerHostId = '' }) {
+function buildRouteTable(conn, instanceBootId, routes, { db = null, events, configPath, keepaliveIntervalMs, centerHostId = '', liveness = null }) {
   const routeTable = new Map();
 
   routeTable.set('GET /v1/health', {
@@ -499,30 +478,23 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
   routeTable.set('GET /v1/state', {
     authMode: 'envelope',
     handler: async (ctx) => {
-      const nowMs = Date.now();
       let requestedScopeKey = '';
       if (ctx.query.has('scopeKey')) {
         const scopeKeys = ctx.query.getAll('scopeKey');
-        if (scopeKeys.length > 1) {
-          return {
-            status: 400,
-            body: { ok: false, code: 'INVALID_SCOPE_KEY', error: 'Duplicate scopeKey query parameter' },
-          };
-        }
+        if (scopeKeys.length > 1) return { status: 400, body: { ok: false, code: 'INVALID_SCOPE_KEY', error: 'Duplicate scopeKey query parameter' } };
         const parsedScope = parseScopeKey(scopeKeys[0]);
-        if (!parsedScope) {
-          return {
-            status: 400,
-            body: { ok: false, code: 'INVALID_SCOPE_KEY', error: 'Invalid scopeKey query parameter' },
-          };
-        }
+        if (!parsedScope) return { status: 400, body: { ok: false, code: 'INVALID_SCOPE_KEY', error: 'Invalid scopeKey query parameter' } };
         requestedScopeKey = parsedScope.scopeKey;
       }
       try {
         const connOrDb = db || conn;
+        const livenessSnap = requestedScopeKey && liveness ? await liveness.getSnapshot() : null;
+        const nowMs = Date.now();
+        const rawCfg = readControlConfig(configPath);
         const directory = buildSanitizedDirectoryProjection(connOrDb, configPath, {
           scopeKey: requestedScopeKey,
           nowMs,
+          rawCfg,
         });
         const scope = requestedScopeKey
           ? buildSanitizedScopeProjection(connOrDb, configPath, requestedScopeKey, nowMs, {
@@ -530,6 +502,8 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
               senderNodeId: ctx.senderNodeId,
               centerNodeId: ctx.clusterState.centerNodeId,
               centerHostId,
+              rawCfg,
+              ...(livenessSnap || {}),
             })
           : null;
         return {
@@ -584,7 +558,7 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
     handler: createScopesCheckHandler({ configPath }),
   });
 
-  registerControlMutationRoutes(routeTable, { conn, db, events, configPath, instanceBootId, centerHostId });
+  registerControlMutationRoutes(routeTable, { conn, db, events, configPath, instanceBootId, centerHostId, getLivenessSnapshot: liveness ? () => liveness.getCachedSnapshot() : null });
 
   const extraEntries = routes instanceof Map ? [...routes.entries()] : Object.entries(routes || {});
   for (const [rawKey, entry] of extraEntries) {
@@ -626,6 +600,9 @@ export async function createControlServer({
   keepaliveIntervalMs = DEFAULT_SSE_KEEPALIVE_MS,
   onPeerRevoked = null,
   centerHostId = '',
+  hostAdapter = null,
+  sessionLiveness = null,
+  livenessPollIntervalMs = 0,
 } = {}) {
   const cleanCenterHostId = normalizeCenterHostId(centerHostId);
   const conn = db?.conn || db;
@@ -650,6 +627,17 @@ export async function createControlServer({
     maxBufferSize: maxEventsBuffer,
     onPeerRevoked,
   });
+  const liveness = setupControlSessionLiveness({
+    sessionLiveness,
+    hostAdapter,
+    configPath: String(configPath || '').trim(),
+    db,
+    conn,
+    centerNodeId: identity.nodeId,
+    centerHostId: cleanCenterHostId,
+    events,
+    livenessPollIntervalMs,
+  });
   const allowedHostEntries = normalizeAllowedHostEntries(allowedHosts);
   const routeTable = buildRouteTable(conn, instanceBootId, routes, {
     db: db && typeof db.getKv === 'function' ? db : null,
@@ -657,6 +645,7 @@ export async function createControlServer({
     configPath: String(configPath || '').trim(),
     keepaliveIntervalMs,
     centerHostId: cleanCenterHostId,
+    liveness,
   });
 
   let boundPort = 0;
@@ -755,13 +744,19 @@ export async function createControlServer({
   server.requestTimeout = DEFAULT_REQUEST_TIMEOUT_MS;
   server.keepAliveTimeout = DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
 
-  await new Promise((resolve, reject) => {
-    const onError = (err) => { server.removeListener('listening', onListening); reject(err); };
-    const onListening = () => { server.removeListener('error', onError); resolve(); };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(port, cleanHost);
-  });
+  try {
+    await new Promise((resolve, reject) => {
+      const onError = (err) => { server.removeListener('listening', onListening); reject(err); };
+      const onListening = () => { server.removeListener('error', onError); resolve(); };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(port, cleanHost);
+    });
+  } catch (err) {
+    liveness.stop();
+    events.close();
+    throw err;
+  }
 
   const addr = server.address();
   boundPort = typeof addr === 'object' && addr ? addr.port : Number(port);
@@ -773,6 +768,7 @@ export async function createControlServer({
   const close = () => {
     if (!closePromise) {
       closePromise = new Promise((resolve) => {
+        liveness.stop();
         events.close();
         if (!server.listening) { resolve(); return; }
         server.close(() => resolve());
