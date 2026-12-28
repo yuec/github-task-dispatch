@@ -115,9 +115,10 @@ interface OfficeProps extends OfficeActions {
 interface DeskMenuHandlers {
   currentTarget: BindWindowTarget | null;
   working: boolean;
+  readonly: boolean;
   onRequestSwitch: (from: BindWindowTarget, to: BindWindowTarget) => void;
   onDirectBind: (to: BindWindowTarget) => void;
-  onRequestUnbind: (target: BindWindowTarget) => void;
+  onRequestUnbind: (target: BindWindowTarget, isThisWindow?: boolean) => void;
 }
 
 function needsAttention(task: Job, blocked: ReadonlySet<number>) {
@@ -465,29 +466,24 @@ function MemberDesk({
         : null
     : null;
   const convId = office.thisWindow?.convId || '';
-  const deskConvId = member
-    ? memberCfg?.conversationId ?? member.conversationId ?? ''
-    : sub?.conversationId ?? agent.conversationId ?? '';
-  const deskBoundNodeId = member
-    ? memberCfg?.boundNodeId || member.boundNodeId || sub?.boundNodeId || ''
-    : sub?.boundNodeId ?? agent.boundNodeId ?? '';
-  const deskBoundHostId = member
-    ? memberCfg?.boundHostId || member.boundHostId || sub?.boundHostId || ''
-    : sub?.boundHostId ?? agent.boundHostId ?? '';
-  const deskHostId = member
-    ? memberCfg?.hostId || sub?.hostId || ''
-    : sub?.hostId ?? '';
+  const deskBoundRef = member
+    ? {
+        conversationId: memberCfg?.conversationId ?? member.conversationId ?? '',
+        boundNodeId: memberCfg?.boundNodeId || member.boundNodeId || sub?.boundNodeId || '',
+        boundHostId: memberCfg?.boundHostId || member.boundHostId || sub?.boundHostId || '',
+        hostId: memberCfg?.hostId || sub?.hostId || '',
+      }
+    : {
+        conversationId: sub?.conversationId ?? agent.conversationId ?? '',
+        boundNodeId: sub?.boundNodeId ?? agent.boundNodeId ?? '',
+        boundHostId: sub?.boundHostId ?? agent.boundHostId ?? '',
+        hostId: sub?.hostId ?? '',
+      };
   const isThisWindow = Boolean(
     isFixedMode &&
       sub?.routeMode !== 'ephemeral' &&
       (sub?.routeMode !== 'pool' || Boolean(member)) &&
-      isBoundToLocalWindow(
-        { conversationId: deskConvId, boundNodeId: deskBoundNodeId, boundHostId: deskBoundHostId, hostId: deskHostId },
-        convId,
-        office.localNodeId,
-        office.isThinClient,
-        office.localHostId
-      )
+      isBoundToLocalWindow(deskBoundRef, convId, office.localNodeId, office.isThinClient, office.localHostId)
   );
 
   const hostNote = targetHostLabel
@@ -605,6 +601,8 @@ function MemberDesk({
             identifying={Boolean(office.identifying)}
             currentTarget={menuHandlers.currentTarget}
             working={menuHandlers.working}
+            readonly={menuHandlers.readonly}
+            conversationTitles={office.conversationTitles}
             onIdentify={office.onIdentify}
             onOpenHumanChannel={office.onOpenHumanChannel}
             onOpenRoleDetail={office.onOpenRoleDetail}
@@ -622,13 +620,17 @@ function MemberDesk({
 
 export function TeamOffice(props: OfficeProps) {
   const { agents } = props;
+  const readonly = props.controlOnline === false;
   const desks = React.useMemo(() => getOfficeDesks(agents), [agents]);
   const [showAll, setShowAll] = React.useState(false);
   const [pendingSwitch, setPendingSwitch] = React.useState<{
     from: BindWindowTarget;
     to: BindWindowTarget;
   } | null>(null);
-  const [pendingUnbind, setPendingUnbind] = React.useState<BindWindowTarget | null>(null);
+  const [pendingUnbind, setPendingUnbind] = React.useState<{
+    target: BindWindowTarget;
+    isThisWindow: boolean;
+  } | null>(null);
   const [working, setWorking] = React.useState(false);
 
   const visible = showAll ? desks : desks.slice(0, 6);
@@ -680,16 +682,19 @@ export function TeamOffice(props: OfficeProps) {
       : buildRoleBindTarget(primary.sub);
   }, [props.subscriptions, props.thisWindow?.convId, props.localNodeId, props.isThinClient, props.localHostId]);
 
+  const runWorking = (fn?: () => Promise<void> | void) => {
+    if (!fn || readonly) return;
+    setWorking(true);
+    Promise.resolve(fn()).finally(() => setWorking(false));
+  };
+
   const menuHandlers: DeskMenuHandlers = {
     currentTarget,
     working,
+    readonly,
     onRequestSwitch: (from, to) => setPendingSwitch({ from, to }),
-    onDirectBind: (to) => {
-      if (!props.onSwitchRole) return;
-      setWorking(true);
-      Promise.resolve(props.onSwitchRole(null, to)).finally(() => setWorking(false));
-    },
-    onRequestUnbind: (target) => setPendingUnbind(target),
+    onDirectBind: (to) => runWorking(() => props.onSwitchRole?.(null, to)),
+    onRequestUnbind: (target, isThisWindow = false) => setPendingUnbind({ target, isThisWindow }),
   };
 
   return (
@@ -772,19 +777,16 @@ export function TeamOffice(props: OfficeProps) {
       <DeskConfirmDialogs
         pendingSwitch={pendingSwitch}
         pendingUnbind={pendingUnbind}
+        conversationTitles={props.conversationTitles}
         onClearSwitch={() => setPendingSwitch(null)}
         onClearUnbind={() => setPendingUnbind(null)}
         onConfirmSwitch={(pair) => {
           setPendingSwitch(null);
-          if (!props.onSwitchRole) return;
-          setWorking(true);
-          Promise.resolve(props.onSwitchRole(pair.from, pair.to)).finally(() => setWorking(false));
+          if (props.onSwitchRole) runWorking(() => props.onSwitchRole!(pair.from, pair.to));
         }}
         onConfirmUnbind={(target) => {
           setPendingUnbind(null);
-          if (!props.onUnbind) return;
-          setWorking(true);
-          Promise.resolve(props.onUnbind(target)).finally(() => setWorking(false));
+          if (props.onUnbind) runWorking(() => props.onUnbind!(target));
         }}
       />
     </>

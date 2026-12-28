@@ -23,9 +23,11 @@ import {
 import {
   detectJudgeWorkerSameLoginHint,
   filterMismatchesForRole,
+  isRoleWindowBound,
   listRepoIdentityMismatches,
   resolveEffectiveGithubAccount,
 } from '@/lib/status';
+import { formatRoleAlreadyBoundError } from '@/lib/per-role-bind-guard';
 import { splitCsv } from '@/lib/utils';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import {
@@ -37,7 +39,6 @@ import {
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
-  AlertDialogTrigger,
 } from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -109,8 +110,10 @@ export function RoleSettingsForm({
     availableHostAdapters,
   });
   const isPullOnlyHost = selectedTargetTransport === 'pull-only';
+  const isRolePerRoleBoundLocked =
+    sub.routeMode === 'per-role' && isRoleWindowBound(sub);
   const isRoleRemoteBoundMasked =
-    form.routeMode === 'per-role' && Boolean(form.windowBound && !form.conversationId);
+    isRolePerRoleBoundLocked && !sub.conversationId;
   const [fallbackModelsDraft, setFallbackModelsDraft] = React.useState(() =>
     (sub.fallbackModels || []).join(', ')
   );
@@ -135,6 +138,7 @@ export function RoleSettingsForm({
     )
   );
   const [saving, setSaving] = React.useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState('');
   const [syncMissingLabels, setSyncMissingLabels] = React.useState(true);
   const [activeLabelField, setActiveLabelField] = React.useState<'all' | 'any' | 'exclude'>('all');
@@ -224,7 +228,11 @@ export function RoleSettingsForm({
       await onSave(payload, { syncMissingLabels });
       syncFromSub(payload);
     } catch (err: any) {
-      setErrorMsg(err?.message || '保存角色设置失败');
+      const isAlreadyBound =
+        err?.code === 'ROLE_ALREADY_BOUND' || err?.errorCode === 'ROLE_ALREADY_BOUND';
+      setErrorMsg(
+        isAlreadyBound ? formatRoleAlreadyBoundError(err) : err?.message || '保存角色设置失败'
+      );
     } finally {
       setSaving(false);
     }
@@ -456,14 +464,14 @@ export function RoleSettingsForm({
             <Label>路由模式</Label>
             <Select
               value={form.routeMode}
-              disabled={isRoleRemoteBoundMasked}
+              disabled={isRolePerRoleBoundLocked}
               onValueChange={(val) => {
-                if (isRoleRemoteBoundMasked) return;
+                if (isRolePerRoleBoundLocked) return;
                 dirtyBindingsRef.current.routeMode = true;
                 setForm({ ...form, routeMode: val as RouteMode });
               }}
             >
-              <SelectTrigger aria-label="路由模式" disabled={isRoleRemoteBoundMasked}>
+              <SelectTrigger aria-label="路由模式" disabled={isRolePerRoleBoundLocked}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -480,9 +488,11 @@ export function RoleSettingsForm({
                 <SelectItem value="notify-only">notify-only (仅桌面通知)</SelectItem>
               </SelectContent>
             </Select>
-            {isRoleRemoteBoundMasked && (
+            {isRolePerRoleBoundLocked && (
               <p className="text-[11px] text-muted-foreground">
-                当前窗口已绑定在远端节点，请先前往「概览」通过「更换 / 解除」解除绑定后再切换路由模式。
+                {isRoleRemoteBoundMasked
+                  ? '当前窗口已绑定在远端节点，请先前往「概览」通过「解除」解除绑定后再切换路由模式。'
+                  : '当前角色已绑定固定窗口，请先前往「概览」通过「解除」解除绑定后再切换路由模式。'}
               </p>
             )}
             {isPullOnlyHost && (
@@ -501,8 +511,9 @@ export function RoleSettingsForm({
           hostInfo={hostInfo}
           hostRuntimes={hostRuntimes}
           availableHostAdapters={availableHostAdapters}
-          disabled={readonly}
+          disabled={readonly || isRolePerRoleBoundLocked}
           onChange={({ nodeId, hostId }) => {
+            if (isRolePerRoleBoundLocked) return;
             dirtyBindingsRef.current.nodeId = true;
             dirtyBindingsRef.current.hostId = true;
             setForm((prev) => ({ ...prev, nodeId, hostId }));
@@ -553,22 +564,24 @@ export function RoleSettingsForm({
               <Input
                 id={`${formId}-conversation-id`}
                 value={form.conversationId}
-                readOnly={isRoleRemoteBoundMasked}
+                readOnly={isRolePerRoleBoundLocked}
                 onChange={(e) => {
-                  if (isRoleRemoteBoundMasked) return;
+                  if (isRolePerRoleBoundLocked) return;
                   dirtyBindingsRef.current.conversationId = true;
                   setForm({ ...form, conversationId: e.target.value });
                 }}
                 placeholder={
                   isRoleRemoteBoundMasked
-                    ? '远端节点已绑定（已脱敏，请在「概览」点击更换或解除）'
+                    ? '远端节点已绑定（已脱敏，请在「概览」点击解除）'
                     : 'UUID / conversation_id'
                 }
-                className={`font-mono${isRoleRemoteBoundMasked ? ' bg-muted/50 text-muted-foreground' : ''}`}
+                className={`font-mono${isRolePerRoleBoundLocked ? ' bg-muted/50 text-muted-foreground' : ''}`}
               />
-              {isRoleRemoteBoundMasked && (
+              {isRolePerRoleBoundLocked && (
                 <p className="text-[11px] text-muted-foreground">
-                  当前窗口已绑定在远端节点，请前往「概览」通过「更换 / 解除」按钮变更绑定。
+                  {isRoleRemoteBoundMasked
+                    ? '当前窗口已绑定在远端节点，请前往「概览」通过「解除」按钮解除绑定。'
+                    : '当前窗口已绑定，请前往「概览」通过「解除」按钮解除绑定。'}
                 </p>
               )}
             </div>
@@ -1167,47 +1180,49 @@ export function RoleSettingsForm({
       <SheetFooter className="justify-between">
         <div>
           {form.id && (
-            <AlertDialog>
-              <AlertDialogTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  disabled={readonly || saving}
-                  className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>删除角色</span>
-                </Button>
-              </AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>确认删除角色「{form.name}」？</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    将删除该角色的订阅规则和本地调度状态，此操作不可撤销。
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>取消</AlertDialogCancel>
-                  <AlertDialogAction
-                    variant="destructive"
-                    onClick={async () => {
-                      setSaving(true);
-                      setErrorMsg('');
-                      try {
-                        await onDelete(form.id);
-                      } catch (err: any) {
-                        setErrorMsg(err?.message || '删除角色失败');
-                      } finally {
-                        setSaving(false);
-                      }
-                    }}
-                  >
-                    确认删除
-                  </AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={readonly || saving}
+                className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                onClick={() => setDeleteConfirmOpen(true)}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>删除角色</span>
+              </Button>
+              <AlertDialog open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>确认删除角色「{form.name}」？</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      将删除该角色的订阅规则和本地调度状态，此操作不可撤销。
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>取消</AlertDialogCancel>
+                    <AlertDialogAction
+                      variant="destructive"
+                      onClick={async () => {
+                        setDeleteConfirmOpen(false);
+                        setSaving(true);
+                        setErrorMsg('');
+                        try {
+                          await onDelete(form.id);
+                        } catch (err: any) {
+                          setErrorMsg(err?.message || '删除角色失败');
+                        } finally {
+                          setSaving(false);
+                        }
+                      }}
+                    >
+                      确认删除
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+            </>
           )}
         </div>
 

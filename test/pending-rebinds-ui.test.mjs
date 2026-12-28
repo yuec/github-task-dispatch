@@ -796,10 +796,13 @@ test('AC-2 hook: useWindowHandshake handles pending:true and noop:true for ui_wa
   await latestApi.handleUnbind(target);
   const unbindPendingToasts = toasts.map(extractToastText);
   assert.ok(
-    unbindPendingToasts.some((txt) => txt.includes('「待生效 -> 解绑」已进入待生效队列，空闲后自动切换')),
-    `handleUnbind pending:true must toast queued message, got: ${JSON.stringify(unbindPendingToasts)}`
+    unbindPendingToasts.some(
+      (txt) => txt.includes('已加入待解绑队列') && txt.includes('已加入待解绑队列，空闲后自动解除')
+    ),
+    `handleUnbind pending:true must toast unbind-specific queued message, got: ${JSON.stringify(unbindPendingToasts)}`
   );
   assert.equal(unbindPendingToasts.some((txt) => txt.includes('已解除')), false);
+  assert.equal(unbindPendingToasts.some((txt) => txt.includes('空闲后自动切换')), false);
 
   toasts.length = 0;
   bindHandler = async () => ({

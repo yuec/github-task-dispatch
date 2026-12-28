@@ -14,7 +14,10 @@ import {
   type ThisWindowInfo,
 } from '@/lib/status';
 import { resolveEntryScopeKey } from '@/lib/scope';
-import { isControlWritePending, WAVE2_READONLY_HINT } from '@/lib/utils';
+import {
+  formatRoleAlreadyBoundError,
+  getPerRoleBindGuard,
+} from '@/lib/per-role-bind-guard';
 import { generatePaneNonce } from './useMcpSession';
 import {
   HANDSHAKE_WAIT_WINDOW_MS,
@@ -28,6 +31,8 @@ import {
   buildIdentifyHandshakePrompt,
   createCancelableSleep,
   executeResolvePendingRebind,
+  executeSwitchWindowMode,
+  executeUnbindWindow,
   matchBindingFromState,
   notifyHandshakeWaitCancelled,
   notifyPendingOrNoopBind,
@@ -524,96 +529,40 @@ export function useWindowHandshake({
   );
 
   const handleSwitchWindowMode = React.useCallback(
-    async (
+    (
       target: BindWindowTarget,
       windowMode: 'ephemeral' | 'bound',
       conversationId = '',
       convTitle = ''
-    ) => {
-      setErrorMsgRef.current('');
-      try {
-        const res = await callUiTool('ui_bind_conversation', {
-          subscriptionId: target.subscriptionId,
-          memberId: target.memberId,
-          windowMode,
-          conversationId: conversationId || undefined,
-          model: target.model || undefined,
-          fallbackModels: target.fallbackModels,
-        });
-        if (isControlWritePending(res)) {
-          toast({
-            title: '当前为只读投影',
-            description: WAVE2_READONLY_HINT,
-          });
+    ) =>
+      executeSwitchWindowMode({
+        target,
+        windowMode,
+        conversationId,
+        convTitle,
+        callUiTool,
+        applyNextState,
+        toast,
+        setErrorMsg: setErrorMsgRef.current,
+        clearBindTarget: () => {
           setBindTarget(null);
           setBindPaneUnavailable(false);
-          return;
-        }
-        if (res?.ok === false) {
-          throw new Error(res?.error || res?.message || '设置窗口失败');
-        }
-        if (res?.state) applyNextState(res.state as AppState);
-        setBindTarget(null);
-        setBindPaneUnavailable(false);
-        if (notifyPendingOrNoopBind(res, toast)) return;
-        const resolvedTitle =
-          convTitle ||
-          res?.state?.conversationTitles?.[conversationId] ||
-          conversationId.slice(0, 8);
-        const displacedLabels =
-          Array.isArray(res?.displaced) && res.displaced.length > 0
-            ? res.displaced.map((d: { label: string }) => d.label).join('、')
-            : '';
-        const titleText =
-          windowMode === 'ephemeral'
-            ? `「${target.label}」已设为自动新开窗口`
-            : `「${target.label}」已绑定到窗口「${resolvedTitle}」`;
-        if (displacedLabels) {
-          toast({ title: titleText, description: `${displacedLabels} 已变为待绑定` });
-        } else {
-          toast(titleText);
-        }
-      } catch (err: any) {
-        const msg = err?.message || '设置窗口失败';
-        toast({ variant: 'destructive', title: '设置窗口失败', description: msg });
-        throw err;
-      }
-    },
+        },
+      }),
     [callUiTool, applyNextState, toast]
   );
 
   const handleUnbind = React.useCallback(
-    async (target: BindWindowTarget) => {
-      if (!target?.subscriptionId) return;
-      setErrorMsgRef.current('');
-      const opId = beginBusy('解除绑定...');
-      try {
-        const res = await callUiTool('ui_bind_conversation', {
-          subscriptionId: target.subscriptionId,
-          memberId: target.memberId,
-          windowMode: 'unbind',
-        });
-        if (isControlWritePending(res)) {
-          toast({
-            title: '当前为只读投影',
-            description: WAVE2_READONLY_HINT,
-          });
-          return;
-        }
-        if (res?.ok === false) {
-          throw new Error(res?.error || res?.message || '解除窗口绑定失败');
-        }
-        if (res?.state) applyNextState(res.state as AppState);
-        if (notifyPendingOrNoopBind(res, toast)) return;
-        toast(`已解除 ${target.label} 的窗口绑定`);
-      } catch (err: any) {
-        const msg = err?.message || '解除窗口绑定失败';
-        setErrorMsgRef.current(msg);
-        toast({ variant: 'destructive', title: '解除失败', description: msg });
-      } finally {
-        endBusy(opId);
-      }
-    },
+    (target: BindWindowTarget) =>
+      executeUnbindWindow({
+        target,
+        callUiTool,
+        applyNextState,
+        toast,
+        setErrorMsg: setErrorMsgRef.current,
+        beginBusy,
+        endBusy,
+      }),
     [beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
@@ -717,6 +666,20 @@ export function useWindowHandshake({
         setIdentifyWait(null);
         setBindingWait(null);
         await handleSwitchWindowMode(target, 'bound', thisWindow.convId);
+        return;
+      }
+
+      if (getPerRoleBindGuard(target).isBoundPerRole) {
+        const msg = formatRoleAlreadyBoundError({
+          code: 'ROLE_ALREADY_BOUND',
+          role: target.role,
+          subscriptionId: target.subscriptionId,
+          boundNodeId: target.boundNodeId || target.nodeId,
+          boundHostId: target.boundHostId || target.hostId,
+          boundWindow: target.currentConvId ? target.currentConvId.slice(0, 8) : '',
+        });
+        setErrorMsgRef.current(msg);
+        toast({ variant: 'destructive', title: '设置窗口失败', description: msg });
         return;
       }
 

@@ -34,21 +34,13 @@ import {
   resolveRoleHostDisplay,
   summarizePendingRebindsForRole,
 } from '@/lib/binding-status';
+import { getPerRoleBindGuard } from '@/lib/per-role-bind-guard';
 import { PendingRebindBlock } from '@/components/PendingRebindBlock';
 import { formatTriggerSummary, ROLE_DESC_FALLBACK } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import { RoleSettingsForm } from '@/components/RoleSettingsForm';
+import { UnbindConfirmAlertDialog } from '@/components/UnbindConfirmAlertDialog';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -479,6 +471,7 @@ export function RoleDetailSheet({
                     </ItemGroup>
                   ) : (() => {
                     const isBoundRole = isRoleWindowBound(sub);
+                    const bindGuard = getPerRoleBindGuard(sub, { conversationTitles });
                     const isLocalRoleWindow =
                       sub.routeMode !== 'ephemeral' &&
                       isBoundToLocalWindow(sub, thisWindowConvId, localNodeId, isThinClient, hostInfo?.id || '');
@@ -495,6 +488,7 @@ export function RoleDetailSheet({
                         })
                       : '';
                     return (
+                    <div className="space-y-1.5">
                     <ItemGroup>
                       <Item className="flex-wrap gap-2 sm:flex-nowrap sm:gap-3">
                         <ItemMedia>
@@ -554,7 +548,7 @@ export function RoleDetailSheet({
                             <div className="flex items-center gap-1">
                               <Button
                                 size="xs"
-                                disabled={readonly}
+                                disabled={readonly || bindGuard.isBoundPerRole}
                                 variant={
                                   sub.routeMode === 'per-role' && !isBoundRole
                                     ? 'default'
@@ -581,6 +575,12 @@ export function RoleDetailSheet({
                         )}
                       </Item>
                     </ItemGroup>
+                    {bindGuard.isBoundPerRole && (
+                      <p className="text-[11px] text-muted-foreground">
+                        {bindGuard.guidanceDetail}
+                      </p>
+                    )}
+                    </div>
                     );
                   })()}
                 </div>
@@ -730,34 +730,18 @@ export function RoleDetailSheet({
         )}
       </SheetContent>
 
-      <AlertDialog
-        open={Boolean(confirmUnbind)}
+      <UnbindConfirmAlertDialog
+        target={confirmUnbind}
+        conversationTitles={conversationTitles}
+        confirmLabel={confirmUnbind?.routeMode === 'per-role' ? '确认解绑' : '确认解除'}
+        onCancel={() => setConfirmUnbind(null)}
         onOpenChange={(open) => !open && setConfirmUnbind(null)}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>解除窗口绑定？</AlertDialogTitle>
-            <AlertDialogDescription>
-              解除后「{confirmUnbind?.label}」将变为待绑定状态，需要重新绑定或设为自动新开窗口。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              onClick={() => {
-                if (!confirmUnbind) return;
-                const target = confirmUnbind;
-                setConfirmUnbind(null);
-                setUnbinding(true);
-                Promise.resolve(onUnbind(target)).finally(() => setUnbinding(false));
-              }}
-            >
-              确认解除
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        onConfirm={(target) => {
+          setConfirmUnbind(null);
+          setUnbinding(true);
+          Promise.resolve(onUnbind(target)).finally(() => setUnbinding(false));
+        }}
+      />
     </Sheet>
   );
 }

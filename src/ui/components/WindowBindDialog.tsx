@@ -1,6 +1,7 @@
 import * as React from 'react';
-import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, RefreshCw } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, RefreshCw } from 'lucide-react';
 import type { BindWindowTarget } from '@/types';
+import { formatRoleAlreadyBoundError, getPerRoleBindGuard } from '@/lib/per-role-bind-guard';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -100,11 +101,18 @@ export function WindowBindDialog({
       setConvs([]);
       return;
     }
+    const isBoundPerRoleTarget = getPerRoleBindGuard(target).isBoundPerRole;
     const isEphemDefault = target.currentMode === 'ephemeral' && !target.currentConvId;
     const occupied = Boolean(latestOccupiedByRef.current);
     const paneUnavailable = Boolean(latestPaneUnavailableRef.current);
     setChoice(
-      isEphemDefault ? 'ephemeral' : occupied || paneUnavailable ? 'existing' : 'current'
+      isBoundPerRoleTarget
+        ? 'existing'
+        : isEphemDefault
+          ? 'ephemeral'
+          : occupied || paneUnavailable
+            ? 'existing'
+            : 'current'
     );
     setSelectedConvId(target.currentConvId || '');
     setShowManual(false);
@@ -120,12 +128,26 @@ export function WindowBindDialog({
     };
   }, [target, loadConversations]);
 
+  const convTitlesMap = React.useMemo(
+    () => Object.fromEntries(convs.map((c) => [c.id, c.title])),
+    [convs]
+  );
+  const bindGuard = getPerRoleBindGuard(target, { conversationTitles: convTitlesMap });
   const effectiveExistingId = showManual && manualId.trim() ? manualId.trim() : selectedConvId;
+  const boundConvId = String(target?.currentConvId || '').trim();
+  const isIdempotentSameWindow = Boolean(
+    bindGuard.isBoundPerRole &&
+      choice === 'existing' &&
+      boundConvId &&
+      effectiveExistingId.trim() === boundConvId
+  );
   const canConfirm =
     !readonly &&
     !busyAction &&
-    !(choice === 'current' && currentPaneUnavailable) &&
-    (choice !== 'existing' || Boolean(effectiveExistingId.trim()));
+    (bindGuard.isBoundPerRole
+      ? isIdempotentSameWindow
+      : !(choice === 'current' && currentPaneUnavailable) &&
+        (choice !== 'existing' || Boolean(effectiveExistingId.trim())));
 
   const handleConfirm = async () => {
     if (readonly || !target || !canConfirm) return;
@@ -145,7 +167,9 @@ export function WindowBindDialog({
       }
       onClose();
     } catch (err: any) {
-      setErrorMsg(err?.message || '设置窗口失败');
+      const isAlreadyBound =
+        err?.code === 'ROLE_ALREADY_BOUND' || err?.errorCode === 'ROLE_ALREADY_BOUND';
+      setErrorMsg(isAlreadyBound ? formatRoleAlreadyBoundError(err) : err?.message || '设置窗口失败');
     } finally {
       setBusyAction(false);
     }
@@ -163,6 +187,14 @@ export function WindowBindDialog({
 
         {target && (
           <div className="flex-1 space-y-3 overflow-y-auto p-4">
+            {bindGuard.isBoundPerRole && (
+              <Alert variant="warning">
+                <AlertTriangle />
+                <AlertDescription className="text-[11px] leading-snug">
+                  已绑定至 {bindGuard.boundSummary}，仅支持确认当前已绑定窗口；如需更换或设为自动新开，请先手动解绑。
+                </AlertDescription>
+              </Alert>
+            )}
             {errorMsg && (
               <Alert variant="destructive">
                 <AlertCircle />
@@ -173,14 +205,18 @@ export function WindowBindDialog({
               value={choice}
               disabled={readonly}
               onValueChange={(v) => {
-                if (v === 'current' && currentPaneUnavailable) return;
+                if (v === 'current' && (currentPaneUnavailable || bindGuard.isBoundPerRole)) return;
+                if (v === 'ephemeral' && bindGuard.isBoundPerRole) return;
                 setChoice(v as 'current' | 'existing' | 'ephemeral');
                 if (errorMsg) setErrorMsg('');
               }}
               className="gap-2.5"
             >
               {/* Option 1: Current conversation */}
-              <RadioCard value="current" disabled={readonly || currentPaneUnavailable}>
+              <RadioCard
+                value="current"
+                disabled={readonly || currentPaneUnavailable || bindGuard.isBoundPerRole}
+              >
                 <div className="space-y-0.5">
                   <div className="flex items-center gap-1.5 text-xs font-semibold">
                     <span>当前对话</span>
@@ -315,7 +351,7 @@ export function WindowBindDialog({
               </RadioCard>
 
               {/* Option 3: Ephemeral auto-new-window */}
-              <RadioCard value="ephemeral">
+              <RadioCard value="ephemeral" disabled={readonly || bindGuard.isBoundPerRole}>
                 <div className="space-y-0.5">
                   <div className="text-xs font-semibold">每个任务自动新开窗口</div>
                   <p className="text-[11px] text-muted-foreground">

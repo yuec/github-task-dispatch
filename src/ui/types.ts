@@ -640,6 +640,12 @@ export interface BindWindowTarget {
   subscriptionId: string;
   memberId: string;
   label: string;
+  role?: RoleKind;
+  routeMode?: RouteMode;
+  nodeId?: string;
+  hostId?: string;
+  boundNodeId?: string;
+  boundHostId?: string;
   model?: string;
   fallbackModels?: string[];
   currentMode: 'bound' | 'ephemeral' | 'other';
