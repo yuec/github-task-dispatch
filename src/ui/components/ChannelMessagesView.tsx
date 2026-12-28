@@ -27,7 +27,7 @@ import type {
   TaskItem,
 } from '@/types';
 import { getConnectionRecoveryAction, getControlChannelHealth } from '@/lib/status';
-import { canReplyInControlChannel, type ControlReplyWindowContext } from '@/lib/binding-status';
+import { canReplyInControlChannel, resolveControlAuthSubscription, type ControlReplyWindowContext } from '@/lib/binding-status';
 import { cn } from '@/lib/utils';
 import { useMessageHistory } from '@/components/MessageHistory';
 import { RoleAvatar } from '@/components/RoleAvatar';
@@ -89,6 +89,7 @@ interface ChannelMessagesViewProps {
   repo: string;
   subscriptions: SubscriptionConfig[];
   controlSubscriptionId?: string;
+  controlSubscription?: SubscriptionConfig | null;
   channelAccounts: ChannelAccountConfig[];
   channelAccountAvatars?: Record<string, string>;
   channelScopeGaps: Record<string, SlackScopeGap>;
@@ -117,6 +118,7 @@ export function ChannelMessagesView({
   repo,
   subscriptions,
   controlSubscriptionId = '',
+  controlSubscription = null,
   channelAccounts,
   channelAccountAvatars = {},
   channelScopeGaps,
@@ -153,6 +155,7 @@ export function ChannelMessagesView({
   const [loading, setLoading] = React.useState<boolean>(false);
   const [refreshing, setRefreshing] = React.useState<boolean>(false);
   const [syncWarning, setSyncWarning] = React.useState<string>('');
+  const [readFailed, setReadFailed] = React.useState<boolean>(false);
 
   const [activeThread, setActiveThread] = React.useState<{
     subscriptionId: string;
@@ -382,7 +385,13 @@ export function ChannelMessagesView({
           refresh,
         });
         if (reqGen !== loadGenRef.current) return null;
-        const list = Array.isArray(res?.messages) ? (res.messages as ChannelMessageItem[]) : [];
+        if (res?.ok === false || !Array.isArray(res?.messages)) {
+          setReadFailed(true);
+          setSyncWarning(String(res?.error || res?.code || '拉取消息失败'));
+          return null;
+        }
+        setReadFailed(false);
+        const list = res.messages as ChannelMessageItem[];
         const wrap = feedScrollRef.current;
         if (wrap) {
           wasNearBottomRef.current =
@@ -462,6 +471,7 @@ export function ChannelMessagesView({
         return list;
       } catch (err: any) {
         if (reqGen !== loadGenRef.current) return null;
+        setReadFailed(true);
         setSyncWarning(err?.message || '拉取消息失败');
         return null;
       } finally {
@@ -495,6 +505,7 @@ export function ChannelMessagesView({
     setReplyTarget(null);
     if (!selectedSub) return;
     prevLastMsgIdRef.current = '';
+    setReadFailed(false);
     setSyncWarning('');
     setKnownUsers([]);
   }, [selectedSub?.id, selectedSub?.humanChannel?.channelId, selectedSub?.humanChannel?.accountId, debouncedQuery]);
@@ -911,6 +922,19 @@ export function ChannelMessagesView({
             <Skeleton className="h-16 w-full" />
             <Skeleton className="h-16 w-full" />
           </div>
+        ) : messages.length === 0 && readFailed ? (
+          <EmptyState
+            icon={<AlertCircle className="h-7 w-7 text-destructive" />}
+            title="读取频道消息失败"
+            description={syncWarning || '无法加载频道消息，请稍后重试'}
+            action={
+              !readonly ? (
+                <Button type="button" size="xs" variant="outline" onClick={() => void loadMessages(false, true)}>
+                  重试
+                </Button>
+              ) : undefined
+            }
+          />
         ) : messages.length === 0 ? (
           <EmptyState
             icon={<MessageSquare className="h-7 w-7" />}
@@ -918,7 +942,9 @@ export function ChannelMessagesView({
             description={
               debouncedQuery
                 ? '换个关键词试试，或清空搜索查看完整历史。'
-                : '可点击右上角「刷新」从 Slack 拉取历史消息，或直接在下方发送第一条消息。'
+                : composerLocked
+                  ? '可点击右上角「刷新」从 Slack 拉取历史消息（当前为只读视图）。'
+                  : '可点击右上角「刷新」从 Slack 拉取历史消息，或直接在下方发送第一条消息。'
             }
             action={
               debouncedQuery ? (
@@ -1044,9 +1070,14 @@ export function ChannelMessagesView({
               waitingSinceMs: matchedTodo.waitingSinceMs,
             }
           : null;
-        const threadReplyGate = replyWindowContext && isControlGateTarget(threadSub)
-          ? canReplyInControlChannel({ controlSub: threadSub, ...replyWindowContext })
-          : null;
+        const controlAuthSub =
+          controlSubscription || resolveControlAuthSubscription(subscriptions, controlSubscriptionId);
+        const needsControlGate = isControlGateTarget(threadSub) || Boolean(matchedTodo);
+        const gateAuthSub = isControlGateTarget(threadSub) ? threadSub : controlAuthSub;
+        const threadReplyGate =
+          replyWindowContext && needsControlGate
+            ? canReplyInControlChannel({ controlSub: gateAuthSub, ...replyWindowContext })
+            : null;
         const threadDisabledReason = threadReplyGate && !threadReplyGate.allowed ? threadReplyGate.hint : '';
         return (
           <ChannelThreadSheet

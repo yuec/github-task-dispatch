@@ -132,7 +132,7 @@ function setupServerEnv(env, { controlConvId = 'conv-ctrl', nodeId = '', hostId 
   return cfg;
 }
 
-function startMcpStdioClient({ dataDir, preloadPath = '' }) {
+function startMcpStdioClient({ dataDir, preloadPath = '', env = {} }) {
   const serverPath = path.join(PROJECT_ROOT, 'src', 'server', 'mcp-server.mjs');
   const nodeArgs = preloadPath
     ? ['--import', pathToFileURL(preloadPath).href, serverPath]
@@ -141,6 +141,7 @@ function startMcpStdioClient({ dataDir, preloadPath = '' }) {
     ...process.env,
     GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
     GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
+    ...env,
   };
   for (const key of [
     'ANTIGRAVITY_CONVERSATION_ID',
@@ -149,9 +150,13 @@ function startMcpStdioClient({ dataDir, preloadPath = '' }) {
     'CODEX_THREAD_ID',
     'GTD_CONVERSATION_ID',
     'MCP_CONVERSATION_ID',
-    'GTD_HOST',
   ]) {
-    delete childEnv[key];
+    if (!Object.prototype.hasOwnProperty.call(env, key)) {
+      delete childEnv[key];
+    }
+  }
+  if (!Object.prototype.hasOwnProperty.call(env, 'GTD_HOST')) {
+    delete childEnv.GTD_HOST;
   }
   const child = spawn(process.execPath, nodeArgs, {
     env: childEnv,
@@ -825,12 +830,43 @@ test('Server (AC-3): ui_channel_send_message fails closed with CONTROL_WINDOW_RE
   assert.equal(wrongNodeRes.code, 'CONTROL_WINDOW_REQUIRED');
   assert.equal(slackCalls.length, 0);
 
-  // 4. Matching nodeId & convId -> succeeds!
+  // 3b. Whitespace-padded equivalent subscriptionId on mismatched window MUST fail closed with 0 Slack calls; missing/blank subscriptionId MUST fail closed on ui_sent
+  const paddedWrongRes = JSON.parse(
+    (await sendAction(
+      { subscriptionId: ' sub:acme__app:control ', channelId: 'C_CTRL', text: 'must block padded id' },
+      { _gtdIdentifyNonce: 'pane-nonce-1', _meta: { conversationId: 'conv-other' } }
+    )).content[0].text
+  );
+  assert.equal(paddedWrongRes.ok, false);
+  assert.equal(paddedWrongRes.code, 'CONTROL_WINDOW_REQUIRED');
+  assert.equal(slackCalls.length, 0);
+
+  const missingSubRes = JSON.parse(
+    (await sendAction(
+      { subscriptionId: 'sub:acme__app:missing', channelId: 'C_CTRL', text: 'must block missing sub' },
+      { _gtdIdentifyNonce: 'pane-nonce-1', _meta: { conversationId: 'conv-other' } }
+    )).content[0].text
+  );
+  assert.equal(missingSubRes.ok, false);
+  assert.equal(missingSubRes.code, 'CONTROL_WINDOW_REQUIRED');
+  assert.equal(slackCalls.length, 0);
+
+  const blankSubRes = JSON.parse(
+    (await sendAction(
+      { subscriptionId: '   ', channelId: 'C_CTRL', text: 'must block blank sub' },
+      { _gtdIdentifyNonce: 'pane-nonce-1', _meta: { conversationId: 'conv-ctrl' } }
+    )).content[0].text
+  );
+  assert.equal(blankSubRes.ok, false);
+  assert.equal(blankSubRes.code, 'CONTROL_WINDOW_REQUIRED');
+  assert.equal(slackCalls.length, 0);
+
+  // 4. Matching nodeId & convId -> succeeds (including whitespace-padded equivalent subscriptionId)!
   cfg.subscriptions[0].nodeId = 'node:0000111122223333';
   saveConfig(cfg, env.cfgPath);
   const okUiRes = JSON.parse(
     (await sendAction(
-      { subscriptionId: 'sub:acme__app:control', channelId: 'C_CTRL', text: 'allowed from control window' },
+      { subscriptionId: ' sub:acme__app:control ', channelId: 'C_CTRL', text: 'allowed from control window' },
       { _gtdIdentifyNonce: 'pane-nonce-1', _meta: { conversationId: 'conv-ctrl' } }
     )).content[0].text
   );
@@ -937,5 +973,611 @@ test('MCP stdio Thin Client (AC-3): ui_channel_send_message with identifyNonce r
     assert.equal(res.result?.structuredContent?.errorCode, 'CONTROL_WINDOW_REQUIRED');
   } finally {
     await mcp.close();
+  }
+});
+
+test('MCP stdio Thin Client (AC-1 & AC-2): online Thin Client reads real cached thread with redaction, rejects unbound/other window, and allows bound Codex & Antigravity Control windows', async (t) => {
+  const prevFetch = globalThis.fetch;
+  const slackPosts = [];
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes('chat.postMessage')) {
+      const body = JSON.parse(String(init?.body || '{}'));
+      slackPosts.push(body);
+      const ts = `170000300${slackPosts.length}.000100`;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          channel: 'C_CTRL',
+          ts,
+          message: { ts, thread_ts: body.thread_ts || ts, text: body.text, user: 'U_BOSS' },
+        }),
+      };
+    }
+    throw new Error(`Unexpected fetch URL: ${u}`);
+  };
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+  });
+
+  const centerEnv = makeTempEnv('gtd-thin-e2e-center-');
+  const codexEnv = makeTempEnv('gtd-thin-e2e-codex-');
+  const agyEnv = makeTempEnv('gtd-thin-e2e-agy-');
+  t.after(() => {
+    centerEnv.cleanup();
+    codexEnv.cleanup();
+    agyEnv.cleanup();
+  });
+
+  const center = loadOrCreateNodeIdentity(centerEnv.dir);
+  const codexId = loadOrCreateNodeIdentity(codexEnv.dir);
+  const agyId = loadOrCreateNodeIdentity(agyEnv.dir);
+  const centerDb = new DispatchDb(centerEnv.dbPath);
+  const now = Date.now();
+  centerDb.initOrGetClusterState({ clusterId: 'cluster:thin-e2e', centerNodeId: center.nodeId, nowMs: now });
+  pairNode(centerDb, 'cluster:thin-e2e', center, codexId, 'codex-thin');
+  pairNode(centerDb, 'cluster:thin-e2e', center, agyId, 'agy-thin');
+
+  setChannelSecret(
+    'acct-1',
+    { botToken: 'xoxb-mock-center-bot-secret', appId: 'A_E2E', teamId: 'T_E2E' },
+    centerEnv.secretsPath
+  );
+  setChannelSecret(
+    slackUserSecretKey('T_E2E'),
+    {
+      userToken: 'xoxp-mock-center-user-secret',
+      userId: 'U_BOSS',
+      userName: 'boss',
+      displayName: 'Boss',
+      teamId: 'T_E2E',
+      scopes: ['chat:write', 'files:write'],
+    },
+    centerEnv.secretsPath
+  );
+
+  let centerCfg = createDefaultConfig();
+  centerCfg.repos.push({
+    id: 'repo:acme/app',
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    localPath: '/Users/example/private-workspace/app',
+    enabled: true,
+  });
+  centerCfg = upsertChannelAccount(centerCfg, {
+    id: 'acct-1',
+    provider: 'slack',
+    label: 'CtrlSlack',
+    workspaceId: 'T_E2E',
+    workspaceName: 'Acme',
+    accountId: 'U_BOT',
+    botId: 'B_BOT',
+    appId: 'A_E2E',
+    accountName: 'CtrlBot',
+    scopes: [...SLACK_BOT_SCOPES],
+  }).config;
+  centerCfg.subscriptions.push({
+    id: 'sub:acme__app:control',
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    enabled: true,
+    routeMode: 'per-role',
+    nodeId: center.nodeId,
+    hostId: 'antigravity',
+    conversationId: 'conv-center-ctrl',
+    humanChannel: {
+      enabled: true,
+      provider: 'slack',
+      accountId: 'acct-1',
+      channelId: 'C_CTRL',
+      channelName: 'ctrl-app',
+      triggerMode: 'all',
+      triggerKeywords: [],
+      notifyOnEscalation: true,
+      maxAutomatedHops: 8,
+    },
+  });
+  saveConfig(centerCfg, centerEnv.cfgPath);
+
+  centerDb.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 296,
+    kind: 'issue',
+    title: 'Control window reply gate',
+    state: 'open',
+    stage: 'stage:human-gate',
+    labels: ['stage:human-gate', 'P2'],
+    updatedAtMs: now - 60_000,
+  });
+  centerDb.upsertTaskChannelThread({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 296,
+    subscriptionId: 'sub:acme__app:control',
+    provider: 'slack',
+    channelId: 'C_CTRL',
+    threadId: '1700.296',
+  });
+  centerDb.upsertChannelMessages('sub:acme__app:control', 'slack', 'C_CTRL', [
+    {
+      messageId: '1700.296',
+      threadId: '1700.296',
+      senderId: 'B_BOT',
+      senderName: 'CtrlBot',
+      botId: 'B_BOT',
+      isBot: true,
+      direction: 'outbound',
+      text: '审批 #296，详见 /Users/example/private-workspace/app/secret.txt api_key=sk-secret-123456',
+      createdAtMs: now - 60_000,
+      raw: {
+        quickReplies: ['批准', '退回修改'],
+        issueNumber: 296,
+      },
+    },
+  ]);
+
+  const srv = await createControlServer({
+    db: centerDb,
+    identity: center,
+    clusterId: centerDb.getClusterState().clusterId,
+    host: '127.0.0.1',
+    port: 0,
+    configPath: centerEnv.cfgPath,
+    centerHostId: 'antigravity',
+  });
+  t.after(async () => {
+    await srv.close();
+    centerDb.close();
+  });
+
+  const writeThinCfg = (cfgPath) => {
+    const c = createDefaultConfig();
+    c.controlClient = {
+      discoveryMode: 'manual',
+      manualUrl: srv.url,
+      expectedPubKeyFp: center.pubKeyFp,
+      registryUrl: '',
+      remoteDispatchEnabled: false,
+    };
+    saveConfig(c, cfgPath);
+  };
+  writeThinCfg(codexEnv.cfgPath);
+  writeThinCfg(agyEnv.cfgPath);
+
+  const codexMcp = startMcpStdioClient({ dataDir: codexEnv.dir, env: { GTD_HOST: 'codex' } });
+  const agyMcp = startMcpStdioClient({ dataDir: agyEnv.dir, env: { GTD_HOST: 'antigravity' } });
+  t.after(async () => {
+    await codexMcp.close().catch(() => {});
+    await agyMcp.close().catch(() => {});
+  });
+
+  await codexMcp.init();
+  await agyMcp.init();
+
+  // 1. Fresh online Thin Client (without prior ui_get_state scopeKey!) reads real cached thread message & redacts tokens/paths
+  const listRes = await codexMcp.rpc(2, 'tools/call', {
+    name: 'ui_channel_action',
+    arguments: {
+      action: 'ui_channel_list_messages',
+      params: {
+        subscriptionId: 'sub:acme__app:control',
+        channelId: 'C_CTRL',
+        threadId: '1700.296',
+        refresh: false,
+      },
+    },
+  });
+  const listPayload = listRes.result?.structuredContent;
+  assert.equal(listPayload?.ok, true);
+  assert.equal(listPayload?.messages?.length, 1);
+  assert.equal(listPayload?.messages?.[0]?.message_id, '1700.296');
+  assert.deepEqual(listPayload?.messages?.[0]?.quickReplies, ['批准', '退回修改']);
+  const serializedList = JSON.stringify(listPayload);
+  assert.equal(serializedList.includes('sk-secret-123456'), false, 'Must redact secret tokens');
+  assert.equal(serializedList.includes('/Users/example/private-workspace'), false, 'Must redact Center local paths');
+  assert.equal(serializedList.includes('xoxp-mock-center-user-secret'), false, 'Must never expose userToken');
+
+  // Also verify ui_get_state exposes sanitized channelUserAuth metadata (without userToken)
+  const stateRes = await codexMcp.rpc(3, 'tools/call', {
+    name: 'ui_get_state',
+    arguments: { scopeKey: 'github.com|default|acme/app' },
+  });
+  const thinUiState = stateRes.result?.structuredContent;
+  assert.equal(thinUiState?.channelUserAuth?.slack?.T_E2E?.authorized, true);
+  assert.equal(JSON.stringify(thinUiState).includes('xoxp-mock-center-user-secret'), false);
+
+  // 2. When Control is bound on Center, Codex Thin Client write is rejected with CONTROL_WINDOW_REQUIRED & 0 Slack calls
+  const rejectRemoteRes = await codexMcp.rpc(4, 'tools/call', {
+    name: 'ui_channel_action',
+    arguments: {
+      action: 'ui_channel_send_message',
+      identifyNonce: 'pane-codex-1',
+      conversationId: 'conv-codex-other',
+      params: {
+        subscriptionId: 'sub:acme__app:control',
+        channelId: 'C_CTRL',
+        threadId: '1700.296',
+        text: 'must reject remote',
+      },
+    },
+  });
+  assert.equal(rejectRemoteRes.result?.structuredContent?.ok, false);
+  assert.equal(rejectRemoteRes.result?.structuredContent?.code, 'CONTROL_WINDOW_REQUIRED');
+  assert.match(rejectRemoteRes.result?.structuredContent?.error || '', /仅 antigravity 的 Control 绑定窗口可回复/);
+  assert.equal(slackPosts.length, 0);
+
+  // 3. Rebind Control to Codex Thin Client -> matching node+conv sends 1 Slack message, mismatched conv on Codex still rejected
+  centerCfg.subscriptions[0].nodeId = codexId.nodeId;
+  centerCfg.subscriptions[0].hostId = 'codex';
+  centerCfg.subscriptions[0].conversationId = 'conv-codex-ctrl';
+  saveConfig(centerCfg, centerEnv.cfgPath);
+
+  const rejectWrongConvCodex = await codexMcp.rpc(5, 'tools/call', {
+    name: 'ui_channel_action',
+    arguments: {
+      action: 'ui_channel_send_message',
+      identifyNonce: 'pane-codex-2',
+      conversationId: 'conv-codex-other',
+      params: {
+        subscriptionId: 'sub:acme__app:control',
+        channelId: 'C_CTRL',
+        threadId: '1700.296',
+        text: 'must reject wrong conv on same node',
+      },
+    },
+  });
+  assert.equal(rejectWrongConvCodex.result?.structuredContent?.code, 'CONTROL_WINDOW_REQUIRED');
+  assert.equal(slackPosts.length, 0);
+
+  const allowCodexRes = await codexMcp.rpc(6, 'tools/call', {
+    name: 'ui_channel_action',
+    arguments: {
+      action: 'ui_channel_send_message',
+      identifyNonce: 'pane-codex-3',
+      conversationId: 'conv-codex-ctrl',
+      params: {
+        subscriptionId: 'sub:acme__app:control',
+        channelId: 'C_CTRL',
+        threadId: '1700.296',
+        text: 'approved from codex control',
+      },
+    },
+  });
+  assert.equal(allowCodexRes.result?.structuredContent?.ok, true, `Codex send failed: ${JSON.stringify(allowCodexRes.result)}`);
+  assert.equal(slackPosts.length, 1);
+  assert.equal(slackPosts[0].text, 'approved from codex control');
+
+  // 4. Rebind Control to Antigravity Thin Client -> matching node+conv sends 1 Slack message; Codex now rejected
+  centerCfg.subscriptions[0].nodeId = agyId.nodeId;
+  centerCfg.subscriptions[0].hostId = 'antigravity';
+  centerCfg.subscriptions[0].conversationId = 'conv-agy-ctrl';
+  saveConfig(centerCfg, centerEnv.cfgPath);
+
+  const allowAgyRes = await agyMcp.rpc(7, 'tools/call', {
+    name: 'ui_channel_action',
+    arguments: {
+      action: 'ui_channel_send_message',
+      identifyNonce: 'pane-agy-1',
+      conversationId: 'conv-agy-ctrl',
+      params: {
+        subscriptionId: 'sub:acme__app:control',
+        channelId: 'C_CTRL',
+        threadId: '1700.296',
+        text: 'approved from agy thin control',
+      },
+    },
+  });
+  assert.equal(allowAgyRes.result?.structuredContent?.ok, true, `Agy thin send failed: ${JSON.stringify(allowAgyRes.result)}`);
+  assert.equal(slackPosts.length, 2);
+  assert.equal(slackPosts[1].text, 'approved from agy thin control');
+});
+
+test('UI regression (AC-2): Boss Todo Worker-thread fallback enforces Control gate in both BossDesk & ChannelMessagesView while keeping normal non-todo channels unlocked, and separates read failure from empty thread', async (t) => {
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = () => 0;
+  t.after(() => {
+    if (prevRaf === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = prevRaf;
+  });
+
+  const harness = createUiTestHarness(t, { prefix: 'gtd-worker-fallback-gate-' });
+  const ui = await harness.loadBundle({
+    entryCode: `
+      export { ToastProvider } from '@/components/ui/toaster';
+      export { TooltipProvider } from '@/components/ui/tooltip';
+      export { App } from '@/App';
+    `,
+  });
+
+  const now = Date.now();
+  const repo = 'acme/app';
+  const centerNodeId = 'node:center000011112222';
+  const thinNodeId = 'node:codex0000011112222';
+  let currentConvId = 'conv-other-win';
+  let listMode = 'ok'; // 'ok' | 'fail' | 'empty'
+  const sendCalls = [];
+
+  const makeState = () => ({
+    version: '1.0.0',
+    controlMode: 'standalone',
+    connectionState: 'online',
+    controlOnline: true,
+    readonlySnapshot: false,
+    localNodeId: centerNodeId,
+    centerNodeId,
+    centerHostId: 'antigravity',
+    currentConversationId: currentConvId,
+    sessionRepo: repo,
+    workspaceContext: { localPath: '/tmp/app', repo, hasFactoryConfig: false, factoryConfigPath: '' },
+    config: {
+      version: 3,
+      dispatchEnabled: true,
+      pollIntervalSec: 10,
+      channelPollIntervalSec: 3,
+      defaultModel: 'inherit',
+      defaultFallbackModels: ['flash'],
+      notifyDesktop: false,
+      defaultOccupancyTtlMin: 30,
+      repos: [{ id: 'repo:acme/app', repo, alias: 'app', localPath: '/tmp/app', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true }],
+      subscriptions: [
+        {
+          id: 'sub:acme__app:control',
+          repo,
+          name: 'Control',
+          unit: 'Control',
+          role: 'control',
+          enabled: true,
+          routeMode: 'per-role',
+          conversationId: 'conv-ctrl-bound',
+          windowBound: true,
+          boundNodeId: thinNodeId,
+          boundHostId: 'antigravity',
+          nodeId: thinNodeId,
+          hostId: 'antigravity',
+          maxConcurrent: 1,
+          model: 'inherit',
+          fallbackModels: [],
+          cooldownSec: 15,
+          rules: { itemKinds: ['issue'], allLabels: [], anyLabels: ['stage:human-gate'], excludeLabels: [], wakeAgentIds: [], watchMentions: [], allowSelfWakeMarkers: true, respectLeases: true, bestOf2Enabled: false, bestOf2Slots: [] },
+          poolMembers: [],
+          humanChannel: { enabled: false, provider: 'slack', accountId: '', channelId: '', channelName: '', triggerMode: 'all', triggerKeywords: [], notifyOnEscalation: true, maxAutomatedHops: 8 },
+        },
+        {
+          id: 'sub:acme__app:worker',
+          repo,
+          name: 'Worker',
+          unit: 'Worker',
+          role: 'worker',
+          enabled: true,
+          routeMode: 'per-role',
+          conversationId: 'conv-worker-win',
+          windowBound: true,
+          boundNodeId: centerNodeId,
+          boundHostId: 'antigravity',
+          nodeId: centerNodeId,
+          hostId: 'antigravity',
+          maxConcurrent: 1,
+          model: 'inherit',
+          fallbackModels: [],
+          cooldownSec: 15,
+          rules: { itemKinds: ['issue'], allLabels: [], anyLabels: ['stage:work'], excludeLabels: [], wakeAgentIds: [], watchMentions: [], allowSelfWakeMarkers: true, respectLeases: true, bestOf2Enabled: false, bestOf2Slots: [] },
+          poolMembers: [],
+          humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-1', channelId: 'C_WORKER', channelName: 'worker-app', triggerMode: 'all', triggerKeywords: [], notifyOnEscalation: true, maxAutomatedHops: 8 },
+        },
+      ],
+      channelAccounts: [{
+        id: 'acct-1',
+        provider: 'slack',
+        label: 'WorkerBot',
+        workspaceId: 'T_1',
+        workspaceName: 'Acme',
+        accountId: 'U_BOT',
+        botId: 'B_BOT',
+        accountName: 'WorkerBot',
+        scopes: ['channels:history', 'chat:write'],
+        tokenMask: 'xoxb-***',
+        createdAt: 1000,
+        updatedAt: 1000,
+      }],
+    },
+    channelProviders: [{ id: 'slack', label: 'Slack', configured: true }],
+    channelAccountAvatars: {},
+    channelScopeGaps: {},
+    channelUserAuth: { slack: { T_1: { authorized: true, userId: 'U_BOSS', displayName: 'Boss', teamId: 'T_1', scopes: ['chat:write', 'files:write'] } } },
+    channelOAuthStatus: null,
+    channelCursors: [],
+    channelRuntimeStatus: {},
+    channelInboxSummary: { pendingCount: 0, waitingTargetCount: 0, failedCount: 0, items: [] },
+    channelPreview: null,
+    taskChannelThreads: [
+      { repo, number: 296, subscription_id: 'sub:acme__app:worker', provider: 'slack', channel_id: 'C_WORKER', thread_id: '1700.296', created_at: now - 120_000, updated_at: now - 120_000 },
+    ],
+    sidecar: { running: true, status: 'running', lastTickAt: now, lastError: '', updatedAt: now, stale: false },
+    auth: { ok: true, login: 'octocat', error: '' },
+    toolchain: { gh: { bin: 'gh', found: true }, git: { bin: 'git', found: true }, agentapi: { bin: 'agentapi', found: true } },
+    syncStates: { [repo]: { repo, last_poll_at: now, last_error: '' } },
+    tasks: [
+      { repo, number: 296, kind: 'issue', title: 'Fallback worker todo', state: 'open', stage: 'stage:human-gate', priority: 'P2', priority_rank: 2, labels: ['stage:human-gate', 'P2'], updated_at_ms: now - 120_000 },
+    ],
+    occupancies: [],
+    dispatchLogs: [],
+  });
+
+  const workerTodoMsg = {
+    subscription_id: 'sub:acme__app:worker',
+    provider: 'slack',
+    channel_id: 'C_WORKER',
+    message_id: '1700.296',
+    thread_id: '1700.296',
+    sender_id: 'B_BOT',
+    sender_name: 'WorkerBot',
+    bot_id: 'B_BOT',
+    is_bot: true,
+    isSelfBot: true,
+    direction: 'outbound',
+    text: 'Worker thread escalation for #296',
+    quickReplies: ['批准继续', '暂停'],
+    created_at_ms: now - 120_000,
+    replyCount: 0,
+    latestReplyAtMs: 0,
+    linkedTask: { repo, number: 296, kind: 'issue', title: 'Fallback worker todo', state: 'open' },
+    inboxStatus: '',
+    inboxId: null,
+    inboxError: '',
+    attachments: [],
+  };
+  const normalWorkerMsg = {
+    subscription_id: 'sub:acme__app:worker',
+    provider: 'slack',
+    channel_id: 'C_WORKER',
+    message_id: '1700.100',
+    thread_id: '',
+    sender_id: 'B_BOT',
+    sender_name: 'WorkerBot',
+    bot_id: 'B_BOT',
+    is_bot: true,
+    isSelfBot: true,
+    direction: 'outbound',
+    text: 'Normal non-todo worker message',
+    created_at_ms: now - 240_000,
+    replyCount: 0,
+    latestReplyAtMs: 0,
+    linkedTask: null,
+    inboxStatus: '',
+    inboxId: null,
+    inboxError: '',
+    attachments: [],
+  };
+
+  ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+    if (name === 'ui_get_state') {
+      return { content: [{ type: 'text', text: JSON.stringify(makeState()) }] };
+    }
+    if (name === 'ui_channel_action' && args?.action === 'ui_channel_list_messages') {
+      if (listMode === 'fail') {
+        return { content: [{ type: 'text', text: JSON.stringify({ ok: false, code: 'CONTROL_WRITE_PENDING', error: 'Thin Client read failed' }) }] };
+      }
+      if (listMode === 'empty') {
+        return { content: [{ type: 'text', text: JSON.stringify({ ok: true, messages: [], knownUsers: [] }) }] };
+      }
+      if (args?.params?.threadId === '1700.296') {
+        return { content: [{ type: 'text', text: JSON.stringify({ ok: true, messages: [workerTodoMsg], knownUsers: [] }) }] };
+      }
+      if (args?.params?.threadId === '1700.100') {
+        return { content: [{ type: 'text', text: JSON.stringify({ ok: true, messages: [normalWorkerMsg], knownUsers: [] }) }] };
+      }
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, messages: [workerTodoMsg, normalWorkerMsg], knownUsers: [] }) }] };
+    }
+    if (name === 'ui_channel_action' && args?.action === 'ui_channel_send_message') {
+      sendCalls.push(args.params);
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, state: makeState() }) }] };
+    }
+    return { content: [{ type: 'text', text: '{}' }] };
+  };
+
+  let mounted = await harness.mount(() => wrapProviders(ui, ui.createElement(ui.App, null)), {}, { ui });
+  try {
+    await flushUi(mounted, 20);
+
+    // 1. Entry 1 (BossDesk -> ChannelThreadSheet): Boss Todo fell back to Worker thread, Control is bound elsewhere -> MUST lock!
+    const topTodoBtn = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).includes('#296 Fallback worker todo')
+    )[0];
+    assert.ok(topTodoBtn);
+    mounted.clickElement(topTodoBtn);
+    await flushUi(mounted, 20);
+
+    const bossSheet = mounted.findAll(
+      (el) => el.props?.['data-slot'] === 'sheet-content' && mounted.textOf(el).includes('线程讨论')
+    )[0];
+    assert.ok(bossSheet);
+    const bossAlert = mounted.findAll((el) => el.props?.['data-slot'] === 'control-reply-readonly-alert', bossSheet)[0];
+    assert.ok(bossAlert, 'Boss Todo Worker fallback must still enforce Control gate');
+    assert.equal(mounted.textOf(bossAlert).trim(), '当前为只读视图，仅 antigravity 的 Control 绑定窗口可回复');
+    const chip = mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '批准继续', bossSheet)[0];
+    assert.equal(Boolean(chip?.props?.disabled), true, 'Quick reply chip must be disabled on Worker fallback');
+    assert.equal(Boolean(mounted.findAll((el) => el.tag === 'textarea', bossSheet)[0]?.props?.disabled), true);
+    assert.equal(Boolean(mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '添加附件', bossSheet)[0]?.props?.disabled), true);
+    assert.equal(Boolean(mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '发送', bossSheet)[0]?.props?.disabled), true);
+    assert.equal(sendCalls.length, 0);
+
+    // Close Boss thread sheet
+    for (const btn of mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭')) {
+      mounted.clickElement(btn);
+    }
+    await flushUi(mounted);
+
+    // 2. Entry 2 (ChannelMessagesView):
+    // 2a. Worker main feed (non-Control channel) remains UNLOCKED!
+    const msgBtn = mounted.findAll((el) => el.tag === 'button' && el.props?.value === 'messages')[0];
+    mounted.clickElement(msgBtn);
+    await flushUi(mounted, 20);
+    assert.equal(
+      mounted.findAll((el) => el.props?.['data-slot'] === 'control-reply-readonly-alert').length,
+      0,
+      'Normal non-Control channel feed must remain unlocked'
+    );
+
+    // 2b. Opening normal non-todo thread (1700.100) in Worker channel remains UNLOCKED!
+    const historyFeed = mounted.findAll((el) => el.props?.['data-history-feed'] !== undefined)[0];
+    assert.ok(historyFeed);
+    const threadBtns = mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '回复', historyFeed);
+    assert.equal(threadBtns.length, 2);
+    mounted.clickElement(threadBtns[1]);
+    await flushUi(mounted, 20);
+    const normalThreadSheet = mounted.findAll((el) => el.props?.['data-slot'] === 'sheet-content' && mounted.textOf(el).includes('线程讨论'))[0];
+    assert.ok(mounted.textOf(normalThreadSheet).includes('Normal non-todo worker message'));
+    assert.equal(
+      mounted.findAll((el) => el.props?.['data-slot'] === 'control-reply-readonly-alert', normalThreadSheet).length,
+      0,
+      'Normal non-todo Worker thread must remain unlocked'
+    );
+    for (const btn of mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭')) {
+      mounted.clickElement(btn);
+    }
+    await flushUi(mounted);
+
+    // 2c. Opening Boss Todo fallback thread (1700.296) in Worker channel MUST lock!
+    const historyFeed2 = mounted.findAll((el) => el.props?.['data-history-feed'] !== undefined)[0];
+    const threadBtns2 = mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '回复', historyFeed2);
+    mounted.clickElement(threadBtns2[0]);
+    await flushUi(mounted, 20);
+    const todoThreadSheet = mounted.findAll((el) => el.props?.['data-slot'] === 'sheet-content' && mounted.textOf(el).includes('线程讨论'))[0];
+    assert.ok(mounted.textOf(todoThreadSheet).includes('Worker thread escalation for #296'));
+    const viewTodoAlert = mounted.findAll((el) => el.props?.['data-slot'] === 'control-reply-readonly-alert', todoThreadSheet)[0];
+    assert.ok(viewTodoAlert, 'Boss Todo fallback thread inside ChannelMessagesView must enforce Control gate');
+    mounted.unmount();
+
+    // 3. Read failure vs empty thread separation in read-only ChannelThreadSheet
+    listMode = 'fail';
+    mounted = await harness.mount(() => wrapProviders(ui, ui.createElement(ui.App, null)), {}, { ui });
+    await flushUi(mounted, 20);
+    mounted.clickElement(mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('#296 Fallback worker todo'))[0]);
+    await flushUi(mounted, 20);
+    const failSheet = mounted.findAll((el) => el.props?.['data-slot'] === 'sheet-content' && mounted.textOf(el).includes('线程讨论'))[0];
+    const failText = mounted.textOf(failSheet);
+    assert.equal(failText.includes('读取线程消息失败'), true, 'Failed read must display failure state');
+    assert.equal(failText.includes('暂无线程消息'), false, 'Failed read must NOT masquerade as empty thread');
+    assert.equal(failText.includes('直接在下方回复'), false, 'Read-only failed state must NOT invite direct reply');
+    mounted.unmount();
+
+    listMode = 'empty';
+    mounted = await harness.mount(() => wrapProviders(ui, ui.createElement(ui.App, null)), {}, { ui });
+    await flushUi(mounted, 20);
+    mounted.clickElement(mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('#296 Fallback worker todo'))[0]);
+    await flushUi(mounted, 20);
+    const emptySheet = mounted.findAll((el) => el.props?.['data-slot'] === 'sheet-content' && mounted.textOf(el).includes('线程讨论'))[0];
+    const emptyText = mounted.textOf(emptySheet);
+    assert.equal(emptyText.includes('暂无线程消息'), true);
+    assert.equal(emptyText.includes('当前为只读视图'), true);
+    assert.equal(emptyText.includes('直接在下方回复'), false, 'Read-only empty thread must NOT tell user to reply below');
+  } finally {
+    mounted.unmount();
   }
 });

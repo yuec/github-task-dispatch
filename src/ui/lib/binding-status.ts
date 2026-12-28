@@ -525,6 +525,21 @@ export interface CanReplyInControlChannelInput extends ControlReplyWindowContext
 }
 
 /**
+ * Resolve the authoritative Control subscription from a subscription list, preferring enabled Control roles.
+ */
+export function resolveControlAuthSubscription(
+  subs: SubscriptionConfig[],
+  preferredId = ''
+): SubscriptionConfig | null {
+  return (
+    (preferredId ? subs.find((s) => s.id === preferredId) : null) ||
+    subs.find((s) => s.role === 'control' && s.enabled) ||
+    subs.find((s) => s.role === 'control') ||
+    null
+  );
+}
+
+/**
  * Determine whether the current host+conversation window may execute human reply writes
  * on a Control subscription (`isBoundToLocalWindow`), returning the localized read-only hint otherwise.
  */

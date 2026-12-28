@@ -458,6 +458,7 @@ export function createInitialDirectoryState() {
     channelAccounts: [],
     channelAccountAvatars: {},
     channelScopeGaps: {},
+    channelUserAuth: { slack: {} },
     githubAccounts: [],
     sidecar: { running: false, status: 'not_started', lastTickAt: 0, lastError: '', updatedAt: 0, stale: false },
     auth: { ok: false, login: '', error: '' },
@@ -574,6 +575,11 @@ export function extractDirectoryPayload(body, prevDirectory = createInitialDirec
     channelAccounts: Array.isArray(body.channelAccounts) ? body.channelAccounts.map((a) => ({ ...a })) : [...(prevDirectory.channelAccounts || [])],
     channelAccountAvatars: isPlainObject(body.channelAccountAvatars) ? { ...body.channelAccountAvatars } : { ...(prevDirectory.channelAccountAvatars || {}) },
     channelScopeGaps: isPlainObject(body.channelScopeGaps) ? { ...body.channelScopeGaps } : { ...(prevDirectory.channelScopeGaps || {}) },
+    channelUserAuth: isPlainObject(body.channelUserAuth)
+      ? { slack: isPlainObject(body.channelUserAuth.slack) ? { ...body.channelUserAuth.slack } : {} }
+      : isPlainObject(prevDirectory.channelUserAuth)
+        ? { slack: isPlainObject(prevDirectory.channelUserAuth.slack) ? { ...prevDirectory.channelUserAuth.slack } : {} }
+        : { slack: {} },
     githubAccounts: Array.isArray(body.githubAccounts) ? body.githubAccounts.map((g) => ({ ...g })) : [...(prevDirectory.githubAccounts || [])],
     sidecar: isPlainObject(body.sidecar) ? { ...body.sidecar } : { ...(prevDirectory.sidecar || base.sidecar) },
     auth: isPlainObject(body.auth) ? { ...body.auth } : { ...(prevDirectory.auth || base.auth) },
@@ -598,6 +604,11 @@ export function extractDirectoryPayload(body, prevDirectory = createInitialDirec
   const scopedGhIds = collectScopedGithubIds(body);
   next.channelAccountAvatars = mergeScopedRecord(prevDirectory.channelAccountAvatars, body.channelAccountAvatars, scopedChanIds);
   next.channelScopeGaps = mergeScopedRecord(prevDirectory.channelScopeGaps, body.channelScopeGaps, scopedChanIds);
+  if (isPlainObject(body.channelUserAuth?.slack)) {
+    next.channelUserAuth = {
+      slack: { ...(prevDirectory.channelUserAuth?.slack || {}), ...body.channelUserAuth.slack },
+    };
+  }
   next.githubAccountsAuth = mergeScopedRecord(prevDirectory.githubAccountsAuth, body.githubAccountsAuth, scopedGhIds, { cloneValues: true });
   const hasExplicitDefaultAuth =
     scopedGhIds.has('default') ||
@@ -709,6 +720,7 @@ export function buildPublicDirectory(directory) {
     channelAccounts: (d.channelAccounts || []).map((a) => ({ ...a })),
     channelAccountAvatars: { ...(d.channelAccountAvatars || {}) },
     channelScopeGaps: { ...(d.channelScopeGaps || {}) },
+    channelUserAuth: { slack: { ...(d.channelUserAuth?.slack || {}) } },
     githubAccounts: (d.githubAccounts || []).map((g) => ({ ...g })),
     sidecar: { ...(d.sidecar || {}) },
     auth: { ...(d.auth || {}) },
@@ -750,6 +762,7 @@ export function buildClientSnapshotState({
     channelProviders: pubDir.channelProviders,
     channelAccountAvatars: pubDir.channelAccountAvatars,
     channelScopeGaps: pubDir.channelScopeGaps,
+    channelUserAuth: pubDir.channelUserAuth,
     sidecar: pubDir.sidecar,
     auth: pubDir.auth,
     githubAccountsAuth: pubDir.githubAccountsAuth,

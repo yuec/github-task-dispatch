@@ -303,6 +303,31 @@ export function createControlClientMutations({
     return resBody;
   }
 
+  async function listChannelMessages(payload = {}) {
+    const clean = stripThinClientLocalFields(payload);
+    return await sendSignedMutation('POST', '/v1/channels/messages', clean, 'CHANNEL_LIST_FAILED');
+  }
+
+  async function sendControlChannelMessage(payload = {}) {
+    const clean = stripThinClientLocalFields(payload);
+    const startEpoch = typeof getLifecycleEpoch === 'function' ? getLifecycleEpoch() : null;
+    try {
+      const resBody = await sendSignedMutation('POST', '/v1/channels/send', clean, 'CHANNEL_SEND_FAILED');
+      commitMutationResponse(resBody, clean.scopeKey || '', startEpoch);
+      return resBody;
+    } catch (err) {
+      if (err?.body && isPlainObject(err.body)) {
+        if (err.body.scope !== undefined || err.body.controlEpoch !== undefined) {
+          commitMutationResponse(err.body, clean.scopeKey || '', startEpoch);
+        }
+        if (err.status === 200) {
+          return err.body;
+        }
+      }
+      throw err;
+    }
+  }
+
   return {
     identifyHandshake,
     bindHandshake,
@@ -312,5 +337,7 @@ export function createControlClientMutations({
     deleteSubscription,
     applyPreset,
     releaseSlot,
+    listChannelMessages,
+    sendControlChannelMessage,
   };
 }

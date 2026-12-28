@@ -13,6 +13,7 @@ import {
   computeSetupProgress,
   extractRepoAgentStates,
   extractRepoSyncSummary,
+  resolveControlAuthSubscription,
 } from '@/lib/status';
 import { cn } from '@/lib/utils';
 import { ActivitySheet } from '@/components/ActivitySheet';
@@ -227,10 +228,8 @@ export function App() {
     [activeChannelSubs]
   );
 
-  const activeControlSubId = React.useMemo(
-    () => activeSubs.find((s) => s.role === 'control')?.id || '',
-    [activeSubs]
-  );
+  const activeControlSub = React.useMemo(() => resolveControlAuthSubscription(activeSubs), [activeSubs]);
+  const activeControlSubId = activeControlSub?.id || '';
 
   const activeAgentStates = React.useMemo(
     () => (state ? extractRepoAgentStates(state, effectiveScopeKey || activeRepo) : undefined),
@@ -837,6 +836,7 @@ export function App() {
                 repo={activeRepo}
                 subscriptions={activeChannelSubs}
                 controlSubscriptionId={activeControlSubId}
+                controlSubscription={activeControlSub}
                 channelAccounts={state.config.channelAccounts || []}
                 channelAccountAvatars={state.channelAccountAvatars || {}}
                 channelScopeGaps={state.channelScopeGaps || {}}
@@ -1155,8 +1155,8 @@ export function App() {
               }
             : bossThreadTarget.fallbackContext
           : null;
-        const gateSub = targetSub || activeSubs.find((s) => s.role === 'control') || null;
-        const bossReplyGate = !gateSub || gateSub.role === 'control' ? canReplyInControlChannel({ controlSub: gateSub, convId: thisWindow.convId, localNodeId: state.localNodeId || '', centerNodeId, centerHostId: state.centerHostId || '', hostRuntimes: state.hostRuntimes || [], controlOnline, isThinClient }) : null;
+        const controlAuthSub = (targetSub?.role === 'control' ? targetSub : null) || activeControlSub;
+        const bossReplyGate = canReplyInControlChannel({ controlSub: controlAuthSub, convId: thisWindow.convId, localNodeId: state.localNodeId || '', centerNodeId, centerHostId: state.centerHostId || '', hostRuntimes: state.hostRuntimes || [], controlOnline, isThinClient });
         return (
           <ChannelThreadSheet
             open={Boolean(bossThreadTarget)}

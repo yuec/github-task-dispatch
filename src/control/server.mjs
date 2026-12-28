@@ -16,6 +16,7 @@ import { checkBodyNodeId, formatSanitizedClaimedDispatch, isValidControlHostId, 
 import { parseScopeKey } from '../shared/scope-key.mjs';
 import { DEFAULT_SSE_KEEPALIVE_MS, createControlEventBus, deriveLocalityFromRemoteAddress, handleControlEventsRequest, isAllowedHostHeader, normalizeAllowedHostEntries, publishDispatchQueued } from './events.mjs';
 import { createScopesCheckHandler } from './scopes-check.mjs';
+import { registerControlChannelRoutes } from './channel-routes.mjs';
 import { registerControlMutationRoutes } from './mutations.mjs';
 import { setupControlSessionLiveness } from './session-liveness.mjs';
 import { buildSanitizedDirectoryProjection, buildSanitizedScopeProjection, readControlConfig, sanitizeProjectionText } from './state-projection.mjs';
@@ -559,6 +560,7 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
   });
 
   registerControlMutationRoutes(routeTable, { conn, db, events, configPath, instanceBootId, centerHostId, getLivenessSnapshot: liveness ? () => liveness.getCachedSnapshot() : null });
+  registerControlChannelRoutes(routeTable, { conn, db, events, configPath, instanceBootId, centerHostId, getLivenessSnapshot: liveness ? () => liveness.getCachedSnapshot() : null });
 
   const extraEntries = routes instanceof Map ? [...routes.entries()] : Object.entries(routes || {});
   for (const [rawKey, entry] of extraEntries) {
