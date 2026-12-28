@@ -424,7 +424,7 @@ export function computeNormalizedBindTarget({
       rawHostArg || (isTargetCenter ? cleanCenterHostId : isCurrentCenterOwned ? currentScope.hostId : '');
     bindScopePatch = {
       ...(targetNodeId ? { nodeId: targetNodeId } : nodeId !== undefined ? { nodeId: '' } : {}),
-      ...(targetHostId ? { hostId: targetHostId } : {}),
+      ...(targetHostId ? { hostId: targetHostId } : hostId !== undefined ? { hostId: '' } : {}),
     };
   } else if (isCurrentCenterOwned) {
     const isSenderCenter =
@@ -790,11 +790,10 @@ export function buildScopePatchForPendingRecord(pendingRebind, existingSub, exis
     !currentScope.nodeId || (Boolean(cleanCenterNodeId) && currentScope.nodeId === cleanCenterNodeId);
   const targetNodeId = String(pendingRebind.targetNodeId || '').trim();
   const targetHostId = String(pendingRebind.targetHostId || '').trim();
-  if (pendingRebind.windowMode === 'bound' || isCurrentCenterOwned) {
-    return {
-      ...(targetNodeId ? { nodeId: targetNodeId } : {}),
-      ...(targetHostId ? { hostId: targetHostId } : {}),
-    };
+  if (pendingRebind.windowMode === 'bound') {
+    const patch = { nodeId: targetNodeId || cleanCenterNodeId };
+    if (targetHostId || pendingRebind.targetHostId !== undefined) patch.hostId = targetHostId;
+    return patch;
   }
-  return {};
+  return isCurrentCenterOwned ? { ...(targetNodeId ? { nodeId: targetNodeId } : {}), ...(targetHostId ? { hostId: targetHostId } : {}) } : {};
 }
