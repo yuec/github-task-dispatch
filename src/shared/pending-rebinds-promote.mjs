@@ -8,6 +8,7 @@ import {
   deletePendingRebind,
   emitOutcomeSignalAndEvents,
   getPendingRebind,
+  getPendingRebindsMap,
   isBindingTargetBusy,
   loadConfigForBind,
   resolveConn,
@@ -83,7 +84,14 @@ export async function promotePendingRebind({
         expectedRevision: pendingRebind.revision,
         nowMs,
       });
-      return { promoted: false, deferred: false, pruned: true, reason: 'target_missing_or_disabled' };
+      return {
+        promoted: false,
+        deferred: false,
+        pruned: true,
+        reason: 'target_missing_or_disabled',
+        role: existingSub?.role || '',
+        scopeKey: existingSub ? resolveSubscriptionScopeKey(existingSub) : '',
+      };
     }
 
     const resolvedMemberId = existingMember?.memberId || '';
@@ -123,8 +131,10 @@ export async function promotePendingRebind({
         healed: del.deleted,
         pendingRebind: null,
         subscription: existingSub,
+        role: existingSub.role || '',
         resolvedMemberId,
         targetScopeKey,
+        scopeKey: targetScopeKey,
         effectiveNodeId: norm.targetNodeId,
         effectiveHostId: norm.targetHostId,
         effectiveWindowMode: norm.effectiveWindowMode,
@@ -273,6 +283,136 @@ export async function promotePendingRebind({
         pendingRebind: null,
         subscriptionId: lockRes.nextBound.subscription.id,
         memberId: lockRes.resolvedMemberId,
+        role: lockRes.nextBound.subscription.role || '',
+        scopeKey: lockRes.targetScopeKey || '',
       }
     : lockRes;
+}
+
+/**
+ * Sweep `pending_rebinds` and atomically promote any entry whose target and displaced
+ * target are idle under the caller's liveness snapshot and SQLite occupancy state.
+ */
+export async function promoteReadyPendingRebinds({
+  db = null,
+  conn = null,
+  cfg = null,
+  configPath = '',
+  centerNodeId = '',
+  centerHostId = '',
+  livenessProbe = 'none',
+  livenessAvailable = true,
+  localConversations = [],
+  events = null,
+  nowMs = Date.now(),
+  emitSignal = true,
+  dataDir = '',
+  scopeKeys = null,
+  onControlSettled = null,
+} = {}) {
+  const dbTarget = db || conn;
+  if (!dbTarget) {
+    return { promoted: [], deferred: [], healed: [], pruned: [], controlSettled: false };
+  }
+  const map = getPendingRebindsMap(dbTarget);
+  const entries = Object.values(map)
+    .filter((entry) => entry && typeof entry === 'object' && entry.subscriptionId)
+    .sort(
+      (a, b) =>
+        Number(a.requestedAtMs || 0) - Number(b.requestedAtMs || 0) ||
+        String(a.subscriptionId || '').localeCompare(String(b.subscriptionId || '')) ||
+        String(a.memberId || '').localeCompare(String(b.memberId || ''))
+    );
+
+  if (entries.length === 0) {
+    return { promoted: [], deferred: [], healed: [], pruned: [], controlSettled: false };
+  }
+
+  const scopeFilter =
+    scopeKeys instanceof Set
+      ? scopeKeys
+      : Array.isArray(scopeKeys)
+        ? new Set(scopeKeys.map((s) => String(s || '').trim()).filter(Boolean))
+        : null;
+
+  const promoted = [];
+  const deferred = [];
+  const healed = [];
+  const pruned = [];
+  const settledControlEvents = [];
+
+  for (const entry of entries) {
+    const entryScope = String(entry.scopeKey || '').trim();
+    if (scopeFilter && scopeFilter.size > 0 && entryScope && !scopeFilter.has(entryScope)) {
+      continue;
+    }
+    const res = await promotePendingRebind({
+      db,
+      conn,
+      cfg,
+      configPath,
+      subscriptionId: entry.subscriptionId,
+      memberId: entry.memberId || '',
+      expectedRevision: entry.revision,
+      centerNodeId,
+      centerHostId,
+      livenessProbe,
+      livenessAvailable,
+      localConversations,
+      events,
+      nowMs,
+      emitSignal,
+      dataDir,
+    });
+    if (res?.promoted) {
+      promoted.push(res);
+      if (res.role === 'control') {
+        settledControlEvents.push({
+          action: 'promoted',
+          subscriptionId: res.subscriptionId,
+          memberId: res.memberId || '',
+          scopeKey: res.scopeKey || entryScope,
+          role: 'control',
+        });
+      }
+    } else if (res?.healed) {
+      healed.push(res);
+      if (res.role === 'control') {
+        settledControlEvents.push({
+          action: 'healed',
+          subscriptionId: entry.subscriptionId,
+          memberId: res.resolvedMemberId || '',
+          scopeKey: res.scopeKey || entryScope,
+          role: 'control',
+        });
+      }
+    } else if (res?.pruned) {
+      pruned.push(res);
+      if (res.role === 'control') {
+        settledControlEvents.push({
+          action: 'pruned',
+          subscriptionId: entry.subscriptionId,
+          memberId: entry.memberId || '',
+          scopeKey: res.scopeKey || entryScope,
+          role: 'control',
+        });
+      }
+    } else if (res?.deferred) {
+      deferred.push(res);
+    }
+  }
+
+  if (settledControlEvents.length > 0 && typeof onControlSettled === 'function') {
+    for (const evt of settledControlEvents) {
+      await onControlSettled(evt);
+    }
+  }
+
+  return {
+    promoted,
+    deferred,
+    healed,
+    pruned,
+    controlSettled: settledControlEvents.length > 0,
+  };
 }

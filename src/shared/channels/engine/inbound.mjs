@@ -1,5 +1,6 @@
 import { resolveScopeComponents } from '../../scope-key.mjs';
 import { executeDispatchTarget } from '../../dispatcher.mjs';
+import { getPendingRebind } from '../../pending-rebinds-store.mjs';
 import { selectDispatchTargets } from '../../pool-scheduler.mjs';
 import { getChannelProvider } from '../registry.mjs';
 import { getChannelSecret } from '../secret-store.mjs';
@@ -584,6 +585,11 @@ export async function drainChannelInbox(
       html_url: '',
       labels: [],
     };
+
+    if (typeof db?.getKv === 'function' && getPendingRebind(db, { subscriptionId: sub.id, memberId: '' })) {
+      deferredCount += group.length;
+      continue;
+    }
 
     const { targets } = selectDispatchTargets(db, sub, synthItem, {}, { nowMs, force: true });
     const target = targets[0];

@@ -9,6 +9,8 @@ import { runTickOnce } from '../orchestrator.mjs';
 import { getConfigPath } from '../paths.mjs';
 import { selectDispatchTargets } from '../pool-scheduler.mjs';
 import { resetReworkCounter } from '../rule-engine.mjs';
+import { getPendingRebindsMap } from '../pending-rebinds-store.mjs';
+import { promoteReadyPendingRebinds } from './pending-rebinds.mjs';
 import { resolveConfiguredRepoScope } from './repos.mjs';
 
 function loadConfigBestEffort(configPath = '') {
@@ -239,6 +241,11 @@ export function opReleaseSlot(
     slot = '',
     resetRework = false,
     cfg = null,
+    configPath = '',
+    hostAdapter = null,
+    livenessProbe = undefined,
+    livenessAvailable = true,
+    localConversations = [],
     nowMs = Date.now(),
   } = {}
 ) {
@@ -300,6 +307,33 @@ export function opReleaseSlot(
     memberId: cleanMember,
     slot: cleanSlot,
   });
+  if (typeof db?.getKv === 'function' && Object.keys(getPendingRebindsMap(db)).length > 0) {
+    let effectiveConfigPath = String(configPath || '').trim();
+    if (!effectiveConfigPath) {
+      try {
+        effectiveConfigPath = getConfigPath();
+      } catch (err) {
+        console.warn('[tasks] opReleaseSlot skipped auto-promotion without configPath:', err?.message || err);
+        effectiveConfigPath = '';
+      }
+    }
+    if (effectiveConfigPath || cfg) {
+      void promoteReadyPendingRebinds({
+        db,
+        cfg: cfg || null,
+        configPath: effectiveConfigPath,
+        centerNodeId: String(db?.getClusterState?.()?.centerNodeId || '').trim(),
+        centerHostId: hostAdapter?.id || '',
+        livenessProbe: livenessProbe ?? (hostAdapter?.capabilities?.livenessProbe || 'none'),
+        livenessAvailable,
+        localConversations,
+        nowMs,
+        ...(targetScopeKey ? { scopeKeys: [targetScopeKey] } : {}),
+      }).catch((err) => {
+        console.warn('[tasks] opReleaseSlot auto-promotion failed:', err?.message || err);
+      });
+    }
+  }
   if (resetRework) {
     const resetRes = opResetRework(db, cfg, {
       repo: slug || resolvedScope?.repo || '',

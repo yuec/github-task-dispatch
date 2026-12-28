@@ -156,7 +156,13 @@ export function createControlHost({
   host: hostOverride = undefined,
   port: portOverride = undefined,
   createDiscoveryFn = createLanDiscovery,
+  onRebindSettled = null,
 } = {}) {
+  let lateOnRebindSettled = null;
+  const handleRebindSettled = async (evt) => {
+    if (typeof onRebindSettled === 'function') await onRebindSettled(evt);
+    if (typeof lateOnRebindSettled === 'function') await lateOnRebindSettled(evt);
+  };
   let activeServer = null;
   let activeDiscovery = null;
   let activeRuntime = null;
@@ -381,6 +387,7 @@ export function createControlHost({
         centerHostId: hostAdapter?.id || '',
         hostAdapter,
         livenessPollIntervalMs: hostAdapter?.capabilities?.livenessProbe === 'api' ? 4000 : 0,
+        onRebindSettled: handleRebindSettled,
       });
 
       if (closed) {
@@ -616,6 +623,9 @@ export function createControlHost({
     syncWithConfig,
     getStatus: () => (activeRuntime ? { ...activeRuntime } : null),
     publishEvent: (evt) => activeServer?.events?.publish?.(evt),
+    setOnRebindSettled: (fn) => {
+      lateOnRebindSettled = typeof fn === 'function' ? fn : null;
+    },
   };
 }
 

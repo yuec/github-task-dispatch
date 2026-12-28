@@ -1,4 +1,10 @@
 import { normalizeLabels } from './factory-protocol.mjs';
+import { getPendingRebind } from './pending-rebinds-store.mjs';
+
+function hasPendingRebind(db, subscriptionId, memberId = '') {
+  if (typeof db?.getKv !== 'function') return false;
+  return Boolean(getPendingRebind(db, { subscriptionId, memberId }));
+}
 
 function hasRequiredCapabilities(member, requiredCaps = []) {
   if (!Array.isArray(requiredCaps) || requiredCaps.length === 0) return true;
@@ -102,6 +108,19 @@ export function selectDispatchTargets(
         ],
       };
     }
+    if (!force && hasPendingRebind(db, subscription.id, '')) {
+      return {
+        targets: [
+          {
+            status: 'queued_busy',
+            slot,
+            routeMode: 'ephemeral',
+            unit: subscription.unit,
+            reason: 'pending_rebind_draining',
+          },
+        ],
+      };
+    }
     const busyCount = db.countActiveOccupancyForSubscription(subscription.id, nowMs);
     const limit = Math.max(1, Number(subscription.maxConcurrent) || 1);
     if (!force && busyCount >= limit) {
@@ -172,6 +191,19 @@ export function selectDispatchTargets(
         ],
       };
     }
+    if (!force && hasPendingRebind(db, subscription.id, '')) {
+      return {
+        targets: [
+          {
+            status: 'queued_busy',
+            slot,
+            routeMode: 'per-role',
+            unit: subscription.unit,
+            reason: 'pending_rebind_draining',
+          },
+        ],
+      };
+    }
     if (!subscription.conversationId) {
       return {
         targets: [
@@ -181,6 +213,19 @@ export function selectDispatchTargets(
             routeMode: 'per-role',
             unit: subscription.unit,
             reason: 'missing_conversation_id',
+          },
+        ],
+      };
+    }
+    if (!force && hasPendingRebind(db, subscription.id, '')) {
+      return {
+        targets: [
+          {
+            status: 'queued_busy',
+            slot,
+            routeMode: 'ephemeral',
+            unit: subscription.unit,
+            reason: 'pending_rebind_draining',
           },
         ],
       };
@@ -331,6 +376,9 @@ export function selectDispatchTargets(
           return false;
         }
         if (!force) {
+          if (hasPendingRebind(db, subscription.id, m.memberId)) {
+            return false;
+          }
           const busy = db.countActiveOccupancyForMember(m.memberId, nowMs, {
             subscriptionId: subscription.id,
           });

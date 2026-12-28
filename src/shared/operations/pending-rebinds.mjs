@@ -1,6 +1,6 @@
 import { normalizeConversationId } from '../config.mjs';
 import { countActiveOccupancyForMember, countActiveOccupancyForSubscription } from '../db/layer2-subscriptions.mjs';
-import { promotePendingRebind } from '../pending-rebinds-promote.mjs';
+import { promotePendingRebind, promoteReadyPendingRebinds } from '../pending-rebinds-promote.mjs';
 import {
   PENDING_REBINDS_KV_KEY,
   allocateNextPendingRevisionInTx,
@@ -45,6 +45,7 @@ export {
   listPendingRebindsForScope,
   projectSanitizedPendingRebinds,
   promotePendingRebind,
+  promoteReadyPendingRebinds,
   pruneOrphanPendingRebindsForSubscription,
   sanitizePendingRebindRecord,
 };
@@ -445,6 +446,7 @@ export async function cancelPendingRebind({
     cancelled: res.cancelled,
     subscriptionId: res.subscription.id,
     memberId: res.resolvedMemberId,
+    role: res.subscription.role || '',
     scopeKey: res.scopeKey,
     pendingRebind: null,
   };

@@ -29,6 +29,7 @@ import {
 export const THIN_CLIENT_WRITE_ACTIONS = new Set([
   'ui_wait_handshake',
   'ui_bind_conversation',
+  'ui_pending_rebind',
   'ui_save_subscription',
   'ui_delete_subscription',
   'ui_apply_preset',
@@ -274,15 +275,23 @@ export async function handleThinClientWindowHandshake({
       ) {
         commitThinClientScopeSnapshot(targetScopeKey, client.getScopeSnapshot(targetScopeKey));
       }
+      const summaryText = res.pending
+        ? `Pending rebind queued for ${res.unit || subscriptionId} -> ${res.pendingRebind?.targetConversationId || convId} (revision ${res.pendingRebind?.revision || 1}) via ${detectedHost}; active binding remains unchanged until idle. Reply briefly and do not post to GitHub.`
+        : res.noop
+          ? `Window already matched ${res.unit || subscriptionId} (${res.conversationId || convId}) via ${detectedHost} (no-op). Reply briefly and do not post to GitHub.`
+          : `Window bound to ${res.unit || subscriptionId} (${res.conversationId || convId}) via ${detectedHost}. Reply briefly and do not post to GitHub.`;
       return jsonToolResponse(
         {
           ok: true,
           action: 'bind',
           ...res,
+          pending: Boolean(res.pending),
+          noop: Boolean(res.noop),
+          pendingRebind: res.pendingRebind ?? null,
           host: detectedHost,
           identitySource,
         },
-        `Window bound to ${res.unit || subscriptionId} (${res.conversationId || convId}) via ${detectedHost}. Reply briefly and do not post to GitHub.`
+        summaryText
       );
     } catch (err) {
       return buildThinClientErrorResponse('window_handshake', err);
@@ -390,11 +399,41 @@ export async function handleThinClientUiAction({
         ...(clean.hostId !== undefined ? { hostId: clean.hostId } : {}),
       });
       const state = finalizeMutationState(res, '', res.lastBindEvent ? { lastBindEvent: res.lastBindEvent } : {});
+      const boundConversationId = res.pending
+        ? ''
+        : res.conversationId !== undefined
+          ? res.conversationId
+          : isClearingMode
+            ? ''
+            : convId;
       return jsonToolResponse({
         ok: true,
-        boundConversationId: res.conversationId || convId || '',
+        pending: Boolean(res.pending),
+        noop: Boolean(res.noop),
+        pendingRebind: res.pendingRebind ?? null,
+        boundConversationId,
         displaced: res.displaced || [],
         lastBindEvent: res.lastBindEvent || null,
+        state,
+      });
+    }
+
+    if (action === 'ui_pending_rebind') {
+      const clean = stripThinClientLocalFields(rawParams);
+      const res = await client.resolvePendingRebind({
+        subscriptionId: String(clean.subscriptionId || '').trim(),
+        ...(clean.memberId !== undefined ? { memberId: String(clean.memberId || '').trim() } : {}),
+        action: String(clean.action || '').trim(),
+        ...(clean.expectedRevision !== undefined ? { expectedRevision: clean.expectedRevision } : {}),
+        ...(clean.scopeKey ? { scopeKey: clean.scopeKey } : {}),
+      });
+      const state = finalizeMutationState(
+        res,
+        clean.scopeKey || '',
+        res.lastBindEvent ? { lastBindEvent: res.lastBindEvent } : {}
+      );
+      return jsonToolResponse({
+        ...res,
         state,
       });
     }

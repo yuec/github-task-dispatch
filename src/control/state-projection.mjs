@@ -786,10 +786,11 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
     ? { [cleanScopeKey]: { scopeKey: cleanScopeKey, gitHost: String(rawDrift.gitHost || parsedScope.gitHost || ''), accountId: String(rawDrift.accountId || parsedScope.accountId || ''), repo: String(rawDrift.repo || parsedScope.repo || ''), lastImportedHash: String(rawDrift.lastImportedHash || ''), latestHash: String(rawDrift.latestHash || ''), latestSource: sanitizeDriftSource(rawDrift.latestSource), hasUpdate: Boolean(rawDrift.hasUpdate), dismissedHash: String(rawDrift.dismissedHash || ''), lastImportedAt: Number(rawDrift.lastImportedAt || 0), lastCheckedAt: Number(rawDrift.lastCheckedAt || 0) } }
     : {};
 
+  const pendingRebinds = projectSanitizedPendingRebinds(conn, { scopeKey: cleanScopeKey, senderNodeId: cleanSenderNodeId, centerNodeId: effectiveCenterNodeId, sanitizeReasonFn: (text) => sanitizeProjectionText(text, { extraPrefixes }) });
   return {
     scopeKey: cleanScopeKey, control, subscriptions, tasks, tasksTruncated, occupancies, stageSummary, syncStates,
     agentStates: { [cleanScopeKey]: sanitizedAgents }, syncSummary: { [cleanScopeKey]: agentStateRes.syncSummary },
-    dependencySummary, identityMismatches, dispatchLogs,
+    dependencySummary, identityMismatches, dispatchLogs, pendingRebinds,
     channelCursors: ch.channelCursors, channelRuntimeStatus: ch.channelRuntimeStatus,
     channelPreview: buildChannelPreview(conn, rawSubs, cleanScopeKey, parsedScope.repo, extraPrefixes),
     taskChannelThreads: ch.taskChannelThreads, pendingQuickReplyThreads: ch.pendingQuickReplyThreads,

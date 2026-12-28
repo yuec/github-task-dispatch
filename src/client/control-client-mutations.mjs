@@ -328,6 +328,25 @@ export function createControlClientMutations({
     }
   }
 
+  async function resolvePendingRebind(payload = {}) {
+    const clean = stripThinClientLocalFields(payload);
+    const body = {
+      subscriptionId: typeof clean.subscriptionId === 'string' ? clean.subscriptionId.trim() : '',
+      ...(clean.memberId !== undefined ? { memberId: String(clean.memberId || '').trim() } : {}),
+      action: typeof clean.action === 'string' ? clean.action.trim() : '',
+      ...(clean.expectedRevision !== undefined ? { expectedRevision: clean.expectedRevision } : {}),
+    };
+    const startEpoch = typeof getLifecycleEpoch === 'function' ? getLifecycleEpoch() : null;
+    const resBody = await sendSignedMutation(
+      'POST',
+      '/v1/roles/pending-rebind',
+      body,
+      'PENDING_REBIND_FAILED'
+    );
+    commitMutationResponse(resBody, clean.scopeKey || '', startEpoch);
+    return resBody;
+  }
+
   return {
     identifyHandshake,
     bindHandshake,
@@ -339,5 +358,6 @@ export function createControlClientMutations({
     releaseSlot,
     listChannelMessages,
     sendControlChannelMessage,
+    resolvePendingRebind,
   };
 }
