@@ -1083,7 +1083,101 @@ test('AC-6: stopManagedSidecar enforces OS dataDir ownership and waitForManagedS
   assert.equal(resMismatchInstance.reason, 'started_at_mismatch');
   assert.deepEqual(killedCalls, []);
 
-  // waitForManagedSidecarStopped must continue waiting when sidecar.lock is unlinked before the PID finishes exiting.
+  // Round 5 (1a): expectedInstance must reject PID change even when dataDir and startedAt match (both SIGTERM & SIGKILL).
+  const resMismatchPidTerm = stopManagedSidecar({
+    dataDir: dirB,
+    signal: 'SIGTERM',
+    expectedInstance: { pid: sidecarB.pid + 1, startedAt: Number(lockB.startedAt), dataDir: dirB },
+    killFn: (pid, sig) => killedCalls.push({ pid, sig }),
+  });
+  const resMismatchPidKill = stopManagedSidecar({
+    dataDir: dirB,
+    signal: 'SIGKILL',
+    expectedInstance: { pid: sidecarB.pid + 1, startedAt: Number(lockB.startedAt), dataDir: dirB },
+    killFn: (pid, sig) => killedCalls.push({ pid, sig }),
+  });
+  assert.equal(resMismatchPidTerm.stopped, false);
+  assert.equal(resMismatchPidTerm.reason, 'pid_mismatch');
+  assert.equal(resMismatchPidKill.stopped, false);
+  assert.equal(resMismatchPidKill.reason, 'pid_mismatch');
+  const resMismatchDirKill = stopManagedSidecar({
+    dataDir: dirB,
+    signal: 'SIGKILL',
+    expectedInstance: { pid: sidecarB.pid, startedAt: Number(lockB.startedAt), dataDir: dirA },
+    killFn: (pid, sig) => killedCalls.push({ pid, sig }),
+  });
+  assert.equal(resMismatchDirKill.stopped, false);
+  assert.equal(resMismatchDirKill.reason, 'data_dir_mismatch');
+  const resMissingInstFields = stopManagedSidecar({
+    dataDir: dirB,
+    signal: 'SIGKILL',
+    expectedInstance: { pid: sidecarB.pid, dataDir: dirB },
+    killFn: (pid, sig) => killedCalls.push({ pid, sig }),
+  });
+  assert.equal(resMissingInstFields.stopped, false);
+  assert.equal(resMissingInstFields.reason, 'started_at_mismatch');
+  assert.deepEqual(killedCalls, []);
+
+  // Round 5 (1b): Real Codex MCP starts Sidecar A in dirSame, stops A, then independent Sidecar B starts in dirSame
+  // with A's old startedAt and B's PID in sidecar.lock. MCP close() must send 0 non-zero signals to B.
+  const dirSame = makeTmpDir(t, 'gtd-ac6-same-dir-');
+  const mcpSame = startMcpStdioClient(t, { dataDir: dirSame, hostId: 'codex', extraEnv: sigRecorder.extraEnv });
+  await mcpSame.init();
+  const toggleSameOn = parseToolPayload(await mcpSame.rpc('tools/call', {
+    name: 'ui_action',
+    arguments: { action: 'ui_control_server_toggle', params: { enabled: true, scope: 'local' } },
+  }, 15_000));
+  assert.equal(toggleSameOn.body?.ok, true);
+  const sameLockPath = path.join(dirSame, 'sidecar.lock');
+  const lockSameA = JSON.parse(fs.readFileSync(sameLockPath, 'utf8'));
+  assert.ok(Number.isInteger(lockSameA.pid) && isPidAlive(lockSameA.pid));
+
+  const stopSameA = stopManagedSidecar({ dataDir: dirSame });
+  assert.equal(stopSameA.stopped, true);
+  assert.equal(await waitForManagedSidecarStopped({ dataDir: dirSame, pid: lockSameA.pid, timeoutMs: 5000, intervalMs: 25 }), true);
+  assert.equal(isPidAlive(lockSameA.pid), false, 'Sidecar A must have exited before spawning independent Sidecar B');
+
+  const sidecarSameB = spawn(process.execPath, [DAEMON_SCRIPT_PATH, '--data-dir', dirSame], {
+    cwd: WORKTREE_ROOT,
+    detached: true,
+    stdio: 'ignore',
+    env: { ...process.env, GTD_HOST_ID: 'codex', GITHUB_TASK_DISPATCH_DATA_DIR: dirSame },
+  });
+  sidecarSameB.unref();
+  onCleanup(t, async () => {
+    if (sidecarSameB.pid && isPidAlive(sidecarSameB.pid)) {
+      try { process.kill(sidecarSameB.pid, 'SIGKILL'); } catch (err) { if (err?.code !== 'ESRCH') throw err; }
+      const cleanupDeadline = Date.now() + 2000;
+      while (isPidAlive(sidecarSameB.pid) && Date.now() < cleanupDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+  });
+  const sameBLockDeadline = Date.now() + 5000;
+  while (!fs.existsSync(sameLockPath) && Date.now() < sameBLockDeadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(fs.existsSync(sameLockPath), true, 'Independent Sidecar B must acquire lock in dirSame');
+  const lockSameB = fs.readFileSync(sameLockPath, 'utf8');
+  // Rewrite A's old lock metadata keeping A's startedAt & dirSame but pointing PID to B.
+  fs.writeFileSync(
+    sameLockPath,
+    JSON.stringify({ pid: sidecarSameB.pid, dataDir: dirSame, startedAt: lockSameA.startedAt, mode: 'host-managed' })
+  );
+  await mcpSame.close();
+  assert.deepEqual(
+    sigRecorder.readSignals().filter((ev) => ev.pid === sidecarSameB.pid),
+    [],
+    'MCP handleExit must send zero non-zero signals to independent Sidecar B when PID changed from verified instance A'
+  );
+  assert.equal(isPidAlive(sidecarSameB.pid), true, 'Independent Sidecar B in same dataDir must remain alive after MCP close');
+  fs.writeFileSync(sameLockPath, lockSameB);
+  const stopSameB = stopManagedSidecar({ dataDir: dirSame });
+  assert.equal(stopSameB.stopped, true);
+  assert.equal(await waitForManagedSidecarStopped({ dataDir: dirSame, pid: sidecarSameB.pid, timeoutMs: 5000, intervalMs: 25 }), true);
+  assert.equal(isPidAlive(sidecarSameB.pid), false, 'Test fixture must cleanly reclaim Sidecar B');
+
+  // Round 5 (2): waitForManagedSidecarStopped pins caller-supplied or first-observed PID even when lock is overwritten.
   const waitDir = makeTmpDir(t, 'gtd-ac6-wait-');
   const waitLockPath = path.join(waitDir, 'sidecar.lock');
   fs.writeFileSync(waitLockPath, JSON.stringify({ pid: 99123, dataDir: waitDir, startedAt: Date.now() }));
@@ -1112,6 +1206,191 @@ test('AC-6: stopManagedSidecar enforces OS dataDir ownership and waitForManagedS
     sleepFn: async () => new Promise((r) => setTimeout(r, 15)),
   });
   assert.equal(waitTimeoutRes, false, 'Must return false when pre-known PID stays alive after lock removal');
+
+  // Lock overwritten with exited PID B after first observing A (A stays alive -> timeout false).
+  fs.writeFileSync(waitLockPath, JSON.stringify({ pid: 99125, dataDir: waitDir, startedAt: Date.now() }));
+  const probedImplicitTimeout = [];
+  let implicitTimeoutStep = 0;
+  const implicitOverwriteTimeout = await waitForManagedSidecarStopped({
+    dataDir: waitDir,
+    timeoutMs: 40,
+    intervalMs: 10,
+    isPidAliveFn: (pid) => {
+      probedImplicitTimeout.push(pid);
+      return pid === 99125;
+    },
+    sleepFn: async () => {
+      implicitTimeoutStep += 1;
+      if (implicitTimeoutStep === 1) {
+        fs.rmSync(waitLockPath, { force: true });
+        fs.writeFileSync(waitLockPath, JSON.stringify({ pid: 99126, dataDir: waitDir, startedAt: Date.now() }));
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    },
+  });
+  assert.equal(implicitOverwriteTimeout, false, 'Must time out when first-observed PID A stays alive after lock overwrite with dead B');
+  assert.ok(probedImplicitTimeout.length >= 2 && probedImplicitTimeout.every((p) => p === 99125));
+
+  // Lock overwritten with exited PID B after first observing A, then A exits -> returns true only when A exits.
+  fs.writeFileSync(waitLockPath, JSON.stringify({ pid: 99125, dataDir: waitDir, startedAt: Date.now() }));
+  const probedImplicitExit = [];
+  let implicitExitStep = 0;
+  let simAAlive = true;
+  const implicitOverwriteExit = await waitForManagedSidecarStopped({
+    dataDir: waitDir,
+    timeoutMs: 500,
+    intervalMs: 10,
+    isPidAliveFn: (pid) => {
+      probedImplicitExit.push(pid);
+      return pid === 99125 ? simAAlive : false;
+    },
+    sleepFn: async () => {
+      implicitExitStep += 1;
+      if (implicitExitStep === 1) {
+        fs.rmSync(waitLockPath, { force: true });
+        fs.writeFileSync(waitLockPath, JSON.stringify({ pid: 99126, dataDir: waitDir, startedAt: Date.now() }));
+      }
+      if (implicitExitStep >= 3) simAAlive = false;
+    },
+  });
+  assert.equal(implicitOverwriteExit, true);
+  assert.equal(implicitExitStep, 3);
+  assert.deepEqual(probedImplicitExit, [99125, 99125, 99125, 99125]);
+
+  // Explicit pid=A when lock already contains dead B -> probes only A (both timeout and eventual exit).
+  fs.writeFileSync(waitLockPath, JSON.stringify({ pid: 99128, dataDir: waitDir, startedAt: Date.now() }));
+  const probedExplicitTimeout = [];
+  const explicitOverwriteTimeout = await waitForManagedSidecarStopped({
+    dataDir: waitDir,
+    pid: 99127,
+    timeoutMs: 40,
+    intervalMs: 10,
+    isPidAliveFn: (pid) => {
+      probedExplicitTimeout.push(pid);
+      return pid === 99127;
+    },
+    sleepFn: async () => new Promise((r) => setTimeout(r, 15)),
+  });
+  assert.equal(explicitOverwriteTimeout, false);
+  assert.ok(probedExplicitTimeout.length >= 2 && probedExplicitTimeout.every((p) => p === 99127));
+
+  const probedExplicitExit = [];
+  let explicitExitStep = 0;
+  let simExplicitAlive = true;
+  const explicitOverwriteExit = await waitForManagedSidecarStopped({
+    dataDir: waitDir,
+    pid: 99127,
+    timeoutMs: 500,
+    intervalMs: 10,
+    isPidAliveFn: (pid) => {
+      probedExplicitExit.push(pid);
+      return pid === 99127 ? simExplicitAlive : false;
+    },
+    sleepFn: async () => {
+      explicitExitStep += 1;
+      if (explicitExitStep >= 2) simExplicitAlive = false;
+    },
+  });
+  assert.equal(explicitOverwriteExit, true);
+  assert.equal(explicitExitStep, 2);
+  assert.deepEqual(probedExplicitExit, [99127, 99127, 99127]);
+
+  // Round 5 (3): Quoted CLI argument parsing with spaces (win32 CIM & POSIX unquoted ps).
+  const spaceBase = makeTmpDir(t, 'gtd-ac6-spaces-');
+  const dirData = path.join(spaceBase, 'data');
+  const dirDataBackupSpace = path.join(spaceBase, 'data backup');
+  const dirDataBackupHyphen = path.join(spaceBase, 'data-backup');
+  fs.mkdirSync(dirData, { recursive: true });
+  fs.mkdirSync(dirDataBackupSpace, { recursive: true });
+  fs.mkdirSync(dirDataBackupHyphen, { recursive: true });
+  const winCreatedIso = new Date().toISOString();
+  const makeWinExec = (commandLine) => () =>
+    JSON.stringify({ ParentProcessId: 100, CommandLine: commandLine, CreationDate: winCreatedIso });
+
+  const winSpaceMismatch = inspectManagedSidecarProcess(88101, {
+    dataDir: dirData,
+    platform: 'win32',
+    execFileSyncFn: makeWinExec(`"C:\\Program Files\\nodejs\\node.exe" "C:\\repo\\src\\sidecar\\daemon.mjs" --data-dir "${dirDataBackupSpace}"`),
+  });
+  assert.equal(winSpaceMismatch.verified, false);
+  assert.equal(winSpaceMismatch.reason, 'data_dir_mismatch');
+
+  const winEqualsSpaceMismatch = inspectManagedSidecarProcess(88102, {
+    dataDir: dirData,
+    platform: 'win32',
+    execFileSyncFn: makeWinExec(`node.exe src\\sidecar\\daemon.mjs --data-dir="${dirDataBackupSpace}"`),
+  });
+  assert.equal(winEqualsSpaceMismatch.verified, false);
+  assert.equal(winEqualsSpaceMismatch.reason, 'data_dir_mismatch');
+
+  const winHyphenMismatch = inspectManagedSidecarProcess(88103, {
+    dataDir: dirData,
+    platform: 'win32',
+    execFileSyncFn: makeWinExec(`node.exe src\\sidecar\\daemon.mjs --data-dir "${dirDataBackupHyphen}"`),
+  });
+  assert.equal(winHyphenMismatch.verified, false);
+  assert.equal(winHyphenMismatch.reason, 'data_dir_mismatch');
+
+  const winExactMatch = inspectManagedSidecarProcess(88104, {
+    dataDir: dirData,
+    platform: 'win32',
+    execFileSyncFn: makeWinExec(`node.exe src\\sidecar\\daemon.mjs --data-dir "${dirData}"`),
+  });
+  assert.equal(winExactMatch.verified, true);
+
+  const winExactSpaceMatch = inspectManagedSidecarProcess(88105, {
+    dataDir: dirDataBackupSpace,
+    platform: 'win32',
+    execFileSyncFn: makeWinExec(`node.exe src\\sidecar\\daemon.mjs --data-dir "${dirDataBackupSpace}"`),
+  });
+  assert.equal(winExactSpaceMatch.verified, true);
+
+  const winUnclosedQuote = inspectManagedSidecarProcess(88106, {
+    dataDir: dirData,
+    platform: 'win32',
+    execFileSyncFn: makeWinExec(`node.exe src\\sidecar\\daemon.mjs --data-dir "${dirData}`),
+  });
+  assert.equal(winUnclosedQuote.verified, false);
+  assert.equal(winUnclosedQuote.reason, 'unverified_process_ownership');
+
+  // POSIX unquoted `ps -o command=` with space in path must also not truncate to `data`.
+  const posixSpaceMismatch = inspectManagedSidecarProcess(88107, {
+    dataDir: dirData,
+    platform: 'darwin',
+    execFileSyncFn: (_bin, args) => {
+      if (args.includes('command=') && args.includes('eww')) {
+        return `node /repo/src/sidecar/daemon.mjs --data-dir ${dirDataBackupSpace} GITHUB_TASK_DISPATCH_DATA_DIR=${dirDataBackupSpace} PATH=/usr/bin`;
+      }
+      if (args.includes('command=')) {
+        return `node /repo/src/sidecar/daemon.mjs --data-dir ${dirDataBackupSpace}`;
+      }
+      if (args.includes('lstart=')) {
+        return new Date().toUTCString();
+      }
+      return '';
+    },
+  });
+  assert.equal(posixSpaceMismatch.verified, false);
+  assert.equal(posixSpaceMismatch.reason, 'data_dir_mismatch');
+
+  fs.writeFileSync(
+    path.join(dirData, 'sidecar.lock'),
+    JSON.stringify({ pid: 88101, dataDir: dirData, startedAt: Date.now(), mode: 'host-managed' })
+  );
+  const resSpaceReject = stopManagedSidecar({
+    dataDir: dirData,
+    isPidAliveFn: (pid) => pid === 88101,
+    inspectProcessFn: (pid, opts) =>
+      inspectManagedSidecarProcess(pid, {
+        ...opts,
+        platform: 'win32',
+        execFileSyncFn: makeWinExec(`node.exe src\\sidecar\\daemon.mjs --data-dir "${dirDataBackupSpace}"`),
+      }),
+    killFn: (pid, sig) => killedCalls.push({ pid, sig }),
+  });
+  assert.equal(resSpaceReject.stopped, false);
+  assert.equal(resSpaceReject.reason, 'data_dir_mismatch');
+  assert.deepEqual(killedCalls, []);
 
   // Positive control: legitimate Sidecar B is verified and stopped cleanly.
   assert.equal(isPidAlive(sidecarB.pid), true);

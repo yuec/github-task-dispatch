@@ -1,22 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { canonicalizePath, inspectManagedSidecarProcess } from './sidecar-process-inspect.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const DEFAULT_SIDECAR_DAEMON_SCRIPT = path.resolve(__dirname, '../../sidecar/daemon.mjs');
-const DEFAULT_CONTROL_DAEMON_SCRIPT = path.resolve(__dirname, '../../control/daemon.mjs');
-const SIDECAR_SCRIPT_RE =
-  /(?:^|[\s"'\\/])src[\\/]sidecar[\\/]daemon\.mjs(?:$|[\s"'])|(?:^|[\s"'\\/])src[\\/]control[\\/]daemon\.mjs(?:$|[\s"'])/;
-const SIDECAR_OPEN_FILE_NAMES = new Set([
-  'dispatch.db',
-  'dispatch.db-wal',
-  'dispatch.db-shm',
-  'sidecar.lock',
-]);
+export { inspectManagedSidecarProcess };
 
 const MANAGED_SIDECAR_OWNER_DIR = 'sidecar.owners';
 
@@ -427,252 +416,6 @@ export async function ensureManagedSidecarRunning({
   };
 }
 
-function canonicalizePath(targetPath) {
-  const resolved = path.resolve(String(targetPath || ''));
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    const tail = [];
-    let cursor = resolved;
-    while (cursor && cursor !== path.dirname(cursor)) {
-      tail.unshift(path.basename(cursor));
-      cursor = path.dirname(cursor);
-      try {
-        return path.join(fs.realpathSync(cursor), ...tail);
-      } catch {
-        tail[0] = tail[0];
-      }
-    }
-    return resolved;
-  }
-}
-
-function parseWindowsCreationDateMs(raw) {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
-  const text = String(raw || '').trim();
-  if (!text) return NaN;
-  const msMatch = text.match(/\/Date\((\d+)(?:[+-]\d+)?\)\//);
-  return msMatch ? Number(msMatch[1]) : Date.parse(text);
-}
-
-function runPosixCommand(execFileSyncFn, bins, args) {
-  let lastErr = null;
-  for (const bin of bins) {
-    try {
-      return execFileSyncFn(bin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    } catch (err) {
-      lastErr = err;
-      if (err?.code !== 'ENOENT') throw err;
-    }
-  }
-  if (lastErr) throw lastErr;
-  return '';
-}
-
-function extractCliDataDirFromArgv(argv) {
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--data-dir' && i + 1 < argv.length && argv[i + 1]) return argv[i + 1];
-    if (arg.startsWith('--data-dir=')) return arg.slice('--data-dir='.length);
-  }
-  return '';
-}
-
-function matchBoundedToken(haystack, prefix, candidates, boundaryRe) {
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    const needle = `${prefix}${candidate}`;
-    let idx = haystack.indexOf(needle);
-    while (idx >= 0) {
-      const beforeOk = idx === 0 || boundaryRe.test(haystack[idx - 1]);
-      const end = idx + needle.length;
-      const afterOk = end === haystack.length || boundaryRe.test(haystack[end]);
-      if (beforeOk && afterOk) return candidate;
-      idx = haystack.indexOf(needle, idx + 1);
-    }
-  }
-  return '';
-}
-
-function extractCliDataDirFromCommand(command, targetCandidates = []) {
-  for (const prefix of ['--data-dir ', '--data-dir "', '--data-dir=', '--data-dir="']) {
-    const matched = matchBoundedToken(command, prefix, targetCandidates, /[\s"']/);
-    if (matched) return matched;
-  }
-  const m =
-    command.match(/(?:^|\s)--data-dir(?:\s+|=)"([^"]+)"/) ||
-    command.match(/(?:^|\s)--data-dir(?:\s+|=)'([^']+)'/) ||
-    command.match(/(?:^|\s)--data-dir(?:\s+|=)(\S+)/);
-  return m ? m[1] : '';
-}
-
-function extractEnvValueFromPsEww(raw, key, targetCandidates = []) {
-  const matched = matchBoundedToken(raw, `${key}=`, targetCandidates, /\s/);
-  if (matched) return matched;
-  const m = raw.match(new RegExp(`(?:^|\\s)${key}=([^\\r\\n]*?)(?=\\s+[A-Za-z_][A-Za-z0-9_]*=|$)`));
-  return m ? m[1].trim() : '';
-}
-
-function isExpectedSidecarCommand(command) {
-  if (!command) return false;
-  if (SIDECAR_SCRIPT_RE.test(command)) return true;
-  return (
-    command.includes(canonicalizePath(DEFAULT_SIDECAR_DAEMON_SCRIPT)) ||
-    command.includes(canonicalizePath(DEFAULT_CONTROL_DAEMON_SCRIPT))
-  );
-}
-
-/**
- * Inspect a live OS process and verify both script identity and dataDir ownership
- * before sending any termination signal.
- */
-export function inspectManagedSidecarProcess(
-  pid,
-  {
-    dataDir,
-    execFileSyncFn = execFileSync,
-    readFileSyncFn = fs.readFileSync,
-    readdirSyncFn = fs.readdirSync,
-    readlinkSyncFn = fs.readlinkSync,
-    platform = process.platform,
-  } = {}
-) {
-  const numericPid = Number(pid);
-  if (!Number.isInteger(numericPid) || numericPid <= 0) {
-    return { verified: false, reason: 'invalid_pid' };
-  }
-  const resolvedTarget = path.resolve(String(dataDir || ''));
-  const canonicalTarget = canonicalizePath(resolvedTarget);
-  const targetCandidates = [...new Set([resolvedTarget, canonicalTarget])];
-
-  if (platform === 'win32') {
-    try {
-      const psCmd = `Get-CimInstance Win32_Process -Filter "ProcessId=${numericPid}" | Select-Object ParentProcessId,CommandLine,CreationDate | ConvertTo-Json -Compress`;
-      const raw = execFileSyncFn(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', psCmd],
-        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
-      ).trim();
-      if (!raw) return { verified: false, reason: 'unverified_process_identity' };
-      const info = JSON.parse(raw);
-      const command = String(info?.CommandLine || '').trim();
-      const startedAtMs = parseWindowsCreationDateMs(info?.CreationDate);
-      if (!isExpectedSidecarCommand(command)) return { verified: false, reason: 'not_sidecar_process', command };
-      if (!Number.isFinite(startedAtMs) || startedAtMs <= 0) {
-        return { verified: false, reason: 'unverified_process_start', command };
-      }
-      const cliDataDir = extractCliDataDirFromCommand(command, targetCandidates);
-      if (!cliDataDir) return { verified: false, reason: 'unverified_process_ownership', command, startedAtMs };
-      if (canonicalizePath(cliDataDir) !== canonicalTarget) {
-        return { verified: false, reason: 'data_dir_mismatch', command, startedAtMs };
-      }
-      return { verified: true, command, startedAtMs, dataDir: canonicalTarget };
-    } catch {
-      return { verified: false, reason: 'unverified_process_identity' };
-    }
-  }
-
-  let command = '';
-  let cliDataDir = '';
-  let envDataDir = '';
-  let envPluginData = '';
-  const openFileDirs = new Set();
-
-  if (platform === 'linux' && execFileSyncFn === execFileSync) {
-    try {
-      const argv = readFileSyncFn(`/proc/${numericPid}/cmdline`, 'utf8').split('\0').filter(Boolean);
-      command = argv.join(' ').trim();
-      cliDataDir = extractCliDataDirFromArgv(argv);
-    } catch {
-      command = '';
-    }
-    try {
-      for (const entry of readFileSyncFn(`/proc/${numericPid}/environ`, 'utf8').split('\0')) {
-        if (entry.startsWith('GITHUB_TASK_DISPATCH_DATA_DIR=')) envDataDir = entry.slice(30).trim();
-        else if (entry.startsWith('PLUGIN_DATA=')) envPluginData = entry.slice(12).trim();
-      }
-    } catch {
-      envDataDir = '';
-    }
-    try {
-      for (const fdName of readdirSyncFn(`/proc/${numericPid}/fd`)) {
-        try {
-          const target = readlinkSyncFn(`/proc/${numericPid}/fd/${fdName}`);
-          if (SIDECAR_OPEN_FILE_NAMES.has(path.basename(target))) {
-            openFileDirs.add(canonicalizePath(path.dirname(target)));
-          }
-        } catch {
-          continue;
-        }
-      }
-    } catch {
-      openFileDirs.clear();
-    }
-  }
-
-  try {
-    if (!command) {
-      command = runPosixCommand(execFileSyncFn, ['ps', '/bin/ps'], ['-p', String(numericPid), '-o', 'command=']).trim();
-      cliDataDir = extractCliDataDirFromCommand(command, targetCandidates);
-    }
-    if (!isExpectedSidecarCommand(command)) return { verified: false, reason: 'not_sidecar_process', command };
-    const startedAtMs = Date.parse(
-      runPosixCommand(execFileSyncFn, ['ps', '/bin/ps'], ['-p', String(numericPid), '-o', 'lstart=']).trim()
-    );
-    if (!Number.isFinite(startedAtMs) || startedAtMs <= 0) {
-      return { verified: false, reason: 'unverified_process_start', command };
-    }
-
-    if (!envDataDir && !envPluginData) {
-      try {
-        const psEnvRaw = runPosixCommand(execFileSyncFn, ['ps', '/bin/ps'], ['eww', '-p', String(numericPid), '-o', 'command=']).trim();
-        if (psEnvRaw) {
-          envDataDir = extractEnvValueFromPsEww(psEnvRaw, 'GITHUB_TASK_DISPATCH_DATA_DIR', targetCandidates);
-          envPluginData = extractEnvValueFromPsEww(psEnvRaw, 'PLUGIN_DATA', targetCandidates);
-        }
-      } catch {
-        envDataDir = '';
-      }
-    }
-
-    if (openFileDirs.size === 0) {
-      try {
-        const lsofOut = runPosixCommand(execFileSyncFn, ['lsof', '/usr/sbin/lsof', '/usr/bin/lsof'], ['-Fn', '-p', String(numericPid)]);
-        for (const line of lsofOut.split(/\r?\n/)) {
-          if (!line.startsWith('n')) continue;
-          const filePath = line.slice(1).trim();
-          if (filePath && SIDECAR_OPEN_FILE_NAMES.has(path.basename(filePath))) {
-            openFileDirs.add(canonicalizePath(path.dirname(filePath)));
-          }
-        }
-      } catch {
-        openFileDirs.clear();
-      }
-    }
-
-    let matchedOwnership = false;
-    for (const candidate of [cliDataDir, envDataDir || envPluginData]) {
-      if (!candidate) continue;
-      if (canonicalizePath(candidate) !== canonicalTarget) {
-        return { verified: false, reason: 'data_dir_mismatch', command, startedAtMs };
-      }
-      matchedOwnership = true;
-    }
-    for (const openDir of openFileDirs) {
-      if (openDir !== canonicalTarget) {
-        return { verified: false, reason: 'data_dir_mismatch', command, startedAtMs };
-      }
-      matchedOwnership = true;
-    }
-    if (!matchedOwnership) {
-      return { verified: false, reason: 'unverified_process_ownership', command, startedAtMs };
-    }
-    return { verified: true, command, startedAtMs, dataDir: canonicalTarget };
-  } catch {
-    return { verified: false, reason: 'unverified_process_identity' };
-  }
-}
-
 /**
  * Safely stop a managed-child sidecar using PID + startedAt + OS ownership verification.
  */
@@ -688,8 +431,16 @@ export function stopManagedSidecar({
   if (!dataDir || !String(dataDir).trim()) return { stopped: false, reason: 'missing_data_dir' };
   const resolvedDataDir = path.resolve(dataDir);
   const canonicalDataDir = canonicalizePath(resolvedDataDir);
-  if (expectedInstance?.dataDir && canonicalizePath(expectedInstance.dataDir) !== canonicalDataDir) {
-    return { stopped: false, reason: 'data_dir_mismatch', dataDir: resolvedDataDir };
+  const hasExpectedInstance = expectedInstance !== undefined && expectedInstance !== null;
+  if (hasExpectedInstance) {
+    if (
+      typeof expectedInstance !== 'object' ||
+      typeof expectedInstance.dataDir !== 'string' ||
+      !expectedInstance.dataDir.trim() ||
+      canonicalizePath(expectedInstance.dataDir) !== canonicalDataDir
+    ) {
+      return { stopped: false, reason: 'data_dir_mismatch', dataDir: resolvedDataDir };
+    }
   }
 
   const lockPath = path.join(resolvedDataDir, 'sidecar.lock');
@@ -712,14 +463,19 @@ export function stopManagedSidecar({
   if (expectedStartedAt !== undefined && expectedStartedAt !== null && holderStartedAt !== Number(expectedStartedAt)) {
     return { stopped: false, reason: 'started_at_mismatch', pid, dataDir: resolvedDataDir };
   }
-  if (
-    expectedInstance &&
-    Number(expectedInstance.pid) === pid &&
-    expectedInstance.startedAt !== undefined &&
-    expectedInstance.startedAt !== null &&
-    holderStartedAt !== Number(expectedInstance.startedAt)
-  ) {
-    return { stopped: false, reason: 'started_at_mismatch', pid, dataDir: resolvedDataDir };
+  if (hasExpectedInstance) {
+    const expectedPid = Number(expectedInstance.pid);
+    if (!Number.isInteger(expectedPid) || expectedPid <= 0 || expectedPid !== pid) {
+      return { stopped: false, reason: 'pid_mismatch', pid, dataDir: resolvedDataDir };
+    }
+    const expectedInstStartedAt = Number(expectedInstance.startedAt);
+    if (
+      !Number.isFinite(expectedInstStartedAt) ||
+      expectedInstStartedAt <= 0 ||
+      holderStartedAt !== expectedInstStartedAt
+    ) {
+      return { stopped: false, reason: 'started_at_mismatch', pid, dataDir: resolvedDataDir };
+    }
   }
   if (!isPidAliveFn(pid)) {
     return { stopped: false, reason: 'not_alive', pid, dataDir: resolvedDataDir };
@@ -766,11 +522,13 @@ export async function waitForManagedSidecarStopped({
   const parsedExpectedPid = Number(expectedPid);
   let trackedPid = Number.isInteger(parsedExpectedPid) && parsedExpectedPid > 0 ? parsedExpectedPid : 0;
   while (true) {
-    const holder = readSidecarLockMetadata(lockPath);
-    const holderPid = Number(holder?.pid);
-    if (Number.isInteger(holderPid) && holderPid > 0) trackedPid = holderPid;
-    const activePid = Number.isInteger(holderPid) && holderPid > 0 ? holderPid : trackedPid;
-    if (!activePid || !isPidAliveFn(activePid)) return true;
+    // Pin to the caller-supplied or first-observed PID so a subsequent lock overwrite cannot hijack the wait.
+    if (!trackedPid) {
+      const holder = readSidecarLockMetadata(lockPath);
+      const holderPid = Number(holder?.pid);
+      if (Number.isInteger(holderPid) && holderPid > 0) trackedPid = holderPid;
+    }
+    if (!trackedPid || !isPidAliveFn(trackedPid)) return true;
     if (Date.now() >= deadline) return false;
     await sleepFn(Math.min(pollMs, Math.max(1, deadline - Date.now())));
   }
