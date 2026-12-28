@@ -786,3 +786,93 @@ test('control-client.mjs runCliDispatchOnce isolates cli-session modes from acti
 
   assert.equal(await client.runCliDispatchOnce({ scopeKey: SCOPE_A, conversationId: CONV_A }), null);
 });
+
+test('Issue #311 AC-1/AC-2: POST /v1/dispatches/ack supports queued/started -> terminal progression and rejects mismatches/overwrites with 409', async (t) => {
+  const { db, peerA, peerB, signedPost } = await setupControlHarness(t);
+
+  seedPendingDispatch(db, {
+    eventKey: 'evt:311-prog',
+    targetNodeId: peerA.nodeId,
+    targetHostId: 'codex',
+    routeMode: 'per-role',
+    number: 71,
+    preOccupy: true,
+    nowMs: 5000,
+  });
+  const claim = (await signedPost(peerA, '/v1/dispatches/claim', {
+    scopeKey: SCOPE_A, hostId: 'codex', conversationId: CONV_A, routeModes: ['per-role'],
+  })).body.dispatch;
+
+  // 1. pane_claimed -> queued -> started -> sent (with mismatch rejections along the way)
+  const qAck = await signedPost(peerA, '/v1/dispatches/ack', {
+    eventKey: 'evt:311-prog', deliveryId: claim.deliveryId, conversationId: CONV_A, hostId: 'codex', status: 'queued', success: true,
+  });
+  assert.equal(qAck.status, 200);
+  assert.equal(db.getDispatchByEventKey('evt:311-prog').status, 'queued');
+
+  const wrongNode = await signedPost(peerB, '/v1/dispatches/ack', {
+    eventKey: 'evt:311-prog', deliveryId: claim.deliveryId, conversationId: CONV_A, hostId: 'codex', status: 'sent', success: true,
+  });
+  assert.equal(wrongNode.status, 409);
+  assert.equal(wrongNode.body?.code, 'ACK_REJECTED');
+
+  const wrongConv = await signedPost(peerA, '/v1/dispatches/ack', {
+    eventKey: 'evt:311-prog', deliveryId: claim.deliveryId, conversationId: CONV_B, hostId: 'codex', status: 'sent', success: true,
+  });
+  assert.equal(wrongConv.status, 409);
+
+  const sAck = await signedPost(peerA, '/v1/dispatches/ack', {
+    eventKey: 'evt:311-prog', deliveryId: claim.deliveryId, conversationId: CONV_A, hostId: 'codex', status: 'started', success: true,
+  });
+  assert.equal(sAck.status, 200);
+
+  const regressAck = await signedPost(peerA, '/v1/dispatches/ack', {
+    eventKey: 'evt:311-prog', deliveryId: claim.deliveryId, conversationId: CONV_A, hostId: 'codex', status: 'queued', success: true,
+  });
+  assert.equal(regressAck.status, 409);
+
+  const sentAck = await signedPost(peerA, '/v1/dispatches/ack', {
+    eventKey: 'evt:311-prog', deliveryId: claim.deliveryId, conversationId: CONV_A, hostId: 'codex', status: 'sent', success: true,
+  });
+  assert.equal(sentAck.status, 200);
+  assert.equal(db.getDispatchByEventKey('evt:311-prog').status, 'sent');
+
+  // Idempotent duplicate same terminal returns 200; different terminal returns 409
+  const dupSent = await signedPost(peerA, '/v1/dispatches/ack', {
+    eventKey: 'evt:311-prog', deliveryId: claim.deliveryId, conversationId: CONV_A, hostId: 'codex', status: 'sent', success: true,
+  });
+  assert.equal(dupSent.status, 200);
+
+  const overwriteFail = await signedPost(peerA, '/v1/dispatches/ack', {
+    eventKey: 'evt:311-prog', deliveryId: claim.deliveryId, conversationId: CONV_A, hostId: 'codex', status: 'failed', success: false,
+  });
+  assert.equal(overwriteFail.status, 409);
+  assert.equal(db.getDispatchByEventKey('evt:311-prog').status, 'sent');
+  assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 71, nowMs: 5500 }).length, 1);
+
+  // 2. queued -> failed releases only matching delivery_id occupancy
+  seedPendingDispatch(db, {
+    eventKey: 'evt:311-qfail', targetNodeId: peerA.nodeId, targetHostId: 'codex',
+    routeMode: 'per-role', number: 72, preOccupy: true, nowMs: 6000,
+  });
+  const claim2 = (await signedPost(peerA, '/v1/dispatches/claim', {
+    scopeKey: SCOPE_A, hostId: 'codex', conversationId: CONV_A, routeModes: ['per-role'],
+  })).body.dispatch;
+  await signedPost(peerA, '/v1/dispatches/ack', {
+    eventKey: 'evt:311-qfail', deliveryId: claim2.deliveryId, conversationId: CONV_A, hostId: 'codex', status: 'queued', success: true,
+  });
+  db.acquireOccupancy({
+    memberId: 'sub:acme__app:worker', subscriptionId: 'sub:acme__app:worker', scopeKey: SCOPE_A,
+    gitHost: 'github.com', accountId: 'default', repo: 'acme/app', number: 72, slot: 'default',
+    conversationId: CONV_B, deliveryId: 'newer-72-deliv', unit: 'Worker-A',
+    targetNodeId: peerA.nodeId, targetHostId: 'codex', nowMs: 7000,
+  });
+  const failAck2 = await signedPost(peerA, '/v1/dispatches/ack', {
+    eventKey: 'evt:311-qfail', deliveryId: claim2.deliveryId, conversationId: CONV_A, hostId: 'codex', status: 'failed', success: false,
+  });
+  assert.equal(failAck2.status, 200);
+  assert.equal(db.getDispatchByEventKey('evt:311-qfail').status, 'failed');
+  const occ72 = db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 72, nowMs: 7500 });
+  assert.equal(occ72.length, 1);
+  assert.equal(occ72[0].delivery_id, 'newer-72-deliv');
+});

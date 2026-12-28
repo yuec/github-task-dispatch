@@ -635,10 +635,16 @@ export function listPendingRetries(conn, nowMs = Date.now(), limit = 20) {
 
 export function listPendingDeliveries(conn) {
   return conn.prepare(`
-    SELECT delivery_id AS deliveryId, target_conversation_id AS conversationId,
-           status, MIN(updated_at) AS updatedAt
+    SELECT delivery_id AS deliveryId,
+           target_conversation_id AS conversationId,
+           status,
+           target_node_id AS targetNodeId,
+           target_host_id AS targetHostId,
+           claimed_node_id AS claimedNodeId,
+           claimed_host_id AS claimedHostId,
+           MIN(updated_at) AS updatedAt
     FROM dispatch_log WHERE status IN ('queued', 'started') AND delivery_id <> ''
-    GROUP BY delivery_id, target_conversation_id, status
+    GROUP BY delivery_id, target_conversation_id, status, target_node_id, target_host_id, claimed_node_id, claimed_host_id
   `).all();
 }
 

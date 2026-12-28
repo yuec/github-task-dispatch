@@ -682,3 +682,96 @@ test('structural boundaries: frozen v8 files, zero dual-write references, line b
   const pkg = JSON.parse(fs.readFileSync(path.join(WORKTREE_ROOT, 'package.json'), 'utf8'));
   assert.equal(Object.keys(pkg.dependencies || {}).length, 3);
 });
+
+test('Issue #311 AC-1/AC-2: settlePendingPaneDispatch monotonic queued->started->terminal transitions, idempotency, and occupancy isolation', () => {
+  const { dir, cleanup } = makeTmpDir('gtd-v11-311-');
+  const baseMs = 1_760_000_500_000;
+  try {
+    const db = new DispatchDb(path.join(dir, 'settle-311.db'));
+    try {
+      // 1. queued -> started -> sent (plus channel_inbox sync & idempotent duplicate)
+      seedPendingDispatch(db, { eventKey: 'evt-qss', number: 311, targetNodeId: 'node:a', targetHostId: 'codex', nowMs: baseMs });
+      const claim1 = db.claimPendingPaneDispatch({ scopeKey: SCOPE_A, conversationId: 'conv-qss', targetNodeId: 'node:a', targetHostId: 'codex', nowMs: baseMs + 1 });
+      db.enqueueChannelInbox({
+        eventKey: 'evt-qss', subscriptionId: 'sub:a:pane', scopeKey: SCOPE_A,
+        provider: 'slack', channelId: 'C1', messageId: 'm-qss', prompt: 'hi', status: 'queued',
+      }, baseMs + 2);
+
+      const qRes = db.settlePendingPaneDispatch({
+        eventKey: 'evt-qss', deliveryId: claim1.delivery_id, requireDeliveryId: true,
+        conversationId: 'conv-qss', nodeId: 'node:a', hostId: 'codex', status: 'queued', nowMs: baseMs + 2,
+      });
+      assert.equal(qRes?.status, 'queued');
+
+      const sRes = db.settlePendingPaneDispatch({
+        eventKey: 'evt-qss', deliveryId: claim1.delivery_id, requireDeliveryId: true,
+        conversationId: 'conv-qss', nodeId: 'node:a', hostId: 'codex', status: 'started', nowMs: baseMs + 3,
+      });
+      assert.equal(sRes?.status, 'started');
+      assert.equal(db.getChannelInboxByEventKey('evt-qss').status, 'started');
+
+      // Regression started -> queued rejected
+      assert.equal(db.settlePendingPaneDispatch({
+        eventKey: 'evt-qss', deliveryId: claim1.delivery_id, requireDeliveryId: true,
+        conversationId: 'conv-qss', nodeId: 'node:a', hostId: 'codex', status: 'queued', nowMs: baseMs + 4,
+      }), null);
+
+      // started -> sent succeeds and syncs channel_inbox
+      const sentRes = db.settlePendingPaneDispatch({
+        eventKey: 'evt-qss', deliveryId: claim1.delivery_id, requireDeliveryId: true,
+        conversationId: 'conv-qss', nodeId: 'node:a', hostId: 'codex', status: 'sent', detail: 'done', nowMs: baseMs + 5,
+      });
+      assert.equal(sentRes?.status, 'sent');
+      assert.equal(db.getChannelInboxByEventKey('evt-qss').status, 'sent');
+
+      // Duplicate identical terminal status -> idempotent no-op without mutating updated_at/detail
+      const dupRes = db.settlePendingPaneDispatch({
+        eventKey: 'evt-qss', deliveryId: claim1.delivery_id, requireDeliveryId: true,
+        conversationId: 'conv-qss', nodeId: 'node:a', hostId: 'codex', status: 'sent', detail: 'other', nowMs: baseMs + 99,
+      });
+      assert.equal(dupRes?.idempotent, true);
+      assert.equal(db.getDispatchByEventKey('evt-qss').detail, 'done');
+      assert.equal(db.getDispatchByEventKey('evt-qss').updated_at, baseMs + 5);
+
+      // Different terminal status or rollback rejected
+      for (const badStatus of ['failed', 'unconfirmed', 'queued', 'started']) {
+        assert.equal(db.settlePendingPaneDispatch({
+          eventKey: 'evt-qss', deliveryId: claim1.delivery_id, requireDeliveryId: true,
+          conversationId: 'conv-qss', nodeId: 'node:a', hostId: 'codex', status: badStatus, nowMs: baseMs + 100,
+        }), null);
+      }
+      assert.equal(db.getDispatchByEventKey('evt-qss').status, 'sent');
+
+      // 2. queued -> failed releases ONLY matching delivery_id occupancy, never empty/newer occupancy on same slot
+      seedPendingDispatch(db, { eventKey: 'evt-qf', number: 312, targetNodeId: 'node:a', targetHostId: 'codex', nowMs: baseMs + 200 });
+      const claim2 = db.claimPendingPaneDispatch({ scopeKey: SCOPE_A, conversationId: 'conv-qf', targetNodeId: 'node:a', targetHostId: 'codex', nowMs: baseMs + 201 });
+      db.acquireOccupancy({
+        memberId: 'm-old', subscriptionId: 'sub:a:pane', scopeKey: SCOPE_A, number: 312, slot: 'default',
+        deliveryId: claim2.delivery_id, nowMs: baseMs + 201,
+      });
+      db.acquireOccupancy({
+        memberId: 'm-newer-empty', subscriptionId: 'sub:a:pane', scopeKey: SCOPE_A, number: 312, slot: 'default',
+        deliveryId: '', nowMs: baseMs + 190,
+      });
+      db.settlePendingPaneDispatch({
+        eventKey: 'evt-qf', deliveryId: claim2.delivery_id, requireDeliveryId: true,
+        conversationId: 'conv-qf', nodeId: 'node:a', hostId: 'codex', status: 'queued', nowMs: baseMs + 202,
+      });
+      // Non-explicit !success on queued must NOT roll back to pending_pane
+      assert.equal(db.settlePendingPaneDispatch({
+        eventKey: 'evt-qf', deliveryId: claim2.delivery_id, requireDeliveryId: true,
+        conversationId: 'conv-qf', nodeId: 'node:a', hostId: 'codex', success: false, nowMs: baseMs + 203,
+      }), null);
+      const failRes = db.settlePendingPaneDispatch({
+        eventKey: 'evt-qf', deliveryId: claim2.delivery_id, requireDeliveryId: true,
+        conversationId: 'conv-qf', nodeId: 'node:a', hostId: 'codex', status: 'failed', nowMs: baseMs + 204,
+      });
+      assert.equal(failRes?.status, 'failed');
+      assert.deepEqual(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 312, nowMs: baseMs + 205 }).map((r) => r.member_id), ['m-newer-empty']);
+    } finally {
+      db.close();
+    }
+  } finally {
+    cleanup();
+  }
+});

@@ -9,6 +9,20 @@ export const DEFAULT_BACKOFF_STEPS_MS = Object.freeze([1000, 2000, 5000, 15_000]
 const WORKER_ROUTE_MODES = Object.freeze(['pool', 'per-role', 'ephemeral']);
 const WORKER_ROUTE_MODE_SET = new Set(WORKER_ROUTE_MODES);
 const ALLOWED_ACK_STATUSES = new Set(['sent', 'queued', 'started', 'unconfirmed', 'failed']);
+const COMPLETION_TERMINAL_STATUSES = new Set(['sent', 'failed', 'unconfirmed']);
+
+function normalizeCompletionOutcome(value) {
+  if (typeof value === 'string') {
+    const s = value.trim().toLowerCase();
+    return { status: COMPLETION_TERMINAL_STATUSES.has(s) ? s : 'unconfirmed', detail: '' };
+  }
+  if (value && typeof value === 'object') {
+    const s = String(value.status || '').trim().toLowerCase();
+    const rawDetail = value.detail || value.error || value.stderr || '';
+    return { status: COMPLETION_TERMINAL_STATUSES.has(s) ? s : 'unconfirmed', detail: rawDetail ? sanitizeWorkerDetail(rawDetail) : '' };
+  }
+  return { status: 'unconfirmed', detail: '' };
+}
 
 const escapeRegExp = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -89,29 +103,18 @@ export function createRemoteDispatchWorker({
   let fallbackTimer = null, ackRetryTimer = null, failureBackoffTimer = null, failureBackoffAttempt = 0;
   const pendingScopes = new Set();
   const pendingAcks = new Map();
+  const pendingCompletions = new Set();
 
   const isEligible = () =>
-    Boolean(client && hostAdapter) &&
-    hostAdapter?.capabilities?.dispatchTransport === 'cli-session' &&
-    env?.GTD_DISABLE_REMOTE_DISPATCH !== '1';
+    Boolean(client && hostAdapter) && hostAdapter?.capabilities?.dispatchTransport === 'cli-session' && env?.GTD_DISABLE_REMOTE_DISPATCH !== '1';
   const isOnline = () => started && !stopped && client?.getState?.()?.connectionState === 'online';
   const resolveLocalNodeId = () => String(identity?.nodeId || client?.getState?.()?.localNodeId || '').trim();
   const clearTimer = (handle) => { if (handle !== null) clearScheduleFn(handle); return null; };
-  const clearAllTimers = () => {
-    fallbackTimer = clearTimer(fallbackTimer);
-    ackRetryTimer = clearTimer(ackRetryTimer);
-    failureBackoffTimer = clearTimer(failureBackoffTimer);
-  };
+  const clearAllTimers = () => { fallbackTimer = clearTimer(fallbackTimer); ackRetryTimer = clearTimer(ackRetryTimer); failureBackoffTimer = clearTimer(failureBackoffTimer); };
 
   function armFallbackTimer() {
     if (!isOnline() || effectiveFallbackMs <= 0 || fallbackTimer !== null) return;
-    const h = scheduleFn(() => {
-      fallbackTimer = null;
-      if (!isOnline()) return;
-      scanAll = true;
-      scheduleDrain();
-      armFallbackTimer();
-    }, effectiveFallbackMs);
+    const h = scheduleFn(() => { fallbackTimer = null; if (!isOnline()) return; scanAll = true; scheduleDrain(); armFallbackTimer(); }, effectiveFallbackMs);
     h?.unref?.();
     fallbackTimer = h;
   }
@@ -216,20 +219,25 @@ export function createRemoteDispatchWorker({
       return false;
     }
 
-    if (res?.completion && typeof res.completion.catch === 'function') res.completion.catch(() => {});
     failureBackoffAttempt = 0;
     const status = ALLOWED_ACK_STATUSES.has(res?.status) ? res.status : 'sent';
     const rawDetail = res?.detail || res?.error || res?.stderr || '';
     const safeDetail = rawDetail ? sanitizeWorkerDetail(rawDetail) : '';
     const sessionId = routeMode === 'ephemeral' ? String(res?.sessionId || '').trim() : '';
-    await sendOrEnqueueAck({
-      ...baseAck,
-      ...(targetConvId ? { conversationId: targetConvId } : {}),
-      ...(sessionId ? { sessionId } : {}),
-      status,
-      success: status !== 'failed',
-      ...(safeDetail ? { detail: safeDetail } : {}),
-    });
+    const hasCompletion = (status === 'queued' || status === 'started') && res?.completion && typeof res.completion.then === 'function';
+    const completionPromise = hasCompletion
+      ? Promise.resolve(res.completion).then(normalizeCompletionOutcome, (err) => ({ status: 'unconfirmed', detail: sanitizeWorkerDetail(err?.message || err) }))
+      : null;
+    if (!completionPromise && res?.completion && typeof res.completion.catch === 'function') res.completion.catch(() => {});
+    const ackBase = { ...baseAck, ...(targetConvId ? { conversationId: targetConvId } : {}), ...(sessionId ? { sessionId } : {}) };
+    await sendOrEnqueueAck({ ...ackBase, status, success: status !== 'failed', ...(safeDetail ? { detail: safeDetail } : {}) });
+    if (completionPromise && !stopped) {
+      const task = completionPromise
+        .then((out) => (!stopped ? sendOrEnqueueAck({ ...ackBase, status: out.status, success: out.status !== 'failed', ...(out.detail ? { detail: out.detail } : {}) }) : undefined))
+        .catch((err) => { if (process.env.GTD_DEBUG === '1') console.error('[remote-dispatch-worker] completion ack error:', err); })
+        .finally(() => { pendingCompletions.delete(task); });
+      pendingCompletions.add(task);
+    }
     return true;
   }
 
@@ -280,9 +288,7 @@ export function createRemoteDispatchWorker({
     } finally {
       draining = false;
     }
-    if (isOnline() && !failureBackoffTimer && pendingAcks.size === 0 && (scanAll || pendingScopes.size > 0)) {
-      scheduleDrain();
-    }
+    if (isOnline() && !failureBackoffTimer && pendingAcks.size === 0 && (scanAll || pendingScopes.size > 0)) scheduleDrain();
   }
 
   function handleOnlineSignal() {
@@ -299,10 +305,7 @@ export function createRemoteDispatchWorker({
     const type = String(evt.type || '').trim();
     if (type === 'control_offline') return clearAllTimers();
     if (type === 'control_online') return handleOnlineSignal();
-    if (type === 'scope_updated' || type === 'resync') {
-      scanAll = true;
-      return scheduleDrain();
-    }
+    if (type === 'scope_updated' || type === 'resync') { scanAll = true; return scheduleDrain(); }
     if (type === 'dispatch_queued') {
       const d = evt.data && typeof evt.data === 'object' ? evt.data : {};
       const myNodeId = resolveLocalNodeId();
@@ -312,8 +315,7 @@ export function createRemoteDispatchWorker({
       if (rm && !WORKER_ROUTE_MODE_SET.has(rm)) return;
       failureBackoffTimer = clearTimer(failureBackoffTimer);
       const sk = normalizeScopeKeyInput(d.scopeKey);
-      if (sk) pendingScopes.add(sk);
-      else scanAll = true;
+      if (sk) pendingScopes.add(sk); else scanAll = true;
       scheduleDrain();
     }
   }
@@ -332,15 +334,12 @@ export function createRemoteDispatchWorker({
     stopped = true;
     started = false;
     clearAllTimers();
+    pendingCompletions.clear();
     if (unsubscribe) {
       try { unsubscribe(); } catch (err) { if (process.env.GTD_DEBUG === '1') console.error('[remote-dispatch-worker] unsubscribe error:', err); }
       unsubscribe = null;
     }
   }
 
-  return {
-    start,
-    stop,
-    getStatus: () => ({ started, stopped, draining, pendingAckCount: pendingAcks.size, pendingScopes: [...pendingScopes] }),
-  };
+  return { start, stop, getStatus: () => ({ started, stopped, draining, pendingAckCount: pendingAcks.size, pendingCompletionCount: pendingCompletions.size, pendingScopes: [...pendingScopes] }) };
 }

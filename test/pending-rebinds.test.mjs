@@ -2020,3 +2020,126 @@ test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides s
   assert.equal(afterExplicitRemote.hostId, 'codex');
   assert.equal(afterExplicitRemote.conversationId, 'conv-remote-explicit-1');
 });
+
+test('Issue #311 AC-4: isBindingTargetBusy expires stale queued/started dispatch_log rows at RECEIPT_TIMEOUT_MS while keeping fresh & pre-delivery rows busy', async (t) => {
+  const { cfgPath, db, center, nodeA, initialCfg } = seedFixture(t);
+  const { isBindingTargetBusy, executeBindWithPendingRebind, promotePendingRebind } = await loadPendingRebindsModule();
+  const { RECEIPT_TIMEOUT_MS } = await import('../src/shared/host-delivery.mjs');
+  const poolSub = initialCfg.subscriptions.find((s) => s.id === 'sub:alpha:worker');
+  const memberA = poolSub.poolMembers.find((m) => m.memberId === 'w-a');
+  const plannerSub = initialCfg.subscriptions.find((s) => s.id === 'sub:alpha:planner');
+  const baseMs = Date.now();
+
+  const check = (opts) => isBindingTargetBusy({
+    conn: db.conn,
+    centerNodeId: center.nodeId,
+    nowMs: baseMs,
+    livenessProbe: 'none',
+    livenessAvailable: true,
+    localConversations: [],
+    ...opts,
+  });
+
+  // 1. Fresh queued/started (< RECEIPT_TIMEOUT_MS) -> strictly busy
+  for (const st of ['queued', 'started']) {
+    const key = `ev:fresh:${st}`;
+    seedDispatchRow(db, { eventKey: key, subscriptionId: poolSub.id, unit: memberA.unit, status: st, nowMs: baseMs - RECEIPT_TIMEOUT_MS + 1 });
+    assert.equal(check({ subscription: poolSub, member: memberA }), true, `fresh ${st} must block`);
+
+    // Exactly at RECEIPT_TIMEOUT_MS boundary -> expired, no longer busy!
+    db.conn.prepare('UPDATE dispatch_log SET updated_at = ? WHERE event_key = ?').run(baseMs - RECEIPT_TIMEOUT_MS, key);
+    assert.equal(check({ subscription: poolSub, member: memberA }), false, `expired ${st} at RECEIPT_TIMEOUT_MS must not block`);
+    db.conn.prepare('UPDATE dispatch_log SET status = ? WHERE event_key = ?').run('sent', key);
+  }
+
+  // 2. Non-pool stale queued/started -> not busy, allows direct unbind & pendingRebind auto-promote
+  seedDispatchRow(db, {
+    eventKey: 'ev:planner-stale-q',
+    subscriptionId: plannerSub.id,
+    unit: 'Planner',
+    status: 'queued',
+    nowMs: baseMs - RECEIPT_TIMEOUT_MS - 60_000,
+  });
+  assert.equal(check({ subscription: plannerSub, member: null }), false, 'stale non-pool queued must not block');
+
+  // Direct rebind succeeds immediately when only stale queued exists
+  const directRes = await executeBindWithPendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: plannerSub.id,
+    conversationId: 'conv-planner-direct-after-stale',
+    windowMode: 'bound',
+    nodeId: center.nodeId,
+    hostId: 'antigravity',
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    nowMs: baseMs,
+  });
+  assert.equal(directRes.pending, false, 'stale queued row must not queue pendingRebind');
+  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === plannerSub.id).conversationId, 'conv-planner-direct-after-stale');
+
+  // Fresh queued blocks into pendingRebind, then auto-promotes once nowMs crosses RECEIPT_TIMEOUT_MS
+  const freshQueuedAt = baseMs + 1000;
+  seedDispatchRow(db, {
+    eventKey: 'ev:wa-fresh-q',
+    subscriptionId: poolSub.id,
+    unit: memberA.unit,
+    targetConvId: memberA.conversationId,
+    status: 'queued',
+    nowMs: freshQueuedAt,
+  });
+  const queuedRes = await executeBindWithPendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: poolSub.id,
+    memberId: memberA.memberId,
+    conversationId: 'conv-wa-after-timeout',
+    windowMode: 'bound',
+    nodeId: nodeA.nodeId,
+    hostId: 'codex',
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    nowMs: freshQueuedAt + 500,
+  });
+  assert.equal(queuedRes.pending, true, 'fresh queued row must defer bind into pendingRebind');
+
+  const deferredPromo = await promotePendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: poolSub.id,
+    memberId: memberA.memberId,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    nowMs: freshQueuedAt + RECEIPT_TIMEOUT_MS - 1,
+  });
+  assert.equal(deferredPromo.deferred, true);
+
+  const promotedAfterTimeout = await promotePendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: poolSub.id,
+    memberId: memberA.memberId,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    nowMs: freshQueuedAt + RECEIPT_TIMEOUT_MS,
+  });
+  assert.equal(promotedAfterTimeout.promoted, true);
+  assert.equal(
+    readDiskConfig(cfgPath).subscriptions.find((s) => s.id === poolSub.id).poolMembers.find((m) => m.memberId === memberA.memberId).conversationId,
+    'conv-wa-after-timeout'
+  );
+
+  // 3. Stale pending_pane / pane_claimed / claimed (even 1 day old) MUST still block!
+  for (const preStatus of ['pending_pane', 'pane_claimed', 'claimed']) {
+    const key = `ev:old-pre:${preStatus}`;
+    seedDispatchRow(db, {
+      eventKey: key,
+      subscriptionId: poolSub.id,
+      unit: memberA.unit,
+      status: preStatus,
+      nowMs: baseMs - 86_400_000,
+    });
+    assert.equal(check({ subscription: poolSub, member: memberA }), true, `old ${preStatus} must still block`);
+    db.conn.prepare('UPDATE dispatch_log SET status = ? WHERE event_key = ?').run('sent', key);
+  }
+});

@@ -8,6 +8,12 @@ const SETTLE_DEFAULT_DETAIL = Object.freeze({
   unconfirmed: 'Pane injection unconfirmed',
   failed: 'Pane injection failed',
 });
+const MONOTONIC_ACK_TRANSITIONS = Object.freeze({
+  pane_claimed: new Set(['pending_pane', 'queued', 'started', 'sent', 'failed', 'unconfirmed']),
+  queued: new Set(['started', 'sent', 'failed', 'unconfirmed']),
+  started: new Set(['sent', 'failed', 'unconfirmed']),
+});
+const IDEMPOTENT_ACK_STATUSES = new Set(['queued', 'started', 'sent', 'failed', 'unconfirmed']);
 
 function rollbackQuietly(conn, originalErr) {
   try {
@@ -361,7 +367,7 @@ export function settlePendingPaneDispatch(
     const row = conn
       .prepare(
         `SELECT * FROM dispatch_log
-         WHERE event_key = ? AND status = 'pane_claimed'
+         WHERE event_key = ?
          LIMIT 1`
       )
       .get(cleanEventKey);
@@ -370,6 +376,7 @@ export function settlePendingPaneDispatch(
       return null;
     }
 
+    const rowStatus = String(row.status || '').trim();
     const rowTargetConv = String(row.target_conversation_id || '').trim();
     const rowRouteMode = String(row.route_mode || '').trim();
     const canAcceptEmptyConvId =
@@ -379,6 +386,11 @@ export function settlePendingPaneDispatch(
       (rowRouteMode === 'ephemeral' || explicitStatus === 'failed');
     if (cleanConversationId) {
       if (rowTargetConv !== cleanConversationId) {
+        conn.exec('COMMIT');
+        return null;
+      }
+    } else if (rowTargetConv && rowRouteMode === 'ephemeral' && cleanSessionId) {
+      if (rowTargetConv !== cleanSessionId) {
         conn.exec('COMMIT');
         return null;
       }
@@ -399,11 +411,38 @@ export function settlePendingPaneDispatch(
 
     const rowClaimedNode = String(row.claimed_node_id || '').trim();
     const rowClaimedHost = String(row.claimed_host_id || '').trim();
-    if (rowClaimedNode && cleanNodeId !== rowClaimedNode) {
+    const expectedNode =
+      rowClaimedNode || (rowStatus !== 'pane_claimed' ? String(row.target_node_id || '').trim() : '');
+    const expectedHost =
+      rowClaimedHost || (rowStatus !== 'pane_claimed' ? String(row.target_host_id || '').trim() : '');
+    if (expectedNode && cleanNodeId !== expectedNode) {
       conn.exec('COMMIT');
       return null;
     }
-    if (rowClaimedHost && cleanHostId !== rowClaimedHost) {
+    if (expectedHost && cleanHostId !== expectedHost) {
+      conn.exec('COMMIT');
+      return null;
+    }
+
+    const limitRetries = Math.max(1, Number(maxRetries) || 3);
+    const computedRetry = Number(row.retry_count || 0) + 1;
+    let targetStatus;
+    if (explicitStatus) {
+      targetStatus = explicitStatus;
+    } else if (success) {
+      targetStatus = 'sent';
+    } else if (rowStatus === 'pane_claimed') {
+      targetStatus = computedRetry >= limitRetries ? 'failed' : 'pending_pane';
+    } else {
+      conn.exec('COMMIT');
+      return null;
+    }
+
+    if (rowStatus === targetStatus && IDEMPOTENT_ACK_STATUSES.has(rowStatus)) {
+      conn.exec('COMMIT');
+      return { ...row, idempotent: true };
+    }
+    if (!MONOTONIC_ACK_TRANSITIONS[rowStatus]?.has(targetStatus)) {
       conn.exec('COMMIT');
       return null;
     }
@@ -447,8 +486,7 @@ export function settlePendingPaneDispatch(
       nextStatus = 'sent';
       nextDetail = rawDetail || SETTLE_DEFAULT_DETAIL.sent;
     } else {
-      nextRetry += 1;
-      const limitRetries = Math.max(1, Number(maxRetries) || 3);
+      nextRetry = computedRetry;
       const exceeded = nextRetry >= limitRetries;
       nextStatus = exceeded ? 'failed' : 'pending_pane';
       nextConvId = !exceeded && shouldPreserveConv ? String(row.target_conversation_id || '') : '';
@@ -468,7 +506,7 @@ export function settlePendingPaneDispatch(
       shouldReleaseOccupancy = exceeded;
     }
 
-    conn
+    const updRes = conn
       .prepare(
         `UPDATE dispatch_log
          SET status = ?,
@@ -480,7 +518,7 @@ export function settlePendingPaneDispatch(
              retry_count = ?,
              next_retry_at = 0,
              updated_at = ?
-         WHERE event_key = ? AND status = 'pane_claimed'`
+         WHERE event_key = ? AND status = ?`
       )
       .run(
         nextStatus,
@@ -491,10 +529,30 @@ export function settlePendingPaneDispatch(
         nextDetail,
         nextRetry,
         Number(nowMs),
-        cleanEventKey
+        cleanEventKey,
+        rowStatus
       );
+    if (Number(updRes?.changes || 0) === 0) {
+      conn.exec('COMMIT');
+      return null;
+    }
+    if (rowStatus === 'queued' || rowStatus === 'started') {
+      const inboxErr = nextStatus === 'failed' || nextStatus === 'unconfirmed' ? nextDetail : '';
+      conn
+        .prepare(
+          `UPDATE channel_inbox SET status = ?, last_error = ?, updated_at = ?
+           WHERE event_key = ? AND status IN ('queued', 'started')`
+        )
+        .run(nextStatus, inboxErr, Number(nowMs), cleanEventKey);
+    }
     if (shouldReleaseOccupancy) {
-      releaseMatchingOccupancy(conn, row);
+      if (rowStatus === 'queued' || rowStatus === 'started') {
+        if (rowDeliveryId) {
+          conn.prepare('DELETE FROM worker_occupancy WHERE delivery_id = ?').run(rowDeliveryId);
+        }
+      } else {
+        releaseMatchingOccupancy(conn, row);
+      }
     }
     conn.exec('COMMIT');
     return {

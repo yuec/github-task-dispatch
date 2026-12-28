@@ -1,9 +1,10 @@
 import { isConversationRunStateBusy } from './agent-state.mjs';
 import { normalizeConversationId } from './config.mjs';
+import { RECEIPT_TIMEOUT_MS } from './host-delivery.mjs';
 
-const ACTIVE_DISPATCH_STATUSES = ['pending_pane', 'pane_claimed', 'claimed', 'queued', 'started'];
+const ACTIVE_DISPATCH_FILTER_SQL =
+  "(status IN ('pending_pane', 'pane_claimed', 'claimed') OR (status IN ('queued', 'started') AND updated_at > ?))";
 const ACTIVE_INBOX_STATUSES = ['claimed', 'queued', 'started'];
-const DISPATCH_STATUS_SQL = ACTIVE_DISPATCH_STATUSES.map(() => '?').join(', ');
 const INBOX_STATUS_SQL = ACTIVE_INBOX_STATUSES.map(() => '?').join(', ');
 
 export function resolveConn(dbOrConn) {
@@ -61,42 +62,44 @@ export function isBindingTargetBusy({
     if (occHit) return true;
   }
 
-  // (2) Active dispatch_log rows (strictly scoped by subscription_id)
+  // (2) Active dispatch_log rows (strictly scoped by subscription_id; queued/started expire at RECEIPT_TIMEOUT_MS)
+  const effectiveNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const freshReceiptAfter = effectiveNowMs - RECEIPT_TIMEOUT_MS;
   if (isPool) {
     if (cleanMemberUnit && currentConvId) {
       const hit = dbConn
         .prepare(
           `SELECT 1 AS hit FROM dispatch_log
-           WHERE subscription_id = ? AND status IN (${DISPATCH_STATUS_SQL})
+           WHERE subscription_id = ? AND ${ACTIVE_DISPATCH_FILTER_SQL}
              AND (LOWER(unit) = LOWER(?) OR (target_conversation_id <> '' AND target_conversation_id = ?)) LIMIT 1`
         )
-        .get(subId, ...ACTIVE_DISPATCH_STATUSES, cleanMemberUnit, currentConvId);
+        .get(subId, freshReceiptAfter, cleanMemberUnit, currentConvId);
       if (hit) return true;
     } else if (cleanMemberUnit) {
       const hit = dbConn
         .prepare(
           `SELECT 1 AS hit FROM dispatch_log
-           WHERE subscription_id = ? AND status IN (${DISPATCH_STATUS_SQL})
+           WHERE subscription_id = ? AND ${ACTIVE_DISPATCH_FILTER_SQL}
              AND LOWER(unit) = LOWER(?) LIMIT 1`
         )
-        .get(subId, ...ACTIVE_DISPATCH_STATUSES, cleanMemberUnit);
+        .get(subId, freshReceiptAfter, cleanMemberUnit);
       if (hit) return true;
     } else if (currentConvId) {
       const hit = dbConn
         .prepare(
           `SELECT 1 AS hit FROM dispatch_log
-           WHERE subscription_id = ? AND status IN (${DISPATCH_STATUS_SQL})
+           WHERE subscription_id = ? AND ${ACTIVE_DISPATCH_FILTER_SQL}
              AND target_conversation_id <> '' AND target_conversation_id = ? LIMIT 1`
         )
-        .get(subId, ...ACTIVE_DISPATCH_STATUSES, currentConvId);
+        .get(subId, freshReceiptAfter, currentConvId);
       if (hit) return true;
     }
   } else {
     const hit = dbConn
       .prepare(
-        `SELECT 1 AS hit FROM dispatch_log WHERE subscription_id = ? AND status IN (${DISPATCH_STATUS_SQL}) LIMIT 1`
+        `SELECT 1 AS hit FROM dispatch_log WHERE subscription_id = ? AND ${ACTIVE_DISPATCH_FILTER_SQL} LIMIT 1`
       )
-      .get(subId, ...ACTIVE_DISPATCH_STATUSES);
+      .get(subId, freshReceiptAfter);
     if (hit) return true;
   }
 
