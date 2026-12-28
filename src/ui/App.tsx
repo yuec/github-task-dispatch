@@ -914,7 +914,6 @@ export function App() {
         centerNodeId={state.centerNodeId || state.controlNodeId}
         controlEpoch={state.controlEpoch}
         networkDiagnostics={clusterDiagnostics}
-        readonly={isReadonlyOffline}
         callUiTool={callUiTool}
         onStateUpdated={applyNextState}
         onClose={closeSettings}

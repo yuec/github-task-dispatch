@@ -32,6 +32,7 @@ export interface ControlAdvancedSectionProps {
   open: boolean;
   isOffline: boolean;
   isReadonly: boolean;
+  canEditLocalConnection?: boolean;
   isThinClient: boolean;
   isCenterRunning: boolean;
   hostDraft: string;
@@ -72,6 +73,7 @@ export function ControlAdvancedSection({
   open,
   isOffline,
   isReadonly,
+  canEditLocalConnection,
   isThinClient,
   isCenterRunning,
   hostDraft,
@@ -100,6 +102,7 @@ export function ControlAdvancedSection({
   formatControlFailureMessage,
 }: ControlAdvancedSectionProps) {
   const { toast } = useToast();
+  const canEditLocal = canEditLocalConnection ?? !isReadonly;
   const [expanded, setExpanded] = React.useState(false);
   const [savingClient, setSavingClient] = React.useState(false);
   const [clientErrorMsg, setClientErrorMsg] = React.useState('');
@@ -118,7 +121,7 @@ export function ControlAdvancedSection({
     expectedPubKeyFp: string;
     registryUrl?: string;
   }) => {
-    if (isReadonly || inFlightRef.current) return;
+    if (!canEditLocal || inFlightRef.current) return;
     inFlightRef.current = true;
     setSavingClient(true);
     setClientErrorMsg('');
@@ -143,7 +146,7 @@ export function ControlAdvancedSection({
 
   const handleSaveClientSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (isReadonly || inFlightRef.current) return;
+    if (!canEditLocal || inFlightRef.current) return;
     const validation = validateClientDraft({
       discoveryMode,
       manualUrl,
@@ -181,8 +184,8 @@ export function ControlAdvancedSection({
     void executeSaveClientConfig(validation.parsed);
   };
 
-  const serverInputsDisabled = isReadonly || isThinClient || toggling;
-  const clientInputsDisabled = isReadonly || savingClient;
+  const serverInputsDisabled = !canEditLocal || isThinClient || toggling;
+  const clientInputsDisabled = !canEditLocal || savingClient;
 
   return (
     <>
@@ -369,9 +372,9 @@ export function ControlAdvancedSection({
             </p>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-              {isReadonly ? (
+              {!canEditLocal ? (
                 <span className="text-[11px] text-amber-600 dark:text-amber-400">
-                  只读离线快照模式下已锁定配置写入，请恢复在线后保存或使用 CLI 修改。
+                  只读模式下已锁定配置写入，请解除只读或使用 CLI 修改。
                 </span>
               ) : (
                 <span className="text-[10px] text-muted-foreground">保存前强校验 HTTPS 与指纹格式</span>

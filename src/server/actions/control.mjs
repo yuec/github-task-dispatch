@@ -384,6 +384,7 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
         return saveConfig(applyGlobalConfigPatch(latest, patch, { nowMs: Date.now() }));
       });
 
+      await detachThinClient?.();
       const lockMeta = readSidecarLockMetadata(path.join(dataDir, 'sidecar.lock'));
       const standaloneControlActive = Boolean(lockMeta?.mode === 'standalone-control' && isProcessAlive(lockMeta.pid));
       const state = await stateRuntime.buildStateForCall(null, saved, extra, {

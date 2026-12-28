@@ -1826,3 +1826,126 @@ test('AC-6: rejects independent projects with same-suffix or relative daemon.mjs
   assert.equal(winOtherRel.verified, false);
   assert.equal(winOtherRel.reason, 'not_sidecar_process');
 });
+
+test('Issue #308: MCP server allows local recovery actions (re-pair, start local Center, disconnect) in control_offline / PEER_REVOKED while blocking remote writes', async (t) => {
+  // 1. Create Center A and Center B; pair 3 clients with Center A then revoke them to trigger PEER_REVOKED
+  const centerA = await createCenterServer(t, {
+    repos: [{ repo: 'org/shared-repo', scopeKey: 'github.com|default|org/shared-repo', enabled: true }],
+    epoch: 2,
+  });
+  const centerB = await createCenterServer(t, {
+    repos: [{ repo: 'org/shared-repo', scopeKey: 'github.com|default|org/shared-repo', enabled: true }],
+    epoch: 1,
+  });
+
+  const createCodeForCenter = async (centerEnv, displayName) => {
+    const prev = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    closeSharedDb();
+    process.env.GITHUB_TASK_DISPATCH_DATA_DIR = centerEnv.centerDir;
+    try {
+      const reg = createInProcessControlRegistry(t, { dataDir: centerEnv.centerDir, hostId: 'codex' });
+      centerEnv.db.setKv('control_runtime', {
+        listening: true, url: centerEnv.srv.url, host: '127.0.0.1', port: centerEnv.srv.port, displayName, updatedAt: Date.now(),
+      });
+      return await reg.callAction('ui_control_pair_create', {});
+    } finally {
+      closeSharedDb();
+      if (prev === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+      else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prev;
+    }
+  };
+
+  const makeRevokedClientDir = async (prefix) => {
+    const dir = makeTmpDir(t, prefix);
+    saveConfig({
+      version: 1, dispatchEnabled: false,
+      repos: [{ repo: 'org/shared-repo', enabled: true }],
+      subscriptions: [],
+    }, path.join(dir, 'config.json'));
+    const codeA = await createCodeForCenter(centerA, 'Center A');
+    const reg = createInProcessControlRegistry(t, { dataDir: dir, hostId: 'codex' });
+    const pairRes = await reg.callAction('ui_control_pair_accept', { pairingCode: codeA.body.pairingCode });
+    assert.equal(pairRes.body?.ok, true);
+    const id = loadOrCreateNodeIdentity(dir);
+    centerA.db.revokePeerAndRotateSalt(id.nodeId);
+    return dir;
+  };
+
+  // Flow 1: Re-pair from PEER_REVOKED (control_offline) to Center B via real stdio MCP
+  const dirRepair = await makeRevokedClientDir('gtd-308-repair-');
+  const mcpRepair = startMcpStdioClient(t, { dataDir: dirRepair, hostId: 'codex' });
+  await mcpRepair.init();
+
+  const offlineState = parseToolPayload(await mcpRepair.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+  assert.equal(offlineState.body?.connectionState, 'control_offline');
+  assert.equal(offlineState.body?.offlineReason, 'PEER_REVOKED');
+
+  // Business writes & unsafe toggle/config mutations MUST still fail closed with CONTROL_OFFLINE
+  for (const [action, params] of [
+    ['ui_save_subscription', {}],
+    ['ui_bind_conversation', {}],
+    ['ui_control_pair_create', {}],
+    ['ui_control_peers_list', {}],
+    ['ui_control_server_toggle', { enabled: false }],
+    ['ui_save_config', { dispatchEnabled: true }],
+  ]) {
+    const blocked = parseToolPayload(await mcpRepair.rpc('tools/call', { name: 'ui_action', arguments: { action, params } }));
+    assert.equal(blocked.body?.code, 'CONTROL_OFFLINE', `${action} must stay blocked in PEER_REVOKED`);
+  }
+
+  // Re-pair to Center B succeeds cleanly and transitions to online Center B
+  const codeB = await createCodeForCenter(centerB, 'Center B');
+  const rePairRes = parseToolPayload(await mcpRepair.rpc('tools/call', {
+    name: 'ui_action',
+    arguments: { action: 'ui_control_pair_accept', params: { pairingCode: codeB.body.pairingCode } },
+  }, 15_000));
+  assert.equal(rePairRes.body?.ok, true, 'ui_control_pair_accept must succeed in PEER_REVOKED');
+  assert.equal(rePairRes.body?.centerNodeId, centerB.center.nodeId);
+
+  const onlineBState = parseToolPayload(await mcpRepair.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+  assert.equal(onlineBState.body?.connectionState, 'online');
+  assert.equal(onlineBState.body?.centerNodeId, centerB.center.nodeId);
+  await mcpRepair.close();
+
+  // Flow 2: Disconnect from PEER_REVOKED (control_offline) via ui_save_config({ controlClient })
+  const dirDisconnect = await makeRevokedClientDir('gtd-308-disconnect-');
+  const mcpDisc = startMcpStdioClient(t, { dataDir: dirDisconnect, hostId: 'codex' });
+  await mcpDisc.init();
+  const discOffline = parseToolPayload(await mcpDisc.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+  assert.equal(discOffline.body?.connectionState, 'control_offline');
+  assert.equal(discOffline.body?.offlineReason, 'PEER_REVOKED');
+
+  const discRes = parseToolPayload(await mcpDisc.rpc('tools/call', {
+    name: 'ui_action',
+    arguments: {
+      action: 'ui_save_config',
+      params: { controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '' } },
+    },
+  }));
+  assert.notEqual(discRes.body?.state?.controlMode, 'thin-client');
+  assert.notEqual(discRes.body?.state?.connectionState, 'control_offline');
+  assert.equal(discRes.body?.state?.config?.controlClient?.manualUrl, '');
+  assert.equal(loadConfig(path.join(dirDisconnect, 'config.json')).controlClient.manualUrl, '');
+  await mcpDisc.close();
+
+  // Flow 3: Switch to local Control Center from PEER_REVOKED (control_offline) via ui_control_server_toggle({ enabled: true })
+  const dirLocal = await makeRevokedClientDir('gtd-308-local-');
+  const mcpLocal = startMcpStdioClient(t, { dataDir: dirLocal, hostId: 'codex' });
+  await mcpLocal.init();
+  const localOffline = parseToolPayload(await mcpLocal.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+  assert.equal(localOffline.body?.connectionState, 'control_offline');
+  assert.equal(localOffline.body?.offlineReason, 'PEER_REVOKED');
+
+  const toggleRes = parseToolPayload(await mcpLocal.rpc('tools/call', {
+    name: 'ui_action',
+    arguments: { action: 'ui_control_server_toggle', params: { enabled: true, scope: 'local' } },
+  }, 15_000));
+  assert.equal(toggleRes.body?.ok, true, 'ui_control_server_toggle(enabled:true) must succeed in PEER_REVOKED');
+  assert.equal(toggleRes.body?.wasThinClient, true);
+  assert.equal(toggleRes.body?.clearedStaleControlClient, true);
+  assert.notEqual(toggleRes.body?.state?.controlMode, 'thin-client');
+  assert.equal(toggleRes.body?.state?.controlRuntime?.listening, true);
+  assert.equal(loadConfig(path.join(dirLocal, 'config.json')).controlClient.manualUrl, '');
+  await mcpLocal.close();
+});
+

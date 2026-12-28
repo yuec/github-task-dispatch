@@ -74,6 +74,8 @@ export function SettingsDialog({
     setUncontrolledTab(defaultTab ?? (repoConfig ? 'repo' : 'session'));
   }, [open, controlledTab, defaultTab, Boolean(repoConfig)]);
 
+  const isOffline = connectionState === 'control_offline' || Boolean(readonlySnapshot);
+  const isRemoteReadonly = Boolean(readonly || isOffline);
   const rawTab = controlledTab ?? uncontrolledTab;
   const effectiveTab: SettingsTabId = !repoConfig && rawTab === 'repo' ? 'session' : rawTab;
 
@@ -177,7 +179,7 @@ export function SettingsDialog({
             value="repo"
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 text-xs"
           >
-            <fieldset disabled={Boolean(readonly)} className={cn('min-w-0', readonly && 'pointer-events-none opacity-60')}>
+            <fieldset disabled={isRemoteReadonly} className={cn('min-w-0', isRemoteReadonly && 'pointer-events-none opacity-60')}>
             <RepoGeneralTab
               open={open}
               repoConfig={repoConfig}
@@ -197,7 +199,7 @@ export function SettingsDialog({
             value="accounts"
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 text-xs"
           >
-            <fieldset disabled={Boolean(readonly)} className={cn('min-w-0', readonly && 'pointer-events-none opacity-60')}>
+            <fieldset disabled={isRemoteReadonly} className={cn('min-w-0', isRemoteReadonly && 'pointer-events-none opacity-60')}>
             <AccountsAndChannelsTab
               open={open}
               repoConfig={repoConfig}
@@ -234,7 +236,7 @@ export function SettingsDialog({
             value="session"
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 text-xs"
           >
-            <fieldset disabled={Boolean(readonly)} className={cn('min-w-0', readonly && 'pointer-events-none opacity-60')}>
+            <fieldset disabled={isRemoteReadonly} className={cn('min-w-0', isRemoteReadonly && 'pointer-events-none opacity-60')}>
             <SessionScheduleTab
               open={open}
               activeRepo={repoConfig?.repo || ''}

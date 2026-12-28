@@ -65,6 +65,34 @@ const CONTROL_OFFLINE_ALLOWED_ACTIONS = new Set([
   'ui_pick_directory',
 ]);
 
+// ui_save_config only accepts controlClient; controlServer transitions use ui_control_server_toggle.
+const THIN_CLIENT_CONFIG_ALLOWED_KEYS = new Set(['controlClient']);
+
+function isControlOfflineAllowedUiAction(action, rawParams) {
+  if (CONTROL_OFFLINE_ALLOWED_ACTIONS.has(action)) return true;
+  const params = rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams) ? rawParams : null;
+  if (!params) return false;
+  if (action === 'ui_control_server_toggle') {
+    return params.enabled === true;
+  }
+  if (action === 'ui_control_pair_accept') {
+    return Boolean(
+      (typeof params.pairingCode === 'string' && params.pairingCode.trim()) ||
+        (typeof params.url === 'string' && params.url.trim())
+    );
+  }
+  if (action === 'ui_save_config') {
+    const submittedKeys = Object.entries(params)
+      .filter(([, v]) => v !== undefined)
+      .map(([k]) => k);
+    return (
+      submittedKeys.length > 0 &&
+      submittedKeys.every((k) => THIN_CLIENT_CONFIG_ALLOWED_KEYS.has(k))
+    );
+  }
+  return false;
+}
+
 const CONTROL_ONLINE_ALLOWED_ACTIONS = new Set([
   ...CONTROL_OFFLINE_ALLOWED_ACTIONS,
   'ui_control_pair_accept',
@@ -74,9 +102,6 @@ const CONTROL_ONLINE_ALLOWED_ACTIONS = new Set([
   'ui_claim_pending_dispatch',
   'ui_complete_pending_dispatch',
 ]);
-
-// ui_save_config only accepts controlClient; controlServer transitions use ui_control_server_toggle.
-const THIN_CLIENT_CONFIG_ALLOWED_KEYS = new Set(['controlClient']);
 
 const hostAdapter = resolveActiveHostAdapter(process.env);
 const sidecarLifecycle = createManagedSidecarLifecycle({
@@ -558,7 +583,7 @@ server.registerTool(
     const cfg = loadConfig();
     if (isThinClientConfig(cfg)) {
       const clientState = await resolveThinClientState(cfg, { hostAdapter });
-      if (clientState?.connectionState !== 'online' && !CONTROL_OFFLINE_ALLOWED_ACTIONS.has(action)) {
+      if (clientState?.connectionState !== 'online' && !isControlOfflineAllowedUiAction(action, args?.params)) {
         return buildControlOfflineResponse(action);
       }
       if (action === 'ui_check_health') {

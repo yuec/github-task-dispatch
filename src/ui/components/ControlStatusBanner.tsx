@@ -24,6 +24,16 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
   ONE_WAY_UNREACHABLE: '已配对节点单向不可达，请排查 AP 隔离或改用手动 HTTPS 直连',
 };
 
+export function isControlRevokedOfflineReason(offlineReason?: string): boolean {
+  const code = String(offlineReason || '').trim().toUpperCase();
+  return (
+    code === 'PEER_REVOKED' ||
+    code === 'NODE_NOT_PAIRED' ||
+    code === 'FORBIDDEN' ||
+    code === 'SALT_EPOCH_MISMATCH'
+  );
+}
+
 export function ControlStatusBanner({
   connectionState = 'online',
   readonlySnapshot = false,
@@ -39,11 +49,14 @@ export function ControlStatusBanner({
   const primaryDiag = diagList[0];
 
   if (isOffline) {
+    const cleanReason = String(offlineReason || '').trim();
+    const isRevoked = isControlRevokedOfflineReason(cleanReason);
+    const displayCode = cleanReason || 'PEER_REVOKED';
     const syncText = lastSyncedAt > 0 ? `最后同步 ${formatTimeAgo(lastSyncedAt)}` : '尚无历史同步时间';
-    const reasonText = offlineReason ? ` | ${offlineReason}` : '';
+    const reasonText = cleanReason ? ` | ${cleanReason}` : '';
     return (
       <Alert
-        variant="warning"
+        variant={isRevoked ? 'destructive' : 'warning'}
         role="status"
         className="shrink-0 flex-wrap items-start justify-between gap-2 rounded-none border-x-0 border-t-0 py-1.5"
       >
@@ -51,14 +64,17 @@ export function ControlStatusBanner({
           <WifiOff className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <div className="min-w-0 flex-1 space-y-0.5 text-[11px] leading-snug [overflow-wrap:anywhere]">
             <div className="flex flex-wrap items-center gap-1.5">
-              <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+              <Badge variant={isRevoked ? 'destructive' : 'warning'} className="px-1.5 py-0 text-[10px]">
                 只读快照
               </Badge>
-              <span className="font-medium">Control 离线，自动重连中</span>
+              <span className="font-medium">
+                {isRevoked
+                  ? `当前设备已被原 Control 撤销或移除（${displayCode}），请点击连接诊断重新配对或切换为本机 Control 中心`
+                  : 'Control 离线，自动重连中'}
+              </span>
             </div>
             <div className="text-[10px] text-muted-foreground">
-              {syncText}
-              {reasonText}
+              {isRevoked ? syncText : `${syncText}${reasonText}`}
             </div>
           </div>
         </div>
@@ -79,7 +95,7 @@ export function ControlStatusBanner({
           {onOpenSettings && (
             <Button
               type="button"
-              variant="ghost"
+              variant={isRevoked ? 'default' : 'ghost'}
               size="xs"
               onClick={onOpenSettings}
               className="shrink-0"

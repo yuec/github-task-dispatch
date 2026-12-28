@@ -22,6 +22,7 @@ import {
 import { ControlAdvancedSection } from './ControlAdvancedSection';
 import { ControlCenterCard } from './ControlCenterCard';
 import { ThinClientPairCard } from './ThinClientPairCard';
+import { isControlRevokedOfflineReason } from '../ControlStatusBanner';
 
 export interface ControlConnectionTabProps {
   open: boolean;
@@ -316,7 +317,9 @@ export function ControlConnectionTab({
   }, [open, savedMode, savedUrl, savedFp, savedRegistryUrl]);
 
   const isOffline = connectionState === 'control_offline' || Boolean(readonlySnapshot);
-  const isReadonly = Boolean(readonly || isOffline);
+  const isRemoteReadonly = Boolean(readonly || isOffline);
+  const isLocalConnectionEditable = !readonly;
+  const isRevokedOffline = isOffline && isControlRevokedOfflineReason(offlineReason);
   const isThinClient = controlMode === 'thin-client';
   const isCenterRunning = !isThinClient && controlRuntime?.listening === true;
   const diagList = Array.isArray(diagnostics) ? diagnostics : [];
@@ -329,13 +332,17 @@ export function ControlConnectionTab({
       if (!mountedRef.current) return;
       if (res?.state) onStateUpdated(res.state);
       const nextOffline = res?.connectionState === 'control_offline' || Boolean(res?.readonlySnapshot);
+      const nextReason = String(res?.offlineReason || '').trim();
+      const nextRevoked = nextOffline && isControlRevokedOfflineReason(nextReason);
       if (!nextOffline) setPostPairRefreshWarning('');
       toast(
         nextOffline
           ? {
               variant: 'destructive',
-              title: 'Control 仍处于离线状态',
-              description: res?.offlineReason || '请检查 Control 进程或手动 HTTPS 地址',
+              title: nextRevoked ? '当前设备已被原 Control 撤销或移除' : 'Control 仍处于离线状态',
+              description: nextRevoked
+                ? `当前设备已被原 Control 撤销或移除（${nextReason || 'PEER_REVOKED'}），请在下方重新配对或切换为本机 Control 中心`
+                : nextReason || '请检查 Control 进程或手动 HTTPS 地址',
             }
           : { title: '连接状态正常' }
       );
@@ -363,7 +370,7 @@ export function ControlConnectionTab({
   };
 
   const executeToggleServer = async (enabled: boolean): Promise<boolean> => {
-    if (isReadonly || inFlightRef.current) return false;
+    if ((enabled ? !isLocalConnectionEditable : isRemoteReadonly) || inFlightRef.current) return false;
     const serverCheck = validateControlServerDraft({
       host: hostDraft,
       port: portDraft,
@@ -553,6 +560,22 @@ export function ControlConnectionTab({
             </AlertDescription>
           </Alert>
         )}
+
+        {isRevokedOffline ? (
+          <Alert variant="destructive" className="py-2">
+            <AlertCircle />
+            <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
+              当前设备已被原 Control 撤销或移除（{String(offlineReason || 'PEER_REVOKED').trim()}），请点击下方重新配对、断开返回单机，或直接一键启动本机 Control 中心。
+            </AlertDescription>
+          </Alert>
+        ) : isOffline ? (
+          <Alert variant="warning" className="py-2">
+            <AlertTriangle />
+            <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
+              当前处于只读离线快照状态，远端业务写操作已锁定；仍可在下方一键启动本机 Control 中心、重新配对或断开当前接入。
+            </AlertDescription>
+          </Alert>
+        ) : null}
       </div>
 
       {postPairRefreshWarning && (
@@ -627,7 +650,8 @@ export function ControlConnectionTab({
         baseId={baseId}
         open={open}
         isOffline={isOffline}
-        isReadonly={isReadonly}
+        isReadonly={isRemoteReadonly}
+        canEditLocalConnection={isLocalConnectionEditable}
         isThinClient={isThinClient}
         isCenterRunning={isCenterRunning}
         controlRuntime={controlRuntime}
@@ -653,7 +677,8 @@ export function ControlConnectionTab({
         baseId={baseId}
         open={open}
         isOffline={isOffline}
-        isReadonly={isReadonly}
+        isReadonly={isRemoteReadonly}
+        canEditLocalConnection={isLocalConnectionEditable}
         isThinClient={isThinClient}
         centerNodeId={centerNodeId}
         inFlightRef={inFlightRef}
@@ -673,7 +698,8 @@ export function ControlConnectionTab({
         baseId={baseId}
         open={open}
         isOffline={isOffline}
-        isReadonly={isReadonly}
+        isReadonly={isRemoteReadonly}
+        canEditLocalConnection={isLocalConnectionEditable}
         isThinClient={isThinClient}
         isCenterRunning={isCenterRunning}
         hostDraft={hostDraft}
