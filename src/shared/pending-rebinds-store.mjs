@@ -527,32 +527,12 @@ export async function runWithOptionalConfigLock(configPath, fn) {
 }
 
 export function commitBindConfigAndKv({
-  dbTarget,
-  kvTarget,
-  currentCfg,
-  targetConfigPath,
-  subscriptionId,
-  memberId,
-  conversationId,
-  windowMode,
-  model,
-  fallbackModels,
-  hostProjectId = '',
-  scopePatch = {},
-  cleanHost = '',
-  fallbackNodeId = '',
-  fallbackHostId = '',
-  cleanCenterNodeId = '',
-  cleanCenterHostId = '',
-  callerNodeId = '',
-  expectedPendingRevision = undefined,
-  recheckBusyInTx = false,
-  busyCheckArgs = null,
-  displacedBusyChecks = [],
-  cleanNonce = '',
-  nonceOwnerNodeId = '',
-  omitWorkspaceFields = true,
-  lockNowMs = Date.now(),
+  dbTarget, kvTarget, currentCfg, targetConfigPath, subscriptionId, memberId, conversationId, windowMode,
+  model, fallbackModels, hostProjectId = '', scopePatch = {}, cleanHost = '',
+  fallbackNodeId = '', fallbackHostId = '', cleanCenterNodeId = '', cleanCenterHostId = '',
+  callerNodeId = '', expectedPendingRevision = undefined, recheckBusyInTx = false, busyCheckArgs = null,
+  displacedBusyChecks = [], beforeCommitInTx = null, cleanNonce = '', nonceOwnerNodeId = '',
+  omitWorkspaceFields = true, lockNowMs = Date.now(),
 }) {
   const nextBound = bindConversation(currentCfg, {
     subscriptionId,
@@ -594,6 +574,10 @@ export function commitBindConfigAndKv({
       }
       if (recheckBusyInTx && busyCheckArgs && isBindingTargetBusy(busyCheckArgs)) {
         return { busyInTx: true, busyReason: 'target_busy', existingPending: existing };
+      }
+      if (typeof beforeCommitInTx === 'function') {
+        const rejectRes = beforeCommitInTx({ existing, effectiveNodeId });
+        if (rejectRes) return rejectRes;
       }
       if (recheckBusyInTx && Array.isArray(displacedBusyChecks)) {
         for (const item of displacedBusyChecks) {

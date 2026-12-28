@@ -627,18 +627,6 @@ export async function applyPendingRebind({
     }
 
     const lockNowMs = Number(nowMs) || Date.now();
-    if (!norm.isClearingMode && norm.cleanConvId) {
-      assertNoPerRoleDisplacement(currentCfg.subscriptions, {
-        targetSubId: existingSub.id,
-        targetMemberId: resolvedMemberId,
-        conversationId: norm.cleanConvId,
-        nodeId: norm.targetNodeId,
-        hostId: norm.targetHostId,
-        centerNodeId: cleanCenterNodeId,
-        centerHostId: cleanCenterHostId,
-        callerNodeId: actorNodeId,
-      });
-    }
 
     const beforeBusyCheckResult =
       typeof beforeBusyCheck === 'function'

@@ -1668,7 +1668,8 @@ test('AC-1 & AC-3: non-noop direct bind and noop bind clearing control pendingRe
   assert.equal(queueRes2.pendingRebind?.revision, 2);
   assert.ok(await waitUntil(() => receivedSse.some((e) => e.data?.pending === true && e.data?.revision === 2), 1500));
 
-  ctx.db.releaseOccupancy({ scopeKey: SCOPE_ALPHA, subscriptionId: ctrlSub.id });
+  assert.equal(getPendingRebind(ctx.db, { subscriptionId: ctrlSub.id })?.windowMode, 'unbind');
+  assert.equal(loadConfig(ctx.configPath).subscriptions[0].conversationId, CONV_C);
   hostRunState = RUN_IDLE;
   const noopBindRes = parseToolBody(
     await handleThinClientUiAction({
@@ -1680,6 +1681,7 @@ test('AC-1 & AC-3: non-noop direct bind and noop bind clearing control pendingRe
       getActiveThinClient: () => client,
     })
   );
+  ctx.db.releaseOccupancy({ scopeKey: SCOPE_ALPHA, subscriptionId: ctrlSub.id });
   assert.equal(noopBindRes.pending, false);
   assert.equal(noopBindRes.noop, true);
   assert.equal(getPendingRebind(ctx.db, { subscriptionId: ctrlSub.id }), null);

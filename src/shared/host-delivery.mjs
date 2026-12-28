@@ -1,3 +1,4 @@
+import { reconcileRevokedPeerDispatches } from './db/cluster-state.mjs';
 import { isQuotaOrCapacityError } from './hosts/cli-runtime.mjs';
 
 // Optional receipt contract for hosts which acknowledge before work finishes.
@@ -154,6 +155,12 @@ function isCenterOwnedDelivery(item, centerNodeId, adapterId) {
 
 // Run on the existing sidecar tick. No per-message timers or per-thread processes.
 export async function refreshHostDeliveries(db, adapter, nowMs = Date.now(), opts = {}) {
+  if (typeof db?.reconcileRevokedPeerDispatches === 'function') {
+    db.reconcileRevokedPeerDispatches({ nowMs });
+  } else if (db?.conn && typeof db.conn.prepare === 'function') {
+    reconcileRevokedPeerDispatches(db.conn, { nowMs });
+  }
+
   const pending = db.listPendingDeliveries().filter((row) => !watching.has(row.deliveryId));
   if (!pending.length) return;
 

@@ -216,8 +216,15 @@ export function prepareSubscriptionForSave(conn, currentCfg, incomingSub, sender
   if (existing && existingSubConv) {
     const prevOwner = String(existing.nodeId || centerNodeId || '').trim();
     const nextOwner = String(nextSubNodeId || centerNodeId || '').trim();
-    const prevHost = String(existing.hostId || '').trim();
-    if (nextOwner !== prevOwner || nextSubHostId !== prevHost) {
+    const isPerRole = existing.routeMode === 'per-role';
+    const cleanCenterHost = String(centerHostId || '').trim().toLowerCase();
+    const prevHost = isPerRole
+      ? String(existing.hostId || '').trim().toLowerCase() || (prevOwner === centerNodeId ? cleanCenterHost : '')
+      : String(existing.hostId || '').trim();
+    const nextHost = isPerRole
+      ? nextSubHostId.toLowerCase() || (nextOwner === centerNodeId ? cleanCenterHost : '')
+      : nextSubHostId;
+    if (nextOwner !== prevOwner || nextHost !== prevHost) {
       throw makeHttpError(409, 'USE_ROLE_BIND_API', 'Use /v1/roles/bind to change bound nodeId or hostId');
     }
   }

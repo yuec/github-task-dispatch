@@ -335,8 +335,18 @@ export function assertPerRoleSaveAllowed(
   }
 
   if (incomingSub.nodeId !== undefined) {
-    const prevNode = cleanStr(existingSub.nodeId) || cleanCenterNode;
-    const nextNode = cleanStr(incomingSub.nodeId) || cleanCenterNode;
+    const prevRawNode = cleanStr(existingSub.nodeId);
+    const nextRawNode = incomingSub.nodeId === null ? '' : cleanStr(incomingSub.nodeId);
+    if (prevRawNode && !nextRawNode) {
+      throw buildRoleAlreadyBoundError({
+        subscription: existingSub,
+        callerNodeId,
+        centerNodeId: cleanCenterNode,
+        centerHostId: cleanCenterHost,
+      });
+    }
+    const prevNode = prevRawNode || cleanCenterNode;
+    const nextNode = nextRawNode || cleanCenterNode;
     if (nextNode !== prevNode) {
       throw buildRoleAlreadyBoundError({
         subscription: existingSub,
@@ -348,14 +358,26 @@ export function assertPerRoleSaveAllowed(
   }
 
   if (incomingSub.hostId !== undefined) {
+    const prevRawHost = cleanStr(existingSub.hostId).toLowerCase();
+    const nextRawHost = incomingSub.hostId === null ? '' : cleanStr(incomingSub.hostId).toLowerCase();
+    if (prevRawHost && !nextRawHost) {
+      throw buildRoleAlreadyBoundError({
+        subscription: existingSub,
+        callerNodeId,
+        centerNodeId: cleanCenterNode,
+        centerHostId: cleanCenterHost,
+      });
+    }
     const prevRawNode = cleanStr(existingSub.nodeId);
     const prevIsCenter = !prevRawNode || (Boolean(cleanCenterNode) && prevRawNode === cleanCenterNode);
-    const prevHost = cleanStr(existingSub.hostId).toLowerCase() || (prevIsCenter ? cleanCenterHost : '');
+    const prevHost = prevRawHost || (prevIsCenter ? cleanCenterHost : '');
 
     const nextRawNode =
-      incomingSub.nodeId !== undefined ? cleanStr(incomingSub.nodeId) : prevRawNode;
+      incomingSub.nodeId !== undefined
+        ? (incomingSub.nodeId === null ? '' : cleanStr(incomingSub.nodeId))
+        : prevRawNode;
     const nextIsCenter = !nextRawNode || (Boolean(cleanCenterNode) && nextRawNode === cleanCenterNode);
-    const nextHost = cleanStr(incomingSub.hostId).toLowerCase() || (nextIsCenter ? cleanCenterHost : '');
+    const nextHost = nextRawHost || (nextIsCenter ? cleanCenterHost : '');
 
     if (nextHost !== prevHost) {
       throw buildRoleAlreadyBoundError({

@@ -2562,6 +2562,7 @@ test('antigravityAdapter.createSession isolates parent env, injects target proje
         subscriptionId: 'sub:acme__app:control',
         windowMode: 'unbind',
         host: 'antigravity',
+        livenessProbe: 'none',
         configPath: cfgPath,
       });
       // Regression: opBindConversation with non-empty conversationId and missing ANTIGRAVITY_CONVERSATION_ID
@@ -2607,6 +2608,7 @@ test('antigravityAdapter.createSession isolates parent env, injects target proje
         subscriptionId: 'sub:acme__app:control',
         windowMode: 'unbind',
         host: 'antigravity',
+        livenessProbe: 'none',
         configPath: cfgPath,
       });
 

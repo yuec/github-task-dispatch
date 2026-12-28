@@ -310,7 +310,7 @@ function runMcpStdioClient(t, dataDir, extraEnv = {}) {
 
 function runCliSubprocess(args, dataDir, extraEnv = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [BIN_DISPATCH, ...args], {
+    const child = spawn(process.execPath, ['--no-warnings', BIN_DISPATCH, ...args], {
       env: {
         ...process.env,
         GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
@@ -1502,4 +1502,168 @@ test('AC-3: idempotent rebind (including legacy empty scope and hostId case) and
   });
   assert.equal(ephBind.ok, true);
   assert.equal(findSub(readDiskConfig(cfgPath), 'sub:alpha:planner').conversationId, 'conv-planner-1');
+});
+
+test('AC-2 regression: assertPerRoleSaveAllowed and save endpoints reject clearing non-empty nodeId/hostId to empty string and normalize per-role hostId case', async (t) => {
+  const { centerDir, cfgPath, db, center, nodeA, clusterId } = seedClusterFixture(t);
+  useIsolatedDataDir(t, centerDir);
+  const { assertPerRoleSaveAllowed } = await import(GUARD_MOD_URL);
+
+  // 1. Direct guard: clearing non-empty nodeId & hostId to "" must throw ROLE_ALREADY_BOUND
+  const centerBound = {
+    id: 'sub:alpha:control',
+    role: 'control',
+    unit: 'Control',
+    routeMode: 'per-role',
+    nodeId: center.nodeId,
+    hostId: 'antigravity',
+    conversationId: 'conv-center-12345678',
+  };
+  assert.throws(
+    () =>
+      assertPerRoleSaveAllowed(
+        centerBound,
+        { ...centerBound, nodeId: '', hostId: '' },
+        { callerNodeId: center.nodeId, centerNodeId: center.nodeId, centerHostId: 'antigravity' }
+      ),
+    (err) => err.status === 409 && err.code === 'ROLE_ALREADY_BOUND'
+  );
+
+  // 2. Direct guard: existing nodeId="" with non-empty hostId="antigravity", incoming hostId="" must throw ROLE_ALREADY_BOUND
+  const legacyNodeEmptyHostSet = {
+    id: 'sub:alpha:control',
+    role: 'control',
+    unit: 'Control',
+    routeMode: 'per-role',
+    nodeId: '',
+    hostId: 'antigravity',
+    conversationId: 'conv-center-12345678',
+  };
+  assert.throws(
+    () =>
+      assertPerRoleSaveAllowed(
+        legacyNodeEmptyHostSet,
+        { id: legacyNodeEmptyHostSet.id, hostId: '' },
+        { callerNodeId: center.nodeId, centerNodeId: center.nodeId, centerHostId: 'antigravity' }
+      ),
+    (err) => err.status === 409 && err.code === 'ROLE_ALREADY_BOUND'
+  );
+
+  // 3. Direct guard: legacy empty nodeId="" and hostId="" remains equivalent to Center defaults (allowed)
+  const legacyBothEmpty = {
+    id: 'sub:alpha:control',
+    role: 'control',
+    unit: 'Control',
+    routeMode: 'per-role',
+    nodeId: '',
+    hostId: '',
+    conversationId: 'conv-center-12345678',
+  };
+  assert.doesNotThrow(() =>
+    assertPerRoleSaveAllowed(
+      legacyBothEmpty,
+      { id: legacyBothEmpty.id, nodeId: center.nodeId, hostId: 'Antigravity', description: 'keep' },
+      { callerNodeId: center.nodeId, centerNodeId: center.nodeId, centerHostId: 'antigravity' }
+    )
+  );
+
+  // 4. Local ui_save_subscription must reject clearing non-empty nodeId/hostId with ROLE_ALREADY_BOUND and keep config unchanged
+  const hostAdapter = getHostAdapter('antigravity');
+  const roleHandlers = new Map();
+  registerRoleActions((name, def, handler) => roleHandlers.set(name, { def, handler }), {
+    hostAdapter,
+    stateRuntime: makeFakeStateRuntime(hostAdapter),
+  });
+  const uiClearNodeHost = await roleHandlers.get('ui_save_subscription').handler(
+    {
+      subscription: { ...findSub(readDiskConfig(cfgPath), 'sub:alpha:control'), nodeId: '', hostId: '' },
+      syncMissingLabels: false,
+    },
+    {}
+  );
+  assert.equal(uiClearNodeHost?.isError, undefined);
+  assertRoleAlreadyBoundPayload(
+    uiClearNodeHost?.structuredContent,
+    {
+      role: 'control',
+      subscriptionId: 'sub:alpha:control',
+      boundNodeId: center.nodeId,
+      boundHostId: 'antigravity',
+      boundWindow: 'conv-ctr',
+    },
+    { fullSecretConvId: 'conv-ctrl-secret-full-id-9999' }
+  );
+  assert.equal(findSub(readDiskConfig(cfgPath), 'sub:alpha:control').nodeId, center.nodeId);
+  assert.equal(findSub(readDiskConfig(cfgPath), 'sub:alpha:control').hostId, 'antigravity');
+
+  // 5. HTTP POST /v1/subscriptions/save must return 409 ROLE_ALREADY_BOUND (not USE_ROLE_BIND_API) when clearing hostId to ""
+  const cfgLegacyHostOnly = readDiskConfig(cfgPath);
+  const ctrlSub = findSub(cfgLegacyHostOnly, 'sub:alpha:control');
+  ctrlSub.nodeId = '';
+  ctrlSub.hostId = 'antigravity';
+  saveConfig(cfgLegacyHostOnly, cfgPath);
+
+  const srv = await createControlServer({
+    db,
+    identity: center,
+    clusterId,
+    port: 0,
+    configPath: cfgPath,
+    centerHostId: 'antigravity',
+  });
+  t.after(() => srv.close());
+
+  const clearHostHttp = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
+    subscription: {
+      id: 'sub:alpha:control',
+      scopeKey: SCOPE_ALPHA,
+      repo: 'acme/alpha',
+      unit: 'Control',
+      role: 'control',
+      hostId: '',
+    },
+  });
+  assert.equal(clearHostHttp.status, 409);
+  assert.equal(clearHostHttp.body.code, 'ROLE_ALREADY_BOUND');
+
+  // 6. prepareSubscriptionForSave normalizes case-insensitive per-role hostId and legacy empty hostId equivalence
+  const legacyMixedCaseCfg = readDiskConfig(cfgPath);
+  findSub(legacyMixedCaseCfg, 'sub:alpha:control').hostId = 'Antigravity';
+  assert.doesNotThrow(() =>
+    prepareSubscriptionForSave(
+      db.conn,
+      legacyMixedCaseCfg,
+      {
+        id: 'sub:alpha:control',
+        scopeKey: SCOPE_ALPHA,
+        repo: 'acme/alpha',
+        unit: 'Control',
+        role: 'control',
+        hostId: 'antigravity',
+        description: 'case-normalized',
+      },
+      center.nodeId,
+      center.nodeId,
+      'antigravity'
+    )
+  );
+  findSub(legacyMixedCaseCfg, 'sub:alpha:control').hostId = '';
+  assert.doesNotThrow(() =>
+    prepareSubscriptionForSave(
+      db.conn,
+      legacyMixedCaseCfg,
+      {
+        id: 'sub:alpha:control',
+        scopeKey: SCOPE_ALPHA,
+        repo: 'acme/alpha',
+        unit: 'Control',
+        role: 'control',
+        hostId: 'antigravity',
+        description: 'legacy-empty-equivalent',
+      },
+      center.nodeId,
+      center.nodeId,
+      'antigravity'
+    )
+  );
 });
