@@ -338,7 +338,11 @@ test('Positive-1: signed identify/bind/roles-bind, handshake.seq wakeup, status 
     if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
     else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
   });
-  const hostAdapter = getHostAdapter('antigravity');
+  let livenessAvailable = true;
+  const hostAdapter = {
+    ...getHostAdapter('antigravity'),
+    listSessions: async () => ({ available: livenessAvailable, sessions: [] }),
+  };
   const stateRuntime = createStateRuntime({
     hostAdapter,
     sidecarWatch: { health: () => ({ running: true, status: 'ok', lastTickAt: Date.now(), lastError: '', updatedAt: Date.now(), stale: false }) },
@@ -351,6 +355,42 @@ test('Positive-1: signed identify/bind/roles-bind, handshake.seq wakeup, status 
   const roleUnbindRes = await roleBindEntry.handler({ subscriptionId: 'sub:alpha:control', windowMode: 'unbind' }, {});
   assert.equal(roleUnbindRes.structuredContent.boundConversationId, '');
   assert.equal(roleUnbindRes.structuredContent.state.config.subscriptions.find((s) => s.id === 'sub:alpha:control').windowBound, false);
+
+  // Re-bind while idle, then verify unavailable liveness queues pendingRebind and later idle apply succeeds
+  const rebindIdle = await roleBindEntry.handler({
+    subscriptionId: 'sub:alpha:control',
+    conversationId: 'conv-center-ctrl-2',
+    windowMode: 'bound',
+  }, {});
+  assert.equal(rebindIdle.structuredContent.pending, false);
+  assert.equal(rebindIdle.structuredContent.boundConversationId, 'conv-center-ctrl-2');
+
+  livenessAvailable = false;
+  const queuedWhenUnavailable = await roleBindEntry.handler({
+    subscriptionId: 'sub:alpha:control',
+    conversationId: 'conv-center-ctrl-3',
+    windowMode: 'bound',
+  }, {});
+  assert.equal(queuedWhenUnavailable.structuredContent.pending, true);
+  assert.equal(queuedWhenUnavailable.structuredContent.boundConversationId, '');
+  assert.equal(queuedWhenUnavailable.structuredContent.pendingRebind?.targetConversationId, 'conv-center-ctrl-3');
+  assert.equal(
+    queuedWhenUnavailable.structuredContent.state.config.subscriptions.find((s) => s.id === 'sub:alpha:control').conversationId,
+    'conv-center-ctrl-2'
+  );
+
+  livenessAvailable = true;
+  const applyAfterAvailable = await roleHandlers.get('ui_pending_rebind').handler({
+    subscriptionId: 'sub:alpha:control',
+    action: 'apply',
+  }, {});
+  assert.equal(applyAfterAvailable.structuredContent.applied, true);
+  assert.equal(applyAfterAvailable.structuredContent.stillBusy, false);
+  assert.equal(applyAfterAvailable.structuredContent.pendingRebind, null);
+  assert.equal(
+    applyAfterAvailable.structuredContent.state.config.subscriptions.find((s) => s.id === 'sub:alpha:control').conversationId,
+    'conv-center-ctrl-3'
+  );
 });
 
 test('Positive-2: non-destructive save, delete, preset, slot release, and Control state.mjs projection alignment', async (t) => {

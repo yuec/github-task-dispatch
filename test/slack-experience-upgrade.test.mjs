@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+const execFileAsync = promisify(execFile);
 import esbuild from 'esbuild';
 import {
   ESCALATION_STAGES,
@@ -1971,9 +1974,27 @@ process.stdout.write(JSON.stringify({ ok: true }));
   );
   env.db.close();
 
+  let lsAvailable = true;
+  const lsServer = http.createServer((req, res) => {
+    req.resume();
+    if (!lsAvailable) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 'unavailable', message: 'LS unavailable' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ conversations: [] }));
+  });
+  await new Promise((resolve) => lsServer.listen(0, '127.0.0.1', resolve));
+  const lsAddr = `127.0.0.1:${lsServer.address().port}`;
+  const lsEnv = {
+    ANTIGRAVITY_LS_ADDRESS: lsAddr,
+    ANTIGRAVITY_CSRF_TOKEN: 'mock-ls-csrf',
+  };
+
   const client = startMcpStdioClient({
     dataDir: env.dir,
-    extraEnv: { GITHUB_TASK_DISPATCH_AGENTAPI_BIN: fakeAgentBin },
+    extraEnv: { GITHUB_TASK_DISPATCH_AGENTAPI_BIN: fakeAgentBin, ...lsEnv },
   });
   try {
     await client.init();
@@ -2016,12 +2037,13 @@ process.stdout.write(JSON.stringify({ ok: true }));
 
     // 3. Switch Control conversationId via CLI window bind -> preserves everything & drains waiting_target
     const binPath = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
-    const bindOut = execFileSync(
+    const { stdout: bindOut } = await execFileAsync(
       process.execPath,
       [binPath, 'window', 'bind', '--sub', sub.id, '--conversation', 'conv-new-takeover'],
       {
         env: {
           ...process.env,
+          ...lsEnv,
           GITHUB_TASK_DISPATCH_DATA_DIR: env.dir,
           GITHUB_TASK_DISPATCH_AGENTAPI_BIN: fakeAgentBin,
         },
@@ -2124,8 +2146,46 @@ process.stdout.write(JSON.stringify({ ok: true }));
       conversationId: 'conv-third',
     });
     assert.equal(switched.subscription.humanChannel.channelId, 'C_CTRL_1');
+
+    // 5. Unavailable Antigravity LS queues pendingRebind, and subsequent idle apply activates switch
+    lsAvailable = false;
+    const queuedRes = await client.rpc(7, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_bind_conversation',
+        params: {
+          subscriptionId: sub.id,
+          conversationId: 'conv-ui-queued-after-unavail',
+        },
+      },
+    });
+    assert.equal(queuedRes.result?.structuredContent?.pending, true);
+    assert.equal(queuedRes.result?.structuredContent?.boundConversationId, '');
+    assert.equal(
+      loadConfig(env.cfgPath).subscriptions.find((s) => s.id === sub.id)?.conversationId,
+      'conv-ui-takeover'
+    );
+
+    lsAvailable = true;
+    const applyRes = await client.rpc(8, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_pending_rebind',
+        params: {
+          subscriptionId: sub.id,
+          action: 'apply',
+        },
+      },
+    });
+    assert.equal(applyRes.result?.structuredContent?.applied, true);
+    assert.equal(applyRes.result?.structuredContent?.pendingRebind, null);
+    assert.equal(
+      loadConfig(env.cfgPath).subscriptions.find((s) => s.id === sub.id)?.conversationId,
+      'conv-ui-queued-after-unavail'
+    );
   } finally {
     await client.close();
+    await new Promise((resolve) => lsServer.close(resolve));
     env.cleanup();
   }
 });

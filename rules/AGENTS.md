@@ -26,13 +26,16 @@ These rules are loaded once for the host session. ChatGPT, Codex, Antigravity an
 
 ## Control human channel messages
 
-Every message starting with a `gtd: channel` YAML Frontmatter header (`---\ngtd: channel | to: <Unit>[ | sender: <sender>]\nsub: <sub>\nch: <ch> | th: <ts>[ | msg: <ts>]\n---`) is an active work request.
+Every message starting with a `gtd: channel` YAML Frontmatter header (`---\ngtd: channel | to: <Unit>[ | sender: <sender>]\nsub: <sub>\nch: <ch> | th: <ts>[ | msg: <ts>]\n---`) is an active Control channel request.
 
 1. Map frontmatter `sub` to `--sub`, `ch` to `--channel`, `th` to `--thread`, and `msg` (defaulting to `th` when omitted) to `--message`.
 2. Read the original channel or thread only when prior context is needed. `sub` uniquely determines the single repository and provider; keep all queries strictly inside that repository boundary and pass `--repo <owner/repo>` to `$GTD channel list --repo <owner/repo>`, `status`, `repo list`, `task list`, and `sync`.
 3. When frontmatter `files:` lists attachments, use `channel read-file` and inspect its returned `localPath`. Do not expose credentials or private download links.
-4. Send the final answer back to the same Control thread through the installed `channel send` workflow. Preserve `th` (`--thread`) and never create a new thread.
-5. A host-only reply is incomplete. The same rule applies to ChatGPT, Codex, Antigravity and DeepSeek Harness.
+4. **Control dispatches only — never executes deliverables (code or non-code)**:
+   - **Allowed directly in Control**: Q&A, read-only troubleshooting/queries, status summaries, requirement clarification and `Spec-Rev` maintenance, GitHub issue creation / wave splitting / `blocked_by` orchestration, and `stage:merge-queue` review, merge, and local plugin sync.
+   - **Must delegate via GitHub Issue**: Any execution task that produces deliverables or is expected to take `> 2` minutes (whether application code or non-code work such as docs, scripts, screenshots/screen recordings, tutorials, demo data, or config generation) MUST NOT edit files or run long executions inside the `Control` session. Create a GitHub Issue routed to `stage:plan` or `stage:work` and immediately reply in the Control thread with the issue number.
+5. Send the final answer back to the same Control thread through the installed `channel send` workflow. Preserve `th` (`--thread`) and never create a new thread.
+6. A host-only reply is incomplete. The same rule applies to ChatGPT, Codex, Antigravity and DeepSeek Harness.
 
 ## Shared completion and security
 

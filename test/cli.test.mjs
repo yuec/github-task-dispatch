@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { CLI_COMMANDS, runCli } from '../src/cli/run-cli.mjs';
 import { setChannelSecret } from '../src/shared/channels/index.mjs';
 import { createDefaultConfig, loadConfig, normalizeConfig, saveConfig, upsertChannelAccount } from '../src/shared/config.mjs';
@@ -17,30 +18,50 @@ const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const BIN_PATH = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
 
-function runBin(args, { dataDir, env = {}, cwd = PROJECT_ROOT } = {}) {
+const execFileAsync = promisify(execFile);
+
+function buildCleanBinEnv(dataDir, env = {}) {
   const cleanEnv = { ...process.env };
   for (const key of [
     'ANTIGRAVITY_CONVERSATION_ID',
+    'ANTIGRAVITY_LS_ADDRESS',
+    'ANTIGRAVITY_CSRF_TOKEN',
+    'ANTIGRAVITY_PROJECT_ID',
     'CLAUDE_CODE_SESSION_ID',
     'CODEX_THREAD_ID',
     'GTD_CONVERSATION_ID',
     'MCP_CONVERSATION_ID',
     'GTD_HOST',
+    'GTD_HOST_ID',
   ]) {
     if (!Object.prototype.hasOwnProperty.call(env, key)) {
       delete cleanEnv[key];
     }
   }
+  return {
+    ...cleanEnv,
+    ...(dataDir ? { GITHUB_TASK_DISPATCH_DATA_DIR: dataDir } : {}),
+    GITHUB_TASK_DISPATCH_GH_BIN: '/nonexistent/gh',
+    GITHUB_TASK_DISPATCH_CODEX_BIN: '/nonexistent/codex',
+    ...env,
+  };
+}
+
+function runBin(args, { dataDir, env = {}, cwd = PROJECT_ROOT } = {}) {
   const stdout = execFileSync(process.execPath, [BIN_PATH, ...args], {
     cwd,
-    env: {
-      ...cleanEnv,
-      ...(dataDir ? { GITHUB_TASK_DISPATCH_DATA_DIR: dataDir } : {}),
-      GITHUB_TASK_DISPATCH_GH_BIN: '/nonexistent/gh',
-      ...env,
-    },
+    env: buildCleanBinEnv(dataDir, env),
     encoding: 'utf8',
     stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  return stdout;
+}
+
+async function runBinAsync(args, { dataDir, env = {}, cwd = PROJECT_ROOT } = {}) {
+  const { stdout } = await execFileAsync(process.execPath, [BIN_PATH, ...args], {
+    cwd,
+    env: buildCleanBinEnv(dataDir, env),
+    encoding: 'utf8',
   });
   return stdout;
 }
@@ -181,8 +202,42 @@ test('CLI help and error handling cover root, group, and invalid invocations', a
   }
 });
 
-test('CLI covers repo, config, factory preset, role, window, task, channel, and status workflows', () => {
+test('CLI covers repo, config, factory preset, role, window, task, channel, and status workflows', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-cli-e2e-'));
+  let lsAvailable = true;
+  const lsServer = http.createServer((req, res) => {
+    req.resume();
+    if (!lsAvailable) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 'unavailable' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ conversations: [] }));
+  });
+  await new Promise((resolve) => lsServer.listen(0, '127.0.0.1', resolve));
+  const lsEnv = {
+    ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsServer.address().port}`,
+    ANTIGRAVITY_CSRF_TOKEN: 'cli-mock-csrf',
+  };
+  const fakeCodexBin = path.join(dataDir, 'fake-codex-bin.mjs');
+  fs.writeFileSync(
+    fakeCodexBin,
+    `#!${process.execPath}
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'thread/list') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { data: [] } }) + '\\n');
+  } else {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  }
+});
+`,
+    { mode: 0o755 }
+  );
   try {
     // 1. config update
     const cfgRes = JSON.parse(
@@ -269,12 +324,33 @@ test('CLI covers repo, config, factory preset, role, window, task, channel, and 
     assert.equal(bindRes.host, 'antigravity');
     assert.equal(bindRes.windowMode, 'per-role');
 
-    const codexBindRes = JSON.parse(
-      runBin(['window', 'bind', '--sub', 'sub:acme__cli-repo:coder'], {
+    // Unavailable Antigravity LS fails closed and queues pendingRebind without overwriting active binding
+    lsAvailable = false;
+    const queuedCodexBindRes = JSON.parse(
+      await runBinAsync(['window', 'bind', '--sub', 'sub:acme__cli-repo:coder'], {
         dataDir,
-        env: { CODEX_THREAD_ID: 'codex-thread-cli-2' },
+        env: { CODEX_THREAD_ID: 'codex-thread-cli-2', ...lsEnv },
       })
     );
+    assert.equal(queuedCodexBindRes.pending, true);
+    assert.equal(queuedCodexBindRes.conversationId, '');
+    assert.equal(queuedCodexBindRes.pendingRebind?.targetConversationId, 'codex-thread-cli-2');
+    assert.equal(queuedCodexBindRes.pendingRebind?.targetHostId, 'codex');
+    const coderDuringUnavail = loadConfig(path.join(dataDir, 'config.json')).subscriptions.find(
+      (s) => s.id === 'sub:acme__cli-repo:coder'
+    );
+    assert.equal(coderDuringUnavail?.conversationId, 'conv-cli-auto-1');
+    assert.equal(coderDuringUnavail?.hostId, 'antigravity');
+
+    // Idle Antigravity LS allows immediate switch to Codex and clears pendingRebind
+    lsAvailable = true;
+    const codexBindRes = JSON.parse(
+      await runBinAsync(['window', 'bind', '--sub', 'sub:acme__cli-repo:coder'], {
+        dataDir,
+        env: { CODEX_THREAD_ID: 'codex-thread-cli-2', ...lsEnv },
+      })
+    );
+    assert.equal(codexBindRes.pending, false);
     assert.equal(codexBindRes.conversationId, 'codex-thread-cli-2');
     assert.equal(codexBindRes.host, 'codex');
     assert.equal(codexBindRes.windowMode, 'per-role');
@@ -282,8 +358,10 @@ test('CLI covers repo, config, factory preset, role, window, task, channel, and 
     const ephRes = JSON.parse(
       runBin(['window', 'bind', '--sub', 'sub:acme__cli-repo:coder', '--mode', 'ephemeral'], {
         dataDir,
+        env: { GITHUB_TASK_DISPATCH_CODEX_BIN: fakeCodexBin },
       })
     );
+    assert.equal(ephRes.pending, false);
     assert.equal(ephRes.windowMode, 'ephemeral');
     assert.equal(ephRes.conversationId, '');
 
@@ -522,6 +600,7 @@ test('CLI covers repo, config, factory preset, role, window, task, channel, and 
       assert.equal(CLI_COMMANDS.includes(ctrlCmd), true, `CLI_COMMANDS missing ${ctrlCmd}`);
     }
   } finally {
+    await new Promise((resolve) => lsServer.close(resolve));
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

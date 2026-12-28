@@ -119,7 +119,7 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime, 
           repo: args.repo || '',
         });
         let localConversations = [];
-        const livenessProbe =
+        let livenessProbe =
           String(hostAdapter?.capabilities?.livenessProbe || stateRuntime?.livenessProbe || '')
             .trim()
             .toLowerCase() || 'none';
@@ -130,7 +130,15 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime, 
           livenessProbe === 'api' &&
           typeof stateRuntime?.resolveHostSessionsSnapshot === 'function'
         ) {
-          localConversations = await stateRuntime.resolveHostSessionsSnapshot(db, { forceRefresh: true });
+          const sessionsSnap = await stateRuntime.resolveHostSessionsSnapshot(db, { forceRefresh: true });
+          if (Array.isArray(sessionsSnap)) {
+            localConversations = sessionsSnap;
+          } else if (sessionsSnap && typeof sessionsSnap === 'object') {
+            if (sessionsSnap.available === false) {
+              livenessProbe = 'none';
+            }
+            localConversations = Array.isArray(sessionsSnap.sessions) ? sessionsSnap.sessions : [];
+          }
         }
         const authTarget = resolveReplyAuthTargetFromDb({
           db,

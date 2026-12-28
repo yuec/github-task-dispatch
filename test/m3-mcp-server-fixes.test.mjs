@@ -224,6 +224,14 @@ test('P0-3 & P1-2: ui_bind_conversation and all 8 ui_* handlers preserve caller 
       assert.ok(n.length <= 30, `Tool name too long: ${n}`);
     }
 
+    // Release seeded occupancy before testing immediate ui_bind_conversation on idle target
+    const preReleaseRes = await client.rpc(9, 'tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_release_slot', params: { repo: 'acme/app', number: 10 } },
+    });
+    assert.equal(preReleaseRes.result?.isError, undefined);
+    assert.equal(preReleaseRes.result?.structuredContent?.state?.currentConversationId, 'conv-host-A');
+
     // 2. ui_bind_conversation targeting conv-target-B must keep caller currentConversationId = conv-host-A
     const bindTargetRes = await client.rpc(3, 'tools/call', {
       name: 'ui_action',

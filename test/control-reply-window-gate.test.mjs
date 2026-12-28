@@ -3389,23 +3389,30 @@ test('Local & Paired Thin Client + Center (AC-1..AC-3): issueNumber anchor resol
     },
   });
 
+  let livenessRefreshCount = 0;
+  let workerRunState = 'RUN_STATE_IDLE';
+  let workerUpdateTime = new Date(now - 300_000).toISOString();
+  let sessionsAvailable = true;
   const apiHostAdapter = {
     id: 'antigravity',
     capabilities: { livenessProbe: 'api', dispatchTransport: 'cli-session' },
     parseConversationId: (v) => String(v || ''),
     extractMetaConversationId: (meta) => String(meta?.conversationId || ''),
+    listSessions: async () => {
+      livenessRefreshCount += 1;
+      if (!sessionsAvailable) return { available: false, sessions: [] };
+      return {
+        available: true,
+        sessions: [{ id: 'conv-local-worker', runState: workerRunState, updateTime: workerUpdateTime }],
+      };
+    },
   };
-  let livenessRefreshCount = 0;
   const localRuntime = createStateRuntime({
     hostAdapter: apiHostAdapter,
     sidecarWatch: { health: () => ({ running: true, status: 'ok', lastTickAt: now, lastError: '', updatedAt: now, stale: false }) },
     slackOAuthManager: { getStatus: () => null },
     server: null,
   });
-  localRuntime.resolveHostSessionsSnapshot = async () => {
-    livenessRefreshCount += 1;
-    return [{ id: 'conv-local-worker', runState: 'RUN_STATE_IDLE', updateTime: new Date(now - 300_000).toISOString() }];
-  };
 
   const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
   process.env.GITHUB_TASK_DISPATCH_DATA_DIR = localEnv.dir;
@@ -3420,6 +3427,16 @@ test('Local & Paired Thin Client + Center (AC-1..AC-3): issueNumber anchor resol
     hostAdapter: apiHostAdapter,
   });
   const localSend = localHandlers.get('ui_channel_send_message');
+
+  // A1b. Other window + explicit threadId on stalled #297 with real stateRuntime snapshot -> CONTROL_WINDOW_REQUIRED
+  const explicitStalledReject = JSON.parse(
+    (await localSend(
+      { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', threadId: '1700.297', text: 'reject explicit stalled' },
+      { _gtdIdentifyNonce: 'pane-ia-rej-exp-297', _meta: { conversationId: 'conv-local-other' } }
+    )).content[0].text
+  );
+  assert.equal(explicitStalledReject.ok, false);
+  assert.equal(explicitStalledReject.code, 'CONTROL_WINDOW_REQUIRED');
 
   // A1. Other window + issueNumber=296 (human-gate) / 297 (stalled) / 300 (PR -> #296) -> CONTROL_WINDOW_REQUIRED, 0 Slack posts
   for (const num of [296, 297, 300]) {
@@ -3513,6 +3530,51 @@ test('Local & Paired Thin Client + Center (AC-1..AC-3): issueNumber anchor resol
   assert.equal(localAssistantCli.ok, true);
   assert.equal(slackPosts.length, 9);
   assert.equal(slackPosts[8].thread_ts, '1700.296');
+
+  // A4. Worker resumes running -> stalled #297 unlocks for both explicit threadId and issueNumber-only, while #296 human-gate stays gated
+  workerRunState = 'RUN_STATE_RUNNING';
+  workerUpdateTime = new Date(Date.now()).toISOString();
+  const recoveredExplicit = JSON.parse(
+    (await localSend(
+      { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', threadId: '1700.297', text: 'recovered explicit' },
+      { _gtdIdentifyNonce: 'pane-ia-rec-exp', _meta: { conversationId: 'conv-local-other' } }
+    )).content[0].text
+  );
+  assert.equal(recoveredExplicit.ok, true);
+  assert.equal(slackPosts.length, 10);
+  assert.equal(slackPosts[9].thread_ts, '1700.297');
+
+  const recoveredIssueOnly = JSON.parse(
+    (await localSend(
+      { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', repo: 'acme/app', issueNumber: 297, text: 'recovered issueOnly' },
+      { _gtdIdentifyNonce: 'pane-ia-rec-iss', _meta: { conversationId: 'conv-local-other' } }
+    )).content[0].text
+  );
+  assert.equal(recoveredIssueOnly.ok, true);
+  assert.equal(slackPosts.length, 11);
+  assert.equal(slackPosts[10].thread_ts, '1700.297');
+
+  const humanGateStillLocked = JSON.parse(
+    (await localSend(
+      { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', repo: 'acme/app', issueNumber: 296, text: 'still gated' },
+      { _gtdIdentifyNonce: 'pane-ia-rec-296', _meta: { conversationId: 'conv-local-other' } }
+    )).content[0].text
+  );
+  assert.equal(humanGateStillLocked.ok, false);
+  assert.equal(humanGateStillLocked.code, 'CONTROL_WINDOW_REQUIRED');
+  assert.equal(slackPosts.length, 11);
+
+  // A5. Unavailable liveness snapshot ({ available: false, sessions: [] }) still enforces human-gate #296 without throwing
+  sessionsAvailable = false;
+  const unavailHumanGate = JSON.parse(
+    (await localSend(
+      { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', repo: 'acme/app', issueNumber: 296, text: 'still gated when unavail' },
+      { _gtdIdentifyNonce: 'pane-ia-unavail-296', _meta: { conversationId: 'conv-local-other' } }
+    )).content[0].text
+  );
+  assert.equal(unavailHumanGate.ok, false);
+  assert.equal(unavailHumanGate.code, 'CONTROL_WINDOW_REQUIRED');
+  assert.equal(slackPosts.length, 11);
 
   // --- Part B: Paired Center + Codex Thin Client + Antigravity Thin Client ---
   const centerEnv = makeTempEnv('gtd-ia-center-');
@@ -3684,7 +3746,7 @@ test('Local & Paired Thin Client + Center (AC-1..AC-3): issueNumber anchor resol
     assert.equal(st.result?.structuredContent?.controlOnline, true);
   }
 
-  // B1. Bound Codex Control window + issueNumber=296 / 297 / 300 (no threadId) -> ok, delivers to original Worker thread (slackPosts 9..11)
+  // B1. Bound Codex Control window + issueNumber=296 / 297 / 300 (no threadId) -> ok, delivers to original Worker thread (slackPosts 11..13)
   for (const [idx, [num, expectedThread]] of [[296, '1700.296'], [297, '1700.297'], [300, '1700.296']].entries()) {
     const res = await codexMcp.rpc(220 + idx, 'tools/call', {
       name: 'ui_channel_action',
@@ -3702,9 +3764,9 @@ test('Local & Paired Thin Client + Center (AC-1..AC-3): issueNumber anchor resol
       },
     });
     assert.equal(res.result?.structuredContent?.ok, true, `Bound Codex issueNumber=${num} failed: ${JSON.stringify(res.result)}`);
-    assert.equal(slackPosts.length, 10 + idx);
-    assert.equal(slackPosts[9 + idx].channel, 'C_WORKER');
-    assert.equal(slackPosts[9 + idx].thread_ts, expectedThread);
+    assert.equal(slackPosts.length, 12 + idx);
+    assert.equal(slackPosts[11 + idx].channel, 'C_WORKER');
+    assert.equal(slackPosts[11 + idx].thread_ts, expectedThread);
   }
 
   // B2. Other Codex window & Remote Antigravity window + issueNumber=296 / 297 / 300 -> CONTROL_WINDOW_REQUIRED, 0 Slack posts
@@ -3745,7 +3807,7 @@ test('Local & Paired Thin Client + Center (AC-1..AC-3): issueNumber anchor resol
     assert.equal(remoteAgy.result?.structuredContent?.ok, false);
     assert.equal(remoteAgy.result?.structuredContent?.code, 'CONTROL_WINDOW_REQUIRED');
   }
-  assert.equal(slackPosts.length, 12);
+  assert.equal(slackPosts.length, 14);
 
   // B3. Unanchored issueNumber=999 (even human-gate), anchored non-todo issueNumber=100, and targetIssueNumber-only MUST NOT open Thin Client write -> CONTROL_WRITE_PENDING
   for (const [idx, params] of [
@@ -3783,5 +3845,5 @@ test('Local & Paired Thin Client + Center (AC-1..AC-3): issueNumber anchor resol
     },
   });
   assert.equal(repoMismatchRes.result?.structuredContent?.ok, false);
-  assert.equal(slackPosts.length, 12);
+  assert.equal(slackPosts.length, 14);
 });

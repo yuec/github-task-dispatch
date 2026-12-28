@@ -203,7 +203,7 @@ function resolveClusterStateOrInit(db, conn, identity, clusterId) {
   return existing;
 }
 
-function buildRouteTable(conn, instanceBootId, routes, { db = null, events, configPath, keepaliveIntervalMs, centerHostId = '', liveness = null }) {
+function buildRouteTable(conn, instanceBootId, routes, { db = null, events, configPath, keepaliveIntervalMs, centerHostId = '', liveness = null, centerLivenessProbe = 'none' }) {
   const routeTable = new Map();
 
   routeTable.set('GET /v1/health', {
@@ -496,6 +496,8 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
           scopeKey: requestedScopeKey,
           nowMs,
           rawCfg,
+          senderNodeId: ctx.senderNodeId,
+          centerNodeId: ctx.clusterState.centerNodeId,
         });
         const scope = requestedScopeKey
           ? buildSanitizedScopeProjection(connOrDb, configPath, requestedScopeKey, nowMs, {
@@ -529,14 +531,7 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
         const safeError = err?.code === 'CONFIG_READ_ERROR'
           ? String(err.message || 'Failed to read config file')
           : sanitizeProjectionText(String(err?.message || err), { extraPrefixes });
-        return {
-          status: Number(err?.status) || 500,
-          body: {
-            ok: false,
-            code: err?.code || 'CONFIG_READ_ERROR',
-            error: safeError,
-          },
-        };
+        return { status: Number(err?.status) || 500, body: { ok: false, code: err?.code || 'CONFIG_READ_ERROR', error: safeError } };
       }
     },
   });
@@ -559,8 +554,10 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
     handler: createScopesCheckHandler({ configPath }),
   });
 
-  registerControlMutationRoutes(routeTable, { conn, db, events, configPath, instanceBootId, centerHostId, getLivenessSnapshot: liveness ? () => liveness.getCachedSnapshot() : null });
-  registerControlChannelRoutes(routeTable, { conn, db, events, configPath, instanceBootId, centerHostId, getLivenessSnapshot: liveness ? () => liveness.getCachedSnapshot() : null, getLivenessSnapshotFresh: liveness ? () => liveness.refresh({ force: true }) : null });
+  const getLivenessSnapshot = liveness ? () => liveness.getCachedSnapshot() : null;
+  const routeDeps = { conn, db, events, configPath, instanceBootId, centerHostId, getLivenessSnapshot };
+  registerControlMutationRoutes(routeTable, { ...routeDeps, getLiveLivenessSnapshot: liveness ? () => liveness.getSnapshot() : null, centerLivenessProbe });
+  registerControlChannelRoutes(routeTable, { ...routeDeps, getLivenessSnapshotFresh: liveness ? () => liveness.refresh({ force: true }) : null });
 
   const extraEntries = routes instanceof Map ? [...routes.entries()] : Object.entries(routes || {});
   for (const [rawKey, entry] of extraEntries) {
@@ -648,6 +645,7 @@ export async function createControlServer({
     keepaliveIntervalMs,
     centerHostId: cleanCenterHostId,
     liveness,
+    centerLivenessProbe: hostAdapter?.capabilities?.livenessProbe || 'none',
   });
 
   let boundPort = 0;

@@ -98,7 +98,7 @@ export function normalizeConversationId(raw) {
   return val;
 }
 
-function normalizeStringArray(arr, { lower = false } = {}) {
+export function normalizeStringArray(arr, { lower = false } = {}) {
   if (!Array.isArray(arr)) return [];
   const out = [];
   const seen = new Set();

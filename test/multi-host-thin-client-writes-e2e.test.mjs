@@ -368,17 +368,6 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
     updated_at_ms: nowMs,
     synced_at: nowMs,
   }, nowMs);
-  db.acquireOccupancy({
-    scopeKey: SCOPE_ALPHA,
-    repo: 'acme/alpha',
-    number: 102,
-    subscriptionId: 'sub:alpha:worker',
-    memberId: 'worker-a',
-    slot: 'default',
-    unit: 'Worker-A',
-    eventKey: 'evt-occ-102',
-    nowMs,
-  });
 
   const server = await createControlServer({
     db,
@@ -954,6 +943,17 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
   // =========================================================================
   // 3. 边界-1: ui_release_slot, ui_wait_handshake(scopeKey), cross-repo displacement, ui_delete_subscription, ui_apply_preset, 413 PAYLOAD_TOO_LARGE
   // =========================================================================
+  db.acquireOccupancy({
+    scopeKey: SCOPE_ALPHA,
+    repo: 'acme/alpha',
+    number: 102,
+    subscriptionId: 'sub:alpha:worker',
+    memberId: 'worker-a',
+    slot: 'default',
+    unit: 'Worker-A',
+    eventKey: 'evt-occ-102',
+    nowMs: Date.now(),
+  });
   const relRes = parseToolBody(
     await handleThinClientUiAction({
       action: 'ui_release_slot',

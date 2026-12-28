@@ -1,6 +1,10 @@
+import { collectProjectionPathPrefixes, sanitizeProjectionText } from '../../control/state-projection.mjs';
 import { loadConfig, normalizeConversationId } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
 import { watchHandshakeSignals } from '../../shared/handshake-events.mjs';
+import { getBindEventRecord } from '../../shared/operations/handshake-store.mjs';
+import { getPendingRebind, sanitizePendingRebindRecord } from '../../shared/operations/pending-rebinds.mjs';
+import { getConfigPath } from '../../shared/paths.mjs';
 import { getIdentifyNonceResult, normalizeIdentifyNonce } from '../../shared/operations/session.mjs';
 import { jsonToolResponse } from '../mcp-utils.mjs';
 
@@ -119,28 +123,65 @@ export function createHandshakeWaitCoordinator({
         }
 
         const cfg = getConfig();
-        const lastBindEvent = db.getKv('last_bind_event', null);
+        const centerNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
+        const pendingRebind = getPendingRebind(db, { subscriptionId, memberId });
+        if (pendingRebind && Number(pendingRebind.requestedAtMs || 0) >= startedAt) {
+          const extraPrefixes = collectProjectionPathPrefixes(db?.conn || db, getConfigPath(), cfg);
+          const safePending = sanitizePendingRebindRecord(pendingRebind, {
+            senderNodeId: centerNodeId,
+            centerNodeId,
+            allowStandaloneLocal: !centerNodeId,
+            sanitizeReasonFn: (text) => sanitizeProjectionText(text, { extraPrefixes }),
+          });
+          return {
+            action: 'bind',
+            pending: true,
+            pendingRebind: safePending,
+            conversationId: normalizeConversationId(safePending?.targetConversationId || ''),
+            cfg,
+          };
+        }
+
+        const bindEvt = getBindEventRecord(db, { subscriptionId, memberId });
         const targetSub = (cfg.subscriptions || []).find((s) => s.id === subscriptionId);
-        const currentConvId = memberId
-          ? (targetSub?.poolMembers || []).find((m) => m.memberId === memberId)?.conversationId || ''
-          : targetSub?.conversationId || '';
+        const targetMember = memberId
+          ? (targetSub?.poolMembers || []).find((m) => m.memberId === memberId)
+          : null;
+        const currentConvId = targetMember
+          ? targetMember.conversationId || ''
+          : memberId
+            ? ''
+            : targetSub?.conversationId || '';
         const matchedBindEvent = Boolean(
-          lastBindEvent &&
-            lastBindEvent.subscriptionId === subscriptionId &&
-            (lastBindEvent.memberId || '') === memberId &&
-            Number(lastBindEvent.boundAt || 0) >= startedAt &&
-            Boolean(lastBindEvent.conversationId)
+          bindEvt &&
+            bindEvt.subscriptionId === subscriptionId &&
+            (bindEvt.memberId || '') === memberId &&
+            Number(bindEvt.boundAt || 0) >= startedAt &&
+            (Boolean(bindEvt.conversationId) || bindEvt.noop === true)
         );
         if (!((currentConvId && currentConvId !== prevConvId) || matchedBindEvent)) {
           return null;
         }
-        const finalId = normalizeConversationId(
-          currentConvId || lastBindEvent?.conversationId || ''
-        );
+        const targetOwner = String(
+          targetMember?.nodeId || targetSub?.nodeId || bindEvt?.nodeId || centerNodeId || ''
+        ).trim();
+        const isLocalOwner =
+          (Boolean(centerNodeId) && targetOwner === centerNodeId) ||
+          (!centerNodeId && !targetOwner);
+        const finalId = isLocalOwner
+          ? normalizeConversationId(currentConvId || bindEvt?.conversationId || '')
+          : '';
+        const safeBindEvent = bindEvt
+          ? {
+              ...bindEvt,
+              conversationId: isLocalOwner ? String(bindEvt.conversationId || '') : '',
+            }
+          : null;
         return {
           action: 'bind',
+          pending: false,
           conversationId: finalId,
-          lastBindEvent,
+          lastBindEvent: safeBindEvent,
           cfg,
         };
       };
@@ -172,10 +213,24 @@ export function createHandshakeWaitCoordinator({
           ...(stateNonce ? { identifyNonce: stateNonce } : {}),
           conversationTitles,
         });
+        if (match.pending) {
+          return {
+            matched: true,
+            timedOut: false,
+            cancelled: false,
+            pending: true,
+            pendingRebind: match.pendingRebind,
+            action: 'bind',
+            conversationId: match.conversationId,
+            state,
+          };
+        }
         return {
           matched: true,
           timedOut: false,
           cancelled: false,
+          pending: false,
+          ...(match.lastBindEvent?.noop ? { noop: true } : {}),
           action: 'bind',
           conversationId: match.conversationId,
           lastBindEvent: match.lastBindEvent,
