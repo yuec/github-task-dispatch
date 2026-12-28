@@ -126,18 +126,18 @@ export async function promotePendingRebind({
       };
     }
 
-    if (
-      isBindingTargetBusy({
-        conn: sqlConn,
-        subscription: existingSub,
-        member: existingMember,
-        centerNodeId: cleanCenterNodeId,
-        nowMs: lockNowMs,
-        livenessProbe,
-        livenessAvailable,
-        localConversations,
-      })
-    ) {
+    const busyCheckArgs = {
+      conn: sqlConn,
+      subscription: existingSub,
+      member: existingMember,
+      centerNodeId: cleanCenterNodeId,
+      nowMs: lockNowMs,
+      livenessProbe,
+      livenessAvailable,
+      localConversations,
+    };
+
+    if (isBindingTargetBusy(busyCheckArgs)) {
       return { promoted: false, deferred: true, reason: 'target_busy', pendingRebind };
     }
 
@@ -197,12 +197,17 @@ export async function promotePendingRebind({
       scopePatch: norm.bindScopePatch,
       fallbackNodeId: String(pendingRebind.targetNodeId || '').trim(),
       fallbackHostId: String(pendingRebind.targetHostId || '').trim(),
-      actorNodeId: pendingRebind.requestedByNodeId || '',
       cleanCenterNodeId,
       cleanCenterHostId,
       expectedPendingRevision: pendingRebind.revision,
+      recheckBusyInTx: true,
+      busyCheckArgs,
       lockNowMs,
     });
+
+    if (committed.busyInTx) {
+      return { promoted: false, deferred: true, reason: 'target_busy', pendingRebind: committed.existingPending || pendingRebind };
+    }
 
     return {
       promoted: true,

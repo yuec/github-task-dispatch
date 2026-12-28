@@ -111,13 +111,6 @@ async function executeRoleBind({
   }
 
   const centerNodeId = ctx.clusterState.centerNodeId;
-  const reclaimed = reclaimStalePaneDispatchClaimsWithRows(conn, Date.now());
-  for (const row of reclaimed.rows || []) {
-    if (row.status === 'pending_pane') {
-      publishDispatchQueued(events, row, centerNodeId);
-    }
-  }
-
   const effectiveProbe = String(centerLivenessProbe || '').trim().toLowerCase() === 'api' ? 'api' : 'none';
   let livenessAvailable = true;
   let localConversations = [];
@@ -151,9 +144,17 @@ async function executeRoleBind({
     livenessProbe: effectiveProbe,
     livenessAvailable,
     localConversations,
+    beforeBusyCheck: ({ scopeKey, nowMs }) =>
+      reclaimStalePaneDispatchClaimsWithRows(conn, nowMs, { scopeKey }),
     reason: typeof payload.reason === 'string' ? payload.reason : '',
     events,
   });
+
+  for (const row of result.beforeBusyCheckResult?.rows || []) {
+    if (row.status === 'pending_pane') {
+      publishDispatchQueued(events, row, centerNodeId);
+    }
+  }
 
   const { directoryHash, scope } = buildScopeAndDirectory(conn, db, configPath, result.targetScopeKey, {
     senderNodeId: ctx.senderNodeId,
@@ -193,6 +194,21 @@ async function executeRoleBind({
     };
   }
 
+  const rawCfg = loadControlConfigStrict(configPath);
+  const extraPrefixes = collectProjectionPathPrefixes(conn, configPath, rawCfg);
+  const effectiveOwnerNode = String(result.effectiveNodeId || centerNodeId || '').trim();
+  const isLocalOwner = Boolean(ctx.senderNodeId) && effectiveOwnerNode === ctx.senderNodeId;
+  const safeDisplaced = (result.displaced || []).map((d) => ({
+    ...d,
+    ...(d?.label !== undefined ? { label: sanitizeProjectionText(d.label, { extraPrefixes }) } : {}),
+  }));
+  const safeLastBindEvent = result.lastBindEvent
+    ? {
+        ...result.lastBindEvent,
+        conversationId: isLocalOwner ? String(result.lastBindEvent.conversationId || '') : '',
+      }
+    : null;
+
   return {
     status: 200,
     body: {
@@ -205,10 +221,10 @@ async function executeRoleBind({
       memberId: result.resolvedMemberId,
       unit: result.member?.unit || result.subscription.unit,
       windowMode: result.effectiveWindowMode,
-      conversationId: result.cleanConvId,
+      conversationId: isLocalOwner ? result.cleanConvId : '',
       hostId: result.effectiveHostId,
-      displaced: result.displaced || [],
-      lastBindEvent: result.lastBindEvent,
+      displaced: safeDisplaced,
+      lastBindEvent: safeLastBindEvent,
       controlEpoch: ctx.clusterState.controlEpoch,
       saltEpoch: ctx.clusterState.saltEpoch,
       instanceBootId,

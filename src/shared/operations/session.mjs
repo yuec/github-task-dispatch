@@ -436,6 +436,9 @@ export async function opBindConversation(
   const mode = windowMode || '';
   const isClearingMode = mode === 'ephemeral' || mode === 'unbind';
   const cleanHost = normalizeHostAdapter(host);
+  const resolvedAdapter =
+    hostAdapter || (cleanHost ? getHostAdapter(cleanHost) : resolveProjectHostAdapter(null, '', env));
+  const resolvedHostId = resolvedAdapter?.id || '';
   const convId = isClearingMode ? '' : normalizeConversationId(conversationId || '');
   if (!isClearingMode && !convId) {
     throw new Error(
@@ -446,27 +449,34 @@ export async function opBindConversation(
   const detectedProjectId =
     !isClearingMode && convId && !skipFsProbe
       ? explicitProjectId ||
-        (await resolveHostProjectId({ hostAdapter, host: cleanHost, conversationId: convId, env }))
+        (await resolveHostProjectId({ hostAdapter: resolvedAdapter, host: cleanHost, conversationId: convId, env }))
       : '';
   const targetConfigPath = configPath || getConfigPath();
   const centerNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
+  const readCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : normalizeConfig(cfg || {});
+  const curSub = (readCfg.subscriptions || []).find((s) => s.id === String(subscriptionId || '').trim());
+  const cleanMemberArg = String(memberId || '').trim();
+  const curMem =
+    cleanMemberArg && curSub?.poolMembers
+      ? curSub.poolMembers.find(
+          (m) => m.memberId === cleanMemberArg || m.unit?.toLowerCase() === cleanMemberArg.toLowerCase()
+        )
+      : null;
+  const curHostId = String(curMem?.hostId || curSub?.hostId || '').trim();
 
   let effectiveHostId = hostId;
-  if (effectiveHostId === undefined && hostAdapter?.id) {
+  if (effectiveHostId === undefined && resolvedHostId) {
     const cleanNodeArg = nodeId !== undefined ? String(nodeId || '').trim() : '';
     const isLocalNodeArg =
       nodeId !== undefined
         ? !cleanNodeArg || (Boolean(centerNodeId) && cleanNodeArg === centerNodeId)
         : true;
     if (!isClearingMode && isLocalNodeArg) {
-      effectiveHostId = hostAdapter.id;
+      effectiveHostId = resolvedHostId;
     } else if (isClearingMode && isLocalNodeArg) {
-      const readCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : normalizeConfig(cfg || {});
-      const sub = (readCfg.subscriptions || []).find((s) => s.id === String(subscriptionId || '').trim());
-      const mem = memberId && sub?.poolMembers ? sub.poolMembers.find((m) => m.memberId === memberId) : null;
-      const curOwner = String(mem?.nodeId || sub?.nodeId || '').trim();
+      const curOwner = String(curMem?.nodeId || curSub?.nodeId || '').trim();
       if (!curOwner || (centerNodeId && curOwner === centerNodeId)) {
-        effectiveHostId = hostAdapter.id;
+        effectiveHostId = resolvedHostId;
       }
     }
   }
@@ -475,10 +485,15 @@ export async function opBindConversation(
   let resolvedAvailable = livenessAvailable;
   let resolvedConvs = localConversations;
   if (resolvedProbe === undefined) {
-    if (hostAdapter?.capabilities?.livenessProbe === 'api' && typeof hostAdapter?.listSessions === 'function') {
+    const targetMatchesAdapter = !curHostId || !resolvedHostId || curHostId === resolvedHostId;
+    if (
+      targetMatchesAdapter &&
+      resolvedAdapter?.capabilities?.livenessProbe === 'api' &&
+      typeof resolvedAdapter?.listSessions === 'function'
+    ) {
       resolvedProbe = 'api';
       try {
-        const snap = await hostAdapter.listSessions({ pageSize: 50, timeoutMs: 800, env });
+        const snap = await resolvedAdapter.listSessions({ pageSize: 50, timeoutMs: 800, env });
         resolvedAvailable = snap?.available === true;
         resolvedConvs = Array.isArray(snap?.sessions) ? snap.sessions : [];
       } catch {
@@ -506,9 +521,9 @@ export async function opBindConversation(
     ...(effectiveHostId !== undefined ? { hostId: effectiveHostId } : {}),
     host: cleanHost,
     centerNodeId,
-    centerHostId: hostAdapter?.id || '',
+    centerHostId: resolvedHostId,
     requestedByNodeId: String(nodeId || centerNodeId || '').trim(),
-    requestedByHostId: String(effectiveHostId || hostAdapter?.id || cleanHost || '').trim(),
+    requestedByHostId: String(effectiveHostId || resolvedHostId || cleanHost || '').trim(),
     nonce: cleanNonce,
     allowNonce: Boolean(cleanNonce),
     omitWorkspaceFields: skipFsProbe,

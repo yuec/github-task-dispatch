@@ -1,3 +1,4 @@
+import { collectProjectionPathPrefixes, sanitizeProjectionText } from '../control/state-projection.mjs';
 import { buildAgentStatesForRepo } from '../shared/agent-state.mjs';
 import {
   computeSlackScopeGap,
@@ -407,11 +408,14 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
     const cs = cfg?.controlServer || {};
     const controlServer = { enabled: Boolean(cs.enabled), host: String(cs.host || '127.0.0.1'), port: Number(cs.port ?? 0), displayName: String(cs.displayName || '') };
     const pairedPeersCount = typeof db?.listTrustedPeers === 'function' ? db.listTrustedPeers().length : 0;
+    const extraPrefixes = collectProjectionPathPrefixes(db?.conn || db, '', cfg);
     const pendingRebinds = projectSanitizedPendingRebinds(db, {
+      scopeKey: resolvedSessionScopeKey,
       allowedScopeKeys: configuredScopeKeys,
       centerNodeId: controlNodeId,
       senderNodeId: controlNodeId,
       redactRemote: false,
+      sanitizeReasonFn: (text) => sanitizeProjectionText(text, { extraPrefixes }),
     });
 
     return applyControlBindingProjection({

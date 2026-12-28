@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runCli } from '../src/cli/run-cli.mjs';
 import { createControlServer } from '../src/control/server.mjs';
 import { pinnedHttpsRequest } from '../src/control/tls-pin.mjs';
 import { cancelAllActiveHandshakeWaits, createHandshakeWaitCoordinator } from '../src/server/actions/handshake-wait.mjs';
@@ -871,4 +873,266 @@ test('AC-3: purge (deleteSubscriptionData, deleteRepoData, rescopeRepoData) and 
   deleteRepoData(db.conn, SCOPE_BETA, { subscriptionIds: [], nowMs });
   kv = db.getKv('pending_rebinds', {});
   assert.equal(kv['sub:beta:control:'], undefined);
+});
+
+test('AC-1/AC-2/AC-3 Judge regressions: CLI probe, cross-node redaction, local projection, monotonic rev, zero side-effects on 409/fail, remote clear host, prefix purge, and reject applyNow', async (t) => {
+  const { centerDir, cfgPath, alphaPath, db, center, nodeA, nodeB } = seedFixture(t);
+  useIsolatedDataDir(t, centerDir);
+  const { upsertSubscription, saveConfig } = await import('../src/shared/config.mjs');
+  const seededCfg = readDiskConfig(cfgPath);
+  const withShortSub = upsertSubscription(seededCfg, {
+    id: 'sub:alpha',
+    scopeKey: SCOPE_ALPHA,
+    repo: 'acme/alpha',
+    name: 'AlphaShort',
+    unit: 'Triage',
+    role: 'triage',
+    routeMode: 'per-role',
+    nodeId: nodeA.nodeId,
+    hostId: 'codex',
+    conversationId: 'conv-alpha-short',
+    enabled: true,
+  });
+  saveConfig(withShortSub.config, cfgPath);
+
+  // 1. CLI window bind probes Antigravity LS: RUNNING -> queue, unavailable -> queue, IDLE -> bind
+  let lsMode = 'running';
+  const lsSrv = http.createServer((req, res) => {
+    req.resume();
+    if (lsMode === 'unavailable') {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 'unavailable' }));
+      return;
+    }
+    const runState = lsMode === 'running' ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE';
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      conversations: [{ id: 'conv-plan-center-1', state: { runState } }],
+    }));
+  });
+  await new Promise((resolve) => lsSrv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => lsSrv.close(resolve)));
+  const cliEnv = {
+    ...process.env,
+    GITHUB_TASK_DISPATCH_DATA_DIR: centerDir,
+    GTD_HOST_ID: 'antigravity',
+    ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsSrv.address().port}`,
+    ANTIGRAVITY_CSRF_TOKEN: 'cli-mock-csrf',
+  };
+
+  const cliRunning = await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--conversation', 'conv-cli-run'],
+    { env: cliEnv, configPath: cfgPath }
+  );
+  assert.equal(cliRunning.data.pending, true);
+  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner').conversationId, 'conv-plan-center-1');
+
+  lsMode = 'unavailable';
+  const cliUnavail = await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--conversation', 'conv-cli-unavail'],
+    { env: cliEnv, configPath: cfgPath }
+  );
+  assert.equal(cliUnavail.data.pending, true);
+  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner').conversationId, 'conv-plan-center-1');
+
+  lsMode = 'idle';
+  const cliIdle = await runCli(
+    ['window', 'bind', '--sub', 'sub:alpha:planner', '--conversation', 'conv-cli-idle'],
+    { env: cliEnv, configPath: cfgPath }
+  );
+  assert.equal(cliIdle.data.pending, false);
+  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner').conversationId, 'conv-cli-idle');
+
+  // 2. Local buildUiState scopes by sessionScopeKey and redacts reason; ui_bind_conversation & ui_wait_handshake redact reason
+  const secretReason = `from ${alphaPath}/tmp api_key=supersecret999`;
+  const mockAdapter = {
+    ...getHostAdapter('antigravity'),
+    listSessions: async () => ({ available: false, sessions: [] }),
+  };
+  const stateRuntime = createStateRuntime({
+    hostAdapter: mockAdapter,
+    sidecarWatch: { health: () => ({ running: true, status: 'ok', lastTickAt: Date.now(), lastError: '', updatedAt: Date.now(), stale: false }), close: () => {} },
+    slackOAuthManager: { getStatus: () => ({ active: false }) },
+    server: {},
+  });
+  db.setKv('pending_rebinds', {
+    'sub:alpha:planner:': {
+      subscriptionId: 'sub:alpha:planner', memberId: '', scopeKey: SCOPE_ALPHA, targetNodeId: center.nodeId,
+      targetHostId: 'antigravity', targetConversationId: 'conv-local-alpha', windowMode: 'bound',
+      requestedByNodeId: center.nodeId, requestedByHostId: 'antigravity', requestedAtMs: Date.now(), revision: 5, reason: secretReason,
+    },
+    'sub:beta:control:': {
+      subscriptionId: 'sub:beta:control', memberId: '', scopeKey: SCOPE_BETA, targetNodeId: nodeB.nodeId,
+      targetHostId: 'antigravity', targetConversationId: 'conv-local-beta', windowMode: 'bound',
+      requestedByNodeId: nodeB.nodeId, requestedByHostId: 'antigravity', requestedAtMs: Date.now(), revision: 1, reason: secretReason,
+    },
+  }, Date.now());
+  const localUiScoped = stateRuntime.buildUiState(db, readDiskConfig(cfgPath), { sessionScopeKey: SCOPE_ALPHA });
+  assert.equal(localUiScoped.pendingRebinds.length, 1);
+  assert.equal(localUiScoped.pendingRebinds[0].scopeKey, SCOPE_ALPHA);
+  assert.equal(localUiScoped.pendingRebinds[0].reason.includes('supersecret999'), false);
+  assert.equal(localUiScoped.pendingRebinds[0].reason.includes(alphaPath), false);
+
+  const coordinator = createHandshakeWaitCoordinator({ stateRuntime });
+  const waitRedacted = await coordinator.waitForHandshake({
+    action: 'bind', subscriptionId: 'sub:alpha:planner', prevConvId: 'conv-cli-idle', startedAt: 0, waitTimeoutMs: 1000,
+  }, {});
+  assert.equal(waitRedacted.structuredContent.pending, true);
+  assert.equal(waitRedacted.structuredContent.pendingRebind.reason.includes('supersecret999'), false);
+  assert.equal(waitRedacted.structuredContent.pendingRebind.reason.includes(alphaPath), false);
+
+  // 3. Reject unauthorized applyNow in both HTTP route and ui_pending_rebind
+  const roleHandlers = new Map();
+  registerRoleActions((name, def, handler) => roleHandlers.set(name, { def, handler }), { hostAdapter: mockAdapter, stateRuntime });
+  assert.equal(roleHandlers.get('ui_pending_rebind').def.inputSchema.action.safeParse('applyNow').success, false);
+  db.setKv('pending_rebinds', {}, Date.now());
+
+  const srv = await createControlServer({ db, identity: center, configPath: cfgPath, centerHostId: 'antigravity', livenessPollIntervalMs: 0 });
+  t.after(() => srv.close());
+
+  // 4. Cross-node apply by B for A's worker keeps A's bind_events owner, redacts B's response & displaced label, and lets A see handshake status
+  db.acquireOccupancy({
+    memberId: 'w-a', subscriptionId: 'sub:alpha:worker', scopeKey: SCOPE_ALPHA, repo: 'acme/alpha',
+    number: 301, slot: 'default', unit: 'Worker-1', conversationId: 'conv-wa-old',
+  });
+  const qByA = await signedPost(srv, center, nodeA, '/v1/roles/bind', {
+    nodeId: nodeA.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', hostId: 'codex', conversationId: 'conv-wb-keep', reason: secretReason,
+  });
+  assert.equal(qByA.status, 200);
+  assert.equal(qByA.body.pending, true);
+  const rev1 = qByA.body.pendingRebind.revision;
+
+  const badActionHttp = await signedPost(srv, center, nodeA, '/v1/roles/pending-rebind', {
+    nodeId: nodeA.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', action: 'applyNow',
+  });
+  assert.equal(badActionHttp.status, 400);
+  assert.equal(badActionHttp.body.code, 'INVALID_PENDING_REBIND_ACTION');
+
+  // Monotonic revision after cancel -> recreate must NOT reuse revision 1
+  const cancelA = await signedPost(srv, center, nodeA, '/v1/roles/pending-rebind', {
+    nodeId: nodeA.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', action: 'cancel', expectedRevision: rev1,
+  });
+  assert.equal(cancelA.status, 200);
+  const qByARecreated = await signedPost(srv, center, nodeA, '/v1/roles/bind', {
+    nodeId: nodeA.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', hostId: 'codex', conversationId: 'conv-wb-keep',
+  });
+  assert.equal(qByARecreated.status, 200);
+  assert.ok(qByARecreated.body.pendingRebind.revision > rev1, 'revision after cancel/recreate must strictly increase');
+  const rev2 = qByARecreated.body.pendingRebind.revision;
+
+  // Replay old revision=1 on cancel & apply -> 409 conflict without touching new record
+  const staleCancel = await signedPost(srv, center, nodeA, '/v1/roles/pending-rebind', {
+    nodeId: nodeA.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', action: 'cancel', expectedRevision: rev1,
+  });
+  assert.equal(staleCancel.status, 409);
+  const staleApply = await signedPost(srv, center, nodeA, '/v1/roles/pending-rebind', {
+    nodeId: nodeA.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', action: 'apply', expectedRevision: rev1,
+  });
+  assert.equal(staleApply.status, 409);
+
+  // Zero side-effects on 409: expired pane_claimed stays untouched & new nonce is not persisted
+  const expiredTs = Date.now() - 120_000;
+  seedDispatchRow(db, {
+    eventKey: 'ev:stale-pane-other', subscriptionId: 'sub:beta:control', scopeKey: SCOPE_BETA, repo: 'acme/beta',
+    unit: 'Control', routeMode: 'per-role', status: 'pane_claimed', nowMs: expiredTs,
+  });
+  recordIdentifyNonce(db, 'nonce-b-owned-2', { conversationId: 'conv-nb-2', hostId: 'codex', nodeId: nodeB.nodeId }, { ownerNodeId: nodeB.nodeId, enforceOwnership: true });
+  const seqBefore409 = srv.events.getLatestSeq();
+  const nonceConflict409 = await signedPost(srv, center, nodeA, '/v1/handshakes/bind', {
+    nodeId: nodeA.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', hostId: 'codex', conversationId: 'conv-should-not-bind', nonce: 'nonce-b-owned-2',
+  });
+  assert.equal(nonceConflict409.status, 409);
+  const staleRowAfter = db.conn.prepare('SELECT status, retry_count FROM dispatch_log WHERE event_key = ?').get('ev:stale-pane-other');
+  assert.equal(staleRowAfter.status, 'pane_claimed');
+  assert.equal(staleRowAfter.retry_count, 0);
+  assert.equal(srv.events.getEventsSince({ sinceSeq: seqBefore409 }).events.some((e) => e.type === 'dispatch_queued'), false);
+
+  const { executeBindWithPendingRebind, getIdentifyNonceResult: getNonceFn } = await loadPendingRebindsModule().then(async (m) => ({
+    ...m,
+    ...(await import('../src/shared/operations/handshake-store.mjs')),
+  }));
+  await assert.rejects(
+    () => executeBindWithPendingRebind({
+      db, configPath: cfgPath, subscriptionId: 'sub:alpha:worker', memberId: 'w-a',
+      conversationId: 'conv-cas-fail', windowMode: 'bound', nodeId: nodeA.nodeId, hostId: 'codex',
+      expectedRevision: rev1, nonce: 'nonce-cas-new-never-write', allowNonce: true, centerNodeId: center.nodeId,
+    }),
+    (err) => err?.code === 'PENDING_REBIND_CONFLICT'
+  );
+  assert.equal(getNonceFn(db, 'nonce-cas-new-never-write'), null, 'CAS 409 must not write new nonce');
+
+  // Cross-node apply by nodeB on nodeA's worker w-a
+  const applyByB = await signedPost(srv, center, nodeB, '/v1/roles/pending-rebind', {
+    nodeId: nodeB.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', action: 'apply', expectedRevision: rev2,
+  });
+  assert.equal(applyByB.status, 200);
+  assert.equal(applyByB.body.conversationId, '', 'cross-node apply response must redact conversationId');
+  assert.equal(applyByB.body.lastBindEvent?.conversationId, '', 'cross-node apply response must redact lastBindEvent.conversationId');
+  assert.equal(applyByB.body.lastBindEvent?.nodeId, nodeA.nodeId);
+  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:worker').poolMembers.find((m) => m.memberId === 'w-a').nodeId, nodeA.nodeId);
+  const hsByB = await signedGet(srv, center, nodeB, '/v1/handshakes/status?action=bind&subscriptionId=sub%3Aalpha%3Aworker&memberId=w-a');
+  assert.equal(hsByB.body.lastBindEvent?.conversationId, '');
+  const hsByA = await signedGet(srv, center, nodeA, '/v1/handshakes/status?action=bind&subscriptionId=sub%3Aalpha%3Aworker&memberId=w-a');
+  assert.equal(hsByA.body.lastBindEvent?.conversationId, 'conv-wb-keep');
+
+  // 5. Required DB write failure (conversation_repo_bindings) fails loudly and rolls back disk config + bind_events
+  db.conn.exec(`
+    CREATE TRIGGER fail_conv_repo_binding BEFORE INSERT ON kv_store
+    WHEN NEW.key = 'conversation_repo_bindings'
+    BEGIN SELECT RAISE(ABORT, 'injected_binding_write_failure'); END;
+    CREATE TRIGGER fail_conv_repo_binding_upd BEFORE UPDATE ON kv_store
+    WHEN NEW.key = 'conversation_repo_bindings'
+    BEGIN SELECT RAISE(ABORT, 'injected_binding_write_failure'); END;
+  `);
+  const beforeFailCfg = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner').conversationId;
+  const beforeFailEvt = getBindEventRecord(db, { subscriptionId: 'sub:alpha:planner' });
+  const failBindRes = await signedPost(srv, center, center, '/v1/roles/bind', {
+    nodeId: center.nodeId, subscriptionId: 'sub:alpha:planner', hostId: 'antigravity', conversationId: 'conv-must-rollback',
+  });
+  assert.notEqual(failBindRes.status, 200);
+  assert.equal(failBindRes.body.ok, false);
+  assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner').conversationId, beforeFailCfg);
+  assert.deepEqual(getBindEventRecord(db, { subscriptionId: 'sub:alpha:planner' }), beforeFailEvt);
+  db.conn.exec('DROP TRIGGER fail_conv_repo_binding; DROP TRIGGER fail_conv_repo_binding_upd;');
+
+  // 6. Remote clearing mode (unbind & ephemeral) by nodeB on nodeA/codex target preserves hostId='codex'
+  const remoteUnbindCodex = await signedPost(srv, center, nodeB, '/v1/roles/bind', {
+    nodeId: nodeB.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', hostId: 'antigravity', windowMode: 'unbind',
+  });
+  assert.equal(remoteUnbindCodex.status, 200);
+  const waAfterUnbind = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:worker').poolMembers.find((m) => m.memberId === 'w-a');
+  assert.equal(waAfterUnbind.nodeId, nodeA.nodeId);
+  assert.equal(waAfterUnbind.hostId, 'codex');
+
+  // 7. Exact subscriptionId matching in deleteSubscriptionData & pruneOrphanPendingRebindsForSubscription (sub:alpha vs sub:alpha:worker)
+  db.setKv('pending_rebinds', {
+    'sub:alpha:': {
+      subscriptionId: 'sub:alpha', memberId: '', scopeKey: SCOPE_ALPHA, targetNodeId: nodeA.nodeId, targetHostId: 'codex',
+      targetConversationId: 'conv-short', windowMode: 'bound', requestedByNodeId: nodeA.nodeId, requestedByHostId: 'codex', requestedAtMs: Date.now(), revision: 1, reason: 'short',
+    },
+    'sub:alpha:worker:w-a': {
+      subscriptionId: 'sub:alpha:worker', memberId: 'w-a', scopeKey: SCOPE_ALPHA, targetNodeId: nodeA.nodeId, targetHostId: 'codex',
+      targetConversationId: 'conv-worker-keep', windowMode: 'bound', requestedByNodeId: nodeA.nodeId, requestedByHostId: 'codex', requestedAtMs: Date.now(), revision: 10, reason: 'worker',
+    },
+  }, Date.now());
+  deleteSubscriptionData(db.conn, 'sub:alpha');
+  let kvAfterShortDel = db.getKv('pending_rebinds', {});
+  assert.equal(kvAfterShortDel['sub:alpha:'], undefined);
+  assert.ok(kvAfterShortDel['sub:alpha:worker:w-a'], 'deleting sub:alpha must NOT delete sub:alpha:worker pending_rebind');
+
+  db.setKv('pending_rebinds', {
+    ...kvAfterShortDel,
+    'sub:alpha:': {
+      subscriptionId: 'sub:alpha', memberId: '', scopeKey: SCOPE_ALPHA, targetNodeId: nodeA.nodeId, targetHostId: 'codex',
+      targetConversationId: 'conv-short-2', windowMode: 'bound', requestedByNodeId: nodeA.nodeId, requestedByHostId: 'codex', requestedAtMs: Date.now(), revision: 2, reason: 'short2',
+    },
+  }, Date.now());
+  const shortSub = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha');
+  const disableShort = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
+    subscription: { ...shortSub, enabled: false },
+  });
+  assert.equal(disableShort.status, 200);
+  kvAfterShortDel = db.getKv('pending_rebinds', {});
+  assert.equal(kvAfterShortDel['sub:alpha:'], undefined);
+  assert.ok(kvAfterShortDel['sub:alpha:worker:w-a'], 'disabling sub:alpha must NOT prune sub:alpha:worker pending_rebind');
 });

@@ -273,7 +273,12 @@ export function getBindEventRecord(dbOrConn, { subscriptionId = '', memberId = '
 /**
  * Persist a conversationId -> repo/scopeKey binding into `conversation_repo_bindings` KV.
  */
-export function writeConversationRepoBinding(dbOrConn, conversationId, repoOrSub, { nowMs = Date.now() } = {}) {
+export function writeConversationRepoBinding(
+  dbOrConn,
+  conversationId,
+  repoOrSub,
+  { nowMs = Date.now(), throwOnError = false } = {}
+) {
   const convId = normalizeConversationId(conversationId);
   const scope = resolveScopeComponents(
     typeof repoOrSub === 'string' ? { repo: repoOrSub } : repoOrSub || {},
@@ -298,6 +303,7 @@ export function writeConversationRepoBinding(dbOrConn, conversationId, repoOrSub
       );
     });
   } catch (err) {
+    if (throwOnError) throw err;
     if (process.env.GTD_DEBUG === '1') {
       console.error('[handshake-store] writeConversationRepoBinding failed:', err?.message || err);
     }

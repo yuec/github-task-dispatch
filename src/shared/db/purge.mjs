@@ -26,18 +26,38 @@ const SUB_DELETE_TABLES = [
 
 function cleanObjectKvByScope(conn, key, matcherFn, ts) {
   const cur = getKv(conn, key, null);
-  if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return;
+  if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return [];
   let changed = false;
   const next = {};
+  const removed = [];
   for (const [k, v] of Object.entries(cur)) {
     if (matcherFn(k, v)) {
       changed = true;
+      removed.push([k, v]);
       continue;
     }
     next[k] = v;
   }
   if (changed) {
     setKv(conn, key, next, ts);
+  }
+  return removed;
+}
+
+function recordRemovedPendingRebindRevisions(conn, removedEntries, ts) {
+  if (!Array.isArray(removedEntries) || removedEntries.length === 0) return;
+  const curRevs = getKv(conn, 'pending_rebind_revisions', null);
+  const nextRevs = curRevs && typeof curRevs === 'object' && !Array.isArray(curRevs) ? { ...curRevs } : {};
+  let changed = false;
+  for (const [k, v] of removedEntries) {
+    const rev = v && typeof v === 'object' ? Number(v.revision || 0) : 0;
+    if (rev > (Number(nextRevs[k] || 0) || 0)) {
+      nextRevs[k] = rev;
+      changed = true;
+    }
+  }
+  if (changed) {
+    setKv(conn, 'pending_rebind_revisions', nextRevs, ts);
   }
 }
 
@@ -109,7 +129,7 @@ export function deleteRepoData(conn, scopeInput, { subscriptionIds = [], nowMs =
       ts
     );
 
-    cleanObjectKvByScope(
+    const removedPending = cleanObjectKvByScope(
       conn,
       'pending_rebinds',
       (_k, v) =>
@@ -120,6 +140,7 @@ export function deleteRepoData(conn, scopeInput, { subscriptionIds = [], nowMs =
         ),
       ts
     );
+    recordRemovedPendingRebindRevisions(conn, removedPending, ts);
 
     const pendingAnchors = getKv(conn, 'pending_thread_anchors', null);
     if (Array.isArray(pendingAnchors)) {
@@ -181,12 +202,19 @@ export function deleteSubscriptionData(conn, subscriptionId) {
       const res = conn.prepare(`DELETE FROM ${table} WHERE subscription_id = ?`).run(subId);
       total += Number(res?.changes || 0);
     }
-    cleanObjectKvByScope(
+    const nowTs = Date.now();
+    const removedPending = cleanObjectKvByScope(
       conn,
       'pending_rebinds',
-      (k, v) => k.startsWith(`${subId}:`) || v?.subscriptionId === subId,
-      Date.now()
+      (k, v) => {
+        if (v && typeof v === 'object' && typeof v.subscriptionId === 'string' && v.subscriptionId.trim()) {
+          return v.subscriptionId.trim() === subId;
+        }
+        return k === `${subId}:`;
+      },
+      nowTs
     );
+    recordRemovedPendingRebindRevisions(conn, removedPending, nowTs);
     conn.exec('COMMIT');
     return total;
   } catch (err) {

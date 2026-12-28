@@ -21,12 +21,34 @@ import { isBindingTargetBusy, resolveConn } from './pending-rebinds-busy.mjs';
 import {
   normalizeHostAdapter,
   recordBindEvent,
+  recordIdentifyNonce,
   writeConversationRepoBinding,
 } from './operations/handshake-store.mjs';
 
 export { isBindingTargetBusy, resolveConn };
 
 export const PENDING_REBINDS_KV_KEY = 'pending_rebinds';
+export const PENDING_REBIND_REVISIONS_KV_KEY = 'pending_rebind_revisions';
+
+export function recordHighWaterRevisionInTx(txGetKv, txSetKv, bucketKey, revision, nowMs) {
+  const rev = Number(revision || 0);
+  if (!bucketKey || !Number.isFinite(rev) || rev <= 0) return;
+  const rawRevs = txGetKv(PENDING_REBIND_REVISIONS_KV_KEY, {});
+  const revs = isPlainObject(rawRevs) ? rawRevs : {};
+  if (rev > (Number(revs[bucketKey] || 0) || 0)) {
+    txSetKv(PENDING_REBIND_REVISIONS_KV_KEY, { ...revs, [bucketKey]: rev }, nowMs);
+  }
+}
+
+export function allocateNextPendingRevisionInTx(txGetKv, txSetKv, bucketKey, existingPending, nowMs) {
+  const rawRevs = txGetKv(PENDING_REBIND_REVISIONS_KV_KEY, {});
+  const revs = isPlainObject(rawRevs) ? rawRevs : {};
+  const prevHigh = Number(revs[bucketKey] || 0) || 0;
+  const existingRev = existingPending ? Number(existingPending.revision || 0) || 0 : 0;
+  const nextRev = Math.max(prevHigh, existingRev) + 1;
+  txSetKv(PENDING_REBIND_REVISIONS_KV_KEY, { ...revs, [bucketKey]: nextRev }, nowMs);
+  return nextRev;
+}
 
 export const isPlainObject = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 
@@ -206,6 +228,7 @@ export function deletePendingRebind(
     const nextMap = { ...map };
     delete nextMap[bucketKey];
     txSetKv(PENDING_REBINDS_KV_KEY, nextMap, nowMs);
+    recordHighWaterRevisionInTx(txGetKv, txSetKv, bucketKey, existing.revision, nowMs);
     return { deleted: true, conflict: false, reason: 'deleted', previous: existing };
   });
 }
@@ -229,10 +252,11 @@ export function pruneOrphanPendingRebindsForSubscription(
     const prev = txGetKv(PENDING_REBINDS_KV_KEY, {});
     if (!isPlainObject(prev)) return 0;
     let removed = 0;
+    const removedRevs = [];
     const next = {};
     for (const [key, val] of Object.entries(prev)) {
       const recSubId = isPlainObject(val) ? String(val.subscriptionId || '').trim() : '';
-      const belongsToSub = recSubId === subId || key.startsWith(`${subId}:`);
+      const belongsToSub = recSubId ? recSubId === subId : key === `${subId}:`;
       if (!belongsToSub) {
         next[key] = val;
         continue;
@@ -242,10 +266,19 @@ export function pruneOrphanPendingRebindsForSubscription(
       if (!isEnabled) shouldPrune = true;
       else if (!isPool) shouldPrune = recMemberId !== '';
       else shouldPrune = !recMemberId || !activeMembers.has(recMemberId);
-      if (shouldPrune) removed += 1;
-      else next[key] = val;
+      if (shouldPrune) {
+        removed += 1;
+        if (isPlainObject(val)) removedRevs.push([key, Number(val.revision || 0)]);
+      } else {
+        next[key] = val;
+      }
     }
-    if (removed > 0) txSetKv(PENDING_REBINDS_KV_KEY, next, nowMs);
+    if (removed > 0) {
+      txSetKv(PENDING_REBINDS_KV_KEY, next, nowMs);
+      for (const [bucketKey, rev] of removedRevs) {
+        recordHighWaterRevisionInTx(txGetKv, txSetKv, bucketKey, rev, nowMs);
+      }
+    }
     return removed;
   });
 }
@@ -383,18 +416,27 @@ export function computeNormalizedBindTarget({
       ...(targetHostId ? { hostId: targetHostId } : {}),
     };
   } else if (isCurrentCenterOwned) {
-    targetNodeId = rawNodeArg || currentScope.nodeId || cleanCenterNodeId;
-    targetHostId = rawHostArg || currentScope.hostId || cleanCenterHostId;
-    bindScopePatch = {
-      ...(rawHostArg ? { hostId: rawHostArg } : targetHostId ? { hostId: targetHostId } : {}),
-      ...(rawNodeArg !== undefined || targetNodeId ? { nodeId: targetNodeId } : {}),
-    };
+    const isSenderCenter =
+      !cleanSenderNodeId || !cleanCenterNodeId || cleanSenderNodeId === cleanCenterNodeId;
+    targetNodeId = isSenderCenter
+      ? rawNodeArg || currentScope.nodeId || cleanCenterNodeId
+      : currentScope.nodeId || cleanCenterNodeId;
+    targetHostId = isSenderCenter
+      ? rawHostArg || currentScope.hostId || cleanCenterHostId
+      : currentScope.hostId || cleanCenterHostId;
+    bindScopePatch = isSenderCenter
+      ? {
+          ...(rawHostArg ? { hostId: rawHostArg } : targetHostId ? { hostId: targetHostId } : {}),
+          ...(rawNodeArg !== undefined || targetNodeId ? { nodeId: targetNodeId } : {}),
+        }
+      : {
+          ...(targetNodeId ? { nodeId: targetNodeId } : {}),
+          ...(targetHostId ? { hostId: targetHostId } : {}),
+        };
   } else {
     targetNodeId = currentScope.nodeId;
-    targetHostId = rawHostArg || currentScope.hostId;
-    bindScopePatch = {
-      ...(rawHostArg ? { hostId: rawHostArg } : {}),
-    };
+    targetHostId = currentScope.hostId;
+    bindScopePatch = {};
   }
 
   const { hasModel, cleanModel, hasFallbackModels, cleanFallbackModels } = normalizeModelInputs(
@@ -422,11 +464,15 @@ export function computeNormalizedBindTarget({
   const fallbackMatches =
     !hasFallbackModels || JSON.stringify(cleanFallbackModels) === JSON.stringify(curFallback);
 
+  const clearRespectsIncomingHost =
+    isCurrentCenterOwned && (!cleanSenderNodeId || !cleanCenterNodeId || cleanSenderNodeId === cleanCenterNodeId);
+  const clearHostMatches = !clearRespectsIncomingHost || !rawHostArg || targetHostId === curNormHostId;
+
   let isNoop = false;
   if (effectiveWindowMode === 'unbind') {
-    isNoop = !curIsEphemeral && curConvId === '' && (!rawHostArg || targetHostId === curNormHostId) && modelMatches && fallbackMatches;
+    isNoop = !curIsEphemeral && curConvId === '' && clearHostMatches && modelMatches && fallbackMatches;
   } else if (effectiveWindowMode === 'ephemeral') {
-    isNoop = curIsEphemeral && curConvId === '' && (!rawHostArg || targetHostId === curNormHostId) && modelMatches && fallbackMatches;
+    isNoop = curIsEphemeral && curConvId === '' && clearHostMatches && modelMatches && fallbackMatches;
   } else {
     isNoop =
       !curIsEphemeral &&
@@ -513,10 +559,14 @@ export function commitBindConfigAndKv({
   cleanHost = '',
   fallbackNodeId = '',
   fallbackHostId = '',
-  actorNodeId = '',
   cleanCenterNodeId = '',
   cleanCenterHostId = '',
   expectedPendingRevision = undefined,
+  recheckBusyInTx = false,
+  busyCheckArgs = null,
+  cleanNonce = '',
+  nonceOwnerNodeId = '',
+  omitWorkspaceFields = true,
   lockNowMs = Date.now(),
 }) {
   const nextBound = bindConversation(currentCfg, {
@@ -529,7 +579,6 @@ export function commitBindConfigAndKv({
     ...(hostProjectId ? { hostProjectId } : {}),
     ...scopePatch,
   });
-  const savedCfg = targetConfigPath ? saveConfig(nextBound.config, targetConfigPath) : nextBound.config;
   const resolvedMemberId = nextBound.member?.memberId || '';
   const effectiveHostId =
     nextBound.member?.hostId || nextBound.subscription.hostId || fallbackHostId || cleanCenterHostId || '';
@@ -538,50 +587,88 @@ export function commitBindConfigAndKv({
   const effectiveWindowMode =
     windowMode === 'unbind' ? 'unbind' : nextBound.member?.windowMode || nextBound.subscription.routeMode;
   const bucketKey = buildPendingRebindBucketKey(nextBound.subscription.id, resolvedMemberId);
+  const prevConfigRaw =
+    targetConfigPath && fs.existsSync(targetConfigPath) ? fs.readFileSync(targetConfigPath, 'utf8') : null;
+  let configWritten = false;
 
-  const lastBindEvent = runImmediateKvTx(dbTarget, ({ getKv: txGetKv, setKv: txSetKv }) => {
-    const prevMap = txGetKv(PENDING_REBINDS_KV_KEY, {});
-    const map = isPlainObject(prevMap) ? prevMap : {};
-    const existing = isPlainObject(map[bucketKey]) ? map[bucketKey] : null;
-    const revMatches =
-      expectedPendingRevision === undefined ||
-      (existing && Number(existing.revision) === Number(expectedPendingRevision));
-    if (existing && revMatches) {
-      const nextMap = { ...map };
-      delete nextMap[bucketKey];
-      txSetKv(PENDING_REBINDS_KV_KEY, nextMap, lockNowMs);
-    }
-    const bindEvt = recordBindEvent(
-      kvTarget,
-      {
-        subscriptionId: nextBound.subscription.id,
-        memberId: resolvedMemberId,
-        conversationId,
-        windowMode: effectiveWindowMode,
-        host: cleanHost || normalizeHostAdapter(effectiveHostId),
-        hostId: effectiveHostId,
-        nodeId: actorNodeId || effectiveNodeId,
-      },
-      { nowMs: lockNowMs }
-    );
-    const isTargetCenter =
-      !effectiveNodeId || (Boolean(cleanCenterNodeId) && effectiveNodeId === cleanCenterNodeId);
-    if (windowMode === 'bound' && conversationId && isTargetCenter) {
-      writeConversationRepoBinding(kvTarget, conversationId, nextBound.subscription, { nowMs: lockNowMs });
-    }
-    return bindEvt;
-  });
+  try {
+    const txOut = runImmediateKvTx(dbTarget, ({ getKv: txGetKv, setKv: txSetKv }) => {
+      const prevMap = txGetKv(PENDING_REBINDS_KV_KEY, {});
+      const map = isPlainObject(prevMap) ? prevMap : {};
+      const existing = isPlainObject(map[bucketKey]) ? map[bucketKey] : null;
+      if (expectedPendingRevision !== undefined && expectedPendingRevision !== null) {
+        assertPendingRevisionMatches(existing, expectedPendingRevision);
+      }
+      if (recheckBusyInTx && busyCheckArgs && isBindingTargetBusy(busyCheckArgs)) {
+        return { busyInTx: true, existingPending: existing };
+      }
+      if (existing) {
+        const nextMap = { ...map };
+        delete nextMap[bucketKey];
+        txSetKv(PENDING_REBINDS_KV_KEY, nextMap, lockNowMs);
+        recordHighWaterRevisionInTx(txGetKv, txSetKv, bucketKey, existing.revision, lockNowMs);
+      }
+      const eventNodeId = effectiveNodeId || cleanCenterNodeId;
+      const bindEvt = recordBindEvent(
+        kvTarget,
+        {
+          subscriptionId: nextBound.subscription.id,
+          memberId: resolvedMemberId,
+          conversationId,
+          windowMode: effectiveWindowMode,
+          host: cleanHost || normalizeHostAdapter(effectiveHostId),
+          hostId: effectiveHostId,
+          nodeId: eventNodeId,
+        },
+        { nowMs: lockNowMs }
+      );
+      const isTargetCenter =
+        !effectiveNodeId || (Boolean(cleanCenterNodeId) && effectiveNodeId === cleanCenterNodeId);
+      if (windowMode === 'bound' && conversationId && isTargetCenter) {
+        writeConversationRepoBinding(kvTarget, conversationId, nextBound.subscription, {
+          nowMs: lockNowMs,
+          throwOnError: true,
+        });
+      }
+      if (cleanNonce && windowMode === 'bound') {
+        const ownerNode = nonceOwnerNodeId || eventNodeId;
+        recordIdentifyNonce(
+          kvTarget,
+          cleanNonce,
+          { conversationId, hostId: effectiveHostId, nodeId: ownerNode },
+          { nowMs: lockNowMs, ownerNodeId: ownerNode, enforceOwnership: true, omitWorkspaceFields }
+        );
+      }
+      const savedCfg = targetConfigPath ? saveConfig(nextBound.config, targetConfigPath) : nextBound.config;
+      configWritten = Boolean(targetConfigPath);
+      return { busyInTx: false, lastBindEvent: bindEvt, savedCfg };
+    });
 
-  return {
-    nextBound,
-    savedCfg,
-    cleanConvId: conversationId,
-    resolvedMemberId,
-    effectiveHostId,
-    effectiveNodeId,
-    effectiveWindowMode,
-    lastBindEvent,
-  };
+    if (txOut.busyInTx) {
+      return { busyInTx: true, existingPending: txOut.existingPending };
+    }
+    return {
+      busyInTx: false,
+      nextBound,
+      savedCfg: txOut.savedCfg,
+      cleanConvId: conversationId,
+      resolvedMemberId,
+      effectiveHostId,
+      effectiveNodeId,
+      effectiveWindowMode,
+      lastBindEvent: txOut.lastBindEvent,
+    };
+  } catch (err) {
+    if (configWritten && targetConfigPath) {
+      try {
+        if (prevConfigRaw !== null) fs.writeFileSync(targetConfigPath, prevConfigRaw, 'utf8');
+        else if (fs.existsSync(targetConfigPath)) fs.unlinkSync(targetConfigPath);
+      } catch (rbErr) {
+        err.configRollbackError = rbErr?.message || String(rbErr);
+      }
+    }
+    throw err;
+  }
 }
 
 export function resolveBindContext({ db = null, conn = null, configPath = '', subscriptionId, centerNodeId = '', senderNodeId = '' }) {
@@ -680,7 +767,5 @@ export function buildScopePatchForPendingRecord(pendingRebind, existingSub, exis
       ...(targetHostId ? { hostId: targetHostId } : {}),
     };
   }
-  return {
-    ...(targetHostId && targetHostId !== currentScope.hostId ? { hostId: targetHostId } : {}),
-  };
+  return {};
 }

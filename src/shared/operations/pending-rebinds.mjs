@@ -3,6 +3,7 @@ import { countActiveOccupancyForMember, countActiveOccupancyForSubscription } fr
 import { promotePendingRebind } from '../pending-rebinds-promote.mjs';
 import {
   PENDING_REBINDS_KV_KEY,
+  allocateNextPendingRevisionInTx,
   assertPendingRevisionMatches,
   buildPendingRebindBucketKey,
   buildScopePatchForPendingRecord,
@@ -20,6 +21,7 @@ import {
   makePendingRebindError,
   projectSanitizedPendingRebinds,
   pruneOrphanPendingRebindsForSubscription,
+  recordHighWaterRevisionInTx,
   resolveBindContext,
   runImmediateKvTx,
   runWithOptionalConfigLock,
@@ -79,6 +81,7 @@ export async function executeBindWithPendingRebind({
   livenessAvailable = true,
   localConversations = [],
   expectedRevision = undefined,
+  beforeBusyCheck = null,
   reason = '',
   events = null,
   emitSignal = true,
@@ -126,24 +129,20 @@ export async function executeBindWithPendingRebind({
 
     const lockNowMs = Date.now();
     const effectiveActorNode = actorNodeId || norm.targetNodeId || cleanCenterNodeId;
+    const eventOwnerNode = norm.targetNodeId || cleanCenterNodeId;
 
     if (cleanNonce) {
-      if (norm.effectiveWindowMode === 'bound') {
-        recordIdentifyNonce(
-          kvTarget,
-          cleanNonce,
-          { conversationId: norm.cleanConvId, hostId: norm.targetHostId, nodeId: effectiveActorNode },
-          { nowMs: lockNowMs, ownerNodeId: effectiveActorNode, enforceOwnership: true, omitWorkspaceFields }
-        );
-      } else {
-        const existingNonce = getIdentifyNonceResult(kvTarget, cleanNonce, { nowMs: lockNowMs });
-        if (existingNonce && String(existingNonce.nodeId || '').trim() !== effectiveActorNode) {
-          throw makePendingRebindError(409, 'NONCE_OWNERSHIP_CONFLICT', 'Identify nonce is already owned by another node');
-        }
+      const existingNonce = getIdentifyNonceResult(kvTarget, cleanNonce, { nowMs: lockNowMs });
+      if (existingNonce && String(existingNonce.nodeId || '').trim() !== effectiveActorNode) {
+        throw makePendingRebindError(409, 'NONCE_OWNERSHIP_CONFLICT', 'Identify nonce is already owned by another node');
       }
     }
 
     const bucketKey = buildPendingRebindBucketKey(existingSub.id, resolvedMemberId);
+    assertPendingRevisionMatches(
+      getPendingRebind(dbTarget, { subscriptionId: existingSub.id, memberId: resolvedMemberId }),
+      expectedRevision
+    );
 
     if (norm.isNoop) {
       const { clearedPending, lastBindEvent } = runImmediateKvTx(dbTarget, ({ getKv: txGetKv, setKv: txSetKv }) => {
@@ -156,6 +155,7 @@ export async function executeBindWithPendingRebind({
           const nextMap = { ...map };
           delete nextMap[bucketKey];
           txSetKv(PENDING_REBINDS_KV_KEY, nextMap, lockNowMs);
+          recordHighWaterRevisionInTx(txGetKv, txSetKv, bucketKey, existingPending.revision, lockNowMs);
           cleared = true;
         }
         const bindEvt = recordBindEvent(
@@ -167,11 +167,19 @@ export async function executeBindWithPendingRebind({
             windowMode: norm.effectiveWindowMode,
             host: cleanHost || normalizeHostAdapter(norm.targetHostId),
             hostId: norm.targetHostId,
-            nodeId: effectiveActorNode,
+            nodeId: eventOwnerNode,
             noop: true,
           },
           { nowMs: lockNowMs }
         );
+        if (cleanNonce && norm.effectiveWindowMode === 'bound') {
+          recordIdentifyNonce(
+            kvTarget,
+            cleanNonce,
+            { conversationId: norm.cleanConvId, hostId: norm.targetHostId, nodeId: effectiveActorNode },
+            { nowMs: lockNowMs, ownerNodeId: effectiveActorNode, enforceOwnership: true, omitWorkspaceFields }
+          );
+        }
         return { clearedPending: cleared, lastBindEvent: bindEvt };
       });
       return {
@@ -195,7 +203,17 @@ export async function executeBindWithPendingRebind({
       };
     }
 
-    const busy = isBindingTargetBusy({
+    const beforeBusyCheckResult =
+      typeof beforeBusyCheck === 'function'
+        ? beforeBusyCheck({
+            scopeKey: targetScopeKey,
+            subscription: existingSub,
+            member: existingMember,
+            nowMs: lockNowMs,
+          })
+        : null;
+
+    const busyCheckArgs = {
       conn: sqlConn,
       subscription: existingSub,
       member: existingMember,
@@ -204,14 +222,15 @@ export async function executeBindWithPendingRebind({
       livenessProbe,
       livenessAvailable,
       localConversations,
-    });
+    };
 
-    if (busy) {
+    const queuePendingInTx = () => {
       const pendingRecord = runImmediateKvTx(dbTarget, ({ getKv: txGetKv, setKv: txSetKv }) => {
         const prevMap = txGetKv(PENDING_REBINDS_KV_KEY, {});
         const map = isPlainObject(prevMap) ? prevMap : {};
         const existingPending = isPlainObject(map[bucketKey]) ? map[bucketKey] : null;
         assertPendingRevisionMatches(existingPending, expectedRevision);
+        const revision = allocateNextPendingRevisionInTx(txGetKv, txSetKv, bucketKey, existingPending, lockNowMs);
         const rec = {
           subscriptionId: existingSub.id,
           memberId: resolvedMemberId,
@@ -225,10 +244,18 @@ export async function executeBindWithPendingRebind({
           requestedByNodeId: String(requestedByNodeId || effectiveActorNode || '').trim(),
           requestedByHostId: String(requestedByHostId || norm.targetHostId || '').trim(),
           requestedAtMs: lockNowMs,
-          revision: (existingPending ? Number(existingPending.revision || 0) : 0) + 1,
+          revision,
           reason: String(reason || '').trim(),
         };
         txSetKv(PENDING_REBINDS_KV_KEY, { ...map, [bucketKey]: rec }, lockNowMs);
+        if (cleanNonce && norm.effectiveWindowMode === 'bound') {
+          recordIdentifyNonce(
+            kvTarget,
+            cleanNonce,
+            { conversationId: norm.cleanConvId, hostId: norm.targetHostId, nodeId: effectiveActorNode },
+            { nowMs: lockNowMs, ownerNodeId: effectiveActorNode, enforceOwnership: true, omitWorkspaceFields }
+          );
+        }
         return rec;
       });
       return {
@@ -249,14 +276,12 @@ export async function executeBindWithPendingRebind({
         effectiveWindowMode: norm.effectiveWindowMode,
         cleanConvId: norm.cleanConvId,
         config: currentCfg,
+        beforeBusyCheckResult,
       };
-    }
+    };
 
-    if (expectedRevision !== undefined && expectedRevision !== null) {
-      assertPendingRevisionMatches(
-        getPendingRebind(dbTarget, { subscriptionId: existingSub.id, memberId: resolvedMemberId }),
-        expectedRevision
-      );
+    if (isBindingTargetBusy(busyCheckArgs)) {
+      return queuePendingInTx();
     }
 
     const committed = commitBindConfigAndKv({
@@ -275,11 +300,20 @@ export async function executeBindWithPendingRebind({
       cleanHost,
       fallbackNodeId: norm.targetNodeId,
       fallbackHostId: norm.targetHostId,
-      actorNodeId: effectiveActorNode,
       cleanCenterNodeId,
       cleanCenterHostId,
+      expectedPendingRevision: expectedRevision,
+      recheckBusyInTx: true,
+      busyCheckArgs,
+      cleanNonce,
+      nonceOwnerNodeId: effectiveActorNode,
+      omitWorkspaceFields,
       lockNowMs,
     });
+
+    if (committed.busyInTx) {
+      return queuePendingInTx();
+    }
 
     return {
       pending: false,
@@ -299,6 +333,7 @@ export async function executeBindWithPendingRebind({
       effectiveWindowMode: committed.effectiveWindowMode,
       cleanConvId: committed.cleanConvId,
       config: committed.savedCfg,
+      beforeBusyCheckResult,
     };
   });
 
@@ -430,6 +465,7 @@ export async function applyPendingRebind({
   livenessProbe = 'none',
   livenessAvailable = true,
   localConversations = [],
+  beforeBusyCheck = null,
   events = null,
   nowMs = Date.now(),
   emitSignal = true,
@@ -471,6 +507,15 @@ export async function applyPendingRebind({
     assertPendingRevisionMatches(pendingRebind, expectedRevision);
 
     const lockNowMs = Number(nowMs) || Date.now();
+    const beforeBusyCheckResult =
+      typeof beforeBusyCheck === 'function'
+        ? beforeBusyCheck({
+            scopeKey: targetScopeKey,
+            subscription: existingSub,
+            member: existingMember,
+            nowMs: lockNowMs,
+          })
+        : null;
     const activeOccupancyCount = sqlConn
       ? existingSub.routeMode === 'pool'
         ? countActiveOccupancyForMember(sqlConn, resolvedMemberId, lockNowMs, {
@@ -507,7 +552,6 @@ export async function applyPendingRebind({
       scopePatch: buildScopePatchForPendingRecord(pendingRebind, existingSub, existingMember, cleanCenterNodeId),
       fallbackNodeId: String(pendingRebind.targetNodeId || '').trim(),
       fallbackHostId: String(pendingRebind.targetHostId || '').trim(),
-      actorNodeId,
       cleanCenterNodeId,
       cleanCenterHostId,
       expectedPendingRevision: pendingRebind.revision,
@@ -520,6 +564,7 @@ export async function applyPendingRebind({
       stillBusy,
       targetScopeKey,
       subScopeById,
+      beforeBusyCheckResult,
     };
   });
 
@@ -556,9 +601,11 @@ export async function applyPendingRebind({
     unit: lockRes.nextBound.member?.unit || lockRes.nextBound.subscription.unit,
     windowMode: lockRes.effectiveWindowMode,
     conversationId: lockRes.cleanConvId,
+    nodeId: lockRes.effectiveNodeId,
     hostId: lockRes.effectiveHostId,
     scopeKey: lockRes.targetScopeKey,
     subscription: lockRes.nextBound.subscription,
     config: lockRes.savedCfg,
+    beforeBusyCheckResult: lockRes.beforeBusyCheckResult,
   };
 }

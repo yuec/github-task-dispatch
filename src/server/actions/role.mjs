@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { collectProjectionPathPrefixes, sanitizeProjectionText } from '../../control/state-projection.mjs';
 import { drainChannelInbox } from '../../shared/channels/index.mjs';
 import { collectTargetBindingWarnings } from '../../shared/cluster/target-binding.mjs';
 import {
@@ -23,6 +24,7 @@ import {
   cancelPendingRebind,
   executeBindWithPendingRebind,
   pruneOrphanPendingRebindsForSubscription,
+  sanitizePendingRebindRecord,
 } from '../../shared/operations/pending-rebinds.mjs';
 import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
 import { getConfigPath } from '../../shared/paths.mjs';
@@ -341,7 +343,7 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
       let livenessAvailable = true;
       let localConversations = [];
       if (livenessProbe === 'api' && typeof stateRuntime?.resolveHostSessionsSnapshot === 'function') {
-        const snap = await stateRuntime.resolveHostSessionsSnapshot(db);
+        const snap = await stateRuntime.resolveHostSessionsSnapshot(db, { forceRefresh: true });
         livenessAvailable = snap?.available === true;
         localConversations = Array.isArray(snap?.sessions) ? snap.sessions : [];
       } else if (livenessProbe === 'api') {
@@ -383,10 +385,17 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
         await drainChannelInbox(db, latestCfg, { subscriptionId: res.subscription.id }).catch(() => {});
       }
       const conversationTitles = await stateRuntime.resolveConversationTitles(db);
+      const extraPrefixes = collectProjectionPathPrefixes(db?.conn || db, getConfigPath(), latestCfg);
+      const safePendingRebind = res.pendingRebind
+        ? sanitizePendingRebindRecord(res.pendingRebind, {
+            redactRemote: false,
+            sanitizeReasonFn: (text) => sanitizeProjectionText(text, { extraPrefixes }),
+          })
+        : null;
       return jsonToolResponse({
         pending: Boolean(res.pending),
         noop: Boolean(res.noop),
-        pendingRebind: res.pendingRebind || null,
+        pendingRebind: safePendingRebind,
         boundConversationId: res.pending ? '' : convId,
         displaced: res.displaced || [],
         state: await stateRuntime.buildStateForCall(db, latestCfg, extra, {
@@ -406,7 +415,7 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
       inputSchema: {
         subscriptionId: z.string(),
         memberId: z.string().optional(),
-        action: z.enum(['apply', 'cancel', 'applyNow']),
+        action: z.enum(['apply', 'cancel']),
         expectedRevision: z.number().optional(),
       },
       _meta: APP_ONLY_META,
@@ -420,7 +429,7 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
         allowGlobalFallback: false,
       });
       const centerNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
-      const action = args.action === 'applyNow' ? 'apply' : args.action;
+      const action = args.action;
       let result;
       if (action === 'cancel') {
         result = await cancelPendingRebind({
@@ -437,7 +446,7 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
         let livenessAvailable = true;
         let localConversations = [];
         if (livenessProbe === 'api' && typeof stateRuntime?.resolveHostSessionsSnapshot === 'function') {
-          const snap = await stateRuntime.resolveHostSessionsSnapshot(db);
+          const snap = await stateRuntime.resolveHostSessionsSnapshot(db, { forceRefresh: true });
           livenessAvailable = snap?.available === true;
           localConversations = Array.isArray(snap?.sessions) ? snap.sessions : [];
         } else if (livenessProbe === 'api') {

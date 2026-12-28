@@ -1,8 +1,10 @@
+import { collectProjectionPathPrefixes, sanitizeProjectionText } from '../../control/state-projection.mjs';
 import { loadConfig, normalizeConversationId } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
 import { watchHandshakeSignals } from '../../shared/handshake-events.mjs';
 import { getBindEventRecord } from '../../shared/operations/handshake-store.mjs';
-import { getPendingRebind } from '../../shared/operations/pending-rebinds.mjs';
+import { getPendingRebind, sanitizePendingRebindRecord } from '../../shared/operations/pending-rebinds.mjs';
+import { getConfigPath } from '../../shared/paths.mjs';
 import { getIdentifyNonceResult, normalizeIdentifyNonce } from '../../shared/operations/session.mjs';
 import { jsonToolResponse } from '../mcp-utils.mjs';
 
@@ -123,10 +125,15 @@ export function createHandshakeWaitCoordinator({
         const cfg = getConfig();
         const pendingRebind = getPendingRebind(db, { subscriptionId, memberId });
         if (pendingRebind && Number(pendingRebind.requestedAtMs || 0) >= startedAt) {
+          const extraPrefixes = collectProjectionPathPrefixes(db?.conn || db, getConfigPath(), cfg);
+          const safePending = sanitizePendingRebindRecord(pendingRebind, {
+            redactRemote: false,
+            sanitizeReasonFn: (text) => sanitizeProjectionText(text, { extraPrefixes }),
+          });
           return {
             action: 'bind',
             pending: true,
-            pendingRebind,
+            pendingRebind: safePending,
             conversationId: normalizeConversationId(pendingRebind.targetConversationId || ''),
             cfg,
           };

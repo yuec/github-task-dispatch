@@ -1,13 +1,17 @@
 import { normalizeCenterHostId } from '../shared/cluster/target-binding.mjs';
+import { reclaimStalePaneDispatchClaimsWithRows } from '../shared/db/pane-dispatch.mjs';
 import { checkBodyNodeId } from '../shared/dispatch-routing.mjs';
 import { applyPendingRebind, cancelPendingRebind } from '../shared/operations/pending-rebinds.mjs';
+import { publishDispatchQueued } from './events.mjs';
 import {
   assertConfigPath,
   buildScopeAndDirectory,
   failRoute,
   isPlainObject,
+  loadControlConfigStrict,
   makeHttpError,
 } from './mutation-helpers.mjs';
+import { collectProjectionPathPrefixes, sanitizeProjectionText } from './state-projection.mjs';
 
 /**
  * Register `POST /v1/roles/pending-rebind` onto the Control Server route table.
@@ -50,8 +54,7 @@ export function registerPendingRebindRoutes(
         }
         const memberId = typeof payload.memberId === 'string' ? payload.memberId.trim() : '';
 
-        const rawAction = typeof payload.action === 'string' ? payload.action.trim() : '';
-        const action = rawAction === 'applyNow' ? 'apply' : rawAction;
+        const action = typeof payload.action === 'string' ? payload.action.trim() : '';
         if (action !== 'apply' && action !== 'cancel') {
           throw makeHttpError(400, 'INVALID_PENDING_REBIND_ACTION', 'action must be "apply" or "cancel"');
         }
@@ -102,10 +105,42 @@ export function registerPendingRebindRoutes(
             livenessProbe: effectiveProbe,
             livenessAvailable,
             localConversations,
+            beforeBusyCheck: ({ scopeKey, nowMs }) =>
+              reclaimStalePaneDispatchClaimsWithRows(conn, nowMs, { scopeKey }),
             events,
           });
-          const { subscription: _sub, config: _cfg, ...publicFields } = applied;
-          result = publicFields;
+          for (const row of applied.beforeBusyCheckResult?.rows || []) {
+            if (row.status === 'pending_pane') {
+              publishDispatchQueued(events, row, centerNodeId);
+            }
+          }
+          const rawCfg = loadControlConfigStrict(configPath);
+          const extraPrefixes = collectProjectionPathPrefixes(conn, configPath, rawCfg);
+          const effectiveOwnerNode = String(applied.nodeId || centerNodeId || '').trim();
+          const isLocalOwner = Boolean(ctx.senderNodeId) && effectiveOwnerNode === ctx.senderNodeId;
+          const safeLastBindEvent = applied.lastBindEvent
+            ? {
+                ...applied.lastBindEvent,
+                conversationId: isLocalOwner ? String(applied.lastBindEvent.conversationId || '') : '',
+              }
+            : null;
+          const safeDisplaced = (Array.isArray(applied.displaced) ? applied.displaced : []).map((d) => ({
+            ...d,
+            ...(d?.label !== undefined ? { label: sanitizeProjectionText(d.label, { extraPrefixes }) } : {}),
+          }));
+          const {
+            subscription: _sub,
+            config: _cfg,
+            nodeId: _nodeId,
+            beforeBusyCheckResult: _reclaim,
+            ...publicFields
+          } = applied;
+          result = {
+            ...publicFields,
+            conversationId: isLocalOwner ? String(applied.conversationId || '') : '',
+            lastBindEvent: safeLastBindEvent,
+            displaced: safeDisplaced,
+          };
         }
 
         const nowMs = Date.now();
