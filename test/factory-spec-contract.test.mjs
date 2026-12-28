@@ -313,3 +313,60 @@ test('Control and Planner playbooks enforce Rolling-Wave staging and parent trac
   assert.ok(scaffoldLines <= 800, `src/shared/factory-scaffold.mjs (${scaffoldLines} lines) must stay <= 800 lines`);
   assert.equal(scaffoldSource.includes('\u00b7'), false, 'factory-scaffold.mjs must not contain U+00B7');
 });
+
+test('Control and Planner playbooks enforce dispatch-only boundary and non-code vertical slicing', () => {
+  const files = buildFactoryScaffoldFiles('acme/dispatch-only-demo', {
+    authLogin: 'octo',
+    cliCommand: 'node /opt/gtd/bin/dispatch.mjs',
+  });
+  const controlMd = files.find((f) => f.relPath === 'factory/playbooks/control.md')?.content || '';
+  const plannerMd = files.find((f) => f.relPath === 'factory/playbooks/planner.md')?.content || '';
+
+  // Negative checks: legacy narrow wording and forbidden middle-dot must not remain
+  assert.equal(
+    controlMd.includes('默认不直接修改业务实现代码'),
+    false,
+    'control playbook must not keep narrow code-only restriction'
+  );
+  assert.equal(controlMd.includes('\u00b7'), false);
+  assert.equal(plannerMd.includes('\u00b7'), false);
+
+  // Positive & boundary checks: Control dispatch-only covers code + non-code while preserving Control duties
+  assert.match(controlMd, /Control 只调度不执行（无论是否业务代码）/);
+  assert.match(controlMd, /允许 `Control` 直接处理问答、只读排查、状态汇总、需求澄清与 `Spec-Rev` 维护、建单\/拆波次\/`blocked_by` 编排，以及 `stage:merge-queue` 复核合并与本机同步/);
+  assert.match(controlMd, /产生交付物或预期耗时 `> 2` 分钟的执行类任务（无论是否为业务代码，含文档、脚本、截图\/录屏、教程、演示数据、配置生成等）/);
+  assert.match(controlMd, /建 GitHub Issue 走 `stage:plan` 或 `stage:work` 并立即回线程告知单号/);
+
+  // Positive checks: Planner splits non-code deliverables into parallel, verifiable vertical slices
+  assert.match(plannerMd, /非代码交付物同样垂直切片/);
+  assert.match(plannerMd, /文档、脚本、截图\/录屏、教程、演示数据、配置生成等非代码交付物/);
+  assert.match(plannerMd, /拆分为可并行、可独立验收的垂直切片/);
+  assert.match(plannerMd, /GitHub 原生 `blocked_by` 串联前后依赖/);
+
+  // Order assertions inside Control and Planner playbooks
+  const controlDutyIdx = controlMd.indexOf('职责定位');
+  const controlThresholdIdx = controlMd.indexOf('## 准入与拆单阈值');
+  const controlRuleIdx = controlMd.indexOf('调度与执行红线（Control 只调度不执行）');
+  const controlFastIdx = controlMd.indexOf('`track:fast` 直派');
+  const controlRollingIdx = controlMd.indexOf('Rolling-Wave 按波次放行');
+  assert.ok(
+    controlDutyIdx > 0 &&
+      controlThresholdIdx > controlDutyIdx &&
+      controlRuleIdx > controlThresholdIdx &&
+      controlFastIdx > controlRuleIdx &&
+      controlRollingIdx > controlFastIdx,
+    'control dispatch-only rule must stay in duty summary and top of threshold section before Rolling-Wave'
+  );
+
+  const plannerThresholdIdx = plannerMd.indexOf('## 准入与拆单阈值');
+  const plannerForceIdx = plannerMd.indexOf('**强制拆单**');
+  const plannerNonCodeIdx = plannerMd.indexOf('**非代码交付物同样垂直切片**');
+  const plannerRollingIdx = plannerMd.indexOf('**Rolling-Wave 按波次拆单**');
+  assert.ok(
+    plannerThresholdIdx > 0 &&
+      plannerForceIdx > plannerThresholdIdx &&
+      plannerNonCodeIdx > plannerForceIdx &&
+      plannerRollingIdx > plannerNonCodeIdx,
+    'planner non-code vertical slicing must follow forced split and precede Rolling-Wave'
+  );
+});

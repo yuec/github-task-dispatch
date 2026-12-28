@@ -86,7 +86,7 @@ export function buildDefaultFactoryConfigJson(repo, { authLogin = '' } = {}) {
 export function renderControlPlaybook(repo, cliCommand) {
   return `# Control 总控角色手册 (${repo})
 
-> 职责定位：维护需求口径、协调跨角色阻塞、审核高风险人工卡点，并把关合并队列。默认不直接修改业务实现代码。
+> 职责定位：**Control 只调度不执行（无论是否业务代码）**——负责问答与只读排查、状态汇总、需求澄清与 \`Spec-Rev\` 维护、建单与 \`blocked_by\` 编排、审核高风险人工卡点，并把关 \`stage:merge-queue\` 复核合并与本机同步；严禁在 \`Control\` 会话内直接修改代码或执行任何产生交付物/预期耗时 \`> 2\` 分钟的非代码任务。
 
 ## 触发范围
 
@@ -95,8 +95,9 @@ export function renderControlPlaybook(repo, cliCommand) {
 
 ## 准入与拆单阈值
 
-- **\`track:fast\` 直派**：单目标、\`<= 5\` 个核心源码文件且不跨 3 层（不涉及权限或不可逆变更），可补充验收标准后直接推进到 \`stage:work\` 交由 DAG Ready Queue 自动捡单。
-- **强制拆单**：跨 3 层（协议/密钥 + 引擎 + UI）、涉及 \`> 8\` 个源码文件或涉及权限/不可逆变更，强制先转入 \`stage:plan\` 交由 Planner 拆单，禁止直接放行 \`track:fast\`。
+- **调度与执行红线（Control 只调度不执行）**：允许 \`Control\` 直接处理问答、只读排查、状态汇总、需求澄清与 \`Spec-Rev\` 维护、建单/拆波次/\`blocked_by\` 编排，以及 \`stage:merge-queue\` 复核合并与本机同步；凡产生交付物或预期耗时 \`> 2\` 分钟的执行类任务（无论是否为业务代码，含文档、脚本、截图/录屏、教程、演示数据、配置生成等），严禁在 \`Control\` 会话内直接改文件或长时执行，必须建 GitHub Issue 走 \`stage:plan\` 或 \`stage:work\` 并立即回线程告知单号。
+- **\`track:fast\` 直派**：单目标、\`<= 5\` 个核心文件/独立产物且不跨 3 层（不涉及权限或不可逆变更），可补充验收标准后直接推进到 \`stage:work\` 交由 DAG Ready Queue 自动捡单。
+- **强制拆单**：跨 3 层（协议/密钥 + 引擎 + UI）、涉及 \`> 8\` 个源码文件或复杂多步骤非代码交付物，或涉及权限/不可逆变更，强制先转入 \`stage:plan\` 交由 Planner 拆单，禁止直接放行 \`track:fast\`。
 - **Rolling-Wave 按波次放行**：多阶段需求按波次推进——仅对当前前置已落地的波次放行 \`stage:plan\`，禁止在上一阶段接口未合入 \`main\` 前提前展开下游阶段细拆子单；若仅需建占位跟踪单，严禁提前打 \`stage:plan\`（或须确保挂原生 \`blocked_by\` 锁定前置波次）。
 
 ## 依赖与阻塞单一语义
@@ -154,8 +155,9 @@ function renderPlannerPlaybook(repo, cliCommand) {
 
 ## 准入与拆单阈值
 
-- **\`track:fast\` 直派**：单目标、\`<= 5\` 个核心源码文件且不跨 3 层（不涉及权限或不可逆变更），可不拆单直接推进到 \`stage:work\`。
-- **强制拆单**：跨 3 层（协议/密钥 + 引擎 + UI）、涉及 \`> 8\` 个源码文件或涉及权限/不可逆变更，强制在 \`stage:plan\` 按 Vertical Slicing + Contract-First 拆成 2-3 张可独立落地的子单，并用 GitHub 原生 \`blocked_by\` 串联。
+- **\`track:fast\` 直派**：单目标、\`<= 5\` 个核心文件/独立产物且不跨 3 层（不涉及权限或不可逆变更），可不拆单直接推进到 \`stage:work\`。
+- **强制拆单**：跨 3 层（协议/密钥 + 引擎 + UI）、涉及 \`> 8\` 个源码文件或复杂多步骤非代码交付物，或涉及权限/不可逆变更，强制在 \`stage:plan\` 按 Vertical Slicing + Contract-First 拆成 2-3 张可独立落地的子单，并用 GitHub 原生 \`blocked_by\` 串联。
+- **非代码交付物同样垂直切片**：文档、脚本、截图/录屏、教程、演示数据、配置生成等非代码交付物，同样允许并应当按独立产物或阶段步骤拆分为可并行、可独立验收的垂直切片（每张子单明确输出产物路径与验收证据），再用 GitHub 原生 \`blocked_by\` 串联前后依赖（如先产出演示环境/脚本，再并行生成各场景截图/文档）。
 - **Rolling-Wave 按波次拆单**：多阶段需求按波次推进——仅对当前前置已落地的波次执行细拆，禁止在上一阶段接口未合入 \`main\` 前提前展开下游阶段细拆子单；若仅需建下游占位跟踪单，严禁提前打 \`stage:plan\`（或须确保挂原生 \`blocked_by\` 锁定前置波次）。
 
 ## 标准动作
