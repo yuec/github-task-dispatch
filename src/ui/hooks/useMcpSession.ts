@@ -301,6 +301,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
               syncSummary: prevSnapshot!.syncSummary,
               lastSyncedAt: prevSnapshot!.lastSyncedAt || 0,
               centerHostId: next.centerHostId || prevSnapshot!.centerHostId || '',
+              ...(prevSnapshot!.scope !== undefined ? { scope: prevSnapshot!.scope } : {}),
             }
           : {}),
         currentConversationId: resolvedConvId,
@@ -450,7 +451,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
           parsed.controlMode === 'thin-client' &&
           parsed.connectionState !== 'control_offline' &&
           resolvedSk &&
-          !parsed.activeScopeKey &&
+          (!parsed.activeScopeKey || parsed.scope === null) &&
           reqEpoch + 1 === stateEpochRef.current
         ) {
           const followEpoch = stateEpochRef.current;

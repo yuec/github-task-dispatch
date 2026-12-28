@@ -1066,9 +1066,208 @@ test('AC-1/AC-5/AC-6: buildClientUiState propagates authoritative centerHostId w
   assert.equal(fromSnapshot.centerHostId, 'antigravity');
 
   const bothEmpty = buildClientUiState({
-    clientState: { connectionState: 'control_offline', centerNodeId: 'node:center-001' },
+    clientState: { connectionState: 'control_offline', centerNodeId: 'node:codex-001' },
     cfg: baseCfg,
     hostAdapter: codexAdapter,
   });
   assert.equal(bothEmpty.centerHostId, '');
+});
+
+test('issue #302 (AC-1..AC-3): Thin Client scope=null renders Skeleton/Offline instead of ModeSetupView, while confirmed empty scope still renders ModeSetupView', async (t) => {
+  const ui = await bundleFullAppAndBoundary(t);
+  const codexAdapter = getHostAdapter('codex');
+  const scopeKey = 'github.com|default|acme/codex-client';
+  const baseCfg = {
+    controlClient: { discoveryMode: 'manual', manualUrl: 'https://127.0.0.1:49443', expectedPubKeyFp: 'a'.repeat(64) },
+    controlServer: { enabled: false },
+  };
+  const baseDirectory = {
+    directoryHash: 'dir-302',
+    configuredScopeKeys: [scopeKey],
+    repos: [{ id: 'r1', scopeKey, repo: 'acme/codex-client', enabled: true }],
+    dispatchEnabled: false,
+    pollIntervalSec: 60,
+    channelPollIntervalSec: 3,
+    githubAccounts: [],
+    channelAccounts: [],
+    sidecar: { running: true, status: 'ok', lastTickAt: Date.now(), lastError: '', updatedAt: Date.now(), stale: false },
+    auth: { ok: true, login: 'codex-bot', error: '' },
+  };
+
+  // 0. buildClientUiState must explicitly project scope: null vs scope: { scopeKey }.
+  const unreadyOnline = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      readonlySnapshot: false,
+      centerNodeId: 'node:center-302',
+      controlEpoch: 1,
+      lastSyncedAt: Date.now(),
+      activeScopeKey: scopeKey,
+      directory: baseDirectory,
+      scope: null,
+    },
+    cfg: baseCfg,
+    hostAdapter: codexAdapter,
+    currentConversationId: 'conv-302',
+    workspaceContext: { scopeKey, repo: 'acme/codex-client', localPath: '/tmp/codex-302' },
+  });
+  assert.equal(unreadyOnline.scope, null, 'buildClientUiState must emit scope: null when cs.scope is null');
+  assert.deepEqual(unreadyOnline.config.subscriptions, []);
+
+  const unreadyOffline = buildClientUiState({
+    clientState: {
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      offlineReason: 'CONTROL_UNREACHABLE',
+      centerNodeId: 'node:center-302',
+      controlEpoch: 1,
+      lastSyncedAt: 0,
+      activeScopeKey: scopeKey,
+      directory: baseDirectory,
+      scope: null,
+    },
+    cfg: baseCfg,
+    hostAdapter: codexAdapter,
+    currentConversationId: 'conv-302',
+    workspaceContext: { scopeKey, repo: 'acme/codex-client', localPath: '/tmp/codex-302' },
+  });
+  assert.equal(unreadyOffline.scope, null, 'offline without cached scope must emit scope: null');
+
+  const confirmedEmptyOnline = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      readonlySnapshot: false,
+      centerNodeId: 'node:center-302',
+      controlEpoch: 1,
+      lastSyncedAt: Date.now(),
+      activeScopeKey: scopeKey,
+      directory: baseDirectory,
+      scope: { scopeKey, subscriptions: [], tasks: [], occupancies: [] },
+    },
+    cfg: baseCfg,
+    hostAdapter: codexAdapter,
+    currentConversationId: 'conv-302',
+    workspaceContext: { scopeKey, repo: 'acme/codex-client', localPath: '/tmp/codex-302' },
+  });
+  assert.deepEqual(confirmedEmptyOnline.scope, { scopeKey }, 'confirmed empty scope must emit non-null scope');
+
+  const readyWorkstationOnline = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      readonlySnapshot: false,
+      centerNodeId: 'node:center-302',
+      controlEpoch: 1,
+      lastSyncedAt: Date.now(),
+      activeScopeKey: scopeKey,
+      directory: baseDirectory,
+      scope: {
+        scopeKey,
+        subscriptions: [
+          {
+            id: 'sub:302:ctrl',
+            scopeKey,
+            repo: 'acme/codex-client',
+            unit: 'Control',
+            role: 'control',
+            enabled: true,
+            routeMode: 'active-pane',
+            conversationId: 'conv-302',
+            poolMembers: [],
+          },
+        ],
+        tasks: [],
+        occupancies: [],
+      },
+    },
+    cfg: baseCfg,
+    hostAdapter: codexAdapter,
+    currentConversationId: 'conv-302',
+    workspaceContext: { scopeKey, repo: 'acme/codex-client', localPath: '/tmp/codex-302' },
+  });
+  assert.deepEqual(readyWorkstationOnline.scope, { scopeKey });
+
+  // 1. AC-1: initial online state with scope: null shows Skeleton loading state, NEVER ModeSetupView,
+  //    and connectAndLoadInitialState immediately issues a follow-up ui_get_state({ scopeKey }) that recovers to TeamOffice.
+  let stateCallIdx = 0;
+  const recordedCalls = [];
+  ui.__mockAppControl.hostContext = { conversationId: 'conv-302', theme: 'dark' };
+  ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+    recordedCalls.push({ name, args });
+    if (name === 'ui_get_state') {
+      stateCallIdx += 1;
+      const payload = stateCallIdx === 1 ? unreadyOnline : readyWorkstationOnline;
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }] };
+    }
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+
+  const appMount = ui.__mount(
+    () =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+      ),
+    {}
+  );
+  t.after(() => appMount.unmount());
+
+  // Wait first flush after 1st ui_get_state? Actually connectAndLoadInitialState runs both async calls fast;
+  // also verify direct ontoolresult with unreadyOnline (e.g. idle session return or SSE retry) renders Skeleton and NOT ModeSetupView.
+  await new Promise((r) => setTimeout(r, 40));
+  appMount.settle();
+  assert.ok(
+    recordedCalls.filter((c) => c.name === 'ui_get_state').length >= 2,
+    'connectAndLoadInitialState must immediately follow up with ui_get_state({ scopeKey }) when scope === null'
+  );
+  assert.match(appMount.textOf(), /Control/);
+  assert.equal(/选择协作模式/.test(appMount.textOf()), false);
+
+  // Push AC-1 state: online + scope: null + activeRepo non-empty -> Skeleton loading state, no ModeSetupView.
+  ui.__mockAppControl.latestApp.ontoolresult({
+    content: [{ type: 'text', text: JSON.stringify(unreadyOnline) }],
+  });
+  appMount.settle();
+  const loadingText = appMount.textOf();
+  assert.match(loadingText, /正在同步\s+acme\/codex-client\s+工作区状态/);
+  assert.ok(
+    appMount.findAll((n) => n.props?.role === 'status' && n.props?.['aria-label'] === '正在同步仓库工作区状态').length === 1,
+    'AC-1 must render accessible Skeleton status container'
+  );
+  assert.equal(/选择协作模式/.test(loadingText), false, 'AC-1 must NOT flash ModeSetupView');
+  assert.equal(/极简模式/.test(loadingText), false, 'AC-1 must NOT render ModeSetupView options');
+
+  // 2. AC-2: offline + scope: null -> readonly offline EmptyState, NEVER ModeSetupView.
+  ui.__mockAppControl.latestApp.ontoolresult({
+    content: [{ type: 'text', text: JSON.stringify(unreadyOffline) }],
+  });
+  appMount.settle();
+  const offlineText = appMount.textOf();
+  assert.match(offlineText, /Control 离线，暂无可用本地缓存/);
+  assert.match(offlineText, /重试连接/);
+  assert.match(offlineText, /连接诊断/);
+  assert.equal(/选择协作模式/.test(offlineText), false, 'AC-2 must NOT render ModeSetupView');
+  assert.equal(/极简模式/.test(offlineText), false, 'AC-2 must NOT render ModeSetupView options');
+
+  // 3. AC-3: confirmed empty repo (scope !== null && subscriptions: []) -> ModeSetupView renders normally.
+  ui.__mockAppControl.latestApp.ontoolresult({
+    content: [{ type: 'text', text: JSON.stringify(confirmedEmptyOnline) }],
+  });
+  appMount.settle();
+  const emptyConfirmedText = appMount.textOf();
+  assert.match(emptyConfirmedText, /为\s+acme\/codex-client\s+选择协作模式/);
+  assert.match(emptyConfirmedText, /极简模式/);
+  assert.match(emptyConfirmedText, /Factory v3 多角色流水线/);
+
+  // 4. AC-3 negative/compat: non-thin-client local mode with subscriptions: [] and no scope still renders ModeSetupView.
+  const localEmptyState = {
+    ...confirmedEmptyOnline,
+    controlMode: 'standalone',
+    scope: undefined,
+  };
+  ui.__mockAppControl.latestApp.ontoolresult({
+    content: [{ type: 'text', text: JSON.stringify(localEmptyState) }],
+  });
+  appMount.settle();
+  assert.match(appMount.textOf(), /为\s+acme\/codex-client\s+选择协作模式/);
 });

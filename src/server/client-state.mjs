@@ -94,7 +94,8 @@ export function buildClientUiState({
   const networkDiagnostics = Array.isArray(cs.networkDiagnostics) ? cs.networkDiagnostics : [];
   const snapshot = isPlainObject(cs.snapshot) ? cs.snapshot : {};
   const directory = isPlainObject(cs.directory) ? cs.directory : {};
-  const scope = isPlainObject(cs.scope) ? cs.scope : {};
+  const hasScope = isPlainObject(cs.scope);
+  const scope = hasScope ? cs.scope : {};
   const authConfig = isPlainObject(cs.config)
     ? cs.config
     : isPlainObject(snapshot.config)
@@ -266,6 +267,7 @@ export function buildClientUiState({
     controlEpoch: Number(cs.controlEpoch || snapshot.controlEpoch || 0),
     activeScopeKey,
     ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
+    scope: hasScope ? { scopeKey: String(scope.scopeKey || activeScopeKey || '') } : null,
     directoryHash: String(directory.directoryHash || cs.directoryHash || snapshot.directoryHash || ''),
     hostRuntimes,
     availableHostAdapters: listHostAdapters(),

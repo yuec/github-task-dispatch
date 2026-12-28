@@ -30,7 +30,6 @@ import { ConnectRepoFooter, ConnectRepoView } from '@/components/ConnectRepoView
 import { ControlStatusBanner } from '@/components/ControlStatusBanner';
 import { FactoryInitDialog } from '@/components/FactoryInitDialog';
 import type { SlackDialogFocus } from '@/components/slack/types';
-import { ModeSetupView } from '@/components/ModeSetupView';
 import { NextStepCard } from '@/components/NextStepCard';
 import { SettingsDialog } from '@/components/settings/SettingsDialog';
 import type { OpenSettingsOptions, SettingsTabId } from '@/components/settings/types';
@@ -39,6 +38,7 @@ import { SessionGateView } from '@/components/SessionGateView';
 import { TaskSheet } from '@/components/TaskSheet';
 import { TasksView } from '@/components/TasksView';
 import { TeamSheet } from '@/components/TeamSheet';
+import { ThinClientScopePlaceholder } from '@/components/ThinClientScopePlaceholder';
 import { WindowBindDialog } from '@/components/WindowBindDialog';
 import { Alert } from '@/components/ui/alert';
 import { BossDesk } from '@/components/BossDesk';
@@ -759,17 +759,19 @@ export function App() {
             />
           </>
         ) : activeSubs.length === 0 ? (
-          <div className="min-h-0 flex-1 overflow-y-auto">
-            <div className="mx-auto w-full max-w-lg p-3">
-              <ModeSetupView
-                repo={activeRepo}
-                busy={Boolean(busyMsg) || isReadonlyOffline}
-                onApplySimple={() => void repoOps.handleApplySimplePreset()}
-                onOpenFactoryInit={() => setFactoryInitRepo(effectiveScopeKey || activeRepo)}
-                onOpenCreateCustom={roleMgr.openCreateCustomRole}
-              />
-            </div>
-          </div>
+          <ThinClientScopePlaceholder
+            isThinClient={isThinClient}
+            isReadonlyOffline={isReadonlyOffline}
+            hasScope={state.scope != null}
+            activeRepo={activeRepo}
+            busy={Boolean(busyMsg) || isReadonlyOffline}
+            checkingHealth={repoOps.checkingHealth}
+            onRetryHealth={() => void repoOps.handleCheckHealth()}
+            onOpenConnectionSettings={() => openSettings({ tab: 'connection' })}
+            onApplySimple={() => void repoOps.handleApplySimplePreset()}
+            onOpenFactoryInit={() => setFactoryInitRepo(effectiveScopeKey || activeRepo)}
+            onOpenCreateCustom={roleMgr.openCreateCustomRole}
+          />
         ) : (
           <>
             <div

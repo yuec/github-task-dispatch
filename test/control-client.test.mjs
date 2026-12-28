@@ -5028,3 +5028,145 @@ test('regression(#288): in-flight bare directory GET survives concurrent agent_l
   await pStopRace;
   assert.equal(cc.getState().directoryHash, 'hash-after-resync', 'late post-stop bare response must NOT mutate directoryHash');
 });
+
+test('issue #302: resolveThinClientState retries once on invalidation, keeps scope=null on persistent invalidation or uncached offline without caching empty scope', async (t) => {
+  const mods = await loadClusterModules();
+  const runtimeMod = await import(urlFor('src/server/thin-client-runtime.mjs'));
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-302-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-302-client-'));
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center.privKeyPem,
+    pubKeyPem: center.pubKeyPem,
+    nodeId: center.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  const SCOPE_B = 'github.com|default|acme/beta';
+
+  let scopeAFetchCount = 0;
+  let holdScopeACount = 0;
+  let holdResolve = null;
+  let serverDown = false;
+
+  const mockSrv = https.createServer({ key: center.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    if (serverDown) {
+      res.destroy();
+      return;
+    }
+    const url = new URL(req.url, 'https://127.0.0.1');
+    if (url.pathname === '/v1/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 2 }));
+      return;
+    }
+    if (url.pathname === '/v1/clients/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, runtime: { nodeId: client.nodeId, hostId: 'custom.302' } }));
+      return;
+    }
+    if (url.pathname === '/v1/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(': ok\n\n');
+      return;
+    }
+    if (url.pathname === '/v1/state') {
+      const sk = url.searchParams.get('scopeKey') || '';
+      const sendState = () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            proto: 1,
+            centerNodeId: center.nodeId,
+            controlEpoch: 2,
+            saltEpoch: 1,
+            instanceBootId: 'boot-302',
+            hostRuntimes: [],
+            directoryHash: 'hash-302',
+            configuredScopeKeys: [SCOPE_A, SCOPE_B],
+            repos: [
+              { id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true },
+              { id: 'rb', scopeKey: SCOPE_B, repo: 'acme/beta', enabled: true },
+            ],
+            scope: sk
+              ? {
+                  scopeKey: sk,
+                  subscriptions: [{ id: `sub:${sk}:ctrl`, scopeKey: sk, unit: 'Control', role: 'control', enabled: true }],
+                  tasks: [],
+                  occupancies: [],
+                }
+              : null,
+          })
+        );
+      };
+      if (sk === SCOPE_A) {
+        scopeAFetchCount += 1;
+        if (holdScopeACount > 0) {
+          holdScopeACount -= 1;
+          holdResolve = sendState;
+          return;
+        }
+      }
+      sendState();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `https://127.0.0.1:${mockSrv.address().port}`;
+  t.after(() => {
+    mockSrv.closeAllConnections?.();
+    return new Promise((resolve) => mockSrv.close(() => resolve()));
+  });
+
+  const thinDir = makeTmpDir(t, 'gtd-302-thin-');
+  const idDir = path.join(thinDir, 'identity');
+  fs.mkdirSync(idDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(idDir, 'node.key'), client.privKeyPem, { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(path.join(idDir, 'node.pub'), client.pubKeyPem, { encoding: 'utf8', mode: 0o644 });
+
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = thinDir;
+  t.after(async () => {
+    await runtimeMod.detachActiveThinClient();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+  });
+
+  const cfg = {
+    version: 3,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp, registryUrl: '' },
+  };
+
+  // 1. Double invalidation (attempt 0 + attempt 1) without cachedSnap -> returns scope: null, subscriptions: [], and does NOT cache scope: null.
+  holdScopeACount = 2;
+  const pDoubleInv = runtimeMod.resolveThinClientState(cfg, { scopeKey: SCOPE_A, hostAdapter: makeCustomHostAdapter('custom.302') });
+  await waitForCondition(() => typeof holdResolve === 'function');
+  runtimeMod.invalidateScopeSnapshotCache(SCOPE_A);
+  const rel1 = holdResolve;
+  holdResolve = null;
+  rel1();
+
+  await waitForCondition(() => typeof holdResolve === 'function');
+  runtimeMod.invalidateScopeSnapshotCache(SCOPE_A);
+  const rel2 = holdResolve;
+  holdResolve = null;
+  rel2();
+
+  const doubleInvRes = await pDoubleInv;
+  assert.equal(scopeAFetchCount, 2, 'must retry once when attempt 0 is invalidated');
+  assert.equal(doubleInvRes.scope, null, 'persistent invalidation must return scope: null (never fake empty scope)');
+  assert.deepEqual(doubleInvRes.config.subscriptions, []);
+  assert.equal(runtimeMod.hasCachedScopeSnapshot(SCOPE_A), false, 'scope: null fallback must not populate scopeSnapshotCache');
+
+  // 2. Uncached offline fallback for SCOPE_B -> returns connectionState=control_offline and scope: null.
+  serverDown = true;
+  const offlineUncached = await runtimeMod.resolveThinClientState(
+    { ...cfg, controlClient: { ...cfg.controlClient, manualUrl: 'https://127.0.0.1:1' } },
+    { scopeKey: SCOPE_B, hostAdapter: makeCustomHostAdapter('custom.302') }
+  );
+  assert.equal(offlineUncached.connectionState, 'control_offline');
+  assert.equal(offlineUncached.scope, null, 'uncached offline state must keep scope: null');
+  assert.deepEqual(offlineUncached.config.subscriptions, []);
+});

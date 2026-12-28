@@ -362,3 +362,25 @@ export function resolveFactoryInitTarget(
   );
   return { repo, scopeKey, hasExistingSubs };
 }
+
+export type EmptySubsViewMode =
+  | 'team_office'
+  | 'thin_client_offline'
+  | 'thin_client_loading'
+  | 'mode_setup';
+
+/**
+ * Resolve workspace view when evaluating Thin Client scope readiness vs ModeSetupView.
+ */
+export function resolveEmptySubsViewMode(params: {
+  isThinClient: boolean;
+  isReadonlyOffline: boolean;
+  hasScope: boolean;
+  activeSubsCount: number;
+}): EmptySubsViewMode {
+  if (params.activeSubsCount > 0) return 'team_office';
+  if (params.isThinClient && !params.hasScope) {
+    return params.isReadonlyOffline ? 'thin_client_offline' : 'thin_client_loading';
+  }
+  return 'mode_setup';
+}
