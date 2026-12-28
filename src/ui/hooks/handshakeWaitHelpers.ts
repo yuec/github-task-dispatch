@@ -1,4 +1,6 @@
-import type { AppState, BindWindowTarget, BindingWaitState } from '@/types';
+import type { AppState, BindWindowTarget, BindingWaitState, PendingRebindRecord } from '@/types';
+import { formatPendingRebindLabel } from '@/lib/pending-rebinds';
+import { isControlWritePending, WAVE2_READONLY_HINT } from '@/lib/utils';
 
 export const HANDSHAKE_WAIT_WINDOW_MS = 20_000;
 export const HANDSHAKE_SLOW_HINT_MS = 30_000;
@@ -15,12 +17,23 @@ const TRANSIENT_HANDSHAKE_CANCEL_REASONS = new Set([
 
 export interface HandshakeWaitResponse {
   matched?: boolean;
+  pending?: boolean;
+  noop?: boolean;
+  pendingRebind?: PendingRebindRecord | null;
   timedOut?: boolean;
   cancelled?: boolean;
   reason?: string;
   error?: string;
   conversationId?: string;
   state?: AppState | null;
+}
+
+export interface MatchBindingResult {
+  matched: boolean;
+  pending: boolean;
+  noop: boolean;
+  pendingRebind: PendingRebindRecord | null;
+  conversationId: string;
 }
 
 export function startSlowHintTimer(
@@ -123,20 +136,53 @@ export function matchBindingFromState(
   next: AppState,
   wait: Pick<BindingWaitState, 'subscriptionId' | 'memberId' | 'prevConvId' | 'startedAt'>,
   explicitMatched = false,
-  explicitConvId = ''
-): { matched: boolean; conversationId: string } {
-  const targetSub = next.config.subscriptions.find((s) => s.id === wait.subscriptionId);
-  const currentConvId = wait.memberId
-    ? targetSub?.poolMembers.find((m) => m.memberId === wait.memberId)?.conversationId || ''
-    : targetSub?.conversationId || '';
+  explicitConvId = '',
+  explicitPending = false,
+  explicitPendingRebind: PendingRebindRecord | null = null,
+  explicitNoop = false
+): MatchBindingResult {
+  const statePending =
+    (next.pendingRebinds || []).find(
+      (p) =>
+        p.subscriptionId === wait.subscriptionId &&
+        (p.memberId || '') === wait.memberId &&
+        Number(p.requestedAtMs || 0) >= wait.startedAt
+    ) || null;
+  const pendingRebind = explicitPending
+    ? explicitPendingRebind || statePending
+    : statePending;
+  if (explicitPending || statePending) {
+    return {
+      matched: true,
+      pending: true,
+      noop: false,
+      pendingRebind,
+      conversationId: '',
+    };
+  }
 
   const matchedBindEvent = Boolean(
     next.lastBindEvent &&
       next.lastBindEvent.subscriptionId === wait.subscriptionId &&
       (next.lastBindEvent.memberId || '') === wait.memberId &&
       Number(next.lastBindEvent.boundAt || 0) >= wait.startedAt &&
-      Boolean(next.lastBindEvent.conversationId)
+      (Boolean(next.lastBindEvent.conversationId) || next.lastBindEvent.noop === true)
   );
+  const isNoop = explicitNoop || Boolean(matchedBindEvent && next.lastBindEvent?.noop);
+  if (isNoop) {
+    return {
+      matched: true,
+      pending: false,
+      noop: true,
+      pendingRebind: null,
+      conversationId: '',
+    };
+  }
+
+  const targetSub = next.config.subscriptions.find((s) => s.id === wait.subscriptionId);
+  const currentConvId = wait.memberId
+    ? targetSub?.poolMembers.find((m) => m.memberId === wait.memberId)?.conversationId || ''
+    : targetSub?.conversationId || '';
 
   const matched =
     explicitMatched ||
@@ -145,10 +191,85 @@ export function matchBindingFromState(
 
   return {
     matched,
+    pending: false,
+    noop: false,
+    pendingRebind: null,
     conversationId: matched
       ? explicitConvId || currentConvId || next.lastBindEvent?.conversationId || ''
       : '',
   };
+}
+
+export function notifyPendingOrNoopBind(
+  res: { pending?: boolean; noop?: boolean; pendingRebind?: PendingRebindRecord | null } | null | undefined,
+  toast: (opts: any) => void
+): boolean {
+  if (res?.pending) {
+    const label = formatPendingRebindLabel(res.pendingRebind) || '待生效';
+    toast({ title: `「${label}」已进入待生效队列，空闲后自动切换` });
+    return true;
+  }
+  if (res?.noop) {
+    toast({ title: '目标绑定未变化，已清除待生效切换' });
+    return true;
+  }
+  return false;
+}
+
+export async function executeResolvePendingRebind({
+  record,
+  action,
+  callUiTool,
+  applyNextState,
+  toast,
+  setErrorMsg,
+  beginBusy,
+  endBusy,
+}: {
+  record: PendingRebindRecord;
+  action: 'apply' | 'cancel';
+  callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
+  applyNextState: (next: AppState) => void;
+  toast: (opts: any) => void;
+  setErrorMsg: (msg: string) => void;
+  beginBusy: (label: string) => number;
+  endBusy: (id: number) => void;
+}) {
+  if (!record?.subscriptionId) return;
+  setErrorMsg('');
+  const opId = beginBusy(action === 'apply' ? '正在立即生效...' : '正在取消待生效切换...');
+  try {
+    const res = await callUiTool('ui_pending_rebind', {
+      subscriptionId: record.subscriptionId,
+      memberId: record.memberId || '',
+      action,
+      expectedRevision: record.revision,
+    });
+    if (isControlWritePending(res) || res?.controlOffline) {
+      toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+      return;
+    }
+    if (res?.ok === false) {
+      throw new Error(res?.error || res?.message || '处理待生效切换失败');
+    }
+    if (res?.state) applyNextState(res.state as AppState);
+    if (action === 'cancel') {
+      toast({ title: '已取消待生效切换，恢复原窗口接单' });
+      return;
+    }
+    const occ = Number(res?.activeOccupancyCount || 0);
+    toast(
+      occ > 0
+        ? { title: `已立即生效；旧端仍有 ${occ} 个活跃占用，未强杀旧会话` }
+        : { title: '待生效切换已立即生效' }
+    );
+  } catch (err: any) {
+    const msg = err?.message || '处理待生效切换失败';
+    setErrorMsg(msg);
+    toast({ variant: 'destructive', title: '操作失败', description: msg });
+  } finally {
+    endBusy(opId);
+  }
 }
 
 /**

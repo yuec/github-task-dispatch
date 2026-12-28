@@ -10,6 +10,7 @@ import type {
   HostRuntimeItem,
   IdentityMismatchEntry,
   OccupancyItem,
+  PendingRebindRecord,
   RepoConfig,
   RepoLabelInfo,
   SubscriptionConfig,
@@ -27,7 +28,13 @@ import {
   resolveRoleBotAccount,
   resolveRoleBotAvatar,
 } from '@/lib/status';
-import { resolveRoleHostDisplay } from '@/lib/binding-status';
+import {
+  findPendingRebind,
+  resolveOldHostLivenessProbe,
+  resolveRoleHostDisplay,
+  summarizePendingRebindsForRole,
+} from '@/lib/binding-status';
+import { PendingRebindBlock } from '@/components/PendingRebindBlock';
 import { formatTriggerSummary, ROLE_DESC_FALLBACK } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import { RoleSettingsForm } from '@/components/RoleSettingsForm';
@@ -86,6 +93,7 @@ interface RoleDetailSheetProps {
   isThinClient?: boolean;
   hostRuntimes?: HostRuntimeItem[];
   availableHostAdapters?: HostAdapterInfo[];
+  pendingRebinds?: PendingRebindRecord[];
   readonly?: boolean;
   thisWindowConvId?: string;
   channelAccounts?: ChannelAccountConfig[];
@@ -98,6 +106,7 @@ interface RoleDetailSheetProps {
   onClose: () => void;
   onOpenBindDialog: (target: BindWindowTarget) => void;
   onUnbind: (target: BindWindowTarget) => Promise<void> | void;
+  onResolvePendingRebind?: (record: PendingRebindRecord, action: 'apply' | 'cancel') => Promise<void> | void;
   onOpenHumanChannel: (sub: SubscriptionConfig) => void;
   onSaveSub: (sub: SubscriptionConfig, opts?: { syncMissingLabels?: boolean }) => Promise<void>;
   onDeleteSub: (subscriptionId: string) => Promise<void>;
@@ -125,6 +134,7 @@ export function RoleDetailSheet({
   isThinClient = false,
   hostRuntimes = [],
   availableHostAdapters = [],
+  pendingRebinds = [],
   readonly = false,
   thisWindowConvId = '',
   channelAccounts = [],
@@ -137,12 +147,20 @@ export function RoleDetailSheet({
   onClose,
   onOpenBindDialog,
   onUnbind,
+  onResolvePendingRebind,
   onOpenHumanChannel,
   onSaveSub,
   onDeleteSub,
 }: RoleDetailSheetProps) {
   const [confirmUnbind, setConfirmUnbind] = React.useState<BindWindowTarget | null>(null);
   const [unbinding, setUnbinding] = React.useState(false);
+  const [resolvingKey, setResolvingKey] = React.useState('');
+  const triggerResolvePending = (record: PendingRebindRecord, action: 'apply' | 'cancel') => {
+    if (!onResolvePendingRebind || readonly || resolvingKey) return;
+    const key = `${record.subscriptionId}:${record.memberId || ''}`;
+    setResolvingKey(key);
+    Promise.resolve(onResolvePendingRebind(record, action)).finally(() => setResolvingKey(''));
+  };
   const isNewRole = Boolean(sub && !sub.id);
   const effectiveCenterNodeId = centerNodeId || controlNodeId || '';
   const targetCtx = { centerNodeId: effectiveCenterNodeId, controlOnline };
@@ -168,6 +186,7 @@ export function RoleDetailSheet({
     : null;
   const repoMismatchList = listRepoIdentityMismatches(identityMismatches);
   const roleMismatches = sub ? filterMismatchesForRole(repoMismatchList, sub) : [];
+  const headerPending = sub ? summarizePendingRebindsForRole(pendingRebinds, sub.id) : null;
 
   const getWindowTitle = (convId?: string) => {
     if (!convId) return '';
@@ -199,6 +218,16 @@ export function RoleDetailSheet({
                     <span className="min-w-0 truncate">
                       {hostDisplay.offline ? `离线: ${hostDisplay.label}` : hostDisplay.label}
                     </span>
+                  </Badge>
+                )}
+                {headerPending?.label && (
+                  <Badge
+                    variant="info"
+                    title={headerPending.label}
+                    data-pending-rebind={headerPending.label}
+                    className="max-w-full min-w-0 shrink-0 overflow-hidden text-[10px]"
+                  >
+                    <span className="min-w-0 truncate">{headerPending.label}</span>
                   </Badge>
                 )}
                 {roleEffectiveAccount && (roleEffectiveAccount.authFailed ? (
@@ -314,6 +343,19 @@ export function RoleDetailSheet({
                           hostRuntimes,
                           controlOnline,
                         });
+                        const memberPending = findPendingRebind(pendingRebinds, sub.id, m.memberId);
+                        const memberProbe = memberPending
+                          ? resolveOldHostLivenessProbe({
+                              sub,
+                              member: m,
+                              pendingRebind: memberPending,
+                              hostRuntimes,
+                              hostInfo,
+                              availableHostAdapters,
+                              centerNodeId: effectiveCenterNodeId,
+                              centerHostId,
+                            })
+                          : '';
 
                         return (
                           <Item key={m.memberId} className="flex-wrap gap-2 sm:flex-nowrap sm:gap-3">
@@ -397,6 +439,15 @@ export function RoleDetailSheet({
                                   '待绑定窗口'
                                 )}
                               </ItemDescription>
+                              {memberPending && (
+                                <PendingRebindBlock
+                                  record={memberPending}
+                                  livenessProbe={memberProbe}
+                                  readonly={readonly}
+                                  resolving={resolvingKey === `${sub.id}:${m.memberId}`}
+                                  onResolve={(action) => triggerResolvePending(memberPending, action)}
+                                />
+                              )}
                             </ItemContent>
                             <ItemActions className="ml-auto shrink-0">
                               <div className="flex items-center gap-1">
@@ -431,6 +482,18 @@ export function RoleDetailSheet({
                     const isLocalRoleWindow =
                       sub.routeMode !== 'ephemeral' &&
                       isBoundToLocalWindow(sub, thisWindowConvId, localNodeId, isThinClient, hostInfo?.id || '');
+                    const rolePending = findPendingRebind(pendingRebinds, sub.id, '');
+                    const roleProbe = rolePending
+                      ? resolveOldHostLivenessProbe({
+                          sub,
+                          pendingRebind: rolePending,
+                          hostRuntimes,
+                          hostInfo,
+                          availableHostAdapters,
+                          centerNodeId: effectiveCenterNodeId,
+                          centerHostId,
+                        })
+                      : '';
                     return (
                     <ItemGroup>
                       <Item className="flex-wrap gap-2 sm:flex-nowrap sm:gap-3">
@@ -476,6 +539,15 @@ export function RoleDetailSheet({
                               '点击右侧设置或更换目标窗口'
                             )}
                           </ItemDescription>
+                          {rolePending && (
+                            <PendingRebindBlock
+                              record={rolePending}
+                              livenessProbe={roleProbe}
+                              readonly={readonly}
+                              resolving={resolvingKey === `${sub.id}:`}
+                              onResolve={(action) => triggerResolvePending(rolePending, action)}
+                            />
+                          )}
                         </ItemContent>
                         {(sub.routeMode === 'per-role' || sub.routeMode === 'ephemeral') && (
                           <ItemActions className="ml-auto shrink-0">

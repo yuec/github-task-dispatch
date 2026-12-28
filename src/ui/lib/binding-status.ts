@@ -769,3 +769,13 @@ export function resolveChannelComposerDisabledReason({
   const gate = canReplyInControlChannel({ controlSub: gateAuthSub, ...replyWindowContext });
   return gate.allowed ? '' : gate.hint;
 }
+
+export {
+  findPendingRebind,
+  formatPendingRebindLabel,
+  listPendingRebindsForSub,
+  PENDING_PROBE_NONE_HINT,
+  resolveOldHostLivenessProbe,
+  summarizePendingRebindsForRole,
+  type PendingRebindRoleSummary,
+} from './pending-rebinds';
