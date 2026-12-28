@@ -3,6 +3,7 @@ import { signEnvelope } from '../shared/cluster/envelope.mjs';
 import { normalizeHttpsEndpointUrl } from '../shared/cluster/discovery-config.mjs';
 import { normalizeCenterHostId } from '../shared/cluster/target-binding.mjs';
 import { parseScopeKey } from '../shared/scope-key.mjs';
+export { normalizeInvalidationScopeKeys, resolveAgentLivenessInvalidation } from './event-invalidation.mjs';
 
 export function abortStreamResources(ctrl, handle) {
   let fallbackReason = '';

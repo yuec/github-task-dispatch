@@ -7,14 +7,15 @@ import {
   computeJitteredBackoffMs, consumeSseStream, createBoundedScopeCache, createInitialClientState,
   createInitialDirectoryState, executeCliDispatchOnce, extractDirectoryPayload, extractScopePayload,
   failWithCode, fetchAndValidateHealth, mergeHostRuntimeEntry, normalizeFp, normalizeScopeKeyInput,
-  parseNonNegativeSeq, readStreamErrorBody, resolveClientHostAdapter, resolveControlTarget,
-  sendSignedClientRequest, toPositiveNumber, validateStateHeaderPayload,
+  parseNonNegativeSeq, readStreamErrorBody, resolveAgentLivenessInvalidation, resolveClientHostAdapter,
+  resolveControlTarget, sendSignedClientRequest, toPositiveNumber, validateStateHeaderPayload,
 } from './control-client-state.mjs';
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_POLL_TIMEOUT_MS = 20_000;
 const MAX_EPOCH_PROBE_ATTEMPTS = 16;
+const RESYNC_EVENT_TYPES = new Set(['resync', 'host_runtime_updated', 'host_runtime', 'binding_updated', 'scope_updated']);
 
 const resolveAdapter = ({ hostRegistry, hostAdapter, hostId }) =>
   resolveClientHostAdapter({ hostRegistry, hostAdapter, hostId, getDefaultHostRegistry, getHostAdapter });
@@ -160,15 +161,13 @@ export function createControlClient({
 
   const getEnvelopeEpoch = () => (activeEpoch > 0 ? activeEpoch : state.controlEpoch > 0 ? state.controlEpoch : 1);
 
-  function buildSignedHeaders({ method, path: reqPath, rawBody }) {
-    if (!identity?.nodeId || !identity?.privKeyPem) {
-      throw failWithCode('NODE_NOT_PAIRED', 'Missing Thin Client Ed25519 identity');
-    }
+  const buildSignedHeaders = ({ method, path: reqPath, rawBody }) => {
+    if (!identity?.nodeId || !identity?.privKeyPem) throw failWithCode('NODE_NOT_PAIRED', 'Missing Thin Client Ed25519 identity');
     return signEnvelope({
       method, path: reqPath, rawBody, senderNodeId: identity.nodeId,
       targetNodeId: cleanCenterNodeId, centerNodeId: cleanCenterNodeId, controlEpoch: getEnvelopeEpoch(), privKeyPem: identity.privKeyPem,
     });
-  }
+  };
 
   const sendSignedJson = (targetUrl, method, reqPath, bodyObj = undefined) =>
     sendSignedClientRequest({
@@ -182,12 +181,8 @@ export function createControlClient({
       identity, effectiveHeartbeatMs, pid, activePanes: opts?.activePanes,
     });
 
-  function assertValidStateHeader(body) {
-    return validateStateHeaderPayload(body, {
-      cleanCenterNodeId,
-      currentControlEpoch: state.controlEpoch,
-    });
-  }
+  const assertValidStateHeader = (body) =>
+    validateStateHeaderPayload(body, { cleanCenterNodeId, currentControlEpoch: state.controlEpoch });
 
   function commitStateHeader(validated) {
     activeEpoch = validated.srvEpoch;
@@ -207,20 +202,11 @@ export function createControlClient({
   ) {
     commitStateHeader(validatedHeader || assertValidStateHeader(body));
     directory = extractDirectoryPayload(body, directory, { isBare });
-    if (isBare && directory.directoryHash) {
-      bareDirectoryHash = directory.directoryHash;
-    }
+    if (isBare && directory.directoryHash) bareDirectoryHash = directory.directoryHash;
     if (!isBare && requestedScopeKey) {
       const nextScope = extractScopePayload(body, requestedScopeKey);
-      scopeCache.set(requestedScopeKey, {
-        scopeKey: requestedScopeKey,
-        scope: nextScope,
-        directoryHash: String(body?.directoryHash || ''),
-        syncedAt: Date.now(),
-      });
-      if (updateActiveScope && requestedScopeKey === activeScopeKey) {
-        state.scope = nextScope;
-      }
+      scopeCache.set(requestedScopeKey, { scopeKey: requestedScopeKey, scope: nextScope, directoryHash: String(body?.directoryHash || ''), syncedAt: Date.now() });
+      if (updateActiveScope && requestedScopeKey === activeScopeKey) state.scope = nextScope;
     }
     if (isOnlineMarkAllowed(markOnline)) {
       state.lastSyncedAt = Date.now();
@@ -503,22 +489,25 @@ export function createControlClient({
       conversationId, paneId, env, execFn, claimFn: claimPendingDispatch, ackFn: ackPendingDispatch,
     });
 
+  const invalidateSingleScope = (sk) => { scopeCache.delete(sk); scopeInvalidationGen.set(sk, (scopeInvalidationGen.get(sk) || 0) + 1); };
+
   function invalidateCaches(type, evtData = null) {
+    if (type === 'agent_liveness') {
+      const { scopeKeys, hasExplicitScopes, scopeKey: invScope } = resolveAgentLivenessInvalidation(evtData);
+      if (hasExplicitScopes) { for (const sk of scopeKeys) invalidateSingleScope(sk); }
+      else { scopeCache.clear(); globalInvalidationGen += 1; }
+      cacheGeneration += 1;
+      onStateInvalidated?.({ type, scopeKey: invScope, scopeKeys, cacheGeneration });
+      return { scopeKeys, hasExplicitScopes };
+    }
     const rawScope = evtData && typeof evtData === 'object' ? String(evtData.scopeKey || '').trim() : '';
     const normScope = rawScope ? normalizeScopeKeyInput(rawScope) : '';
-    if ((type === 'scope_updated' || type === 'binding_updated') && normScope) {
-      scopeCache.delete(normScope);
-      scopeInvalidationGen.set(normScope, (scopeInvalidationGen.get(normScope) || 0) + 1);
-    } else {
-      scopeCache.clear();
-      globalInvalidationGen += 1;
-    }
+    if ((type === 'scope_updated' || type === 'binding_updated') && normScope) invalidateSingleScope(normScope);
+    else { scopeCache.clear(); globalInvalidationGen += 1; }
     // Force bare GET /v1/state revalidation on invalidation so non-hash fields (auth/avatars/scopeGaps) refresh.
-    bareDirectoryHash = '';
-    bareDirectoryInFlight = null;
-    bareInvalidationGen += 1;
-    cacheGeneration += 1;
+    bareDirectoryHash = ''; bareDirectoryInFlight = null; bareInvalidationGen += 1; cacheGeneration += 1;
     onStateInvalidated?.({ type, scopeKey: normScope, cacheGeneration });
+    return null;
   }
 
   function startHeartbeatLoop(targetUrl, myEpoch, myConnEpoch) {
@@ -567,7 +556,12 @@ export function createControlClient({
     if (evtType === 'host_runtime' || evtType === 'host_runtime_updated') {
       state.hostRuntimes = mergeHostRuntimeEntry(state.hostRuntimes, evtData);
     }
-    if (evtType === 'resync' || evtType === 'host_runtime_updated' || evtType === 'host_runtime' || evtType === 'binding_updated' || evtType === 'scope_updated') {
+    if (evtType === 'agent_liveness') {
+      const { scopeKeys, hasExplicitScopes } = invalidateCaches(evtType, evtData);
+      if (activeScopeKey && (!hasExplicitScopes || scopeKeys.includes(activeScopeKey))) {
+        await pullState(targetUrl, { myEpoch, myConnEpoch });
+      }
+    } else if (RESYNC_EVENT_TYPES.has(evtType)) {
       await resyncAndPull(targetUrl, evtType, evtData, myEpoch, myConnEpoch);
     }
     notifyEventListeners({ type: evtType, data: evtData, seq: seqNum });
