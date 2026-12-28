@@ -665,7 +665,7 @@ export function commitBindConfigAndKv({
       }
       const savedCfg = targetConfigPath ? saveConfig(nextBound.config, targetConfigPath) : nextBound.config;
       configWritten = Boolean(targetConfigPath);
-      return { busyInTx: false, lastBindEvent: bindEvt, savedCfg };
+      return { busyInTx: false, lastBindEvent: bindEvt, savedCfg, clearedPendingRevision: existing ? Number(existing.revision || 0) : 0 };
     });
 
     if (txOut.busyInTx) {
@@ -677,15 +677,9 @@ export function commitBindConfigAndKv({
       };
     }
     return {
-      busyInTx: false,
-      nextBound,
-      savedCfg: txOut.savedCfg,
-      cleanConvId: conversationId,
-      resolvedMemberId,
-      effectiveHostId,
-      effectiveNodeId,
-      effectiveWindowMode,
-      lastBindEvent: txOut.lastBindEvent,
+      busyInTx: false, nextBound, savedCfg: txOut.savedCfg, cleanConvId: conversationId,
+      resolvedMemberId, effectiveHostId, effectiveNodeId, effectiveWindowMode,
+      lastBindEvent: txOut.lastBindEvent, clearedPendingRevision: txOut.clearedPendingRevision || 0,
     };
   } catch (err) {
     if (configWritten && targetConfigPath) {

@@ -1,5 +1,5 @@
 import { promoteReadyPendingRebinds } from '../shared/operations/pending-rebinds.mjs';
-import { getPendingRebindsMap } from '../shared/pending-rebinds-store.mjs';
+import { buildPendingRebindBucketKey, getPendingRebindsMap } from '../shared/pending-rebinds-store.mjs';
 
 /**
  * Fetch host conversation liveness snapshot while explicitly preserving
@@ -112,18 +112,90 @@ export function createSidecarPendingRebindsWatcher({
   let lastSnapshotMap = new Map();
   let initialized = false;
   let inFlight = Promise.resolve();
+  let selfPublishing = false;
+  const publishedPendingRevByKey = new Map();
+  const settledRevByKey = new Map();
 
   const buildEventBus = () =>
     controlHost && typeof controlHost.publishEvent === 'function'
-      ? { publish: (evt) => controlHost.publishEvent(evt) }
+      ? {
+          publish: (evt) => {
+            selfPublishing = true;
+            try {
+              return controlHost.publishEvent(evt);
+            } finally {
+              selfPublishing = false;
+            }
+          },
+        }
+      : null;
+
+  const readRoleBySub = (cfg) =>
+    new Map((Array.isArray(cfg?.subscriptions) ? cfg.subscriptions : []).map((s) => [s.id, s.role || '']));
+
+  const handleBusEvent = (evt) => {
+    if (selfPublishing || !evt || evt.type !== 'binding_updated') return;
+    const d = evt.data;
+    if (!d || typeof d !== 'object') return;
+    const subId = String(d.subscriptionId || '').trim();
+    if (!subId) return;
+    const memberId = String(d.memberId || '').trim();
+    const key = buildPendingRebindBucketKey(subId, memberId);
+    if (d.pending === true) {
+      const rev = Number(d.revision || 0);
+      if (rev > 0 && rev > (settledRevByKey.get(key) || 0)) {
+        publishedPendingRevByKey.set(key, Math.max(publishedPendingRevByKey.get(key) || 0, rev));
+        if (initialized) {
+          let role = '';
+          try {
+            role = readRoleBySub(loadConfigFn()).get(subId) || '';
+          } catch {
+            role = '';
+          }
+          const cur = lastSnapshotMap.get(key);
+          if (!cur || cur.revision < rev) {
+            lastSnapshotMap.set(key, {
+              revision: rev,
+              scopeKey: String(d.scopeKey || ''),
+              subscriptionId: subId,
+              memberId,
+              windowMode: String(d.windowMode || 'bound'),
+              targetNodeId: String(d.nodeId || ''),
+              targetHostId: String(d.hostId || ''),
+              role,
+            });
+          }
+        }
+      }
+      return;
+    }
+    const explicitRev = Number(d.revision || d.clearedRevision || 0);
+    const isSettlement =
+      d.cancelled === true ||
+      d.applied === true ||
+      d.promoted === true ||
+      d.healed === true ||
+      explicitRev > 0;
+    if (!isSettlement) return;
+    const curEntry = lastSnapshotMap.get(key);
+    const effectiveRev = explicitRev > 0 ? explicitRev : Number(curEntry?.revision || 0);
+    if (effectiveRev > 0) {
+      settledRevByKey.set(key, Math.max(settledRevByKey.get(key) || 0, effectiveRev));
+    }
+    if (curEntry && (!effectiveRev || curEntry.revision <= effectiveRev)) {
+      lastSnapshotMap.delete(key);
+    }
+  };
+
+  const unsubControlEvents =
+    typeof controlHost?.subscribeEvents === 'function'
+      ? controlHost.subscribeEvents(handleBusEvent)
       : null;
 
   const readSnapshotMap = (db, cfg) => {
     const out = new Map();
     if (!db || typeof db.getKv !== 'function') return out;
-    const roleBySub = new Map(
-      (Array.isArray(cfg?.subscriptions) ? cfg.subscriptions : []).map((s) => [s.id, s.role || ''])
-    );
+    const roleBySub = readRoleBySub(cfg);
     const rawMap = getPendingRebindsMap(db);
     for (const [key, rec] of Object.entries(rawMap)) {
       if (!rec || typeof rec !== 'object' || !rec.subscriptionId) continue;
@@ -146,44 +218,79 @@ export function createSidecarPendingRebindsWatcher({
     for (const [key, rec] of curMap.entries()) {
       const prev = prevMap.get(key);
       if (!prev || prev.revision !== rec.revision) {
-        bus?.publish({
-          type: 'binding_updated',
-          data: {
-            scopeKey: rec.scopeKey,
-            subscriptionId: rec.subscriptionId,
-            memberId: rec.memberId,
-            windowMode: rec.windowMode,
-            nodeId: rec.targetNodeId,
-            hostId: rec.targetHostId,
-            pending: true,
-            revision: rec.revision,
-          },
-        });
+        const alreadyPublished = publishedPendingRevByKey.get(key) || 0;
+        if (rec.revision > alreadyPublished || (rec.revision === 0 && !prev)) {
+          if (rec.revision > 0) {
+            publishedPendingRevByKey.set(key, rec.revision);
+          }
+          bus?.publish({
+            type: 'binding_updated',
+            data: {
+              scopeKey: rec.scopeKey,
+              subscriptionId: rec.subscriptionId,
+              memberId: rec.memberId,
+              windowMode: rec.windowMode,
+              nodeId: rec.targetNodeId,
+              hostId: rec.targetHostId,
+              pending: true,
+              revision: rec.revision,
+            },
+          });
+        }
       }
     }
     for (const [key, prev] of prevMap.entries()) {
       if (curMap.has(key)) continue;
-      bus?.publish({
-        type: 'binding_updated',
-        data: {
-          scopeKey: prev.scopeKey,
-          subscriptionId: prev.subscriptionId,
-          memberId: prev.memberId,
-          windowMode: prev.windowMode,
-          nodeId: prev.targetNodeId,
-          hostId: prev.targetHostId,
-          cancelled: true,
-        },
-      });
-      if (prev.role === 'control' && typeof onControlSettled === 'function') {
-        await onControlSettled({
-          action: 'cancelled',
-          subscriptionId: prev.subscriptionId,
-          memberId: prev.memberId,
-          scopeKey: prev.scopeKey,
-          role: 'control',
+      const alreadySettled = settledRevByKey.get(key) || 0;
+      if (prev.revision > alreadySettled || (prev.revision === 0 && !settledRevByKey.has(key))) {
+        settledRevByKey.set(key, Math.max(alreadySettled, prev.revision));
+        bus?.publish({
+          type: 'binding_updated',
+          data: {
+            scopeKey: prev.scopeKey,
+            subscriptionId: prev.subscriptionId,
+            memberId: prev.memberId,
+            windowMode: prev.windowMode,
+            nodeId: prev.targetNodeId,
+            hostId: prev.targetHostId,
+            cancelled: true,
+            ...(prev.revision > 0 ? { revision: prev.revision } : {}),
+          },
         });
+        if (prev.role === 'control' && typeof onControlSettled === 'function') {
+          await onControlSettled({
+            action: 'cancelled',
+            subscriptionId: prev.subscriptionId,
+            memberId: prev.memberId,
+            scopeKey: prev.scopeKey,
+            role: 'control',
+          });
+        }
       }
+    }
+  };
+
+  const markPromoteOutcomesSettled = (res) => {
+    for (const item of res?.promoted || []) {
+      const key = buildPendingRebindBucketKey(item.subscriptionId, item.memberId || '');
+      const rev = Number(item.revision || 0);
+      if (rev > 0) settledRevByKey.set(key, Math.max(settledRevByKey.get(key) || 0, rev));
+      const cur = lastSnapshotMap.get(key);
+      if (cur && (!rev || cur.revision <= rev)) lastSnapshotMap.delete(key);
+    }
+    for (const item of res?.healed || []) {
+      const key = buildPendingRebindBucketKey(item.subscription?.id, item.resolvedMemberId || '');
+      const rev = Number(item.healedRevision || 0);
+      if (rev > 0) settledRevByKey.set(key, Math.max(settledRevByKey.get(key) || 0, rev));
+      const cur = lastSnapshotMap.get(key);
+      if (cur && (!rev || cur.revision <= rev)) lastSnapshotMap.delete(key);
+    }
+    for (const item of res?.pruned || []) {
+      const key = buildPendingRebindBucketKey(item.subscriptionId, item.memberId || '');
+      const rev = Number(item.revision || 0);
+      if (rev > 0) settledRevByKey.set(key, Math.max(settledRevByKey.get(key) || 0, rev));
+      const cur = lastSnapshotMap.get(key);
+      if (cur && (!rev || cur.revision <= rev)) lastSnapshotMap.delete(key);
     }
   };
 
@@ -200,6 +307,11 @@ export function createSidecarPendingRebindsWatcher({
       const db = getDbFn();
       const cfg = loadConfigFn();
       lastSnapshotMap = readSnapshotMap(db, cfg);
+      for (const [key, rec] of lastSnapshotMap.entries()) {
+        if (rec.revision > 0) {
+          publishedPendingRevByKey.set(key, Math.max(publishedPendingRevByKey.get(key) || 0, rec.revision));
+        }
+      }
       initialized = true;
     } catch (err) {
       console.warn('[sidecar] pending-rebinds watch init failed:', err?.message || err);
@@ -209,8 +321,18 @@ export function createSidecarPendingRebindsWatcher({
   function promoteWithSnapshot({ nowMs = nowFn(), livenessAvailable = true, localConversations: convs = [] } = {}) {
     return runSerialized(async () => {
       const db = getDbFn();
-      if (!db || typeof db.getKv !== 'function') return { promoted: [], deferred: [] };
+      if (!db || typeof db.getKv !== 'function' || db.conn?.open === false || db.conn?.isOpen === false) {
+        return { promoted: [], deferred: [] };
+      }
       const cfg = loadConfigFn();
+      const preMap = readSnapshotMap(db, cfg);
+      if (!initialized) {
+        lastSnapshotMap = preMap;
+        initialized = true;
+      } else {
+        await emitWatchDiffSse(lastSnapshotMap, preMap);
+        lastSnapshotMap = preMap;
+      }
       const res = await promoteReadyPendingRebinds({
         db,
         cfg,
@@ -224,8 +346,7 @@ export function createSidecarPendingRebindsWatcher({
         nowMs,
         onControlSettled,
       });
-      lastSnapshotMap = readSnapshotMap(db, loadConfigFn());
-      initialized = true;
+      markPromoteOutcomesSettled(res);
       return res;
     });
   }
@@ -233,7 +354,7 @@ export function createSidecarPendingRebindsWatcher({
   function checkWatchTick() {
     return runSerialized(async () => {
       const db = getDbFn();
-      if (!db || typeof db.getKv !== 'function') return;
+      if (!db || typeof db.getKv !== 'function' || db.conn?.open === false || db.conn?.isOpen === false) return;
       const cfg = loadConfigFn();
       const curMap = readSnapshotMap(db, cfg);
       if (!initialized) {
@@ -241,8 +362,9 @@ export function createSidecarPendingRebindsWatcher({
         initialized = true;
       } else {
         await emitWatchDiffSse(lastSnapshotMap, curMap);
+        lastSnapshotMap = curMap;
       }
-      if (curMap.size > 0) {
+      if (lastSnapshotMap.size > 0) {
         const isApi = hostAdapter?.capabilities?.livenessProbe === 'api';
         const snap = isApi
           ? await fetchDaemonConversationsSnapshot({
@@ -252,7 +374,7 @@ export function createSidecarPendingRebindsWatcher({
               fetchFn,
             })
           : { livenessAvailable: true, conversationsSnapshot: [] };
-        await promoteReadyPendingRebinds({
+        const res = await promoteReadyPendingRebinds({
           db,
           cfg,
           configPath,
@@ -265,9 +387,7 @@ export function createSidecarPendingRebindsWatcher({
           nowMs: nowFn(),
           onControlSettled,
         });
-        lastSnapshotMap = readSnapshotMap(db, loadConfigFn());
-      } else {
-        lastSnapshotMap = curMap;
+        markPromoteOutcomesSettled(res);
       }
     });
   }
@@ -276,5 +396,9 @@ export function createSidecarPendingRebindsWatcher({
     await inFlight;
   }
 
-  return { init, promoteWithSnapshot, checkWatchTick, waitForIdle };
+  function stop() {
+    unsubControlEvents?.();
+  }
+
+  return { init, promoteWithSnapshot, checkWatchTick, waitForIdle, stop };
 }

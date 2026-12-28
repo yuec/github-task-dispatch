@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 import { createControlClient } from '../src/client/control-client.mjs';
 import { createControlServer } from '../src/control/server.mjs';
 import { createSessionLivenessCache } from '../src/control/session-liveness.mjs';
@@ -239,20 +243,39 @@ async function startPairedClient(t, { server, center, peer, hostAdapter }) {
 // 1. Drain Gate: pool-scheduler.mjs
 // =========================================================================
 
-test('AC-1: selectDispatchTargets gates non-pool per-role and ephemeral while pendingRebind exists; force bypasses', (t) => {
-  const { db } = setupDbAndConfig(t, []);
-  const item = { repo: 'acme/alpha', scope_key: SCOPE_ALPHA, number: 101, labels: [] };
+test('AC-1: selectDispatchTargets gates all non-pool modes (per-role, ephemeral, active-pane, notify-only) via real executeBindWithPendingRebind; force bypasses', async (t) => {
+  const subs = ['per-role', 'ephemeral', 'active-pane', 'notify-only'].map((routeMode) =>
+    makeSub({
+      id: `sub:${routeMode}`,
+      unit: `Unit-${routeMode}`,
+      routeMode,
+      hostId: 'deepseek-harness',
+      conversationId: routeMode === 'per-role' ? CONV_A : '',
+    })
+  );
+  const { db, configPath } = setupDbAndConfig(t, subs);
+  const itemOther = { repo: 'acme/alpha', scope_key: SCOPE_ALPHA, number: 109, labels: [] };
 
-  for (const routeMode of ['per-role', 'ephemeral']) {
-    const sub = makeSub({ id: `sub:${routeMode}`, routeMode, conversationId: routeMode === 'per-role' ? CONV_A : '' });
-    seedPendingRebindKv(db, { subscriptionId: sub.id, memberId: '' });
+  for (const sub of subs) {
+    seedOccupancy(db, sub.id, 101, { unit: sub.unit });
+    const bindRes = await executeBindWithPendingRebind({
+      db,
+      configPath,
+      subscriptionId: sub.id,
+      conversationId: CONV_NEW,
+      windowMode: 'bound',
+      hostId: 'deepseek-harness',
+      livenessProbe: 'none',
+    });
+    assert.equal(bindRes.pending, true, `${sub.routeMode} bind should queue pendingRebind while occupied`);
 
-    const gated = selectDispatchTargets(db, sub, item, {});
-    assert.equal(gated.targets[0]?.status, 'queued_busy', `${routeMode} should return queued_busy`);
-    assert.equal(gated.targets[0]?.reason, 'pending_rebind_draining', `${routeMode} should report pending_rebind_draining`);
+    const gated = selectDispatchTargets(db, sub, itemOther, {});
+    assert.equal(gated.targets[0]?.status, 'queued_busy', `${sub.routeMode} should return queued_busy`);
+    assert.equal(gated.targets[0]?.reason, 'pending_rebind_draining', `${sub.routeMode} should report pending_rebind_draining`);
+    assert.equal(gated.targets[0]?.routeMode, sub.routeMode, `${sub.routeMode} must preserve routeMode`);
 
-    const forced = selectDispatchTargets(db, sub, item, {}, { force: true });
-    assert.equal(forced.targets[0]?.status, 'ready', `${routeMode} force:true should bypass drain gate`);
+    const forced = selectDispatchTargets(db, sub, itemOther, {}, { force: true });
+    assert.equal(forced.targets[0]?.status, 'ready', `${sub.routeMode} force:true should bypass drain gate`);
   }
 });
 
@@ -1101,4 +1124,373 @@ test('AC-2 & AC-3: thin-client ui_wait_handshake ignores stale pendingRebind and
   assert.equal(sseRes.pending, true);
   assert.equal(sseRes.pendingRebind?.subscriptionId, sub.id);
   assert.equal(sseRes.pendingRebind?.targetConversationId, '');
+});
+
+// =========================================================================
+// 7. Judge Rework Regressions (Cross-Process Interleaving, SSE Dedup, CLI Batch & API Snapshot)
+// =========================================================================
+
+test('AC-1 & AC-3: second SQLite connection adding/updating/cancelling KV during fetchDaemonConversationsSnapshot emits 1 SSE each, survives 8 watch ticks, and drains control cancel', async (t) => {
+  const subWorker = makeSub({ id: 'sub:alpha:interleave-w', unit: 'Worker', role: 'worker', conversationId: CONV_A });
+  const subCtrl = makeSub({
+    id: 'sub:alpha:interleave-c',
+    unit: 'Control',
+    role: 'control',
+    conversationId: CONV_B,
+    humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-1', channelId: 'C777', channelName: 'ctrl' },
+  });
+  const { db, configPath, dir } = setupDbAndConfig(t, [subWorker, subCtrl]);
+  const db2 = new DispatchDb(path.join(dir, 'dispatch.db'));
+  t.after(() => db2.close());
+  seedOccupancy(db, subWorker.id, 901, { unit: 'Worker', conversationId: CONV_A });
+
+  const published = [];
+  let drainCount = 0;
+  let pendingHookAction = 'add_rev1';
+  let hookTriggered = false;
+  const host = makeFakeApiHost(async () => {
+    if (!hookTriggered && pendingHookAction === 'add_rev1') {
+      hookTriggered = true;
+      // Second SQLite connection writes rev 1 DURING snapshot fetch
+      await executeBindWithPendingRebind({
+        db: db2,
+        configPath,
+        subscriptionId: subWorker.id,
+        conversationId: CONV_NEW,
+        windowMode: 'bound',
+        hostId: 'antigravity',
+        livenessProbe: 'none',
+      });
+    } else if (!hookTriggered && pendingHookAction === 'cancel_ctrl') {
+      hookTriggered = true;
+      // Second SQLite connection cancels Control pendingRebind DURING snapshot fetch
+      db2.setKv('pending_rebinds', {}, Date.now());
+    }
+    return {
+      available: true,
+      sessions: [
+        { id: CONV_A, runState: RUN_BUSY },
+        { id: CONV_B, runState: RUN_BUSY },
+      ],
+    };
+  });
+
+  // Case A: Add rev 1 during tick 1 snapshot fetch -> 1 SSE + 0 across 8 watch ticks
+  const controlHost = {
+    publishEvent: (evt) => published.push(evt),
+    syncWithConfig: async () => {},
+  };
+  let runner = createSidecarRunner({
+    configPath,
+    getDbFn: () => db,
+    loadConfigFn: () => loadConfig(configPath),
+    hostAdapter: host,
+    listLocalConversationsFn: async () => host.listSessions(),
+    drainChannelsFn: async () => { drainCount += 1; },
+    runTickFn: async () => {},
+    controlHost,
+    configWatchIntervalMs: 35,
+    sleepWatchIntervalMs: 0,
+    unrefTimers: true,
+  });
+  t.after(() => runner.stop({ closeDb: false }));
+  runner.start();
+  assert.ok(await waitUntil(() => published.filter((e) => e?.type === 'binding_updated').length >= 1, 1500));
+  // Wait through >= 8 configWatchTimer cycles (~350ms)
+  await new Promise((r) => setTimeout(r, 360));
+  assert.equal(
+    published.filter((e) => e?.type === 'binding_updated' && e.data?.revision === 1 && e.data?.pending === true).length,
+    1,
+    'cross-process rev 1 add during snapshot fetch must emit exactly 1 SSE across 8+ watch checks'
+  );
+  assert.equal(published.filter((e) => e?.type === 'binding_updated').length, 1);
+
+  // Rev 2 update via second SQLite connection -> 1 SSE; delete -> 1 SSE
+  await executeBindWithPendingRebind({
+    db: db2,
+    configPath,
+    subscriptionId: subWorker.id,
+    conversationId: CONV_C,
+    windowMode: 'bound',
+    hostId: 'antigravity',
+    livenessProbe: 'none',
+  });
+  assert.ok(await waitUntil(() => published.filter((e) => e?.type === 'binding_updated').length >= 2, 1500));
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(published.filter((e) => e?.type === 'binding_updated').length, 2, 'rev 2 must emit once');
+
+  db2.setKv('pending_rebinds', {}, Date.now());
+  assert.ok(await waitUntil(() => published.filter((e) => e?.type === 'binding_updated').length >= 3, 1500));
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(published.filter((e) => e?.type === 'binding_updated').length, 3, 'delete must emit once');
+  await runner.stop({ closeDb: false });
+
+  // Case B: Control pendingRebind cancelled by second SQLite connection during snapshot fetch -> 1 SSE + 1 drain
+  published.length = 0;
+  drainCount = 0;
+  pendingHookAction = 'cancel_ctrl';
+  hookTriggered = false;
+  seedPendingRebindKv(db, {
+    subscriptionId: subCtrl.id,
+    targetHostId: 'antigravity',
+    targetConversationId: CONV_NEW,
+    revision: 1,
+  });
+  runner = createSidecarRunner({
+    configPath,
+    getDbFn: () => db,
+    loadConfigFn: () => loadConfig(configPath),
+    hostAdapter: host,
+    listLocalConversationsFn: async () => host.listSessions(),
+    drainChannelsFn: async () => { drainCount += 1; },
+    runTickFn: async () => {},
+    controlHost,
+    configWatchIntervalMs: 35,
+    sleepWatchIntervalMs: 0,
+    unrefTimers: true,
+  });
+  t.after(() => runner.stop({ closeDb: false }));
+  runner.start();
+  assert.ok(await waitUntil(() => published.filter((e) => e?.type === 'binding_updated' && e.data?.cancelled === true).length >= 1, 1500));
+  assert.ok(await waitUntil(() => drainCount >= 1, 1500), 'control cancel during snapshot fetch must trigger busy release drain');
+  await new Promise((r) => setTimeout(r, 360));
+  assert.equal(
+    published.filter((e) => e?.type === 'binding_updated' && e.data?.cancelled === true).length,
+    1,
+    'control cancel during snapshot fetch must emit exactly 1 SSE across 8+ watch checks'
+  );
+  assert.equal(drainCount, 1, 'control cancel must trigger drain exactly once');
+  await runner.stop({ closeDb: false });
+});
+
+test('AC-3: paired client + real controlHost + sidecar watcher emits exactly 1 SSE per Center bind/cancel across 2 rounds and 1 drain per control cancel', async (t) => {
+  const ctrlSub = makeSub({
+    id: 'sub:alpha:dedup-ctrl',
+    unit: 'Control',
+    role: 'control',
+    hostId: 'codex',
+    conversationId: CONV_A,
+    humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-1', channelId: 'C888', channelName: 'ctrl' },
+  });
+  const ctx = setupDbAndConfig(t, [ctrlSub]);
+  const center = loadOrCreateNodeIdentity(ctx.dir);
+  const peer = loadOrCreateNodeIdentity(path.join(ctx.dir, 'peer-id'));
+  const clusterId = 'cluster:dedup-298';
+  ctx.db.initOrGetClusterState({ clusterId, centerNodeId: center.nodeId });
+  pairNode(ctx.db, clusterId, center, peer, 'Remote-Peer');
+  const updatedCfg = loadConfig(ctx.configPath);
+  updatedCfg.subscriptions[0].nodeId = peer.nodeId;
+  saveConfig(updatedCfg, ctx.configPath);
+
+  seedOccupancy(ctx.db, ctrlSub.id, 910, { unit: 'Control', conversationId: CONV_A });
+
+  let drainCount = 0;
+  const controlHost = createControlHost({
+    getDbFn: () => ctx.db,
+    getDataDirFn: () => ctx.dir,
+    configPath: ctx.configPath,
+    hostAdapter: getHostAdapter('codex'),
+    forceEnable: true,
+    host: '127.0.0.1',
+    port: 0,
+    createDiscoveryFn: null,
+  });
+  t.after(() => controlHost.stop());
+  const started = await controlHost.start();
+  assert.equal(started.started, true);
+
+  let initialTickDone = false;
+  const runner = createSidecarRunner({
+    configPath: ctx.configPath,
+    getDbFn: () => ctx.db,
+    loadConfigFn: () => loadConfig(ctx.configPath),
+    hostAdapter: getHostAdapter('codex'),
+    listLocalConversationsFn: async () => ({ available: true, sessions: [{ id: CONV_A, runState: RUN_BUSY }] }),
+    drainChannelsFn: async () => { drainCount += 1; },
+    runTickFn: async () => { initialTickDone = true; },
+    controlHost,
+    configWatchIntervalMs: 30,
+    sleepWatchIntervalMs: 0,
+    unrefTimers: true,
+  });
+  runner.start();
+  t.after(() => runner.stop({ closeDb: false }));
+  assert.ok(await waitUntil(() => initialTickDone, 1500));
+
+  const codexAdapter = getHostAdapter('codex');
+  const client = await startPairedClient(t, { server: started.server, center, peer, hostAdapter: codexAdapter });
+  await client.fetchScopeState(SCOPE_ALPHA);
+  const receivedSse = [];
+  const unsub = client.subscribeEvents((evt) => {
+    if (evt?.type === 'binding_updated') receivedSse.push(evt);
+  });
+  t.after(unsub);
+  const thinCfg = normalizeConfig({
+    controlClient: { discoveryMode: 'manual', manualUrl: started.server.url, expectedPubKeyFp: center.pubKeyFp },
+  });
+
+  // Two full rounds of queue + cancel via paired client while watcher polls every 30ms
+  for (let round = 1; round <= 2; round += 1) {
+    const targetConv = round === 1 ? CONV_B : CONV_C;
+    const bindRes = parseToolBody(
+      await handleThinClientUiAction({
+        action: 'ui_bind_conversation',
+        args: { params: { subscriptionId: ctrlSub.id, conversationId: targetConv, windowMode: 'bound', hostId: 'codex' } },
+        extra: { _meta: {} },
+        cfg: thinCfg,
+        hostAdapter: codexAdapter,
+        getActiveThinClient: () => client,
+      })
+    );
+    assert.equal(bindRes.pending, true);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const cancelRes = await client.resolvePendingRebind({ subscriptionId: ctrlSub.id, memberId: '', action: 'cancel' });
+    assert.equal(cancelRes.cancelled, true);
+    await new Promise((r) => setTimeout(r, 150));
+  }
+
+  assert.equal(receivedSse.length, 4, `2 rounds of (bind + cancel) must emit exactly 4 binding_updated SSEs, got ${receivedSse.length}`);
+  assert.equal(receivedSse.filter((e) => e.data?.pending === true).length, 2);
+  assert.equal(receivedSse.filter((e) => e.data?.cancelled === true).length, 2);
+  assert.equal(drainCount, 2, '2 control cancels must trigger drainChannelsFn exactly 2 times');
+});
+
+test('AC-2: CLI batch task release-slot promotes all roles before DB closes without stderr errors', async (t) => {
+  const subA = makeSub({ id: 'sub:alpha:cli-a', unit: 'Worker-A', hostId: 'deepseek-harness', conversationId: CONV_A });
+  const subB = makeSub({ id: 'sub:alpha:cli-b', unit: 'Worker-B', hostId: 'deepseek-harness', conversationId: CONV_B });
+  const { db, configPath, dir } = setupDbAndConfig(t, [subA, subB]);
+  seedOccupancy(db, subA.id, 921, { unit: 'Worker-A', conversationId: CONV_A });
+  seedOccupancy(db, subB.id, 922, { unit: 'Worker-B', conversationId: CONV_B });
+  seedPendingRebindKv(db, { subscriptionId: subA.id, targetHostId: 'deepseek-harness', targetConversationId: CONV_C });
+  seedPendingRebindKv(db, { subscriptionId: subB.id, targetHostId: 'deepseek-harness', targetConversationId: CONV_NEW });
+  // Close test-process DB handle before spawning CLI child
+  db.close();
+
+  const binPath = path.resolve('bin/dispatch.mjs');
+  const { stdout, stderr } = await execFileAsync(
+    process.execPath,
+    [binPath, 'task', 'release-slot', '--repo', 'acme/alpha'],
+    {
+      env: {
+        ...process.env,
+        GITHUB_TASK_DISPATCH_DATA_DIR: dir,
+        GTD_HOST_ID: 'deepseek-harness',
+      },
+      timeout: 15000,
+    }
+  );
+  assert.equal(stderr.trim(), '', `CLI stderr must be empty, got: ${stderr}`);
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.released, 2);
+
+  const verifyDb = new DispatchDb(path.join(dir, 'dispatch.db'));
+  t.after(() => verifyDb.close());
+  assert.deepEqual(verifyDb.getKv('pending_rebinds', {}), {}, 'both pending_rebinds must be cleared before CLI exit');
+  const saved = loadConfig(configPath);
+  assert.equal(saved.subscriptions.find((s) => s.id === subA.id).conversationId, CONV_C);
+  assert.equal(saved.subscriptions.find((s) => s.id === subB.id).conversationId, CONV_NEW);
+});
+
+test('AC-2 & AC-3: API host missing snapshot queries listSessions or fails closed in opReleaseSlot and ui_release_slot', async (t) => {
+  const sub = makeSub({ id: 'sub:alpha:api-rel', hostId: 'antigravity', conversationId: CONV_A });
+  const { db, configPath, cfg } = setupDbAndConfig(t, [sub]);
+  let probeCalls = 0;
+  let sessionState = { available: true, sessions: [{ id: CONV_A, runState: RUN_BUSY }] };
+  const apiHost = makeFakeApiHost(async () => {
+    probeCalls += 1;
+    return sessionState;
+  });
+
+  // Queue while RUNNING via executeBindWithPendingRebind
+  const queued = await executeBindWithPendingRebind({
+    db,
+    configPath,
+    subscriptionId: sub.id,
+    conversationId: CONV_NEW,
+    windowMode: 'bound',
+    hostId: 'antigravity',
+    livenessProbe: 'api',
+    livenessAvailable: true,
+    localConversations: [{ id: CONV_A, runState: RUN_BUSY }],
+  });
+  assert.equal(queued.pending, true);
+
+  // 1. Explicit busy snapshot & explicit unavailable -> keep original binding
+  seedOccupancy(db, sub.id, 931, { conversationId: CONV_A });
+  const resBusyExplicit = opReleaseSlot(db, {
+    scopeKey: SCOPE_ALPHA,
+    subscriptionId: sub.id,
+    cfg,
+    configPath,
+    hostAdapter: apiHost,
+    livenessAvailable: true,
+    localConversations: [{ id: CONV_A, runState: RUN_BUSY }],
+  });
+  await resBusyExplicit.promotionPromise;
+  assert.ok(getPendingRebind(db, { subscriptionId: sub.id }), 'explicit RUNNING must block promotion');
+
+  const resUnavailExplicit = opReleaseSlot(db, {
+    scopeKey: SCOPE_ALPHA,
+    subscriptionId: sub.id,
+    cfg,
+    configPath,
+    hostAdapter: apiHost,
+    livenessAvailable: false,
+    localConversations: [],
+  });
+  await resUnavailExplicit.promotionPromise;
+  assert.ok(getPendingRebind(db, { subscriptionId: sub.id }), 'explicit livenessAvailable=false must block promotion');
+  assert.equal(probeCalls, 0);
+
+  // 2. Omitted snapshot with API adapter -> MUST query listSessions() and stay pending while RUNNING
+  const resProbeBusy = opReleaseSlot(db, {
+    scopeKey: SCOPE_ALPHA,
+    subscriptionId: sub.id,
+    cfg,
+    configPath,
+    hostAdapter: apiHost,
+  });
+  await resProbeBusy.promotionPromise;
+  assert.equal(probeCalls, 1, 'opReleaseSlot without snapshot must query API hostAdapter.listSessions');
+  assert.ok(getPendingRebind(db, { subscriptionId: sub.id }), 'live RUNNING probe must keep pendingRebind');
+
+  // 3. API adapter without listSessions & without snapshot -> fail closed (keep pendingRebind)
+  const apiNoList = { id: 'antigravity', capabilities: { livenessProbe: 'api' } };
+  const resFailClosed = opReleaseSlot(db, {
+    scopeKey: SCOPE_ALPHA,
+    subscriptionId: sub.id,
+    cfg,
+    configPath,
+    hostAdapter: apiNoList,
+  });
+  await resFailClosed.promotionPromise;
+  assert.ok(getPendingRebind(db, { subscriptionId: sub.id }), 'API adapter missing listSessions and snapshot must fail closed');
+
+  // 4. ui_release_slot with API adapter & missing resolveHostSessionsSnapshot -> queries listSessions and stays pending while RUNNING
+  const handlers = new Map();
+  registerTaskActions(
+    (name, _def, fn) => handlers.set(name, fn),
+    {
+      hostAdapter: apiHost,
+      stateRuntime: { buildStateForCall: async () => ({ ok: true }) },
+    }
+  );
+  await handlers.get('ui_release_slot')({ scopeKey: SCOPE_ALPHA, subscriptionId: sub.id }, {});
+  assert.equal(probeCalls, 2, 'ui_release_slot without resolveHostSessionsSnapshot must query listSessions');
+  assert.ok(getPendingRebind(db, { subscriptionId: sub.id }), 'ui_release_slot must keep pendingRebind while RUNNING');
+
+  // 5. Once live probe reports IDLE, opReleaseSlot promotes
+  sessionState = { available: true, sessions: [{ id: CONV_A, runState: RUN_IDLE }] };
+  const resIdle = opReleaseSlot(db, {
+    scopeKey: SCOPE_ALPHA,
+    subscriptionId: sub.id,
+    cfg,
+    configPath,
+    hostAdapter: apiHost,
+  });
+  await resIdle.promotionPromise;
+  assert.equal(probeCalls, 3);
+  assert.equal(getPendingRebind(db, { subscriptionId: sub.id }), null);
+  assert.equal(loadConfig(configPath).subscriptions.find((s) => s.id === sub.id).conversationId, CONV_NEW);
 });

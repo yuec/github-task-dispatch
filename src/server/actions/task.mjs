@@ -152,15 +152,29 @@ export function registerTaskActions(registerUiAction, { hostAdapter = null, stat
         memberId: args?.memberId || '',
         slot: args?.slot || '',
       });
-      let livenessProbe = hostAdapter?.capabilities?.livenessProbe || 'none';
+      const livenessProbe = hostAdapter?.capabilities?.livenessProbe || 'none';
       let livenessAvailable = true;
       let localConversations = [];
-      if (livenessProbe === 'api' && typeof stateRuntime?.resolveHostSessionsSnapshot === 'function') {
-        const snap = await stateRuntime.resolveHostSessionsSnapshot(db, { forceRefresh: true });
-        livenessAvailable = snap?.available === true;
-        localConversations = Array.isArray(snap?.sessions) ? snap.sessions : [];
-      } else if (livenessProbe === 'api') {
-        livenessProbe = 'none';
+      if (livenessProbe === 'api') {
+        if (typeof stateRuntime?.resolveHostSessionsSnapshot === 'function') {
+          const snap = await stateRuntime.resolveHostSessionsSnapshot(db, { forceRefresh: true });
+          livenessAvailable = snap?.available === true;
+          localConversations = Array.isArray(snap?.sessions) ? snap.sessions : [];
+        } else if (typeof hostAdapter?.listSessions === 'function') {
+          try {
+            const snap = await hostAdapter.listSessions({
+              background: true,
+              pageSize: 100,
+              env: process.env,
+            });
+            livenessAvailable = snap?.available === true;
+            localConversations = livenessAvailable && Array.isArray(snap?.sessions) ? snap.sessions : [];
+          } catch {
+            livenessAvailable = false;
+          }
+        } else {
+          livenessAvailable = false;
+        }
       }
       await promoteReadyPendingRebinds({
         db,

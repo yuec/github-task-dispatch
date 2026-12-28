@@ -163,6 +163,8 @@ export function createControlHost({
     if (typeof onRebindSettled === 'function') await onRebindSettled(evt);
     if (typeof lateOnRebindSettled === 'function') await lateOnRebindSettled(evt);
   };
+  const eventSubscribers = new Set();
+  let activeEventsUnsub = null;
   let activeServer = null;
   let activeDiscovery = null;
   let activeRuntime = null;
@@ -219,6 +221,8 @@ export function createControlHost({
     const discoveryToStop = activeDiscovery;
     const serverToClose = activeServer;
     const hadActive = Boolean(serverToClose || activeRuntime || discoveryToStop || lastFailedRuntime);
+    activeEventsUnsub?.();
+    activeEventsUnsub = null;
     activeDiscovery = null;
     activeServer = null;
     activeRuntime = null;
@@ -475,6 +479,17 @@ export function createControlHost({
         return { started: false, runtime: null, server: null };
       }
 
+      activeEventsUnsub?.();
+      activeEventsUnsub =
+        server.events?.subscribe?.((evt) => {
+          for (const fn of [...eventSubscribers]) {
+            try {
+              fn(evt);
+            } catch (err) {
+              console.error('[control-host] event subscriber error:', err?.message || err);
+            }
+          }
+        }) || null;
       activeServer = server;
       activeDiscovery = discovery;
       activeRuntime = runtime;
@@ -586,10 +601,14 @@ export function createControlHost({
           console.error('[control-host] pending sync failed during stop:', err?.message || err);
         });
       }
+      activeEventsUnsub?.();
+      activeEventsUnsub = null;
       const discoveryToStop = activeDiscovery;
       const serverToClose = activeServer;
       const hadStarted = Boolean(serverToClose || activeRuntime || discoveryToStop);
-      activeDiscovery = null;
+      activeEventsUnsub?.();
+    activeEventsUnsub = null;
+    activeDiscovery = null;
       activeServer = null;
       activeRuntime = null;
       activeTuple = null;
@@ -623,6 +642,11 @@ export function createControlHost({
     syncWithConfig,
     getStatus: () => (activeRuntime ? { ...activeRuntime } : null),
     publishEvent: (evt) => activeServer?.events?.publish?.(evt),
+    subscribeEvents: (fn) => {
+      if (typeof fn !== 'function') return () => {};
+      eventSubscribers.add(fn);
+      return () => eventSubscribers.delete(fn);
+    },
     setOnRebindSettled: (fn) => {
       lateOnRebindSettled = typeof fn === 'function' ? fn : null;
     },

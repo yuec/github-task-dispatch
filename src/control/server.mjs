@@ -778,6 +778,7 @@ export async function createControlServer({
     url, host: boundHost, port: boundPort, instanceBootId, pubKeyFp: identity.pubKeyFp,
     events: {
       publish: events.publish,
+      subscribe: events.subscribe,
       getLatestSeq: events.getLatestSeq,
       getEventsSince: events.getEventsSince,
       closePeer: events.closePeer,

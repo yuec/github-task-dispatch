@@ -146,18 +146,20 @@ export async function executeBindWithPendingRebind({
     );
 
     if (norm.isNoop) {
-      const { clearedPending, lastBindEvent } = runImmediateKvTx(dbTarget, ({ getKv: txGetKv, setKv: txSetKv }) => {
+      const { clearedPending, clearedPendingRevision, lastBindEvent } = runImmediateKvTx(dbTarget, ({ getKv: txGetKv, setKv: txSetKv }) => {
         const prevMap = txGetKv(PENDING_REBINDS_KV_KEY, {});
         const map = isPlainObject(prevMap) ? prevMap : {};
         const existingPending = isPlainObject(map[bucketKey]) ? map[bucketKey] : null;
         assertPendingRevisionMatches(existingPending, expectedRevision);
         let cleared = false;
+        let clearedRev = 0;
         if (existingPending) {
           const nextMap = { ...map };
           delete nextMap[bucketKey];
           txSetKv(PENDING_REBINDS_KV_KEY, nextMap, lockNowMs);
           recordHighWaterRevisionInTx(txGetKv, txSetKv, bucketKey, existingPending.revision, lockNowMs);
           cleared = true;
+          clearedRev = Number(existingPending.revision || 0);
         }
         const bindEvt = recordBindEvent(
           kvTarget,
@@ -181,12 +183,13 @@ export async function executeBindWithPendingRebind({
             { nowMs: lockNowMs, ownerNodeId: effectiveActorNode, enforceOwnership: true, omitWorkspaceFields }
           );
         }
-        return { clearedPending: cleared, lastBindEvent: bindEvt };
+        return { clearedPending: cleared, clearedPendingRevision: clearedRev, lastBindEvent: bindEvt };
       });
       return {
         pending: false,
         noop: true,
         clearedPending,
+        clearedPendingRevision,
         pendingRebind: null,
         subscription: existingSub,
         member: existingMember,
@@ -320,6 +323,7 @@ export async function executeBindWithPendingRebind({
       pending: false,
       noop: false,
       clearedPending: false,
+      clearedPendingRevision: committed.clearedPendingRevision || 0,
       pendingRebind: null,
       subscription: committed.nextBound.subscription,
       member: committed.nextBound.member || null,
@@ -356,8 +360,15 @@ export async function executeBindWithPendingRebind({
       extra: lockResult.pending
         ? { pending: true, revision: lockResult.pendingRebind.revision }
         : lockResult.noop
-          ? { noop: true }
-          : {},
+          ? {
+              noop: true,
+              ...(lockResult.clearedPendingRevision > 0
+                ? { clearedRevision: lockResult.clearedPendingRevision }
+                : {}),
+            }
+          : lockResult.clearedPendingRevision > 0
+            ? { clearedRevision: lockResult.clearedPendingRevision }
+            : {},
       displaced: lockResult.pending || lockResult.noop ? [] : lockResult.displaced,
       subScopeById: lockResult.subScopeById,
     });
@@ -435,7 +446,10 @@ export async function cancelPendingRebind({
       windowMode: res.member?.windowMode || res.subscription.routeMode,
       nodeId: res.previous?.targetNodeId || cleanCenterNodeId,
       hostId: res.previous?.targetHostId || '',
-      extra: { cancelled: true },
+      extra: {
+        cancelled: true,
+        ...(Number(res.previous?.revision || 0) > 0 ? { revision: Number(res.previous.revision) } : {}),
+      },
     });
   }
 
@@ -562,6 +576,7 @@ export async function applyPendingRebind({
 
     return {
       ...committed,
+      appliedRevision: Number(pendingRebind.revision || committed.clearedPendingRevision || 0),
       activeOccupancyCount,
       stillBusy,
       targetScopeKey,
@@ -583,7 +598,10 @@ export async function applyPendingRebind({
     windowMode: lockRes.effectiveWindowMode,
     nodeId: lockRes.effectiveNodeId,
     hostId: lockRes.effectiveHostId,
-    extra: { applied: true },
+    extra: {
+      applied: true,
+      ...(lockRes.appliedRevision > 0 ? { revision: lockRes.appliedRevision } : {}),
+    },
     displaced: lockRes.nextBound.displaced || [],
     subScopeById: lockRes.subScopeById,
   });

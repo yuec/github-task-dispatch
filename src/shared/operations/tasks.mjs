@@ -244,8 +244,9 @@ export function opReleaseSlot(
     configPath = '',
     hostAdapter = null,
     livenessProbe = undefined,
-    livenessAvailable = true,
-    localConversations = [],
+    livenessAvailable = undefined,
+    localConversations = undefined,
+    env = process.env,
     nowMs = Date.now(),
   } = {}
 ) {
@@ -307,6 +308,7 @@ export function opReleaseSlot(
     memberId: cleanMember,
     slot: cleanSlot,
   });
+  let promotionPromise = Promise.resolve({ promoted: [], deferred: [], healed: [], pruned: [] });
   if (typeof db?.getKv === 'function' && Object.keys(getPendingRebindsMap(db)).length > 0) {
     let effectiveConfigPath = String(configPath || '').trim();
     if (!effectiveConfigPath) {
@@ -318,40 +320,77 @@ export function opReleaseSlot(
       }
     }
     if (effectiveConfigPath || cfg) {
-      void promoteReadyPendingRebinds({
-        db,
-        cfg: cfg || null,
-        configPath: effectiveConfigPath,
-        centerNodeId: String(db?.getClusterState?.()?.centerNodeId || '').trim(),
-        centerHostId: hostAdapter?.id || '',
-        livenessProbe: livenessProbe ?? (hostAdapter?.capabilities?.livenessProbe || 'none'),
-        livenessAvailable,
-        localConversations,
-        nowMs,
-        ...(targetScopeKey ? { scopeKeys: [targetScopeKey] } : {}),
-      }).catch((err) => {
+      const effectiveProbe = livenessProbe ?? (hostAdapter?.capabilities?.livenessProbe || 'none');
+      promotionPromise = (async () => {
+        let resolvedAvailable = true;
+        let resolvedConversations = [];
+        if (effectiveProbe === 'api') {
+          if (Array.isArray(localConversations)) {
+            resolvedAvailable = livenessAvailable === undefined ? true : Boolean(livenessAvailable);
+            resolvedConversations = localConversations;
+          } else if (livenessAvailable === false) {
+            resolvedAvailable = false;
+          } else if (typeof hostAdapter?.listSessions === 'function') {
+            try {
+              const snap = await hostAdapter.listSessions({
+                background: true,
+                pageSize: 100,
+                env,
+              });
+              resolvedAvailable = snap?.available === true;
+              resolvedConversations =
+                resolvedAvailable && Array.isArray(snap?.sessions) ? snap.sessions : [];
+            } catch (err) {
+              console.warn('[tasks] opReleaseSlot listSessions failed:', err?.message || err);
+              resolvedAvailable = false;
+            }
+          } else {
+            resolvedAvailable = false;
+          }
+        }
+        return await promoteReadyPendingRebinds({
+          db,
+          cfg: cfg || null,
+          configPath: effectiveConfigPath,
+          centerNodeId: String(db?.getClusterState?.()?.centerNodeId || '').trim(),
+          centerHostId: hostAdapter?.id || '',
+          livenessProbe: effectiveProbe,
+          livenessAvailable: resolvedAvailable,
+          localConversations: resolvedConversations,
+          nowMs,
+          ...(targetScopeKey ? { scopeKeys: [targetScopeKey] } : {}),
+        });
+      })().catch((err) => {
         console.warn('[tasks] opReleaseSlot auto-promotion failed:', err?.message || err);
+        return { promoted: [], deferred: [], healed: [], pruned: [] };
       });
     }
   }
-  if (resetRework) {
-    const resetRes = opResetRework(db, cfg, {
-      repo: slug || resolvedScope?.repo || '',
-      scopeKey: targetScopeKey || resolvedScope?.scopeKey || '',
-      number,
-      subscriptionId: cleanSub,
-      nowMs,
-    });
-    return {
-      ok: true,
-      released,
-      resetRework: true,
-      repo: resetRes.repo,
-      number: resetRes.number,
-      resetSubscriptions: resetRes.resetSubscriptions,
-    };
-  }
-  return { released };
+  const out = resetRework
+    ? (() => {
+        const resetRes = opResetRework(db, cfg, {
+          repo: slug || resolvedScope?.repo || '',
+          scopeKey: targetScopeKey || resolvedScope?.scopeKey || '',
+          number,
+          subscriptionId: cleanSub,
+          nowMs,
+        });
+        return {
+          ok: true,
+          released,
+          resetRework: true,
+          repo: resetRes.repo,
+          number: resetRes.number,
+          resetSubscriptions: resetRes.resetSubscriptions,
+        };
+      })()
+    : { released };
+  Object.defineProperty(out, 'promotionPromise', {
+    value: promotionPromise,
+    enumerable: false,
+    configurable: true,
+  });
+  return out;
 }
 
 export function opResetRework(

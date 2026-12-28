@@ -89,6 +89,9 @@ export async function promotePendingRebind({
         deferred: false,
         pruned: true,
         reason: 'target_missing_or_disabled',
+        subscriptionId: cleanSubId,
+        memberId: cleanMemberId,
+        revision: Number(pendingRebind.revision || 0),
         role: existingSub?.role || '',
         scopeKey: existingSub ? resolveSubscriptionScopeKey(existingSub) : '',
       };
@@ -129,6 +132,7 @@ export async function promotePendingRebind({
         deferred: false,
         noop: true,
         healed: del.deleted,
+        healedRevision: Number(pendingRebind.revision || 0),
         pendingRebind: null,
         subscription: existingSub,
         role: existingSub.role || '',
@@ -236,6 +240,7 @@ export async function promotePendingRebind({
       promoted: true,
       deferred: false,
       ...committed,
+      promotedRevision: Number(pendingRebind.revision || committed.clearedPendingRevision || 0),
       targetScopeKey,
       subScopeById,
     };
@@ -252,7 +257,11 @@ export async function promotePendingRebind({
       windowMode: lockRes.effectiveWindowMode,
       nodeId: lockRes.effectiveNodeId,
       hostId: lockRes.effectiveHostId,
-      extra: { noop: true, healed: true },
+      extra: {
+        noop: true,
+        healed: true,
+        ...(lockRes.healedRevision > 0 ? { revision: lockRes.healedRevision } : {}),
+      },
     });
   } else if (lockRes.promoted) {
     emitOutcomeSignalAndEvents({
@@ -268,7 +277,10 @@ export async function promotePendingRebind({
       windowMode: lockRes.effectiveWindowMode,
       nodeId: lockRes.effectiveNodeId,
       hostId: lockRes.effectiveHostId,
-      extra: { promoted: true },
+      extra: {
+        promoted: true,
+        ...(lockRes.promotedRevision > 0 ? { revision: lockRes.promotedRevision } : {}),
+      },
       displaced: lockRes.nextBound.displaced || [],
       subScopeById: lockRes.subScopeById,
     });
@@ -283,6 +295,7 @@ export async function promotePendingRebind({
         pendingRebind: null,
         subscriptionId: lockRes.nextBound.subscription.id,
         memberId: lockRes.resolvedMemberId,
+        revision: lockRes.promotedRevision || 0,
         role: lockRes.nextBound.subscription.role || '',
         scopeKey: lockRes.targetScopeKey || '',
       }
