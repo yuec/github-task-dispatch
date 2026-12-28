@@ -321,16 +321,21 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
           ? await resolveHostProjectId({ hostAdapter, conversationId: convId, env: process.env })
           : '';
       const centerNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
+      const hasExplicitNodeArg = args.nodeId !== undefined;
+      const cleanNodeArg = hasExplicitNodeArg ? String(args.nodeId || '').trim() : '';
+      const isLocalNodeArg = hasExplicitNodeArg
+        ? !cleanNodeArg || (Boolean(centerNodeId) && cleanNodeArg === centerNodeId)
+        : true;
+      const effectiveNodeId = hasExplicitNodeArg
+        ? args.nodeId
+        : !isClearingMode
+          ? centerNodeId || ''
+          : undefined;
       let effectiveHostId = args.hostId;
-      if ((effectiveHostId === undefined || effectiveHostId === '') && hostAdapter?.id) {
-        const cleanNodeArg = args.nodeId !== undefined ? String(args.nodeId || '').trim() : '';
-        const isLocalNodeArg =
-          args.nodeId !== undefined
-            ? !cleanNodeArg || (Boolean(centerNodeId) && cleanNodeArg === centerNodeId)
-            : true;
+      if (effectiveHostId === undefined || effectiveHostId === '') {
         if (!isClearingMode && isLocalNodeArg) {
-          effectiveHostId = hostAdapter.id;
-        } else if (isClearingMode && isLocalNodeArg) {
+          effectiveHostId = hostAdapter?.id || '';
+        } else if (isClearingMode && isLocalNodeArg && hostAdapter?.id) {
           const curCfg = loadConfig();
           const sub = (curCfg.subscriptions || []).find((s) => s.id === args.subscriptionId);
           const mem = args.memberId && sub?.poolMembers ? sub.poolMembers.find((m) => m.memberId === args.memberId) : null;
@@ -361,11 +366,11 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
         model: args.model,
         fallbackModels: args.fallbackModels,
         hostProjectId: detectedProjectId,
-        ...(args.nodeId !== undefined ? { nodeId: args.nodeId } : {}),
+        ...(effectiveNodeId !== undefined ? { nodeId: effectiveNodeId } : {}),
         ...(effectiveHostId !== undefined ? { hostId: effectiveHostId } : {}),
         centerNodeId,
         centerHostId: hostAdapter?.id || '',
-        requestedByNodeId: String(args.nodeId || centerNodeId || '').trim(),
+        requestedByNodeId: String(effectiveNodeId || centerNodeId || '').trim(),
         requestedByHostId: String(effectiveHostId || hostAdapter?.id || '').trim(),
         livenessProbe,
         livenessAvailable,

@@ -482,16 +482,22 @@ export async function opBindConversation(
         : getHostAdapter(effectiveCurrentHostId))
     : null;
 
+  const hasExplicitNodeArg = nodeId !== undefined;
+  const cleanNodeArg = hasExplicitNodeArg ? String(nodeId || '').trim() : '';
+  const isLocalNodeArg = hasExplicitNodeArg
+    ? !cleanNodeArg || (Boolean(centerNodeId) && cleanNodeArg === centerNodeId)
+    : true;
+  const effectiveNodeId = hasExplicitNodeArg
+    ? nodeId
+    : !isClearingMode
+      ? centerNodeId || ''
+      : undefined;
+
   let effectiveHostId = hostId;
-  if (effectiveHostId === undefined && resolvedHostId) {
-    const cleanNodeArg = nodeId !== undefined ? String(nodeId || '').trim() : '';
-    const isLocalNodeArg =
-      nodeId !== undefined
-        ? !cleanNodeArg || (Boolean(centerNodeId) && cleanNodeArg === centerNodeId)
-        : true;
+  if (effectiveHostId === undefined || effectiveHostId === '') {
     if (!isClearingMode && isLocalNodeArg) {
-      effectiveHostId = resolvedHostId;
-    } else if (isClearingMode && isLocalNodeArg && isCurrentCenterOwned) {
+      effectiveHostId = resolvedHostId || '';
+    } else if (isClearingMode && isLocalNodeArg && isCurrentCenterOwned && resolvedHostId) {
       effectiveHostId = resolvedHostId;
     }
   }
@@ -533,12 +539,12 @@ export async function opBindConversation(
     model,
     fallbackModels,
     hostProjectId: !isClearingMode && !skipFsProbe ? detectedProjectId : '',
-    ...(nodeId !== undefined ? { nodeId } : {}),
+    ...(effectiveNodeId !== undefined ? { nodeId: effectiveNodeId } : {}),
     ...(effectiveHostId !== undefined ? { hostId: effectiveHostId } : {}),
     host: cleanHost,
     centerNodeId,
     centerHostId: resolvedCenterHostId,
-    requestedByNodeId: String(nodeId || centerNodeId || '').trim(),
+    requestedByNodeId: String(effectiveNodeId || centerNodeId || '').trim(),
     requestedByHostId: String(effectiveHostId || resolvedHostId || cleanHost || '').trim(),
     nonce: cleanNonce,
     allowNonce: Boolean(cleanNonce),

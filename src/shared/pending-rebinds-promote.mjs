@@ -90,13 +90,18 @@ export async function promotePendingRebind({
     const targetScopeKey = resolveSubscriptionScopeKey(existingSub);
     const lockNowMs = Number(nowMs) || Date.now();
 
+    const isBoundPending = String(pendingRebind.windowMode || 'bound').trim() === 'bound';
     const norm = computeNormalizedBindTarget({
       existingSub,
       existingMember,
       windowMode: pendingRebind.windowMode,
       conversationId: pendingRebind.targetConversationId,
-      nodeId: pendingRebind.targetNodeId || undefined,
-      hostId: pendingRebind.targetHostId || undefined,
+      nodeId: isBoundPending
+        ? String(pendingRebind.targetNodeId || cleanCenterNodeId || '').trim()
+        : pendingRebind.targetNodeId || undefined,
+      hostId: isBoundPending
+        ? String(pendingRebind.targetHostId || cleanCenterHostId || '').trim()
+        : pendingRebind.targetHostId || undefined,
       senderNodeId: pendingRebind.targetNodeId || cleanCenterNodeId,
       centerNodeId: cleanCenterNodeId,
       centerHostId: cleanCenterHostId,

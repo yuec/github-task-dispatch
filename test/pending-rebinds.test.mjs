@@ -22,6 +22,7 @@ import { getHostAdapter } from '../src/shared/hosts/index.mjs';
 import { getBindEventRecord, getIdentifyNonceResult, recordIdentifyNonce } from '../src/shared/operations/handshake-store.mjs';
 import { opBindConversation } from '../src/shared/operations/session.mjs';
 import { runStaticHygiene } from '../scripts/static-hygiene.mjs';
+import { bundleUiModule } from './helpers/host-target-ui-harness.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const PROJECT_ROOT = path.resolve(path.dirname(__filename), '..');
@@ -1703,4 +1704,319 @@ test('AC-3 r3 CLI explicit --conversation anti-pollution regression matrix', asy
   const diskAfterEnvHost = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner');
   assert.equal(diskAfterEnvHost.hostId, 'codex');
   assert.equal(diskAfterEnvHost.conversationId, 'cx-same');
+});
+
+test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides stale remote nodeId/hostId and clears offline badge', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export { isTargetHostOffline } from '@/lib/binding-status';`
+  );
+  const { centerDir, cfgPath, db, center, nodeA } = seedFixture(t);
+  useIsolatedDataDir(t, centerDir);
+  const { upsertSubscription, saveConfig } = await import('../src/shared/config.mjs');
+  const { promotePendingRebind } = await loadPendingRebindsModule();
+
+  // Seed offline/revoked remote host runtime for nodeA/codex + remote-bound judge role
+  const nowMs = Date.now();
+  db.upsertHostRuntime({
+    nodeId: nodeA.nodeId,
+    hostId: 'codex',
+    status: 'offline',
+    lastHeartbeatAt: nowMs - 600_000,
+    capabilities: getHostAdapter('codex').capabilities,
+  }, nowMs);
+  db.conn.prepare('UPDATE trusted_peers SET revoked_at = ? WHERE node_id = ?').run(nowMs, nodeA.nodeId);
+
+  const seedRemoteJudge = (convId = 'conv-remote-codex-1') => {
+    const cfg = upsertSubscription(readDiskConfig(cfgPath), {
+      id: 'sub:alpha:judge',
+      scopeKey: SCOPE_ALPHA,
+      repo: 'acme/alpha',
+      name: 'Judge',
+      unit: 'Judge',
+      role: 'judge',
+      routeMode: 'per-role',
+      nodeId: nodeA.nodeId,
+      hostId: 'codex',
+      conversationId: convId,
+      enabled: true,
+    }).config;
+    saveConfig(cfg, cfgPath);
+  };
+  seedRemoteJudge();
+
+  const hostAdapter = {
+    ...getHostAdapter('antigravity'),
+    listSessions: async () => ({ available: true, sessions: [] }),
+  };
+  const stateRuntime = createStateRuntime({
+    hostAdapter,
+    sidecarWatch: { health: () => ({ running: true, status: 'ok', lastTickAt: nowMs, lastError: '', updatedAt: nowMs, stale: false }), close: () => {} },
+    slackOAuthManager: { getStatus: () => ({ active: false }) },
+    server: {},
+  });
+  const roleHandlers = new Map();
+  registerRoleActions((name, def, handler) => roleHandlers.set(name, { def, handler }), { hostAdapter, stateRuntime });
+
+  // Pre-condition: remote-bound judge is flagged offline in Center UI
+  const beforeSub = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
+  assert.equal(
+    ui.isTargetHostOffline(beforeSub, db.listHostRuntimes({ nowMs }), { centerNodeId: center.nodeId, controlOnline: true }),
+    true
+  );
+
+  // 1a. AC-1: Center ui_bind_conversation omitting nodeId/hostId overwrites nodeA/codex on per-role judge
+  const rebindJudge = await roleHandlers.get('ui_bind_conversation').handler({
+    subscriptionId: 'sub:alpha:judge',
+    conversationId: 'conv-center-agy-1',
+    windowMode: 'bound',
+  }, {});
+  assert.equal(rebindJudge.structuredContent.pending, false);
+  assert.equal(rebindJudge.structuredContent.noop, false);
+  assert.equal(rebindJudge.structuredContent.boundConversationId, 'conv-center-agy-1');
+  const judgeAfter = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
+  assert.equal(judgeAfter.nodeId, center.nodeId);
+  assert.equal(judgeAfter.hostId, 'antigravity');
+  assert.equal(judgeAfter.conversationId, 'conv-center-agy-1');
+  assert.notEqual(judgeAfter.nodeId, nodeA.nodeId);
+  assert.notEqual(judgeAfter.hostId, 'codex');
+  const judgeBindEvt = getBindEventRecord(db, { subscriptionId: 'sub:alpha:judge' });
+  assert.equal(judgeBindEvt?.nodeId, center.nodeId);
+  assert.equal(judgeBindEvt?.hostId, 'antigravity');
+  assert.equal(judgeBindEvt?.conversationId, 'conv-center-agy-1');
+  assert.equal(db.getKv('last_bind_event', null)?.nodeId, center.nodeId);
+  assert.equal(db.getKv('last_bind_event', null)?.hostId, 'antigravity');
+  assert.equal(
+    ui.isTargetHostOffline(
+      rebindJudge.structuredContent.state.config.subscriptions.find((s) => s.id === 'sub:alpha:judge'),
+      rebindJudge.structuredContent.state.hostRuntimes,
+      { centerNodeId: center.nodeId, controlOnline: true }
+    ),
+    false
+  );
+
+  // 1b. Same conversationId switch from remote (nodeA, codex) to Center must NOT be noop
+  seedRemoteJudge('conv-shared-switch');
+  const sameConvSwitch = await roleHandlers.get('ui_bind_conversation').handler({
+    subscriptionId: 'sub:alpha:judge',
+    conversationId: 'conv-shared-switch',
+    windowMode: 'bound',
+  }, {});
+  assert.equal(sameConvSwitch.structuredContent.noop, false);
+  const judgeSameConvAfter = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
+  assert.equal(judgeSameConvAfter.nodeId, center.nodeId);
+  assert.equal(judgeSameConvAfter.hostId, 'antigravity');
+
+  // 1c. Pool member bound to (nodeA, codex) rebound from Center omitting nodeId overrides member scope
+  const rebindMember = await roleHandlers.get('ui_bind_conversation').handler({
+    subscriptionId: 'sub:alpha:worker',
+    memberId: 'w-a',
+    conversationId: 'conv-wa-center-1',
+    windowMode: 'bound',
+  }, {});
+  assert.equal(rebindMember.structuredContent.pending, false);
+  const waAfter = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:worker').poolMembers.find((m) => m.memberId === 'w-a');
+  assert.equal(waAfter.nodeId, center.nodeId);
+  assert.equal(waAfter.hostId, 'antigravity');
+  assert.equal(waAfter.conversationId, 'conv-wa-center-1');
+  const waEvt = getBindEventRecord(db, { subscriptionId: 'sub:alpha:worker', memberId: 'w-a' });
+  assert.equal(waEvt?.nodeId, center.nodeId);
+  assert.equal(waEvt?.hostId, 'antigravity');
+
+  // 1d. Busy queue -> promotePendingRebind preserves Center targetNodeId/targetHostId override
+  seedRemoteJudge('conv-remote-busy');
+  db.acquireOccupancy({
+    memberId: 'judge-slot',
+    subscriptionId: 'sub:alpha:judge',
+    scopeKey: SCOPE_ALPHA,
+    repo: 'acme/alpha',
+    number: 307,
+    slot: 'default',
+    unit: 'Judge',
+    conversationId: 'conv-remote-busy',
+  });
+  const queuedRebind = await roleHandlers.get('ui_bind_conversation').handler({
+    subscriptionId: 'sub:alpha:judge',
+    conversationId: 'conv-center-promoted',
+    windowMode: 'bound',
+  }, {});
+  assert.equal(queuedRebind.structuredContent.pending, true);
+  assert.equal(queuedRebind.structuredContent.pendingRebind?.targetNodeId, center.nodeId);
+  assert.equal(queuedRebind.structuredContent.pendingRebind?.targetHostId, 'antigravity');
+  db.releaseOccupancy({ scopeKey: SCOPE_ALPHA, repo: 'acme/alpha', number: 307, slot: 'default' });
+  const promoted = await promotePendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: 'sub:alpha:judge',
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+  });
+  assert.equal(promoted.promoted, true);
+  const judgePromoted = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
+  assert.equal(judgePromoted.nodeId, center.nodeId);
+  assert.equal(judgePromoted.hostId, 'antigravity');
+  assert.equal(judgePromoted.conversationId, 'conv-center-promoted');
+
+  // 2. AC-2: opBindConversation omitting nodeId overrides old remote nodeId/hostId (both clustered and standalone)
+  seedRemoteJudge('conv-remote-cli-before');
+  const opResClustered = await opBindConversation(db, readDiskConfig(cfgPath), {
+    subscriptionId: 'sub:alpha:judge',
+    conversationId: 'conv-op-center-1',
+    windowMode: 'bound',
+    hostAdapter,
+    configPath: cfgPath,
+  });
+  assert.equal(opResClustered.pending, false);
+  assert.equal(opResClustered.noop, false);
+  const judgeOpClustered = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
+  assert.equal(judgeOpClustered.nodeId, center.nodeId);
+  assert.equal(judgeOpClustered.hostId, 'antigravity');
+  assert.equal(judgeOpClustered.conversationId, 'conv-op-center-1');
+
+  // Standalone Center (centerNodeId === ''): must clear stale remote nodeId to '' instead of retaining nodeA.nodeId
+  const standaloneDir = makeTmpDir(t, 'gtd-standalone-rebind-');
+  const standaloneDb = new DispatchDb(path.join(standaloneDir, 'dispatch.db'));
+  t.after(() => standaloneDb.close());
+  const standaloneCfgPath = path.join(standaloneDir, 'config.json');
+  const seedStandaloneRemote = () => {
+    saveConfig(normalizeConfig({
+      version: 1,
+      repos: [{ id: `repo:${SCOPE_ALPHA}`, scopeKey: SCOPE_ALPHA, repo: 'acme/alpha', localPath: path.join(standaloneDir, 'repo'), enabled: true }],
+      subscriptions: [{
+        id: 'sub:alpha:judge',
+        scopeKey: SCOPE_ALPHA,
+        repo: 'acme/alpha',
+        name: 'Judge',
+        unit: 'Judge',
+        role: 'judge',
+        routeMode: 'per-role',
+        nodeId: nodeA.nodeId,
+        hostId: 'codex',
+        conversationId: 'conv-stale-remote',
+        enabled: true,
+      }],
+    }), standaloneCfgPath);
+  };
+  seedStandaloneRemote();
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = standaloneDir;
+  closeSharedDb();
+  t.after(() => {
+    closeSharedDb();
+    process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+  });
+  const standaloneRoles = new Map();
+  registerRoleActions((name, def, handler) => standaloneRoles.set(name, { def, handler }), {
+    hostAdapter,
+    stateRuntime: createStateRuntime({
+      hostAdapter,
+      sidecarWatch: { health: () => ({ running: true, status: 'ok', lastTickAt: nowMs, lastError: '', updatedAt: nowMs, stale: false }), close: () => {} },
+      slackOAuthManager: { getStatus: () => ({ active: false }) },
+      server: {},
+    }),
+  });
+  const standaloneUiRes = await standaloneRoles.get('ui_bind_conversation').handler({
+    subscriptionId: 'sub:alpha:judge',
+    conversationId: 'conv-standalone-ui-1',
+    windowMode: 'bound',
+  }, {});
+  assert.equal(standaloneUiRes.structuredContent.pending, false);
+  assert.equal(standaloneUiRes.structuredContent.boundConversationId, 'conv-standalone-ui-1');
+  const standaloneAfterUi = readDiskConfig(standaloneCfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
+  assert.equal(standaloneAfterUi.nodeId, '');
+  assert.equal(standaloneAfterUi.hostId, 'antigravity');
+  assert.equal(standaloneAfterUi.conversationId, 'conv-standalone-ui-1');
+  assert.equal(standaloneDb.getKv('last_bind_event', null)?.nodeId, undefined);
+  assert.equal(standaloneDb.getKv('last_bind_event', null)?.hostId, 'antigravity');
+  assert.equal(
+    ui.isTargetHostOffline(standaloneAfterUi, [], { centerNodeId: '', controlOnline: true }),
+    false
+  );
+
+  // Standalone queued pendingRebind -> promotePendingRebind must also clear nodeId to ''
+  seedStandaloneRemote();
+  standaloneDb.acquireOccupancy({
+    memberId: 'judge-slot',
+    subscriptionId: 'sub:alpha:judge',
+    scopeKey: SCOPE_ALPHA,
+    repo: 'acme/alpha',
+    number: 308,
+    slot: 'default',
+    unit: 'Judge',
+    conversationId: 'conv-stale-remote',
+  });
+  const standaloneQueued = await standaloneRoles.get('ui_bind_conversation').handler({
+    subscriptionId: 'sub:alpha:judge',
+    conversationId: 'conv-standalone-queued',
+    windowMode: 'bound',
+  }, {});
+  assert.equal(standaloneQueued.structuredContent.pending, true);
+  assert.equal(standaloneQueued.structuredContent.pendingRebind?.targetNodeId, '');
+  assert.equal(standaloneQueued.structuredContent.pendingRebind?.targetHostId, 'antigravity');
+  standaloneDb.releaseOccupancy({ scopeKey: SCOPE_ALPHA, repo: 'acme/alpha', number: 308, slot: 'default' });
+  const standalonePromoted = await promotePendingRebind({
+    db: standaloneDb,
+    configPath: standaloneCfgPath,
+    subscriptionId: 'sub:alpha:judge',
+    centerNodeId: '',
+    centerHostId: 'antigravity',
+  });
+  assert.equal(standalonePromoted.promoted, true);
+  const standaloneAfterPromo = readDiskConfig(standaloneCfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
+  assert.equal(standaloneAfterPromo.nodeId, '');
+  assert.equal(standaloneAfterPromo.hostId, 'antigravity');
+  assert.equal(standaloneAfterPromo.conversationId, 'conv-standalone-queued');
+
+  seedStandaloneRemote();
+  const standaloneOpRes = await opBindConversation(standaloneDb, readDiskConfig(standaloneCfgPath), {
+    subscriptionId: 'sub:alpha:judge',
+    conversationId: 'conv-standalone-op-1',
+    windowMode: 'bound',
+    hostAdapter,
+    configPath: standaloneCfgPath,
+  });
+  assert.equal(standaloneOpRes.pending, false);
+  const standaloneAfterOp = readDiskConfig(standaloneCfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
+  assert.equal(standaloneAfterOp.nodeId, '');
+  assert.equal(standaloneAfterOp.hostId, 'antigravity');
+
+  // 3. AC-3: Clearing modes (unbind / ephemeral) and explicit remote nodeId/hostId preserve remote target
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = centerDir;
+  closeSharedDb();
+  for (const clearMode of ['unbind', 'ephemeral']) {
+    seedRemoteJudge('conv-remote-clear-preserve');
+    await roleHandlers.get('ui_bind_conversation').handler({
+      subscriptionId: 'sub:alpha:judge',
+      windowMode: clearMode,
+    }, {});
+    const afterUiClear = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
+    assert.equal(afterUiClear.nodeId, nodeA.nodeId, `ui ${clearMode} must preserve remote nodeId`);
+    assert.equal(afterUiClear.hostId, 'codex', `ui ${clearMode} must preserve remote hostId`);
+    assert.equal(afterUiClear.conversationId, '');
+
+    seedRemoteJudge('conv-remote-op-clear-preserve');
+    await opBindConversation(db, readDiskConfig(cfgPath), {
+      subscriptionId: 'sub:alpha:judge',
+      windowMode: clearMode,
+      hostAdapter,
+      configPath: cfgPath,
+    });
+    const afterOpClear = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
+    assert.equal(afterOpClear.nodeId, nodeA.nodeId, `opBindConversation ${clearMode} must preserve remote nodeId`);
+    assert.equal(afterOpClear.hostId, 'codex', `opBindConversation ${clearMode} must preserve remote hostId`);
+    assert.equal(afterOpClear.conversationId, '');
+  }
+
+  const explicitRemoteBind = await roleHandlers.get('ui_bind_conversation').handler({
+    subscriptionId: 'sub:alpha:judge',
+    conversationId: 'conv-remote-explicit-1',
+    nodeId: nodeA.nodeId,
+    hostId: 'codex',
+    windowMode: 'bound',
+  }, {});
+  assert.equal(explicitRemoteBind.structuredContent.pending, false);
+  const afterExplicitRemote = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
+  assert.equal(afterExplicitRemote.nodeId, nodeA.nodeId);
+  assert.equal(afterExplicitRemote.hostId, 'codex');
+  assert.equal(afterExplicitRemote.conversationId, 'conv-remote-explicit-1');
 });
