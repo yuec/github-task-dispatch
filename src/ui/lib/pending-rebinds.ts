@@ -73,11 +73,11 @@ export function summarizePendingRebindsForRole(
 export function resolveOldHostLivenessProbe({
   sub,
   member,
-  pendingRebind,
   hostRuntimes = [],
   hostInfo,
   availableHostAdapters = [],
   centerNodeId = '',
+  centerHostId = '',
 }: {
   sub: SubscriptionConfig;
   member?: PoolMemberConfig | null;
@@ -86,23 +86,65 @@ export function resolveOldHostLivenessProbe({
   hostInfo?: HostAdapterInfo;
   availableHostAdapters?: HostAdapterInfo[];
   centerNodeId?: string;
+  centerHostId?: string;
 }): string {
-  const oldNodeId = String(
-    member?.boundNodeId ||
-      member?.nodeId ||
-      sub.boundNodeId ||
-      sub.nodeId ||
-      pendingRebind?.requestedByNodeId ||
-      ''
-  ).trim();
-  const oldHostId = String(
-    member?.boundHostId ||
-      member?.hostId ||
-      sub.boundHostId ||
-      sub.hostId ||
-      pendingRebind?.requestedByHostId ||
-      ''
-  ).trim();
+  const cleanCenterNodeId = String(centerNodeId || '').trim();
+  const cleanCenterHostId = String(centerHostId || '').trim();
+  const isPool = sub.routeMode === 'pool';
+
+  // Mirror resolveRoleHostDisplay ownership isolation: never splice member and sub node/host
+  // fields across layers, and never fall back to requestedByNodeId/requestedByHostId (which track the requester/target).
+  let oldNodeId = '';
+  let oldHostId = '';
+  if (member) {
+    const mNode = String(member.boundNodeId || member.nodeId || '').trim();
+    const mHost = String(member.boundHostId || member.hostId || '').trim();
+    if (mNode || mHost) {
+      oldNodeId = mNode;
+      oldHostId = mHost;
+      if (!oldHostId && oldNodeId && oldNodeId === String(sub.nodeId || '').trim()) {
+        oldHostId = String(sub.hostId || '').trim();
+      }
+    } else if (isPool) {
+      oldNodeId = String(sub.nodeId || '').trim();
+      oldHostId = String(sub.hostId || '').trim();
+    } else {
+      oldNodeId = String(sub.boundNodeId || sub.nodeId || '').trim();
+      oldHostId = String(sub.boundHostId || sub.hostId || '').trim();
+    }
+  } else {
+    const sBoundNode = String(sub.boundNodeId || '').trim();
+    const sBoundHost = String(sub.boundHostId || '').trim();
+    if (sBoundNode || sBoundHost) {
+      oldNodeId = sBoundNode;
+      oldHostId = sBoundHost;
+    } else {
+      oldNodeId = String(sub.nodeId || '').trim();
+      oldHostId = String(sub.hostId || '').trim();
+    }
+  }
+
+  // Unpinned roles (e.g. ephemeral with empty nodeId/hostId) default to Center, matching isBindingTargetBusy.
+  if (!oldNodeId && !oldHostId) {
+    if (cleanCenterNodeId && Array.isArray(hostRuntimes) && hostRuntimes.length > 0) {
+      const centerRuntime =
+        (cleanCenterHostId
+          ? hostRuntimes.find((r) => r.nodeId === cleanCenterNodeId && r.hostId === cleanCenterHostId)
+          : undefined) || hostRuntimes.find((r) => r.nodeId === cleanCenterNodeId);
+      const centerProbe = centerRuntime?.capabilities?.livenessProbe;
+      if (centerProbe) return String(centerProbe).trim().toLowerCase();
+    }
+    if (cleanCenterHostId && Array.isArray(availableHostAdapters)) {
+      const centerAdapter = availableHostAdapters.find((a) => a.id === cleanCenterHostId);
+      if (centerAdapter?.capabilities?.livenessProbe) {
+        return String(centerAdapter.capabilities.livenessProbe).trim().toLowerCase();
+      }
+    }
+    if (hostInfo?.capabilities?.livenessProbe) {
+      return String(hostInfo.capabilities.livenessProbe).trim().toLowerCase();
+    }
+    return '';
+  }
 
   if (Array.isArray(hostRuntimes) && hostRuntimes.length > 0) {
     const byNodeAndHost = oldNodeId
@@ -110,7 +152,11 @@ export function resolveOldHostLivenessProbe({
           (r) => r.nodeId === oldNodeId && (!oldHostId || r.hostId === oldHostId)
         )
       : undefined;
-    const byNode = oldNodeId ? hostRuntimes.find((r) => r.nodeId === oldNodeId) : undefined;
+    const byNode = oldNodeId
+      ? hostRuntimes.find(
+          (r) => r.nodeId === oldNodeId && (!oldHostId || !r.hostId || r.hostId === oldHostId)
+        )
+      : undefined;
     const byHost = oldHostId ? hostRuntimes.find((r) => r.hostId === oldHostId) : undefined;
     const probe = (byNodeAndHost || byNode || byHost)?.capabilities?.livenessProbe;
     if (probe) return String(probe).trim().toLowerCase();
@@ -118,7 +164,7 @@ export function resolveOldHostLivenessProbe({
 
   if (hostInfo?.capabilities?.livenessProbe) {
     const matchesHost = !oldHostId || hostInfo.id === oldHostId;
-    const matchesNode = !oldNodeId || !centerNodeId || oldNodeId === centerNodeId;
+    const matchesNode = !oldNodeId || !cleanCenterNodeId || oldNodeId === cleanCenterNodeId;
     if (matchesHost && matchesNode) {
       return String(hostInfo.capabilities.livenessProbe).trim().toLowerCase();
     }

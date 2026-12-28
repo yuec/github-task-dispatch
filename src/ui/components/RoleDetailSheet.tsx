@@ -221,7 +221,12 @@ export function RoleDetailSheet({
                   </Badge>
                 )}
                 {headerPending?.label && (
-                  <Badge variant="info" className="max-w-full min-w-0 shrink-0 overflow-hidden text-[10px]">
+                  <Badge
+                    variant="info"
+                    title={headerPending.label}
+                    data-pending-rebind={headerPending.label}
+                    className="max-w-full min-w-0 shrink-0 overflow-hidden text-[10px]"
+                  >
                     <span className="min-w-0 truncate">{headerPending.label}</span>
                   </Badge>
                 )}
@@ -348,6 +353,7 @@ export function RoleDetailSheet({
                               hostInfo,
                               availableHostAdapters,
                               centerNodeId: effectiveCenterNodeId,
+                              centerHostId,
                             })
                           : '';
 
@@ -485,6 +491,7 @@ export function RoleDetailSheet({
                           hostInfo,
                           availableHostAdapters,
                           centerNodeId: effectiveCenterNodeId,
+                          centerHostId,
                         })
                       : '';
                     return (

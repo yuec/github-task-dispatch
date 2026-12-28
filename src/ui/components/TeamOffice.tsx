@@ -496,11 +496,11 @@ function MemberDesk({
       : `，目标宿主 ${targetHostLabel}`
     : '';
 
-  const detail = (isThisWindow ? '当前窗口，' : '') + name + '，' + label + hostNote + '，' + action.label;
-  const avatar = resolveRoleBotAvatar(sub, office.channelAccountAvatars);
   const pendingLabel = formatPendingRebindLabel(
     findPendingRebind(office.pendingRebinds, agent.subscriptionId, member?.memberId || '')
   );
+  const detail = (isThisWindow ? '当前窗口，' : '') + name + '，' + label + hostNote + (pendingLabel ? `，${pendingLabel}` : '') + '，' + action.label;
+  const avatar = resolveRoleBotAvatar(sub, office.channelAccountAvatars);
   const hasQueue = !member && (agent.pendingTasks.length > 0 || (agent.role === 'control' && agent.pendingInboxCount > 0));
   const queue = hasQueue && <PendingBubble agent={agent} compact={tasks.length > 0} office={office} />;
 

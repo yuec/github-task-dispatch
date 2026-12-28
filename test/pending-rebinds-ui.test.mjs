@@ -1462,3 +1462,224 @@ test('AC-2 & AC-3 App E2E: RoleDetailSheet renders badge, livenessProbe=none hin
     'Offline RoleDetailSheet must NOT dispatch ui_pending_rebind on mount'
   );
 });
+
+test('AC-3 regression: resolveOldHostLivenessProbe & RoleDetailSheet isolate requestedBy* and member/sub layers across ephemeral and pool roles', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-pending-rebind-probe-regression-' });
+  const ui = await harness.loadBundle({
+    entryCode: `
+      export * as bindingStatus from '@/lib/binding-status';
+      export { TooltipProvider } from '@/components/ui/tooltip';
+      export { ToastProvider } from '@/components/ui/toaster';
+      export { App } from '@/App';
+    `,
+  });
+  const { resolveOldHostLivenessProbe } = ui.bindingStatus;
+  assert.equal(typeof resolveOldHostLivenessProbe, 'function');
+
+  const runtimesApiCenter = [
+    { nodeId: NODE_CENTER, hostId: 'antigravity', online: true, status: 'online', capabilities: { livenessProbe: 'api' } },
+    { nodeId: NODE_PEER_A, hostId: 'codex', online: true, status: 'online', capabilities: { livenessProbe: 'none' } },
+  ];
+  const runtimesNoneCenter = [
+    { nodeId: NODE_CENTER, hostId: 'deepseek-harness', online: true, status: 'online', capabilities: { livenessProbe: 'none' } },
+    { nodeId: NODE_PEER_A, hostId: 'antigravity', online: true, status: 'online', capabilities: { livenessProbe: 'api' } },
+  ];
+
+  // 1. Unpinned ephemeral on Center (antigravity, api) with requestedByHostId = 'codex' -> 'api'
+  const ephemApiSub = makeSub({
+    id: 'sub:a:ephem-api',
+    name: 'Planner',
+    unit: 'Planner',
+    role: 'planner',
+    routeMode: 'ephemeral',
+    conversationId: '',
+    windowBound: false,
+    boundNodeId: '',
+    boundHostId: '',
+    nodeId: '',
+    hostId: '',
+  });
+  const ephemApiPending = makePending({
+    subscriptionId: 'sub:a:ephem-api',
+    windowMode: 'bound',
+    targetNodeId: NODE_PEER_A,
+    targetHostId: 'codex',
+    requestedByNodeId: NODE_PEER_A,
+    requestedByHostId: 'codex',
+    revision: 12,
+  });
+  assert.equal(
+    resolveOldHostLivenessProbe({
+      sub: ephemApiSub,
+      pendingRebind: ephemApiPending,
+      hostRuntimes: runtimesApiCenter,
+      centerNodeId: NODE_CENTER,
+      centerHostId: 'antigravity',
+      hostInfo: { id: 'codex', name: 'Codex', capabilities: { livenessProbe: 'none' } },
+    }),
+    'api',
+    'Unpinned ephemeral on Center(api) with requestedByHostId=codex must resolve to api'
+  );
+
+  // 2. Unpinned ephemeral on Center (deepseek-harness, none) with requestedByHostId = 'antigravity' -> 'none'
+  const ephemNoneSub = makeSub({
+    id: 'sub:a:ephem-none',
+    name: 'Judge',
+    unit: 'Judge',
+    role: 'judge',
+    routeMode: 'ephemeral',
+    conversationId: '',
+    windowBound: false,
+    boundNodeId: '',
+    boundHostId: '',
+    nodeId: '',
+    hostId: '',
+  });
+  const ephemNonePending = makePending({
+    subscriptionId: 'sub:a:ephem-none',
+    windowMode: 'bound',
+    targetNodeId: NODE_PEER_A,
+    targetHostId: 'antigravity',
+    requestedByNodeId: NODE_PEER_A,
+    requestedByHostId: 'antigravity',
+    revision: 13,
+  });
+  assert.equal(
+    resolveOldHostLivenessProbe({
+      sub: ephemNoneSub,
+      pendingRebind: ephemNonePending,
+      hostRuntimes: runtimesNoneCenter,
+      centerNodeId: NODE_CENTER,
+      centerHostId: 'deepseek-harness',
+      hostInfo: { id: 'antigravity', name: 'Antigravity', capabilities: { livenessProbe: 'api' } },
+    }),
+    'none',
+    'Unpinned ephemeral on Center(none) with requestedByHostId=antigravity must resolve to none'
+  );
+
+  // 3. Pool member boundHostId='codex', member.boundNodeId='', member.nodeId='', while sub.boundNodeId=NODE_CENTER('api') -> 'none'
+  const crossLayerPoolSub = makeSub({
+    id: 'sub:a:pool-cross',
+    name: 'Worker',
+    unit: 'Worker',
+    role: 'worker',
+    routeMode: 'pool',
+    conversationId: '',
+    windowBound: false,
+    boundNodeId: NODE_CENTER,
+    boundHostId: '',
+    nodeId: '',
+    hostId: '',
+    poolMembers: [
+      {
+        memberId: 'w-codex',
+        unit: 'Worker-Codex',
+        windowMode: 'bound',
+        conversationId: 'conv-w-codex',
+        windowBound: true,
+        boundNodeId: '',
+        boundHostId: 'codex',
+        nodeId: '',
+        hostId: '',
+        model: 'inherit',
+        fallbackModels: [],
+        modelFamily: '',
+        capabilities: [],
+        maxConcurrent: 1,
+        enabled: true,
+      },
+    ],
+  });
+  const poolCrossPending = makePending({
+    subscriptionId: 'sub:a:pool-cross',
+    memberId: 'w-codex',
+    windowMode: 'ephemeral',
+    targetNodeId: NODE_CENTER,
+    targetHostId: 'antigravity',
+    requestedByNodeId: NODE_CENTER,
+    requestedByHostId: 'antigravity',
+    revision: 14,
+  });
+  assert.equal(
+    resolveOldHostLivenessProbe({
+      sub: crossLayerPoolSub,
+      member: crossLayerPoolSub.poolMembers[0],
+      pendingRebind: poolCrossPending,
+      hostRuntimes: runtimesApiCenter,
+      centerNodeId: NODE_CENTER,
+      centerHostId: 'antigravity',
+    }),
+    'none',
+    'Pool member with boundHostId=codex and empty nodeId must NOT inherit sub.boundNodeId=NODE_CENTER(api)'
+  );
+
+  // E2E check in RoleDetailSheet for all 3 scenarios
+  const e2eStateApi = makeBaseAppState({
+    repos: [{ id: 'r-a', scopeKey: SCOPE_A, gitHost: 'github.com', accountId: 'acct-a', repo: 'acme/app', enabled: true }],
+    subscriptions: [ephemApiSub, crossLayerPoolSub],
+    agentStates: { [SCOPE_A]: [makeAgent(ephemApiSub), makeAgent(crossLayerPoolSub)] },
+    pendingRebinds: [ephemApiPending, poolCrossPending],
+    hostRuntimes: runtimesApiCenter,
+  });
+  let currentState = e2eStateApi;
+  ui.__mockAppControl.hostContext = { conversationId: 'conv-ctrl-a', theme: 'dark' };
+  ui.__mockAppControl.toolHandler = async ({ name }) => {
+    if (name === 'ui_get_state') return { content: [{ type: 'text', text: JSON.stringify(currentState) }] };
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+
+  const mounted1 = await harness.mount(() => wrapProviders(ui, ui.createElement(ui.App, null)), {}, { ui });
+  await flushUi(mounted1);
+  mounted1.clickElement(mounted1.findAll((n) => n.props?.['data-desk'] === 'sub:a:ephem-api')[0]);
+  await flushUi(mounted1);
+  assert.equal(
+    mounted1.textOf().includes(PROBE_NONE_HINT),
+    false,
+    'RoleDetailSheet must NOT show none-probe hint for unpinned ephemeral on Center(api) requested by codex'
+  );
+  const headerBadges = mounted1.findAll((n) => n.props?.['data-pending-rebind'] === '待生效 -> codex');
+  assert.ok(headerBadges.length >= 1, 'RoleDetailSheet header badge should expose data-pending-rebind');
+  assert.equal(headerBadges[0].props?.title, '待生效 -> codex');
+  mounted1.unmount();
+
+  const mounted3 = await harness.mount(() => wrapProviders(ui, ui.createElement(ui.App, null)), {}, { ui });
+  await flushUi(mounted3);
+  mounted3.clickElement(mounted3.findAll((n) => n.props?.['data-desk'] === 'w-codex')[0]);
+  await flushUi(mounted3);
+  assert.ok(
+    mounted3.textOf().includes(PROBE_NONE_HINT),
+    'RoleDetailSheet must show none-probe hint for pool member boundHostId=codex even when sub.boundNodeId=NODE_CENTER'
+  );
+  mounted3.unmount();
+
+  currentState = makeBaseAppState({
+    repos: [{ id: 'r-a', scopeKey: SCOPE_A, gitHost: 'github.com', accountId: 'acct-a', repo: 'acme/app', enabled: true }],
+    subscriptions: [ephemNoneSub],
+    agentStates: { [SCOPE_A]: [makeAgent(ephemNoneSub)] },
+    pendingRebinds: [ephemNonePending],
+    hostRuntimes: runtimesNoneCenter,
+    hostInfo: {
+      id: 'deepseek-harness',
+      name: 'DeepSeek Harness',
+      capabilities: {
+        dispatchTransport: 'pull-only',
+        livenessProbe: 'none',
+        uiSurface: 'native-sidebar',
+        lifecycleHooks: 'none',
+        sidecarHost: 'managed-child',
+        sidecarControl: 'panel-managed',
+        receiptProbe: 'none',
+        replyRelay: 'none',
+      },
+    },
+  });
+  const mounted2 = await harness.mount(() => wrapProviders(ui, ui.createElement(ui.App, null)), {}, { ui });
+  await flushUi(mounted2);
+  mounted2.clickElement(mounted2.findAll((n) => n.props?.['data-desk'] === 'sub:a:ephem-none')[0]);
+  await flushUi(mounted2);
+  assert.ok(
+    mounted2.textOf().includes(PROBE_NONE_HINT),
+    'RoleDetailSheet must show none-probe hint for unpinned ephemeral on Center(none) requested by antigravity'
+  );
+  mounted2.unmount();
+});
