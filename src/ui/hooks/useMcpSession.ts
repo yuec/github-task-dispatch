@@ -55,6 +55,8 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
   busyOpsCountRef.current = busyOps.length;
   const stateEpochRef = React.useRef(0);
   const pollInFlightRef = React.useRef(false);
+  const connectInFlightCountRef = React.useRef(0);
+  const connectInFlightRef = React.useRef(false);
   const consumedInitialFocusRef = React.useRef('');
 
   const appRef = React.useRef<McpExtApp | null>(null);
@@ -249,9 +251,8 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
       }: { allowClearConversationId?: boolean; resetActiveRepo?: boolean; fromPoll?: boolean } = {}
     ) => {
       if (!next) return;
-      if (!fromPoll) {
-        stateEpochRef.current += 1;
-      }
+      void fromPoll;
+      stateEpochRef.current += 1;
       const paneIdentified =
         next.identifiedSession?.nonce &&
         next.identifiedSession.nonce === paneNonceRef.current &&
@@ -423,7 +424,10 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
   const connectAndLoadInitialState = React.useCallback(async () => {
     const app = appRef.current;
     if (!app) return;
+    connectInFlightCountRef.current += 1;
+    connectInFlightRef.current = true;
     setErrorMsg('');
+    let expectedEpoch = ++stateEpochRef.current;
     try {
       if (!hostConnectedRef.current) {
         await app.connect();
@@ -438,7 +442,6 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
         setHostCapabilities(caps);
       }
       const initialScopeKey = activeScopeKeyRef.current;
-      const reqEpoch = stateEpochRef.current;
       const snapshot = await app.callServerTool({
         name: 'ui_get_state',
         arguments: {
@@ -447,6 +450,9 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
           ...(paneNonceRef.current ? { identifyNonce: paneNonceRef.current } : {}),
         },
       });
+      if (expectedEpoch !== stateEpochRef.current) {
+        return;
+      }
       if (snapshot?.isError) {
         const first = snapshot?.content?.[0];
         const msg = first && first.type === 'text' ? first.text : '';
@@ -461,9 +467,10 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
           parsed.connectionState !== 'control_offline' &&
           resolvedSk &&
           (!parsed.activeScopeKey || !hasMatchingWorkspaceScope(parsed, resolvedSk)) &&
-          reqEpoch + 1 === stateEpochRef.current
+          expectedEpoch + 1 === stateEpochRef.current
         ) {
           const followEpoch = stateEpochRef.current;
+          expectedEpoch = followEpoch;
           const scopedSnap = await app.callServerTool({
             name: 'ui_get_state',
             arguments: {
@@ -474,7 +481,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
           });
           if (!scopedSnap?.isError && followEpoch === stateEpochRef.current) {
             const scopedParsed = parseToolResponse<AppState>(scopedSnap);
-            if (scopedParsed?.config) {
+            if (scopedParsed?.config && followEpoch === stateEpochRef.current) {
               applyNextStateRef.current(scopedParsed);
             }
           }
@@ -483,8 +490,12 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
         throw new Error('未获取到有效插件状态');
       }
     } catch (err: any) {
+      if (expectedEpoch !== stateEpochRef.current) {
+        return;
+      }
       const prev = stateRef.current;
       if (prev) {
+        stateEpochRef.current += 1;
         const offlineFallback: AppState = {
           ...prev,
           connectionState: 'control_offline',
@@ -498,6 +509,9 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
       } else {
         setErrorMsg(err?.message || '连接 MCP App Host 失败');
       }
+    } finally {
+      connectInFlightCountRef.current = Math.max(0, connectInFlightCountRef.current - 1);
+      connectInFlightRef.current = connectInFlightCountRef.current > 0;
     }
   }, [applyHostTheme]);
 
@@ -562,6 +576,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
       }
       const prev = stateRef.current;
       if (prev) {
+        stateEpochRef.current += 1;
         const offlineFallback: AppState = {
           ...prev,
           connectionState: 'control_offline',
@@ -674,6 +689,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
     dispatchTogglingRef,
     busyOpsCountRef,
     pollInFlightRef,
+    connectInFlightRef,
     callUiTool,
     openExternalUrl,
     applyNextState,

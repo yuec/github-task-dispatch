@@ -430,6 +430,7 @@ export function useRepoOperations({
   const handleCheckHealth = React.useCallback(async () => {
     setCheckingHealth(true);
     setErrorMsgRef.current('');
+    const reqEpoch = stateEpochRef ? ++stateEpochRef.current : 0;
     try {
       const checkScopeKey = activeScopeKeyRef?.current || activeScopeKey || '';
       const checkParams = canStartSidecar
@@ -438,7 +439,7 @@ export function useRepoOperations({
           ? { scopeKey: checkScopeKey }
           : {};
       const res = await callUiTool('ui_check_health', checkParams);
-      if (res?.state) applyNextState(res.state as AppState);
+      if (res?.state && (!stateEpochRef || reqEpoch === stateEpochRef.current)) applyNextState(res.state as AppState);
       const isThinClientRes =
         res?.controlMode === 'thin-client' ||
         res?.state?.controlMode === 'thin-client' ||

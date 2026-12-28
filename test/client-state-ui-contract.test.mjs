@@ -327,6 +327,8 @@ export { App } from '@/App';
 export { AppErrorBoundary, sanitizeErrorBoundaryMessage } from '@/components/AppErrorBoundary';
 export { RepoSwitcher } from '@/components/RepoSwitcher';
 export { useRepoOperations } from '@/hooks/useRepoOperations';
+export { useMcpSession } from '@/hooks/useMcpSession';
+export { useWorkspacePolling } from '@/hooks/useWorkspacePolling';
 export { hasMatchingWorkspaceScope } from '@/lib/scope';
 `,
     'utf8'
@@ -1714,4 +1716,319 @@ test('issue #302 rework: empty-dir cold start offline, backoff recovery, cached 
   assert.match(gateMount.textOf(), /未关联当前对话/);
   assert.equal(/为当前对话关联 GitHub 仓库/.test(gateMount.textOf()), false);
   assert.equal(/Control 离线，暂无可用本地缓存/.test(gateMount.textOf()), false);
+});
+
+test('issue #302 round-2: initial scoped fetch deduplicates concurrent polling, advances epoch on fromPoll, and discards out-of-order stale empty/null responses frame-by-frame', async (t) => {
+  const ui = await bundleFullAppAndBoundary(t);
+  const codexAdapter = getHostAdapter('codex');
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  const baseCfg = {
+    controlClient: { discoveryMode: 'manual', manualUrl: 'https://127.0.0.1:49443', expectedPubKeyFp: 'a'.repeat(64) },
+    controlServer: { enabled: false },
+  };
+  const dirA = {
+    directoryHash: 'dir-302-r2',
+    configuredScopeKeys: [SCOPE_A],
+    repos: [{ id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true }],
+    dispatchEnabled: false,
+    pollIntervalSec: 60,
+    channelPollIntervalSec: 3,
+    githubAccounts: [],
+    channelAccounts: [],
+    sidecar: { running: true, status: 'ok', lastTickAt: Date.now(), lastError: '', updatedAt: Date.now(), stale: false },
+    auth: { ok: true, login: 'codex-bot', error: '' },
+  };
+
+  const bareOnline = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      readonlySnapshot: false,
+      centerNodeId: 'node:center-302',
+      controlEpoch: 2,
+      lastSyncedAt: Date.now(),
+      directory: dirA,
+      scope: null,
+      workspaceContext: { scopeKey: SCOPE_A, repo: 'acme/alpha', localPath: '/tmp/alpha' },
+    },
+    cfg: baseCfg,
+    hostAdapter: codexAdapter,
+    currentConversationId: 'conv-r2-302',
+  });
+
+  const confirmedEmptyA = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      readonlySnapshot: false,
+      centerNodeId: 'node:center-302',
+      controlEpoch: 2,
+      lastSyncedAt: Date.now(),
+      activeScopeKey: SCOPE_A,
+      directory: dirA,
+      workspaceContext: { scopeKey: SCOPE_A, repo: 'acme/alpha', localPath: '/tmp/alpha' },
+      scope: { scopeKey: SCOPE_A, subscriptions: [], tasks: [], occupancies: [] },
+    },
+    cfg: baseCfg,
+    hostAdapter: codexAdapter,
+    currentConversationId: 'conv-r2-302',
+  });
+
+  const readyWorkstationA = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      readonlySnapshot: false,
+      centerNodeId: 'node:center-302',
+      controlEpoch: 2,
+      lastSyncedAt: Date.now(),
+      activeScopeKey: SCOPE_A,
+      directory: dirA,
+      workspaceContext: { scopeKey: SCOPE_A, repo: 'acme/alpha', localPath: '/tmp/alpha' },
+      scope: {
+        scopeKey: SCOPE_A,
+        subscriptions: [
+          {
+            id: 'sub:alpha:ctrl',
+            scopeKey: SCOPE_A,
+            repo: 'acme/alpha',
+            unit: 'Control',
+            role: 'control',
+            enabled: true,
+            routeMode: 'active-pane',
+            conversationId: 'conv-r2-302',
+            poolMembers: [],
+          },
+        ],
+        tasks: [],
+        occupancies: [],
+      },
+    },
+    cfg: baseCfg,
+    hostAdapter: codexAdapter,
+    currentConversationId: 'conv-r2-302',
+  });
+
+  // Intercept 4s intervals so background ticks only run when explicitly triggered.
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const intervals = [];
+  let nextIntervalId = 1;
+  globalThis.setInterval = (fn, ms, ...args) => {
+    const id = nextIntervalId++;
+    intervals.push({ id, fn: () => fn(...args), ms: Number(ms), cleared: false });
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    const hit = intervals.find((x) => x.id === id);
+    if (hit) hit.cleared = true;
+  };
+  t.after(() => {
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+  });
+
+  // 1. Single-flight initial scoped request + out-of-order stale empty scope discarded after newer workstation arrives.
+  const scopedResolvers1 = [];
+  const stateRequests1 = [];
+  ui.__mockAppControl.hostContext = { conversationId: 'conv-r2-302', theme: 'dark' };
+  ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+    if (name === 'ui_get_state') {
+      stateRequests1.push(args || {});
+      if (!args?.scopeKey) {
+        return { content: [{ type: 'text', text: JSON.stringify(bareOnline) }] };
+      }
+      return await new Promise((resolve) => {
+        scopedResolvers1.push((payload) =>
+          resolve({ content: [{ type: 'text', text: JSON.stringify(payload) }] })
+        );
+      });
+    }
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+
+  const mount1 = ui.__mount(
+    () =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+      ),
+    {}
+  );
+  t.after(() => mount1.unmount());
+
+  await new Promise((r) => setTimeout(r, 25));
+  mount1.settle();
+  await new Promise((r) => setTimeout(r, 25));
+  mount1.settle();
+
+  // Frame 1: bareOnline settled, follow-up pending -> Skeleton only, and strictly ONE scoped request in flight (no duplicate pollOnce).
+  assert.equal(
+    stateRequests1.filter((a) => a.scopeKey === SCOPE_A).length,
+    1,
+    'Initial bare-directory load must issue strictly 1 scoped ui_get_state request (no concurrent pollOnce duplicate)'
+  );
+  assert.match(mount1.textOf(), /正在同步\s+acme\/alpha\s+工作区状态/);
+  assert.equal(/选择协作模式/.test(mount1.textOf()), false);
+
+  // Frame 2: newer workstation state arrives out-of-order while the older scoped follow-up is still pending.
+  ui.__mockAppControl.latestApp.ontoolresult({
+    content: [{ type: 'text', text: JSON.stringify(readyWorkstationA) }],
+  });
+  mount1.settle();
+  assert.match(mount1.textOf(), /Control/);
+  assert.equal(/正在同步\s+acme\/alpha\s+工作区状态/.test(mount1.textOf()), false);
+  assert.equal(/选择协作模式/.test(mount1.textOf()), false);
+
+  // Frame 3: suspended older scoped follow-up now resolves with stale confirmedEmptyA -> MUST be discarded, never flashing ModeSetupView.
+  assert.equal(scopedResolvers1.length, 1);
+  scopedResolvers1[0](confirmedEmptyA);
+  await new Promise((r) => setTimeout(r, 25));
+  mount1.settle();
+  assert.match(mount1.textOf(), /Control/, 'Stale confirmedEmptyA response must not overwrite workstation');
+  assert.equal(/选择协作模式/.test(mount1.textOf()), false, 'Stale confirmedEmptyA must NEVER flash ModeSetupView');
+  assert.equal(/极简模式/.test(mount1.textOf()), false);
+  mount1.unmount();
+
+  // 2. Out-of-order stale scope=null response arriving after newer workstation must NOT regress workstation back to Skeleton.
+  const scopedResolvers2 = [];
+  const stateRequests2 = [];
+  ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+    if (name === 'ui_get_state') {
+      stateRequests2.push(args || {});
+      if (!args?.scopeKey) {
+        return { content: [{ type: 'text', text: JSON.stringify(bareOnline) }] };
+      }
+      return await new Promise((resolve) => {
+        scopedResolvers2.push((payload) =>
+          resolve({ content: [{ type: 'text', text: JSON.stringify(payload) }] })
+        );
+      });
+    }
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+
+  const mount2 = ui.__mount(
+    () =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+      ),
+    {}
+  );
+  t.after(() => mount2.unmount());
+
+  await new Promise((r) => setTimeout(r, 25));
+  mount2.settle();
+  assert.equal(stateRequests2.filter((a) => a.scopeKey === SCOPE_A).length, 1);
+  assert.match(mount2.textOf(), /正在同步\s+acme\/alpha\s+工作区状态/);
+
+  ui.__mockAppControl.latestApp.ontoolresult({
+    content: [{ type: 'text', text: JSON.stringify(readyWorkstationA) }],
+  });
+  mount2.settle();
+  assert.match(mount2.textOf(), /Control/);
+
+  // Delayed follow-up returns stale scope=null -> must be discarded, keeping TeamOffice intact.
+  scopedResolvers2[0](bareOnline);
+  await new Promise((r) => setTimeout(r, 25));
+  mount2.settle();
+  assert.match(mount2.textOf(), /Control/, 'Stale scope=null response must not overwrite workstation');
+  assert.equal(/正在同步\s+acme\/alpha\s+工作区状态/.test(mount2.textOf()), false, 'Stale scope=null must NOT regress to Skeleton');
+  assert.equal(/选择协作模式/.test(mount2.textOf()), false);
+  mount2.unmount();
+
+  // 3. Direct hook test: applyNextState({ fromPoll: true }) MUST advance stateEpochRef so an older in-flight refreshState / follow-up cannot overwrite with stale empty/null.
+  let sessionHook = null;
+  let refreshCallCount = 0;
+  const refreshResolvers = [];
+  ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+    if (name === 'ui_get_state') {
+      refreshCallCount += 1;
+      if (refreshCallCount === 1) {
+        return { content: [{ type: 'text', text: JSON.stringify(bareOnline) }] };
+      }
+      if (refreshCallCount === 2) {
+        return { content: [{ type: 'text', text: JSON.stringify(readyWorkstationA) }] };
+      }
+      return await new Promise((resolve) => {
+        refreshResolvers.push((payload) =>
+          resolve({ content: [{ type: 'text', text: JSON.stringify(payload) }] })
+        );
+      });
+    }
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+  const hookMount = ui.__mount(
+    () => {
+      sessionHook = ui.useMcpSession({ onInitialFocus: () => false, toast: () => {} });
+      return ui.createElement('div', null, sessionHook.state ? 'ready' : 'init');
+    },
+    {}
+  );
+  t.after(() => hookMount.unmount());
+  await new Promise((r) => setTimeout(r, 25));
+  hookMount.settle();
+  assert.equal(sessionHook.state?.config?.subscriptions?.length, 1);
+
+  // Start an older refreshState() while a newer fromPoll state is about to arrive.
+  const pendingRefresh1 = sessionHook.refreshState({ scopeKey: SCOPE_A });
+  const epochBeforePoll = sessionHook.stateEpochRef.current;
+  sessionHook.applyNextState(readyWorkstationA, { fromPoll: true });
+  assert.ok(
+    sessionHook.stateEpochRef.current > epochBeforePoll,
+    'applyNextState({ fromPoll: true }) must advance stateEpochRef to reject older in-flight responses'
+  );
+  assert.equal(refreshResolvers.length, 1);
+  refreshResolvers[0](confirmedEmptyA);
+  await pendingRefresh1;
+  hookMount.settle();
+  assert.equal(
+    sessionHook.state?.config?.subscriptions?.length,
+    1,
+    'Older refreshState resolving with stale empty scope after fromPoll commit must be discarded'
+  );
+
+  // Repeat with stale scope=null resolving after a newer fromPoll commit.
+  const pendingRefresh2 = sessionHook.refreshState({ scopeKey: SCOPE_A });
+  sessionHook.applyNextState(readyWorkstationA, { fromPoll: true });
+  assert.equal(refreshResolvers.length, 2);
+  refreshResolvers[1](bareOnline);
+  await pendingRefresh2;
+  hookMount.settle();
+  assert.equal(sessionHook.state?.scope?.scopeKey, SCOPE_A);
+  assert.equal(
+    sessionHook.state?.config?.subscriptions?.length,
+    1,
+    'Older refreshState resolving with stale scope=null after fromPoll commit must be discarded'
+  );
+  hookMount.unmount();
+
+  // 4. Positive case preserved: normal confirmed empty repo (scope !== null, subscriptions: []) transitions Skeleton -> ModeSetupView cleanly.
+  const stateRequests4 = [];
+  ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+    if (name === 'ui_get_state') {
+      stateRequests4.push(args || {});
+      return {
+        content: [
+          { type: 'text', text: JSON.stringify(args?.scopeKey ? confirmedEmptyA : bareOnline) },
+        ],
+      };
+    }
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+  const emptyConfirmedMount = ui.__mount(
+    () =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+      ),
+    {}
+  );
+  t.after(() => emptyConfirmedMount.unmount());
+  await new Promise((r) => setTimeout(r, 25));
+  emptyConfirmedMount.settle();
+  assert.equal(stateRequests4.filter((a) => a.scopeKey === SCOPE_A).length, 1);
+  assert.match(emptyConfirmedMount.textOf(), /为\s+acme\/alpha\s+选择协作模式/);
+  assert.match(emptyConfirmedMount.textOf(), /极简模式/);
 });
