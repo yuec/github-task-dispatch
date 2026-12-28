@@ -442,7 +442,7 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
             livenessAvailable = false;
           }
         } else if (livenessProbe === 'api') {
-          livenessProbe = 'none';
+          livenessAvailable = false;
         }
         const promoRes = await promoteIdlePendingRebinds({
           db,

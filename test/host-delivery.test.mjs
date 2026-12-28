@@ -433,4 +433,17 @@ test('Issue #316 AC-2/AC-3: refreshHostDeliveries reconciles pre-existing revoke
   assert.equal(db.getDispatchByEventKey('evt:316-hd:after-revoke').status, 'pending_pane');
   assert.equal(db.getDispatchByEventKey('evt:316-hd:active-peer').status, 'pending_pane');
   assert.equal(db.getDispatchByEventKey('evt:316-hd:repaired-peer').status, 'pending_pane');
+
+  // Steady-state tick with no matching revoked-peer orphans must NOT enter BEGIN IMMEDIATE write tx
+  const origExec = db.conn.exec.bind(db.conn);
+  let immediateCount = 0;
+  db.conn.exec = (sql, ...rest) => {
+    if (typeof sql === 'string' && sql.toUpperCase().includes('BEGIN IMMEDIATE')) {
+      immediateCount += 1;
+    }
+    return origExec(sql, ...rest);
+  };
+  await refreshHostDeliveries(db, antigravityAdapter, revokedAt + 30_000);
+  db.conn.exec = origExec;
+  assert.equal(immediateCount, 0, 'steady-state refreshHostDeliveries must skip write transaction when no revoked-peer orphans match');
 });

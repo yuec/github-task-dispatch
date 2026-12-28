@@ -340,7 +340,7 @@ async function handlePeersList({ flags, env }) {
   }
 }
 
-async function handlePeersRevoke({ flags, extraPos, env }) {
+async function handlePeersRevoke({ flags, extraPos, env, configPath = '' }) {
   const nodeId = String(getStrFlag(flags, 'node-id', 'node') || extraPos[0] || '').trim();
   if (!nodeId) {
     throw new Error('--node-id <nodeId> is required');
@@ -353,17 +353,21 @@ async function handlePeersRevoke({ flags, extraPos, env }) {
       throw new Error(`Trusted peer not found: ${nodeId}`);
     }
     let promotedRebindCount = 0;
-    const configPath = path.join(dataDir, 'config.json');
+    const resolvedConfigPath = configPath
+      ? path.resolve(configPath)
+      : path.join(dataDir, 'config.json');
     if (
       res.status === 'revoked' &&
-      fs.existsSync(configPath) &&
+      fs.existsSync(resolvedConfigPath) &&
       Object.keys(getPendingRebindsMap(db)).length > 0
     ) {
       const centerNodeId = String(getClusterState(db.conn)?.centerNodeId || '').trim();
       const promoRes = await promoteIdlePendingRebinds({
         db,
-        configPath,
+        configPath: resolvedConfigPath,
         centerNodeId,
+        livenessProbe: 'api',
+        livenessAvailable: false,
         nowMs: res.revokedAt || Date.now(),
         dataDir,
       });

@@ -15,7 +15,7 @@ import { registerRoleActions } from '../src/server/actions/role.mjs';
 import { createStateRuntime } from '../src/server/state.mjs';
 import { signEnvelope } from '../src/shared/cluster/envelope.mjs';
 import { loadOrCreateNodeIdentity } from '../src/shared/cluster/identity.mjs';
-import { normalizeConfig } from '../src/shared/config.mjs';
+import { normalizeConfig, saveConfig } from '../src/shared/config.mjs';
 import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import { deleteRepoData, deleteSubscriptionData, rescopeRepoData } from '../src/shared/db/purge.mjs';
 import { HANDSHAKE_SIGNAL_FILENAME } from '../src/shared/handshake-events.mjs';
@@ -2319,4 +2319,183 @@ test('Issue #316 AC-3/AC-4: isBindingTargetBusy ignores revoked-peer orphans whi
   assert.equal(cliRevoke.data.promotedRebindCount, 1);
   assert.equal(db.getDispatchByEventKey('ev:316:nodec-ctrl').status, 'failed');
   assert.equal(readDiskConfig(cfgPath).subscriptions.find((s) => s.id === controlBetaSub.id).conversationId, '');
+});
+
+test('Issue #316 Judge regressions: fail-closed Center liveness on CLI/UI revoke, custom configPath, and skip bound-to-revoked-peer promotion', async (t) => {
+  const { centerDir, cfgPath, db, center, nodeA, nodeB, initialCfg } = seedFixture(t);
+  useIsolatedDataDir(t, centerDir);
+  const { executeBindWithPendingRebind, promoteIdlePendingRebinds } = await loadPendingRebindsModule();
+  const baseMs = Date.now();
+
+  const plannerSub = initialCfg.subscriptions.find((s) => s.id === 'sub:alpha:planner');
+  const poolSub = initialCfg.subscriptions.find((s) => s.id === 'sub:alpha:worker');
+  const memberA = poolSub.poolMembers.find((m) => m.memberId === 'w-a');
+
+  // Finding #1: CLI `control peers revoke` on unrelated nodeB (reconciledDispatchCount=0) MUST NOT promote
+  // a live Center-owned bound subscription (sub:alpha:planner) because CLI uses livenessProbe='api', livenessAvailable=false.
+  const qCenterPlanner = await executeBindWithPendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: plannerSub.id,
+    conversationId: 'conv-center-new',
+    windowMode: 'bound',
+    nodeId: center.nodeId,
+    hostId: 'antigravity',
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    livenessProbe: 'api',
+    livenessAvailable: true,
+    localConversations: [{ id: 'conv-plan-center-1', runState: 'RUN_STATE_RUNNING' }],
+    nowMs: baseMs + 100,
+  });
+  assert.equal(qCenterPlanner.pending, true);
+
+  const unrelatedPeer1 = loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-node-unrel-1-'));
+  insertPeer(db.conn, unrelatedPeer1, 'cluster-pending-rebind-test', 'Unrelated 1', baseMs + 110);
+  const cliRevokeFailClosed = await runCli(
+    ['control', 'peers', 'revoke', '--node-id', unrelatedPeer1.nodeId],
+    { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: centerDir }, configPath: cfgPath }
+  );
+  assert.equal(cliRevokeFailClosed.data.status, 'revoked');
+  assert.equal(cliRevokeFailClosed.data.reconciledDispatchCount, 0);
+  assert.equal(cliRevokeFailClosed.data.promotedRebindCount, undefined, 'active Center role must stay fail-closed and not promote via CLI');
+  assert.equal(
+    readDiskConfig(cfgPath).subscriptions.find((s) => s.id === plannerSub.id).conversationId,
+    'conv-plan-center-1'
+  );
+  assert.ok(db.getKv('pending_rebinds', {})['sub:alpha:planner:']);
+
+  // Finding #2: ui_control_peers_revoke when hostAdapter.capabilities.livenessProbe === 'api' and
+  // stateRuntime.resolveHostSessionsSnapshot is unavailable MUST stay fail-closed (not downgrade to livenessProbe='none')
+  const unrelatedPeer2 = loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-node-unrel-2-'));
+  insertPeer(db.conn, unrelatedPeer2, 'cluster-pending-rebind-test', 'Unrelated 2', baseMs + 120);
+  const controlHandlersNoSnap = new Map();
+  const agyAdapter = getHostAdapter('antigravity');
+  const stateRuntimeNoSnap = {
+    buildStateForCall: async () => ({}),
+  };
+  registerControlActions((name, _def, handler) => controlHandlersNoSnap.set(name, handler), {
+    hostAdapter: agyAdapter,
+    startManagedSidecar: async () => ({}),
+    stateRuntime: stateRuntimeNoSnap,
+    detachThinClient: async () => ({}),
+  });
+  const uiRevokeFailClosed = await controlHandlersNoSnap.get('ui_control_peers_revoke')({ nodeId: unrelatedPeer2.nodeId }, {});
+  const uiPayloadFailClosed = JSON.parse(uiRevokeFailClosed.content[0].text);
+  assert.equal(uiPayloadFailClosed.status, 'revoked');
+  assert.equal(uiPayloadFailClosed.promotedRebindCount, undefined, 'missing resolveHostSessionsSnapshot must stay fail-closed');
+  assert.equal(
+    readDiskConfig(cfgPath).subscriptions.find((s) => s.id === plannerSub.id).conversationId,
+    'conv-plan-center-1'
+  );
+
+  // Finding #4: Revoking peerE with a queued `windowMode: 'bound'` pending_rebind pointing TO peerE
+  // MUST skip/reject promoting the revoked peer back into config.json, while still promoting valid siblings.
+  const peerE = loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-node-e-'));
+  insertPeer(db.conn, peerE, 'cluster-pending-rebind-test', 'Node E', baseMs + 130);
+  seedDispatchRow(db, {
+    eventKey: 'ev:316:peere-pending',
+    subscriptionId: poolSub.id,
+    number: 416,
+    unit: memberA.unit,
+    routeMode: 'pool',
+    targetConvId: memberA.conversationId,
+    status: 'pending_pane',
+    nowMs: baseMs + 140,
+  });
+  db.conn.prepare('UPDATE dispatch_log SET target_node_id = ? WHERE event_key = ?').run(peerE.nodeId, 'ev:316:peere-pending');
+
+  const qBoundToPeerE = await executeBindWithPendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: poolSub.id,
+    memberId: memberA.memberId,
+    conversationId: 'conv-new-on-revoked-e',
+    windowMode: 'bound',
+    nodeId: peerE.nodeId,
+    hostId: 'codex',
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    nowMs: baseMs + 150,
+  });
+  assert.equal(qBoundToPeerE.pending, true);
+
+  db.revokePeerAndRotateSalt(peerE.nodeId, { nowMs: baseMs + 200 });
+  const promoAfterE = await promoteIdlePendingRebinds({
+    db,
+    configPath: cfgPath,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    livenessProbe: 'api',
+    livenessAvailable: false,
+    nowMs: baseMs + 210,
+    dataDir: centerDir,
+  });
+  assert.equal(promoAfterE.promotedCount, 0, 'bound pending_rebind targeting revoked peerE must NOT promote');
+  const skippedEntry = promoAfterE.results.find((r) => r.subscriptionId === poolSub.id && r.memberId === memberA.memberId);
+  assert.equal(skippedEntry?.promoted, false);
+  assert.equal(skippedEntry?.reason, 'target_node_revoked');
+  const memberAAfter = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === poolSub.id).poolMembers.find((m) => m.memberId === memberA.memberId);
+  assert.equal(memberAAfter.conversationId, 'conv-wa-old', 'revoked peerE conversation must NOT be written to config.json');
+  assert.notEqual(memberAAfter.nodeId, peerE.nodeId);
+
+  // Finding #5: CLI `control peers revoke` with custom configPath outside dataDir uses that configPath
+  const customCfgDir = makeTmpDir(t, 'gtd-custom-cfg-');
+  const customCfgPath = path.join(customCfgDir, 'custom-config.json');
+  const peerF = loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-node-f-'));
+  insertPeer(db.conn, peerF, 'cluster-pending-rebind-test', 'Node F', baseMs + 220);
+
+  const customCfg = normalizeConfig({
+    ...initialCfg,
+    subscriptions: initialCfg.subscriptions.map((s) =>
+      s.id === 'sub:beta:control'
+        ? { ...s, nodeId: peerF.nodeId, hostId: 'codex', conversationId: 'conv-custom-f' }
+        : s
+    ),
+  });
+  saveConfig(customCfg, customCfgPath);
+  // Remove dataDir/config.json temporarily or keep it untouched so we verify customCfgPath is updated
+  const beforeDefaultCfg = fs.readFileSync(cfgPath, 'utf8');
+  db.setKv('pending_rebinds', {
+    'sub:beta:control:': {
+      subscriptionId: 'sub:beta:control',
+      memberId: '',
+      scopeKey: SCOPE_BETA,
+      targetNodeId: '',
+      targetHostId: '',
+      targetConversationId: '',
+      windowMode: 'ephemeral',
+      requestedByNodeId: center.nodeId,
+      requestedByHostId: 'antigravity',
+      requestedAtMs: baseMs + 230,
+      revision: 99,
+      reason: 'custom_config_path_test',
+    },
+  }, baseMs + 230);
+  seedDispatchRow(db, {
+    eventKey: 'ev:316:peerf-ctrl',
+    subscriptionId: 'sub:beta:control',
+    scopeKey: SCOPE_BETA,
+    repo: 'acme/beta',
+    number: 500,
+    unit: 'Control',
+    routeMode: 'per-role',
+    targetConvId: 'conv-custom-f',
+    status: 'pending_pane',
+    nowMs: baseMs + 240,
+  });
+  db.conn.prepare('UPDATE dispatch_log SET target_node_id = ? WHERE event_key = ?').run(peerF.nodeId, 'ev:316:peerf-ctrl');
+
+  const cliCustomCfg = await runCli(
+    ['control', 'peers', 'revoke', '--node-id', peerF.nodeId],
+    { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: centerDir }, configPath: customCfgPath }
+  );
+  assert.equal(cliCustomCfg.data.status, 'revoked');
+  assert.equal(cliCustomCfg.data.reconciledDispatchCount, 1);
+  assert.equal(cliCustomCfg.data.promotedRebindCount, 1, 'custom configPath outside dataDir must promote idle pendingRebind');
+  assert.equal(
+    readDiskConfig(customCfgPath).subscriptions.find((s) => s.id === 'sub:beta:control').routeMode,
+    'ephemeral'
+  );
+  assert.equal(fs.readFileSync(cfgPath, 'utf8'), beforeDefaultCfg, 'default config.json must remain untouched when custom configPath is provided');
 });

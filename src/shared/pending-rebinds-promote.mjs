@@ -1,4 +1,5 @@
 import { bindConversation } from './config.mjs';
+import { isTrustedPeerRevoked } from './db/cluster-state.mjs';
 import { getConfigPath } from './paths.mjs';
 import { resolveSubscriptionScopeKey } from './scope-key.mjs';
 import {
@@ -146,6 +147,21 @@ export async function promotePendingRebind({
       };
     }
 
+    const pendingTargetNodeId = String(norm.targetNodeId || pendingRebind.targetNodeId || '').trim();
+    if (
+      isBoundPending &&
+      pendingTargetNodeId &&
+      pendingTargetNodeId !== cleanCenterNodeId &&
+      isTrustedPeerRevoked(sqlConn, pendingTargetNodeId)
+    ) {
+      return {
+        promoted: false,
+        deferred: false,
+        reason: 'target_node_revoked',
+        pendingRebind,
+      };
+    }
+
     const busyCheckArgs = {
       conn: sqlConn,
       subscription: existingSub,
@@ -224,13 +240,22 @@ export async function promotePendingRebind({
       recheckBusyInTx: true,
       busyCheckArgs,
       displacedBusyChecks,
+      beforeCommitInTx: isBoundPending
+        ? ({ existing, effectiveNodeId }) =>
+            effectiveNodeId &&
+            effectiveNodeId !== cleanCenterNodeId &&
+            isTrustedPeerRevoked(sqlConn, effectiveNodeId)
+              ? { busyInTx: true, busyReason: 'target_node_revoked', existingPending: existing }
+              : null
+        : null,
       lockNowMs,
     });
 
     if (committed.busyInTx) {
+      const isRevokedTarget = committed.busyReason === 'target_node_revoked';
       return {
         promoted: false,
-        deferred: true,
+        deferred: !isRevokedTarget,
         reason: committed.busyReason || 'target_busy',
         ...(committed.displacedTarget ? { displacedTarget: committed.displacedTarget } : {}),
         pendingRebind: committed.existingPending || pendingRebind,

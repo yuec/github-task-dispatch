@@ -903,6 +903,86 @@ test('Issue #316 AC-1: revokePeerAndRotateSalt atomically converges peer dispatc
       assert.equal(db.getDispatchByEventKey('evt:316:pend-b').status, 'pending_pane');
       assert.equal(db.getDispatchByEventKey('evt:316:pend-local').status, 'pending_pane');
       assert.equal(db.getChannelInboxByEventKey('evt:316:unrelated-inbox').status, 'queued');
+
+      // 6. Judge Finding #3 regression: created_at < acquired_at <= updated_at newer Center occupancy
+      //    and Center occupancy when dispatch_log.target_node_id is non-empty MUST NOT be deleted
+      const peerC = 'node:eeee5555ffff6666';
+      db.conn
+        .prepare(
+          `INSERT INTO trusted_peers (node_id, pub_key_pem, pub_key_fp, display_name, cluster_id, locality, paired_at, revoked_at)
+           VALUES (?, 'pem-c', 'fp-c', 'Peer-C', 'cluster-316', 'lan', ?, NULL)`
+        )
+        .run(peerC, baseMs);
+
+      const t0 = baseMs + 10_000;
+      // 6a. Unassigned pane_claimed (target_node_id = '') claimed by peerC at t0+5000 (created_at = t0+1000, updated_at = t0+5000)
+      seedLog({
+        eventKey: 'evt:316:claim-c-unassigned',
+        number: 316,
+        status: 'pane_claimed',
+        targetNodeId: '',
+        claimedNodeId: peerC,
+        claimedHostId: 'codex',
+        deliveryId: 'pane-c-316',
+        targetConvId: 'conv-c-316',
+        ts: t0 + 1000,
+      });
+      db.conn
+        .prepare('UPDATE dispatch_log SET updated_at = ? WHERE event_key = ?')
+        .run(t0 + 5000, 'evt:316:claim-c-unassigned');
+      // Newer Center occupancy (delivery_id = '', target_node_id = '', acquired_at = t0+3000: created_at < acquired_at <= updated_at)
+      db.acquireOccupancy({
+        memberId: 'm-center-newer-316',
+        subscriptionId: 'sub:acme__app:worker',
+        scopeKey,
+        repo: 'acme/app',
+        number: 316,
+        slot: 'default',
+        conversationId: 'conv-c-316',
+        deliveryId: '',
+        unit: 'Worker-A',
+        targetNodeId: '',
+        targetHostId: 'antigravity',
+        nowMs: t0 + 3000,
+      });
+      // 6b. pending_pane with non-empty target_node_id = peerC and a Center occupancy (target_node_id = '') at same created_at
+      seedLog({
+        eventKey: 'evt:316:pend-c-targeted',
+        number: 317,
+        status: 'pending_pane',
+        targetNodeId: peerC,
+        targetConvId: 'conv-c-317',
+        ts: t0 + 1000,
+      });
+      db.acquireOccupancy({
+        memberId: 'm-center-same-ts-317',
+        subscriptionId: 'sub:acme__app:worker',
+        scopeKey,
+        repo: 'acme/app',
+        number: 317,
+        slot: 'default',
+        conversationId: 'conv-c-317',
+        deliveryId: '',
+        unit: 'Worker-A',
+        targetNodeId: '',
+        targetHostId: 'antigravity',
+        nowMs: t0 + 1000,
+      });
+
+      const resC = db.revokePeerAndRotateSalt(peerC, { nowMs: t0 + 6000 });
+      assert.equal(resC.status, 'revoked');
+      assert.equal(resC.reconciledDispatchCount, 2);
+      assert.equal(resC.releasedOccupancyCount, 0, 'newer/Center occupancies must NOT be released');
+      assert.equal(
+        db.listActiveOccupancy({ scopeKey, number: 316, nowMs: t0 + 6000 }).some((o) => o.member_id === 'm-center-newer-316'),
+        true,
+        'occupancy with created_at < acquired_at <= updated_at must survive peer revoke'
+      );
+      assert.equal(
+        db.listActiveOccupancy({ scopeKey, number: 317, nowMs: t0 + 6000 }).some((o) => o.member_id === 'm-center-same-ts-317'),
+        true,
+        'Center occupancy (target_node_id = "") must survive when dispatch_log.target_node_id is non-empty'
+      );
     } finally {
       db.close();
     }

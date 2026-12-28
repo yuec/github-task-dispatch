@@ -94,6 +94,16 @@ function hasTable(conn, tableName) {
   );
 }
 
+/**
+ * Return true if the given nodeId exists in trusted_peers and is marked revoked.
+ */
+export function isTrustedPeerRevoked(conn, nodeId) {
+  const cleanNodeId = String(nodeId || '').trim();
+  if (!conn || !cleanNodeId || !hasTable(conn, 'trusted_peers')) return false;
+  const peer = getTrustedPeer(conn, cleanNodeId);
+  return Boolean(peer && peer.revokedAt !== null);
+}
+
 function releaseRevokedDispatchOccupancy(conn, row, ownerNodeId) {
   if (!hasTable(conn, 'worker_occupancy')) return 0;
   let released = 0;
@@ -107,30 +117,41 @@ function releaseRevokedDispatchOccupancy(conn, row, ownerNodeId) {
   const scopeKey = String(row?.scope_key || '').trim();
   const num = Number(row?.number || 0);
   const slot = String(row?.slot || 'default');
-  const rowUpdatedAt = Number(row?.updated_at || 0);
+  const rowCreatedAt = Number(row?.created_at || 0);
   const targetConvId = String(row?.target_conversation_id || '').trim();
   const routeMode = String(row?.route_mode || '').trim();
+  const rowTargetNodeId = String(row?.target_node_id || '').trim();
   const cleanOwnerNodeId = String(ownerNodeId || '').trim();
   if (
     subId &&
     scopeKey &&
     Number.isFinite(num) &&
     num > 0 &&
-    Number.isFinite(rowUpdatedAt) &&
-    rowUpdatedAt > 0
+    Number.isFinite(rowCreatedAt) &&
+    rowCreatedAt > 0
   ) {
     const convClause = targetConvId
       ? routeMode === 'ephemeral'
         ? "(conversation_id = ? OR conversation_id = '')"
         : 'conversation_id = ?'
       : "conversation_id = ''";
+    const nodeClause = rowTargetNodeId
+      ? 'target_node_id = ?'
+      : cleanOwnerNodeId
+        ? "(target_node_id = '' OR target_node_id = ?)"
+        : "target_node_id = ''";
+    const nodeParams = rowTargetNodeId
+      ? [rowTargetNodeId]
+      : cleanOwnerNodeId
+        ? [cleanOwnerNodeId]
+        : [];
     const params = [
       subId,
       scopeKey,
       num,
       slot,
-      rowUpdatedAt,
-      cleanOwnerNodeId,
+      rowCreatedAt,
+      ...nodeParams,
       ...(targetConvId ? [targetConvId] : []),
     ];
     const res = conn
@@ -139,13 +160,30 @@ function releaseRevokedDispatchOccupancy(conn, row, ownerNodeId) {
          WHERE subscription_id = ? AND scope_key = ? AND number = ? AND slot = ?
            AND delivery_id = ''
            AND acquired_at <= ?
-           AND (target_node_id = '' OR target_node_id = ?)
+           AND ${nodeClause}
            AND ${convClause}`
       )
       .run(...params);
     released += Number(res?.changes || 0);
   }
   return released;
+}
+
+function buildRevokedDispatchQueryParts({ nodeId = '', enforceCreatedBeforeRevoked = true } = {}) {
+  const cleanNodeId = String(nodeId || '').trim();
+  const where = [
+    'p.revoked_at IS NOT NULL',
+    "d.status IN ('pending_pane', 'pane_claimed', 'queued', 'started')",
+  ];
+  const params = [];
+  if (cleanNodeId) {
+    where.push('p.node_id = ?');
+    params.push(cleanNodeId);
+  }
+  if (enforceCreatedBeforeRevoked) {
+    where.push('d.created_at <= p.revoked_at');
+  }
+  return { whereSql: where.join(' AND '), params };
 }
 
 function reconcileRevokedPeerDispatchesInTx(
@@ -160,30 +198,18 @@ function reconcileRevokedPeerDispatchesInTx(
       releasedOccupancyCount: 0,
     };
   }
-  const cleanNodeId = String(nodeId || '').trim();
   const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
-  const where = [
-    'p.revoked_at IS NOT NULL',
-    "d.status IN ('pending_pane', 'pane_claimed', 'queued', 'started')",
-  ];
-  const params = [];
-  if (cleanNodeId) {
-    where.push('p.node_id = ?');
-    params.push(cleanNodeId);
-  }
-  if (enforceCreatedBeforeRevoked) {
-    where.push('d.created_at <= p.revoked_at');
-  }
+  const { whereSql, params } = buildRevokedDispatchQueryParts({ nodeId, enforceCreatedBeforeRevoked });
 
   const rows = conn
     .prepare(
       `SELECT d.id, d.event_key, d.subscription_id, d.scope_key, d.number, d.slot,
-              d.route_mode, d.target_conversation_id, d.delivery_id, d.status,
+              d.route_mode, d.target_node_id, d.target_conversation_id, d.delivery_id, d.status,
               d.created_at, d.updated_at, p.node_id AS owner_node_id
        FROM dispatch_log d
        JOIN trusted_peers p
          ON p.node_id = CASE WHEN d.claimed_node_id <> '' THEN d.claimed_node_id ELSE d.target_node_id END
-       WHERE ${where.join(' AND ')}`
+       WHERE ${whereSql}`
     )
     .all(...params);
 
@@ -252,6 +278,36 @@ function reconcileRevokedPeerDispatchesInTx(
  * so re-paired nodes and post-revocation dispatches are never affected.
  */
 export function reconcileRevokedPeerDispatches(conn, { nodeId = '', nowMs = Date.now() } = {}) {
+  if (!hasTable(conn, 'trusted_peers') || !hasTable(conn, 'dispatch_log')) {
+    return {
+      reconciledDispatchCount: 0,
+      failedCount: 0,
+      unconfirmedCount: 0,
+      releasedOccupancyCount: 0,
+    };
+  }
+  const { whereSql, params } = buildRevokedDispatchQueryParts({
+    nodeId,
+    enforceCreatedBeforeRevoked: true,
+  });
+  const candidate = conn
+    .prepare(
+      `SELECT 1 AS hit
+       FROM dispatch_log d
+       JOIN trusted_peers p
+         ON p.node_id = CASE WHEN d.claimed_node_id <> '' THEN d.claimed_node_id ELSE d.target_node_id END
+       WHERE ${whereSql}
+       LIMIT 1`
+    )
+    .get(...params);
+  if (!candidate) {
+    return {
+      reconciledDispatchCount: 0,
+      failedCount: 0,
+      unconfirmedCount: 0,
+      releasedOccupancyCount: 0,
+    };
+  }
   return runImmediateWithRetry(conn, () =>
     reconcileRevokedPeerDispatchesInTx(conn, {
       nodeId,
