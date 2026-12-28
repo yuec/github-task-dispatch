@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildAgentStatesForRepo } from '../shared/agent-state.mjs';
-import { computeSlackScopeGap, listChannelProviders, normalizeQuickReplies, readCachedAvatarDataUrl, resolveTaskThreadAnchor } from '../shared/channels/index.mjs';
+import { computeSlackScopeGap, listChannelProviders, normalizeQuickReplies, projectScopedSlackUserAuth, readCachedAvatarDataUrl, resolveTaskThreadAnchor } from '../shared/channels/index.mjs';
 import { GLOBAL_CONFIG_LIMITS, normalizeConversationId, normalizeGithubAccountConfig, normalizeHumanChannelConfig, normalizeRepoGithubProject, normalizeSubscriptionRules } from '../shared/config.mjs';
 import { attachDependencyStateToTasks, evaluateRepoDagFromDb, resolveStrictPriorityBarrier } from '../shared/dag.mjs';
 import { listChannelInboxItems } from '../shared/db/channel-inbox.mjs';
@@ -304,6 +304,7 @@ export function buildSanitizedDirectoryProjection(connOrDb, configPath = '', { s
     ? Object.fromEntries(Object.entries(rawAuthMap).filter(([k, v]) => allowedGithubAuthIds.has(k) && isPlainObject(v)).map(([k, v]) => [k, sanitizeGhAuthEntry(v, extraPrefixes)]))
     : {};
   const pairedRow = conn.prepare('SELECT COUNT(*) AS cnt FROM trusted_peers WHERE revoked_at IS NULL').get();
+  const channelUserAuth = projectScopedSlackUserAuth(configPath, channelAccounts, cleanScopeKey);
   const effectiveCenterNodeId = String(centerNodeId || getClusterState(conn)?.centerNodeId || '').trim();
   const pendingRebinds = projectSanitizedPendingRebinds(conn, {
     scopeKey: cleanScopeKey, allowedScopeKeys: cleanScopeKey ? null : new Set(allRepos.map((r) => r.scopeKey)),
@@ -313,6 +314,7 @@ export function buildSanitizedDirectoryProjection(connOrDb, configPath = '', { s
   return {
     directoryHash, configuredScopeKeys, repos, dispatchEnabled, pollIntervalSec, channelPollIntervalSec,
     channelProviders: listChannelProviders(), channelAccounts, channelAccountAvatars, channelScopeGaps,
+    ...(channelUserAuth ? { channelUserAuth } : {}),
     githubAccounts, sidecar: buildSanitizedSidecar(conn, rawCfg, extraPrefixes, nowMs),
     auth, githubAccountsAuth, pairedPeersCount: Number(pairedRow?.cnt || 0), pendingRebinds,
   };

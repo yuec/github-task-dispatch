@@ -146,12 +146,24 @@ function startMcpStdioClient({ dataDir, preloadPath = '' }) {
   const nodeArgs = preloadPath
     ? ['--import', pathToFileURL(preloadPath).href, serverPath]
     : [serverPath];
+  const childEnv = {
+    ...process.env,
+    GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
+    GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
+  };
+  for (const key of [
+    'ANTIGRAVITY_CONVERSATION_ID',
+    'ANTIGRAVITY_PROJECT_ID',
+    'CLAUDE_CODE_SESSION_ID',
+    'CODEX_THREAD_ID',
+    'GTD_CONVERSATION_ID',
+    'MCP_CONVERSATION_ID',
+    'GTD_HOST',
+  ]) {
+    delete childEnv[key];
+  }
   const child = spawn(process.execPath, nodeArgs, {
-    env: {
-      ...process.env,
-      GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
-      GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
-    },
+    env: childEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
@@ -816,6 +828,7 @@ test('MCP stdio: user OAuth lifecycle, zero token leak, ui_sent vs agent_sent se
       unit: 'Control',
       role: 'control',
       enabled: true,
+      conversationId: 'conv-panel-1',
       humanChannel: {
         enabled: true,
         provider: 'slack',
@@ -830,6 +843,7 @@ test('MCP stdio: user OAuth lifecycle, zero token leak, ui_sent vs agent_sent se
       unit: 'Control',
       role: 'control',
       enabled: true,
+      conversationId: 'conv-panel-1',
       humanChannel: {
         enabled: true,
         provider: 'slack',
@@ -1540,6 +1554,7 @@ test('MCP stdio: ui_sent errors/successes stay isolated from Bot runtime/cursor 
     unit: 'Control',
     role: 'control',
     enabled: true,
+    conversationId: 'conv-iso-1',
     humanChannel: {
       enabled: true,
       provider: 'slack',
@@ -1823,6 +1838,7 @@ test('MCP stdio: missing_credentials structured guide (with/without Factory), ui
       unit: 'Control',
       role: 'control',
       enabled: true,
+      conversationId: 'conv-panel-1',
       humanChannel: {
         enabled: true,
         provider: 'slack',
@@ -1837,6 +1853,7 @@ test('MCP stdio: missing_credentials structured guide (with/without Factory), ui
       unit: 'Control',
       role: 'control',
       enabled: true,
+      conversationId: 'conv-panel-1',
       humanChannel: {
         enabled: true,
         provider: 'slack',

@@ -46,6 +46,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 export interface OfficeActions {
   thisWindow?: ThisWindowInfo;
   localNodeId?: string;
+  localHostId?: string;
   centerNodeId?: string;
   centerHostId?: string;
   controlOnline?: boolean;
@@ -466,15 +467,22 @@ function MemberDesk({
   const deskBoundNodeId = member
     ? memberCfg?.boundNodeId || member.boundNodeId || sub?.boundNodeId || ''
     : sub?.boundNodeId ?? agent.boundNodeId ?? '';
+  const deskBoundHostId = member
+    ? memberCfg?.boundHostId || member.boundHostId || sub?.boundHostId || ''
+    : sub?.boundHostId ?? agent.boundHostId ?? '';
+  const deskHostId = member
+    ? memberCfg?.hostId || sub?.hostId || ''
+    : sub?.hostId ?? '';
   const isThisWindow = Boolean(
     isFixedMode &&
       sub?.routeMode !== 'ephemeral' &&
       (sub?.routeMode !== 'pool' || Boolean(member)) &&
       isBoundToLocalWindow(
-        { conversationId: deskConvId, boundNodeId: deskBoundNodeId },
+        { conversationId: deskConvId, boundNodeId: deskBoundNodeId, boundHostId: deskBoundHostId, hostId: deskHostId },
         convId,
         office.localNodeId,
-        office.isThinClient
+        office.isThinClient,
+        office.localHostId
       )
   );
 
@@ -642,13 +650,14 @@ export function TeamOffice(props: OfficeProps) {
       Array.from(props.subscriptions.values()),
       convId,
       props.localNodeId,
-      props.isThinClient
+      props.isThinClient,
+      props.localHostId
     )[0];
     if (!primary) return null;
     return primary.member
       ? buildMemberBindTarget(primary.sub, primary.member)
       : buildRoleBindTarget(primary.sub);
-  }, [props.subscriptions, props.thisWindow?.convId, props.localNodeId, props.isThinClient]);
+  }, [props.subscriptions, props.thisWindow?.convId, props.localNodeId, props.isThinClient, props.localHostId]);
 
   const menuHandlers: DeskMenuHandlers = {
     currentTarget,

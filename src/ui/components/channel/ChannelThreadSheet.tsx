@@ -75,6 +75,7 @@ export interface ChannelThreadSheetProps {
   taskContext?: ChannelThreadTaskContext | null;
   todoNav?: TodoDetailNavProps | null;
   readonly?: boolean;
+  replyDisabledReason?: string;
   previews: Record<string, ChannelAttachmentPreview>;
   onLoadAttachment: (att: ChannelAttachmentItem, msg: ChannelMessageItem, refresh?: boolean) => void;
   onPreviewImage: (att: ChannelAttachmentItem, msg: ChannelMessageItem) => void;
@@ -112,6 +113,7 @@ export function ChannelThreadSheet({
   taskContext = null,
   todoNav = null,
   readonly = false,
+  replyDisabledReason = '',
   previews,
   onLoadAttachment,
   onPreviewImage,
@@ -134,6 +136,7 @@ export function ChannelThreadSheet({
   const [refreshing, setRefreshing] = React.useState(false);
   const [openingPermalink, setOpeningPermalink] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState('');
+  const [readFailed, setReadFailed] = React.useState(false);
   const [prefill, setPrefill] = React.useState<{ text: string; token: number }>({
     text: '',
     token: 0,
@@ -171,15 +174,21 @@ export function ChannelThreadSheet({
           refresh,
         });
         if (reqGen !== threadGenRef.current) return null;
-        const list = Array.isArray(res?.messages) ? (res.messages as ChannelMessageItem[]) : [];
+        if (res?.ok === false || !Array.isArray(res?.messages)) {
+          setReadFailed(true);
+          setErrorMsg(String(res?.error || res?.code || '读取线程消息失败'));
+          return null;
+        }
+        setReadFailed(false);
+        const list = res.messages as ChannelMessageItem[];
         setNewest(list, Boolean(res?.hasMore));
         if (Array.isArray(res?.knownUsers) && res.knownUsers.length > 0) {
           setUsers(res.knownUsers as ChannelUserItem[]);
         }
         if (refresh) {
-          setErrorMsg(res?.syncWarning || '');
+          setErrorMsg(res?.syncWarning ? String(res.syncWarning) : '');
         } else if (res?.syncWarning) {
-          setErrorMsg(res.syncWarning);
+          setErrorMsg(String(res.syncWarning));
         }
         if (res?.channelCursor !== undefined || res?.accountRuntime !== undefined) {
           onChannelHealthSyncRef.current?.({
@@ -195,6 +204,7 @@ export function ChannelThreadSheet({
         return list;
       } catch (err: any) {
         if (reqGen !== threadGenRef.current) return null;
+        setReadFailed(true);
         setErrorMsg(err?.message || '读取线程消息失败');
         return null;
       } finally {
@@ -211,6 +221,7 @@ export function ChannelThreadSheet({
     threadGenRef.current += 1;
     setUsers(fallbackUsersRef.current);
     setErrorMsg('');
+    setReadFailed(false);
     setRefreshing(false);
     if (!open || !subscriptionId || !threadId) {
       setLoading(false);
@@ -374,6 +385,7 @@ export function ChannelThreadSheet({
     }
   };
 
+  const replyLocked = Boolean(readonly || replyDisabledReason);
   const replyCount = messages.filter((m) => m.message_id !== threadId).length;
   const compactReplyLabel = earlier ? `${messages.length} 条` : `${replyCount} 回复`;
   const descriptionText = earlier
@@ -528,7 +540,7 @@ export function ChannelThreadSheet({
 
         <SheetBody data-history-feed="" className="min-h-0 flex-1 overflow-y-auto p-3">
           {earlier}
-          {errorMsg && (
+          {errorMsg && !(messages.length === 0 && readFailed) && (
             <Alert variant="warning" className="mb-2.5">
               <AlertCircle />
               <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
@@ -556,11 +568,28 @@ export function ChannelThreadSheet({
               <Skeleton className="h-16 w-full" />
               <Skeleton className="h-16 w-full" />
             </div>
+          ) : messages.length === 0 && readFailed ? (
+            <EmptyState
+              icon={<AlertCircle className="h-6 w-6 text-destructive" />}
+              title="读取线程消息失败"
+              description={errorMsg || '无法加载线程消息，请稍后重试'}
+              action={
+                !readonly ? (
+                  <Button type="button" size="xs" variant="outline" onClick={() => void fetchThread(true)}>
+                    重试
+                  </Button>
+                ) : undefined
+              }
+            />
           ) : messages.length === 0 ? (
             <EmptyState
               icon={<MessageSquare className="h-6 w-6" />}
               title="暂无线程消息"
-              description="可点击右上角刷新从 Slack 拉取最新回复，或直接在下方回复"
+              description={
+                replyLocked
+                  ? '可点击右上角刷新从 Slack 拉取最新回复（当前为只读视图）'
+                  : '可点击右上角刷新从 Slack 拉取最新回复，或直接在下方回复'
+              }
             />
           ) : (
             <ItemGroup>
@@ -573,7 +602,7 @@ export function ChannelThreadSheet({
                   onLoadAttachment={onLoadAttachment}
                   onPreviewImage={onPreviewImage}
                   onOpenTask={onOpenTask}
-                  onReplyToMessage={handleSelectReplyTarget}
+                  onReplyToMessage={replyLocked ? undefined : handleSelectReplyTarget}
                   onOpenChannelSettings={
                     onOpenChannelSettings
                       ? () => onOpenChannelSettings('permissions')
@@ -594,19 +623,22 @@ export function ChannelThreadSheet({
           <>
             {quickReplies.length > 0 && (
               <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-border/60 bg-muted/20 px-3 py-1.5">
-                <span className="shrink-0 text-[10px] text-muted-foreground">快捷回复</span>
+                <span className="shrink-0 text-[10px] text-muted-foreground">
+                  {replyLocked ? '快捷回复（只读）' : '快捷回复'}
+                </span>
                 {quickReplies.map((phrase) => (
                   <Button
                     key={phrase}
                     type="button"
                     size="xs"
                     variant="outline"
-                    disabled={readonly}
-                    title={phrase}
+                    disabled={replyLocked}
+                    title={replyDisabledReason || phrase}
                     className="h-6 max-w-full truncate px-2 text-[11px]"
-                    onClick={() =>
-                      setPrefill((prev) => ({ text: phrase, token: prev.token + 1 }))
-                    }
+                    onClick={() => {
+                      if (replyLocked) return;
+                      setPrefill((prev) => ({ text: phrase, token: prev.token + 1 }));
+                    }}
                   >
                     {phrase}
                   </Button>
@@ -625,6 +657,7 @@ export function ChannelThreadSheet({
               userAuth={userAuth}
               oauthStatus={oauthStatus}
               readonly={readonly}
+              replyDisabledReason={replyDisabledReason}
               prefillText={prefill.text}
               prefillToken={prefill.token}
               replyTarget={replyTarget}

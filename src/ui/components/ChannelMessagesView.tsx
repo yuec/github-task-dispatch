@@ -24,9 +24,16 @@ import type {
   SlackScopeGap,
   SlackUserAuthMeta,
   SubscriptionConfig,
+  TaskChannelThreadItem,
   TaskItem,
 } from '@/types';
 import { getConnectionRecoveryAction, getControlChannelHealth } from '@/lib/status';
+import {
+  canReplyInControlChannel,
+  resolveChannelComposerDisabledReason,
+  resolveControlAuthSubscription,
+  type ControlReplyWindowContext,
+} from '@/lib/binding-status';
 import { cn } from '@/lib/utils';
 import { useMessageHistory } from '@/components/MessageHistory';
 import { RoleAvatar } from '@/components/RoleAvatar';
@@ -88,6 +95,7 @@ interface ChannelMessagesViewProps {
   repo: string;
   subscriptions: SubscriptionConfig[];
   controlSubscriptionId?: string;
+  controlSubscription?: SubscriptionConfig | null;
   channelAccounts: ChannelAccountConfig[];
   channelAccountAvatars?: Record<string, string>;
   channelScopeGaps: Record<string, SlackScopeGap>;
@@ -97,8 +105,9 @@ interface ChannelMessagesViewProps {
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   inboxItems: ChannelInboxItem[];
   tasks: TaskItem[];
+  taskChannelThreads?: TaskChannelThreadItem[];
   bossTodos?: BossTodoItem[];
-  active: boolean; readonly?: boolean;
+  active: boolean; readonly?: boolean; replyWindowContext?: ControlReplyWindowContext | null;
   onBack?: () => void;
   onOpenExternalUrl?: (url: string) => Promise<boolean>;
   requestedThread?: { subscriptionId: string; channelId: string; threadId: string } | null;
@@ -116,6 +125,7 @@ export function ChannelMessagesView({
   repo,
   subscriptions,
   controlSubscriptionId = '',
+  controlSubscription = null,
   channelAccounts,
   channelAccountAvatars = {},
   channelScopeGaps,
@@ -125,8 +135,9 @@ export function ChannelMessagesView({
   channelRuntimeStatus = {},
   inboxItems,
   tasks,
+  taskChannelThreads = [],
   bossTodos = [],
-  active, readonly = false,
+  active, readonly = false, replyWindowContext = null,
   onBack,
   onOpenExternalUrl,
   requestedThread = null,
@@ -152,6 +163,7 @@ export function ChannelMessagesView({
   const [loading, setLoading] = React.useState<boolean>(false);
   const [refreshing, setRefreshing] = React.useState<boolean>(false);
   const [syncWarning, setSyncWarning] = React.useState<string>('');
+  const [readFailed, setReadFailed] = React.useState<boolean>(false);
 
   const [activeThread, setActiveThread] = React.useState<{
     subscriptionId: string;
@@ -160,6 +172,7 @@ export function ChannelMessagesView({
     threadId: string;
   } | null>(null);
   const [replyTarget, setReplyTarget] = React.useState<ChannelReplyTarget | null>(null);
+  const [composerLinkedIssue, setComposerLinkedIssue] = React.useState<TaskItem | null>(null);
 
   const feedScrollRef = React.useRef<HTMLDivElement | null>(null);
   const wasNearBottomRef = React.useRef<boolean>(true);
@@ -218,6 +231,28 @@ export function ChannelMessagesView({
     channelId: selectedSub?.humanChannel?.channelId || '',
     query: debouncedQuery, limit: 80,
   }, callUiTool);
+  const isControlGateTarget = React.useCallback(
+    (sub: SubscriptionConfig | null | undefined) =>
+      Boolean(sub && (sub.role === 'control' || (controlSubscriptionId && sub.id === controlSubscriptionId))),
+    [controlSubscriptionId]
+  );
+  const composerDisabledReason = React.useMemo(
+    () =>
+      resolveChannelComposerDisabledReason({
+        replyWindowContext,
+        selectedSub,
+        channelId: channelMeta.channelId || selectedSub?.humanChannel?.channelId || '',
+        linkedIssue: composerLinkedIssue,
+        taskChannelThreads,
+        bossTodos,
+        subscriptions,
+        controlSubscription,
+        controlSubscriptionId,
+      }),
+    [replyWindowContext, selectedSub, channelMeta.channelId, composerLinkedIssue, taskChannelThreads, bossTodos, subscriptions, controlSubscription, controlSubscriptionId]
+  );
+  const composerLocked = Boolean(readonly || composerDisabledReason);
+
   const selectedAccount = React.useMemo(() => {
     const acctId = selectedSub?.humanChannel?.accountId || '';
     return channelAccounts.find((a) => a.id === acctId) || null;
@@ -369,7 +404,13 @@ export function ChannelMessagesView({
           refresh,
         });
         if (reqGen !== loadGenRef.current) return null;
-        const list = Array.isArray(res?.messages) ? (res.messages as ChannelMessageItem[]) : [];
+        if (res?.ok === false || !Array.isArray(res?.messages)) {
+          setReadFailed(true);
+          setSyncWarning(String(res?.error || res?.code || '拉取消息失败'));
+          return null;
+        }
+        setReadFailed(false);
+        const list = res.messages as ChannelMessageItem[];
         const wrap = feedScrollRef.current;
         if (wrap) {
           wasNearBottomRef.current =
@@ -449,6 +490,7 @@ export function ChannelMessagesView({
         return list;
       } catch (err: any) {
         if (reqGen !== loadGenRef.current) return null;
+        setReadFailed(true);
         setSyncWarning(err?.message || '拉取消息失败');
         return null;
       } finally {
@@ -478,10 +520,15 @@ export function ChannelMessagesView({
   }, [selectedSub?.id, selectedSub?.humanChannel?.channelId, selectedSub?.humanChannel?.channelName]);
 
   React.useEffect(() => {
+    setComposerLinkedIssue(null);
+  }, [selectedSub?.id, effectiveChannelId]);
+
+  React.useEffect(() => {
     loadGenRef.current += 1;
     setReplyTarget(null);
     if (!selectedSub) return;
     prevLastMsgIdRef.current = '';
+    setReadFailed(false);
     setSyncWarning('');
     setKnownUsers([]);
   }, [selectedSub?.id, selectedSub?.humanChannel?.channelId, selectedSub?.humanChannel?.accountId, debouncedQuery]);
@@ -632,22 +679,8 @@ export function ChannelMessagesView({
         <EmptyState
           icon={<MessageSquare className="h-7 w-7" />}
           title="尚未连接 Slack"
-          description={
-            controlSubscriptionId
-              ? '连接后可在 Slack 里与 Control 对话、接收阻塞与审批提醒'
-              : '当前仓库还没有 Control 角色，请先在团队配置中添加'
-          }
-          action={
-            controlSubscriptionId ? (
-              <Button
-                type="button"
-                size="xs"
-                onClick={() => onOpenChannelSettings(controlSubscriptionId, '')}
-              >
-                连接 Slack
-              </Button>
-            ) : undefined
-          }
+          description={controlSubscriptionId ? '连接后可在 Slack 里与 Control 对话、接收阻塞与审批提醒' : '当前仓库还没有 Control 角色，请先在团队配置中添加'}
+          action={controlSubscriptionId ? <Button type="button" size="xs" onClick={() => onOpenChannelSettings(controlSubscriptionId, '')}>连接 Slack</Button> : undefined}
         />
       </div>
     );
@@ -655,31 +688,16 @@ export function ChannelMessagesView({
 
   const channelDisplayLabel = hasSelectedChannel ? `#${effectiveChannelName}` : 'Slack 已连接';
   const botDisplayName = selectedAccount?.accountName || 'Bot';
-  const channelTooltipText = selectedBotId
-    ? `${channelDisplayLabel} | 由 ${botDisplayName} 发送 (Bot: ${selectedBotId})`
-    : channelDisplayLabel;
+  const channelTooltipText = selectedBotId ? `${channelDisplayLabel} | 由 ${botDisplayName} 发送 (Bot: ${selectedBotId})` : channelDisplayLabel;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <header
-        data-slot="channel-messages-header"
-        className="flex shrink-0 flex-nowrap items-center justify-between gap-1.5 border-b border-border bg-muted/20 px-2.5 py-1.5"
-      >
+      <header data-slot="channel-messages-header" className="flex shrink-0 flex-nowrap items-center justify-between gap-1.5 border-b border-border bg-muted/20 px-2.5 py-1.5">
         <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5">
           {onBack && (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  value="tasks"
-                  size="icon"
-                  className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
-                  onClick={onBack}
-                  aria-label="返回看板"
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                </Button>
+                <Button type="button" variant="ghost" value="tasks" size="icon" className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground" onClick={onBack} aria-label="返回看板"><ArrowLeft className="h-3.5 w-3.5" /></Button>
               </TooltipTrigger>
               <TooltipContent>返回看板</TooltipContent>
             </Tooltip>
@@ -687,19 +705,11 @@ export function ChannelMessagesView({
           <h2 className="shrink-0 whitespace-nowrap text-[13px] font-semibold">全部对话</h2>
           {channelSubs.length > 1 ? (
             <Select value={selectedSub.id} onValueChange={setSelectedSubId}>
-              <SelectTrigger
-                className="h-6 min-w-0 max-w-[170px] flex-1 gap-1 px-2 text-[11px]"
-                aria-label="切换订阅频道"
-                title={channelTooltipText}
-              >
-                <SelectValue />
-              </SelectTrigger>
+              <SelectTrigger className="h-6 min-w-0 max-w-[170px] flex-1 gap-1 px-2 text-[11px]" aria-label="切换订阅频道" title={channelTooltipText}><SelectValue /></SelectTrigger>
               <SelectContent>
                 {channelSubs.map((sub) => (
                   <SelectItem key={sub.id} value={sub.id}>
-                    {sub.humanChannel?.channelId
-                      ? `${sub.unit} (#${sub.humanChannel?.channelName || sub.humanChannel?.channelId})`
-                      : `${sub.unit} (待选频道)`}
+                    {sub.humanChannel?.channelId ? `${sub.unit} (#${sub.humanChannel?.channelName || sub.humanChannel?.channelId})` : `${sub.unit} (待选频道)`}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -707,19 +717,9 @@ export function ChannelMessagesView({
           ) : (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Badge
-                  variant="outline"
-                  tabIndex={0}
-                  className="h-6 min-w-0 max-w-full shrink gap-1 px-1.5 text-[11px] font-normal"
-                >
+                <Badge variant="outline" tabIndex={0} className="h-6 min-w-0 max-w-full shrink gap-1 px-1.5 text-[11px] font-normal">
                   {selfBotAvatarUrl ? (
-                    <RoleAvatar
-                      role="control"
-                      size="sm"
-                      className="h-3.5 w-3.5 shrink-0 [&_span]:h-3.5 [&_span]:w-3.5"
-                      imageUrl={selfBotAvatarUrl}
-                      label={botDisplayName}
-                    />
+                    <RoleAvatar role="control" size="sm" className="h-3.5 w-3.5 shrink-0 [&_span]:h-3.5 [&_span]:w-3.5" imageUrl={selfBotAvatarUrl} label={botDisplayName} />
                   ) : (
                     <MessageSquare className="h-3 w-3 shrink-0 text-primary" />
                   )}
@@ -732,44 +732,25 @@ export function ChannelMessagesView({
         </div>
 
         <div className="flex shrink-0 flex-nowrap items-center gap-0.5">
-          {selectedSub.humanChannel?.provider === 'slack' &&
-            hasSelectedChannel &&
-            onOpenExternalUrl && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7"
-                    onClick={() => {
-                      const target = new URL('https://slack.com/app_redirect');
-                      target.searchParams.set('channel', effectiveChannelId);
-                      if (selectedAccount?.workspaceId) {
-                        target.searchParams.set('team', selectedAccount.workspaceId);
-                      }
-                      void onOpenExternalUrl(target.href);
-                    }}
-                    aria-label="在 Slack 中打开此频道"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>在 Slack 中打开此频道</TooltipContent>
-              </Tooltip>
-            )}
+          {selectedSub.humanChannel?.provider === 'slack' && hasSelectedChannel && onOpenExternalUrl && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button type="button" variant="ghost" size="icon" className="h-7 w-7" aria-label="在 Slack 中打开此频道"
+                  onClick={() => {
+                    const target = new URL('https://slack.com/app_redirect');
+                    target.searchParams.set('channel', effectiveChannelId);
+                    if (selectedAccount?.workspaceId) target.searchParams.set('team', selectedAccount.workspaceId);
+                    void onOpenExternalUrl(target.href);
+                  }}
+                ><ExternalLink className="h-3.5 w-3.5" /></Button>
+              </TooltipTrigger>
+              <TooltipContent>在 Slack 中打开此频道</TooltipContent>
+            </Tooltip>
+          )}
           {hasSelectedChannel && (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button
-                  type="button"
-                  size="icon"
-                  variant="ghost"
-                  className="h-7 w-7"
-                  disabled={refreshing || readonly}
-                  onClick={() => void loadMessages(true, false)}
-                  aria-label="从 Slack 同步最新消息"
-                >
+                <Button type="button" size="icon" variant="ghost" className="h-7 w-7" disabled={refreshing || readonly} onClick={() => void loadMessages(true, false)} aria-label="从 Slack 同步最新消息">
                   <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} />
                 </Button>
               </TooltipTrigger>
@@ -778,16 +759,7 @@ export function ChannelMessagesView({
           )}
           <Tooltip>
             <TooltipTrigger asChild>
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                className="h-7 w-7"
-                onClick={() => onOpenChannelSettings(selectedSub.id, '')}
-                aria-label="Slack 渠道设置"
-              >
-                <Settings2 className="h-3.5 w-3.5" />
-              </Button>
+              <Button type="button" size="icon" variant="ghost" className="h-7 w-7" onClick={() => onOpenChannelSettings(selectedSub.id, '')} aria-label="Slack 渠道设置"><Settings2 className="h-3.5 w-3.5" /></Button>
             </TooltipTrigger>
             <TooltipContent>Slack 渠道设置</TooltipContent>
           </Tooltip>
@@ -973,6 +945,19 @@ export function ChannelMessagesView({
             <Skeleton className="h-16 w-full" />
             <Skeleton className="h-16 w-full" />
           </div>
+        ) : messages.length === 0 && readFailed ? (
+          <EmptyState
+            icon={<AlertCircle className="h-7 w-7 text-destructive" />}
+            title="读取频道消息失败"
+            description={syncWarning || '无法加载频道消息，请稍后重试'}
+            action={
+              !readonly ? (
+                <Button type="button" size="xs" variant="outline" onClick={() => void loadMessages(false, true)}>
+                  重试
+                </Button>
+              ) : undefined
+            }
+          />
         ) : messages.length === 0 ? (
           <EmptyState
             icon={<MessageSquare className="h-7 w-7" />}
@@ -980,7 +965,9 @@ export function ChannelMessagesView({
             description={
               debouncedQuery
                 ? '换个关键词试试，或清空搜索查看完整历史。'
-                : '可点击右上角「刷新」从 Slack 拉取历史消息，或直接在下方发送第一条消息。'
+                : composerLocked
+                  ? '可点击右上角「刷新」从 Slack 拉取历史消息（当前为只读视图）。'
+                  : '可点击右上角「刷新」从 Slack 拉取历史消息，或直接在下方发送第一条消息。'
             }
             action={
               debouncedQuery ? (
@@ -1011,7 +998,7 @@ export function ChannelMessagesView({
                       onLoadAttachment={handleLoadAttachment}
                       onPreviewImage={openPreviewImage}
                       onOpenTask={onOpenTask}
-                      onReplyToMessage={handleSelectReplyTarget}
+                      onReplyToMessage={composerLocked ? undefined : handleSelectReplyTarget}
                       onOpenThread={(m) =>
                         setActiveThread({
                           subscriptionId: selectedSub.id,
@@ -1051,9 +1038,10 @@ export function ChannelMessagesView({
             openTasks={openTasks}
             scopeGap={effectiveScopeGap}
             userAuth={selectedUserAuth}
-            oauthStatus={channelOAuthStatus} readonly={readonly}
+            oauthStatus={channelOAuthStatus} readonly={readonly} replyDisabledReason={composerDisabledReason}
             replyTarget={replyTarget}
             onClearReplyTarget={() => setReplyTarget(null)}
+            onLinkedIssueChange={setComposerLinkedIssue}
             callUiTool={callUiTool}
             onStateUpdated={onStateUpdated}
             onOpenExternalUrl={onOpenExternalUrl}
@@ -1106,6 +1094,15 @@ export function ChannelMessagesView({
               waitingSinceMs: matchedTodo.waitingSinceMs,
             }
           : null;
+        const controlAuthSub =
+          controlSubscription || resolveControlAuthSubscription(subscriptions, controlSubscriptionId);
+        const needsControlGate = isControlGateTarget(threadSub) || Boolean(matchedTodo);
+        const gateAuthSub = isControlGateTarget(threadSub) ? threadSub : controlAuthSub;
+        const threadReplyGate =
+          replyWindowContext && needsControlGate
+            ? canReplyInControlChannel({ controlSub: gateAuthSub, ...replyWindowContext })
+            : null;
+        const threadDisabledReason = threadReplyGate && !threadReplyGate.allowed ? threadReplyGate.hint : '';
         return (
           <ChannelThreadSheet
             open={Boolean(activeThread)}
@@ -1120,7 +1117,7 @@ export function ChannelMessagesView({
             scopeGap={effectiveScopeGap}
             userAuth={threadUserAuth}
             oauthStatus={channelOAuthStatus}
-            taskContext={threadTaskContext} readonly={readonly}
+            taskContext={threadTaskContext} readonly={readonly} replyDisabledReason={threadDisabledReason}
             previews={previews}
             onLoadAttachment={handleLoadAttachment}
             onPreviewImage={openPreviewImage}

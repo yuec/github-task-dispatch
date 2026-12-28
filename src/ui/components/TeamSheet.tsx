@@ -74,6 +74,7 @@ interface TeamSheetProps {
   centerNodeId?: string;
   centerHostId?: string;
   localNodeId?: string;
+  localHostId?: string;
   controlOnline?: boolean;
   isThinClient?: boolean;
   readonly?: boolean;
@@ -113,6 +114,7 @@ export function TeamSheet({
   centerNodeId = '',
   centerHostId = '',
   localNodeId = '',
+  localHostId = '',
   controlOnline,
   isThinClient = false,
   readonly = false,
@@ -192,13 +194,19 @@ export function TeamSheet({
                     (sub.routeMode === 'pool'
                       ? (sub.poolMembers || []).some((m) =>
                           isBoundToLocalWindow(
-                            { conversationId: m.conversationId, boundNodeId: m.boundNodeId || sub.boundNodeId },
+                            {
+                              conversationId: m.conversationId,
+                              boundNodeId: m.boundNodeId || sub.boundNodeId,
+                              boundHostId: m.boundHostId || sub.boundHostId,
+                              hostId: m.hostId || sub.hostId,
+                            },
                             convId,
                             localNodeId,
-                            isThinClient
+                            isThinClient,
+                            localHostId
                           )
                         )
-                      : isBoundToLocalWindow(sub, convId, localNodeId, isThinClient))
+                      : isBoundToLocalWindow(sub, convId, localNodeId, isThinClient, localHostId))
                 );
                 const destination = getWindowDestination(sub, readiness.ready, readiness.total);
                 const roleEff = resolveEffectiveGithubAccount({

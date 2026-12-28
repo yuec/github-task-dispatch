@@ -92,6 +92,23 @@ export {
 } from './avatar-cache.mjs';
 
 export {
+  createChannelDbFacade,
+  isSharedChannelLevelError,
+  listPanelChannelMessages,
+  projectScopedSlackUserAuth,
+} from './panel-messages.mjs';
+
+export {
+  evaluateControlReplyWindowGate,
+  matchesBossTodoThread,
+  normalizeGateHostId,
+  resolveEffectiveChannelThreadTarget,
+  resolveReplyAuthTargetFromDb,
+  resolveReplyAuthTargetFromScope,
+  resolveScopedControlSubscription,
+} from './control-reply-gate.mjs';
+
+export {
   SLACK_BOT_SCOPES,
   SLACK_SOCKET_BOT_EVENTS,
   SLACK_APP_LEVEL_SCOPES,

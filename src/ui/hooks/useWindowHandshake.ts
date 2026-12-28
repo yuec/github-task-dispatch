@@ -446,9 +446,10 @@ export function useWindowHandshake({
         state?.config.subscriptions || [],
         thisWindow.convId,
         state?.localNodeId || '',
-        state?.controlMode === 'thin-client'
+        state?.controlMode === 'thin-client',
+        state?.hostInfo?.id || ''
       ).length > 0,
-    [state?.config.subscriptions, state?.localNodeId, state?.controlMode, thisWindow.convId]
+    [state?.config.subscriptions, state?.localNodeId, state?.controlMode, state?.hostInfo?.id, thisWindow.convId]
   );
 
   const currentWindowOccupiedBy = React.useMemo(() => {
@@ -457,7 +458,8 @@ export function useWindowHandshake({
       state?.config.subscriptions || [],
       thisWindow.convId,
       state?.localNodeId || '',
-      state?.controlMode === 'thin-client'
+      state?.controlMode === 'thin-client',
+      state?.hostInfo?.id || ''
     ).filter(
       (a) =>
         !(

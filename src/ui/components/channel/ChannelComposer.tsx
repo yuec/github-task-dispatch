@@ -5,6 +5,7 @@ import {
   AtSign,
   FileText,
   Hash,
+  Lock,
   Paperclip,
   RefreshCw,
   Reply,
@@ -49,7 +50,7 @@ export interface ChannelComposerProps {
   openTasks: TaskItem[];
   scopeGap?: SlackScopeGap | null;
   userAuth?: SlackUserAuthMeta | null;
-  oauthStatus?: SlackOAuthStatus | null; readonly?: boolean;
+  oauthStatus?: SlackOAuthStatus | null; readonly?: boolean; replyDisabledReason?: string;
   placeholder?: string;
   autoFocus?: boolean;
   prefillText?: string;
@@ -58,6 +59,7 @@ export interface ChannelComposerProps {
   onClearReplyTarget?: () => void;
   targetIssueNumber?: number | null;
   onClearTargetIssue?: () => void;
+  onLinkedIssueChange?: (issue: TaskItem | null) => void;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onSent: (res: any) => void;
   onStateUpdated?: (next: AppState) => void;
@@ -74,7 +76,7 @@ export function ChannelComposer({
   openTasks,
   scopeGap = null,
   userAuth = null,
-  oauthStatus = null, readonly = false,
+  oauthStatus = null, readonly = false, replyDisabledReason = '',
   placeholder,
   autoFocus = false,
   prefillText = '',
@@ -83,6 +85,7 @@ export function ChannelComposer({
   onClearReplyTarget,
   targetIssueNumber = null,
   onClearTargetIssue,
+  onLinkedIssueChange,
   callUiTool,
   onSent,
   onStateUpdated,
@@ -94,6 +97,13 @@ export function ChannelComposer({
   const [sending, setSending] = React.useState(false);
   const [pendingFiles, setPendingFiles] = React.useState<PendingOutgoingFile[]>([]);
   const [linkedIssue, setLinkedIssue] = React.useState<TaskItem | null>(null);
+  const updateLinkedIssue = React.useCallback(
+    (next: TaskItem | null) => {
+      setLinkedIssue(next);
+      onLinkedIssueChange?.(next);
+    },
+    [onLinkedIssueChange]
+  );
   const [issuePickerOpen, setIssuePickerOpen] = React.useState(false);
   const [issuePickerQuery, setIssuePickerQuery] = React.useState('');
   const [missingScopeError, setMissingScopeError] = React.useState('');
@@ -419,9 +429,10 @@ export function ChannelComposer({
       .slice(0, 8);
   }, [knownUsers, mentionQuery]);
 
+  const isLocked = Boolean(readonly || replyDisabledReason);
   const appendFiles = React.useCallback(
     async (rawList: File[]) => {
-      if (rawList.length === 0) return;
+      if (replyDisabledReason || rawList.length === 0) return;
       const existing = pendingFilesRef.current;
       if (existing.length + rawList.length > MAX_PANEL_FILES) {
         toast({
@@ -488,7 +499,7 @@ export function ChannelComposer({
         setMissingScopeError('');
       }
     },
-    [toast]
+    [toast, replyDisabledReason]
   );
 
   const removePendingFile = (id: string) => {
@@ -535,7 +546,7 @@ export function ChannelComposer({
 
   const handleSend = async () => {
     const cleanText = text.trim();
-    if (readonly || !isUserAuthorized || (!cleanText && pendingFiles.length === 0) || sending) return;
+    if (isLocked || !isUserAuthorized || (!cleanText && pendingFiles.length === 0) || sending) return;
     setSending(true);
     setMissingScopeError('');
     setSendError('');
@@ -614,7 +625,7 @@ export function ChannelComposer({
       }
       setPendingFiles([]);
       setText('');
-      setLinkedIssue(null);
+      updateLinkedIssue(null);
       setMentionOpen(false);
       onClearReplyTarget?.();
       onSent(res);
@@ -638,7 +649,7 @@ export function ChannelComposer({
   };
 
   const canSend =
-    !readonly && isUserAuthorized && (text.trim().length > 0 || pendingFiles.length > 0) && !sending;
+    !isLocked && isUserAuthorized && (text.trim().length > 0 || pendingFiles.length > 0) && !sending;
 
   return (
     <div
@@ -647,7 +658,7 @@ export function ChannelComposer({
         dragOver && 'bg-primary/5 ring-2 ring-inset ring-primary/40'
       )}
       onDragOver={(e) => {
-        if (e.dataTransfer?.types?.includes('Files')) {
+        if (!replyDisabledReason && e.dataTransfer?.types?.includes('Files')) {
           e.preventDefault();
           setDragOver(true);
         }
@@ -655,6 +666,7 @@ export function ChannelComposer({
       onDragLeave={() => setDragOver(false)}
       onDrop={(e) => {
         setDragOver(false);
+        if (replyDisabledReason) return;
         const dropped = Array.from(e.dataTransfer?.files || []);
         if (dropped.length > 0) {
           e.preventDefault();
@@ -662,7 +674,13 @@ export function ChannelComposer({
         }
       }}
     >
-      {!isUserAuthorized && (
+      {replyDisabledReason && (
+        <Alert variant="info" data-slot="control-reply-readonly-alert" className="mb-2 py-2">
+          <Lock />
+          <AlertDescription className="min-w-0 flex-1 [overflow-wrap:anywhere]">{replyDisabledReason}</AlertDescription>
+        </Alert>
+      )}
+      {!replyDisabledReason && !isUserAuthorized && (
         <Alert variant="warning" className="mb-2 py-2">
           <ShieldAlert />
           <AlertDescription className="space-y-1.5 opacity-100">
@@ -786,7 +804,7 @@ export function ChannelComposer({
         </Alert>
       )}
 
-      {(missingScopeError || missingFilesWriteScope) && (
+      {!replyDisabledReason && (missingScopeError || missingFilesWriteScope) && (
         <Alert variant="warning" className="mb-2 py-2">
           <ShieldAlert />
           <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
@@ -914,7 +932,7 @@ export function ChannelComposer({
               })()}
             </span>
           </div>
-          {onClearReplyTarget && (
+          {!isLocked && onClearReplyTarget && (
             <Button
               type="button"
               variant="ghost"
@@ -938,7 +956,7 @@ export function ChannelComposer({
           >
             <Hash className="h-3 w-3 shrink-0" />
             <span className="min-w-0 truncate">针对 #{targetIssueNumber} 回复</span>
-            {onClearTargetIssue && (
+            {!isLocked && onClearTargetIssue && (
               <Button
                 type="button"
                 variant="ghost"
@@ -971,7 +989,8 @@ export function ChannelComposer({
               type="button"
               variant="ghost"
               size="icon-xs"
-              onClick={() => setLinkedIssue(null)}
+              disabled={Boolean(readonly)}
+              onClick={() => updateLinkedIssue(null)}
               className="ml-0.5 h-3.5 w-3.5 shrink-0 text-primary hover:bg-primary/15 hover:text-primary"
               aria-label="取消关联任务"
             >
@@ -984,27 +1003,16 @@ export function ChannelComposer({
       <Popover open={mentionOpen && mentionCandidates.length > 0} onOpenChange={setMentionOpen}>
         <PopoverAnchor asChild>
           <div className="space-y-1.5">
-            <Textarea
-              ref={textareaRef}
-              value={text}
-              autoFocus={autoFocus} disabled={readonly}
-              rows={2}
+            <Textarea ref={textareaRef} value={text} autoFocus={autoFocus} disabled={isLocked} rows={2}
               placeholder={
-                placeholder ||
-                (threadId
-                  ? '回复此 Slack 线程... 支持 @提及、粘贴截图或拖入文件（Enter 发送）'
-                  : '发消息到 Slack 频道... 支持 @Control、粘贴截图或拖入文件（Enter 发送）')
+                replyDisabledReason || placeholder ||
+                (threadId ? '回复此 Slack 线程... 支持 @提及、粘贴截图或拖入文件（Enter 发送）' : '发消息到 Slack 频道... 支持 @Control、粘贴截图或拖入文件（Enter 发送）')
               }
               className="min-h-[56px] resize-none text-xs"
-              onChange={(e) => {
-                const next = e.target.value;
-                setText(next);
-                syncMentionPopover(next, e.target.selectionStart);
-              }}
-              onClick={(e) => {
-                syncMentionPopover(text, e.currentTarget.selectionStart);
-              }}
+              onChange={(e) => { const next = e.target.value; setText(next); syncMentionPopover(next, e.target.selectionStart); }}
+              onClick={(e) => { syncMentionPopover(text, e.currentTarget.selectionStart); }}
               onPaste={(e) => {
+                if (replyDisabledReason) return;
                 const itemFiles = Array.from(e.clipboardData?.items || [])
                   .filter((it) => it.kind === 'file')
                   .map((it) => it.getAsFile())
@@ -1069,27 +1077,14 @@ export function ChannelComposer({
                 />
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      size="icon"
-                      variant="ghost"
-                      className="h-7 w-7" disabled={readonly}
-                      onClick={() => fileInputRef.current?.click()}
-                      aria-label="添加附件"
-                    >
-                      <Paperclip className="h-3.5 w-3.5" />
-                    </Button>
+                    <Button type="button" size="icon" variant="ghost" className="h-7 w-7" disabled={isLocked} onClick={() => fileInputRef.current?.click()} aria-label="添加附件"><Paperclip className="h-3.5 w-3.5" /></Button>
                   </TooltipTrigger>
                   <TooltipContent>添加附件（最多 10 个，共 10 MB，支持粘贴截图）</TooltipContent>
                 </Tooltip>
 
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      size="icon"
-                      variant="ghost"
-                      className="h-7 w-7" disabled={readonly}
+                    <Button type="button" size="icon" variant="ghost" className="h-7 w-7" disabled={isLocked}
                       onClick={() => {
                         const next = text && !text.endsWith(' ') && !text.endsWith('\n') ? `${text} @` : `${text}@`;
                         setText(next);
@@ -1117,15 +1112,7 @@ export function ChannelComposer({
                     }}
                   >
                     <PopoverTrigger asChild>
-                      <Button
-                        type="button"
-                        size="icon"
-                        variant={linkedIssue ? 'secondary' : 'ghost'}
-                        className="h-7 w-7" disabled={readonly}
-                        aria-label="关联 GitHub 任务"
-                      >
-                        <Hash className="h-3.5 w-3.5" />
-                      </Button>
+                      <Button type="button" size="icon" variant={linkedIssue ? 'secondary' : 'ghost'} className="h-7 w-7" disabled={isLocked} aria-label="关联 GitHub 任务"><Hash className="h-3.5 w-3.5" /></Button>
                     </PopoverTrigger>
                     <PopoverContent side="top" align="start" className="w-64 p-1.5">
                       <div className="px-1.5 py-1 text-[10px] font-medium text-muted-foreground">
@@ -1149,7 +1136,7 @@ export function ChannelComposer({
                               key={`${t.repo}#${t.number}`}
                               type="button"
                               onClick={() => {
-                                setLinkedIssue(t);
+                                updateLinkedIssue(t);
                                 setIssuePickerOpen(false);
                                 setIssuePickerQuery('');
                               }}

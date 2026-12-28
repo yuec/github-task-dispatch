@@ -307,7 +307,9 @@ export function buildClientUiState({
       pickArray(scope.pendingQuickReplyThreads, cs.pendingQuickReplyThreads, snapshot.pendingQuickReplyThreads) || [],
     // Wave 1: these host-local / OAuth fields are not projected from Center and stay at safe empty defaults (no SQLite fallback).
     channelAppFactory: {},
-    channelUserAuth: { slack: {} },
+    channelUserAuth: controlOnline
+      ? pickPlainObject(directory.channelUserAuth, cs.channelUserAuth) || { slack: {} }
+      : { slack: {} },
     channelOAuthStatus: null,
     localConversations: [],
     sidecar,

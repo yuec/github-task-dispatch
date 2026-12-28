@@ -340,10 +340,13 @@ export function RoleDetailSheet({
                                   {
                                     conversationId: m.conversationId,
                                     boundNodeId: m.boundNodeId || sub.boundNodeId,
+                                    boundHostId: m.boundHostId || sub.boundHostId,
+                                    hostId: m.hostId || sub.hostId,
                                   },
                                   thisWindowConvId,
                                   localNodeId,
-                                  isThinClient
+                                  isThinClient,
+                                  hostInfo?.id || ''
                                 ) && (
                                   <Badge variant="info" className="shrink-0">
                                     本窗口
@@ -427,7 +430,7 @@ export function RoleDetailSheet({
                     const isBoundRole = isRoleWindowBound(sub);
                     const isLocalRoleWindow =
                       sub.routeMode !== 'ephemeral' &&
-                      isBoundToLocalWindow(sub, thisWindowConvId, localNodeId, isThinClient);
+                      isBoundToLocalWindow(sub, thisWindowConvId, localNodeId, isThinClient, hostInfo?.id || '');
                     return (
                     <ItemGroup>
                       <Item className="flex-wrap gap-2 sm:flex-nowrap sm:gap-3">

@@ -16,6 +16,7 @@ import { checkBodyNodeId, formatSanitizedClaimedDispatch, isValidControlHostId, 
 import { parseScopeKey } from '../shared/scope-key.mjs';
 import { DEFAULT_SSE_KEEPALIVE_MS, createControlEventBus, deriveLocalityFromRemoteAddress, handleControlEventsRequest, isAllowedHostHeader, normalizeAllowedHostEntries, publishDispatchQueued } from './events.mjs';
 import { createScopesCheckHandler } from './scopes-check.mjs';
+import { registerControlChannelRoutes } from './channel-routes.mjs';
 import { registerControlMutationRoutes } from './mutations.mjs';
 import { setupControlSessionLiveness } from './session-liveness.mjs';
 import { buildSanitizedDirectoryProjection, buildSanitizedScopeProjection, readControlConfig, sanitizeProjectionText } from './state-projection.mjs';
@@ -530,14 +531,7 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
         const safeError = err?.code === 'CONFIG_READ_ERROR'
           ? String(err.message || 'Failed to read config file')
           : sanitizeProjectionText(String(err?.message || err), { extraPrefixes });
-        return {
-          status: Number(err?.status) || 500,
-          body: {
-            ok: false,
-            code: err?.code || 'CONFIG_READ_ERROR',
-            error: safeError,
-          },
-        };
+        return { status: Number(err?.status) || 500, body: { ok: false, code: err?.code || 'CONFIG_READ_ERROR', error: safeError } };
       }
     },
   });
@@ -560,12 +554,10 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
     handler: createScopesCheckHandler({ configPath }),
   });
 
-  registerControlMutationRoutes(routeTable, {
-    conn, db, events, configPath, instanceBootId, centerHostId,
-    getLivenessSnapshot: liveness ? () => liveness.getCachedSnapshot() : null,
-    getLiveLivenessSnapshot: liveness ? () => liveness.getSnapshot() : null,
-    centerLivenessProbe,
-  });
+  const getLivenessSnapshot = liveness ? () => liveness.getCachedSnapshot() : null;
+  const routeDeps = { conn, db, events, configPath, instanceBootId, centerHostId, getLivenessSnapshot };
+  registerControlMutationRoutes(routeTable, { ...routeDeps, getLiveLivenessSnapshot: liveness ? () => liveness.getSnapshot() : null, centerLivenessProbe });
+  registerControlChannelRoutes(routeTable, { ...routeDeps, getLivenessSnapshotFresh: liveness ? () => liveness.refresh({ force: true }) : null });
 
   const extraEntries = routes instanceof Map ? [...routes.entries()] : Object.entries(routes || {});
   for (const [rawKey, entry] of extraEntries) {

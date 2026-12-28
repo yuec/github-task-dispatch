@@ -1,9 +1,12 @@
+import type { BossTodoItem } from '@/lib/boss-todos';
 import type {
   BindingWaitState,
   BindWindowTarget,
   HostRuntimeItem,
   PoolMemberConfig,
   SubscriptionConfig,
+  TaskChannelThreadItem,
+  TaskItem,
 } from '@/types';
 
 export type BadgeVariant =
@@ -19,6 +22,8 @@ export interface WindowBindingLike {
   conversationId?: string;
   boundNodeId?: string;
   nodeId?: string;
+  boundHostId?: string;
+  hostId?: string;
   windowBound?: boolean;
 }
 
@@ -276,7 +281,8 @@ export function isBoundToLocalWindow(
   binding: WindowBindingLike | null | undefined,
   convId = '',
   localNodeId = '',
-  isThinClient = false
+  isThinClient = false,
+  localHostId = ''
 ): boolean {
   const cleanConvId = String(convId || '').trim();
   const bindingConvId = String(binding?.conversationId || '').trim();
@@ -289,6 +295,11 @@ export function isBoundToLocalWindow(
     return false;
   }
   if (isThinClient && boundNode && !localNode) {
+    return false;
+  }
+  const boundHost = String(binding?.boundHostId || binding?.hostId || '').trim().toLowerCase();
+  const localHost = String(localHostId || '').trim().toLowerCase();
+  if (boundHost && localHost && boundHost !== localHost) {
     return false;
   }
   return true;
@@ -478,7 +489,8 @@ export function findWindowAssignments(
   subs: SubscriptionConfig[],
   convId: string,
   localNodeId = '',
-  isThinClient = false
+  isThinClient = false,
+  localHostId = ''
 ): WindowAssignment[] {
   if (!convId) return [];
   const results: WindowAssignment[] = [];
@@ -487,18 +499,273 @@ export function findWindowAssignments(
       for (const m of sub.poolMembers || []) {
         if (
           isBoundToLocalWindow(
-            { conversationId: m.conversationId, boundNodeId: m.boundNodeId || sub.boundNodeId },
+            {
+              conversationId: m.conversationId,
+              boundNodeId: m.boundNodeId || sub.boundNodeId,
+              boundHostId: m.boundHostId || sub.boundHostId,
+              hostId: m.hostId || sub.hostId,
+            },
             convId,
             localNodeId,
-            isThinClient
+            isThinClient,
+            localHostId
           )
         ) {
           results.push({ sub, member: m, label: `${sub.name} / ${m.unit}` });
         }
       }
-    } else if (isBoundToLocalWindow(sub, convId, localNodeId, isThinClient)) {
+    } else if (isBoundToLocalWindow(sub, convId, localNodeId, isThinClient, localHostId)) {
       results.push({ sub, label: sub.name });
     }
   }
   return results;
+}
+
+export interface ControlReplyGate {
+  allowed: boolean;
+  reason: 'ok' | 'unbound' | 'other_window';
+  targetHostLabel: string;
+  hint: string;
+}
+
+export interface ControlReplyWindowContext {
+  convId?: string;
+  localNodeId?: string;
+  localHostId?: string;
+  centerNodeId?: string;
+  centerHostId?: string;
+  hostRuntimes?: HostRuntimeItem[];
+  controlOnline?: boolean;
+  isThinClient?: boolean;
+}
+
+export interface CanReplyInControlChannelInput extends ControlReplyWindowContext {
+  controlSub?: SubscriptionConfig | null;
+}
+
+/**
+ * Resolve the authoritative Control subscription from a subscription list, preferring enabled Control roles.
+ */
+export function resolveControlAuthSubscription(
+  subs: SubscriptionConfig[],
+  preferredId = ''
+): SubscriptionConfig | null {
+  return (
+    (preferredId ? subs.find((s) => s.id === preferredId) : null) ||
+    subs.find((s) => s.role === 'control' && s.enabled) ||
+    subs.find((s) => s.role === 'control') ||
+    null
+  );
+}
+
+/**
+ * Determine whether the current host+conversation window may execute human reply writes
+ * on a Control subscription (`isBoundToLocalWindow`), returning the localized read-only hint otherwise.
+ */
+export function canReplyInControlChannel({
+  controlSub,
+  convId = '',
+  localNodeId = '',
+  localHostId = '',
+  centerNodeId = '',
+  centerHostId = '',
+  hostRuntimes,
+  controlOnline,
+  isThinClient = false,
+}: CanReplyInControlChannelInput): ControlReplyGate {
+  if (!controlSub) {
+    return {
+      allowed: false,
+      reason: 'unbound',
+      targetHostLabel: '',
+      hint: 'Control 尚未绑定窗口，请先绑定 Control 窗口后再回复',
+    };
+  }
+  const targetHostLabel = resolveRoleHostDisplay({
+    sub: controlSub,
+    centerNodeId,
+    centerHostId,
+    hostRuntimes,
+    controlOnline,
+  }).label;
+  if (isBoundToLocalWindow(controlSub, convId, localNodeId, isThinClient, localHostId)) {
+    return { allowed: true, reason: 'ok', targetHostLabel, hint: '' };
+  }
+  if (!isRoleWindowBound(controlSub)) {
+    return {
+      allowed: false,
+      reason: 'unbound',
+      targetHostLabel: '',
+      hint: 'Control 尚未绑定窗口，请先绑定 Control 窗口后再回复',
+    };
+  }
+  return {
+    allowed: false,
+    reason: 'other_window',
+    targetHostLabel,
+    hint: targetHostLabel
+      ? `当前为只读视图，仅 ${targetHostLabel} 的 Control 绑定窗口可回复`
+      : '当前为只读视图，仅 Control 绑定窗口可回复',
+  };
+}
+
+const PR_ANCHOR_BODY_RE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)/gi;
+const PR_ANCHOR_TITLE_RE = /\(#(\d+)\)/g;
+
+function extractPrAnchorNumbers(task: Partial<TaskItem>): number[] {
+  if (!task || task.kind !== 'pr') return [];
+  const selfNum = Number(task.number || 0);
+  const seen = new Set<number>();
+  const out: number[] = [];
+  const push = (raw: string) => {
+    const num = Number(raw);
+    if (!Number.isSafeInteger(num) || num <= 0 || num === selfNum || seen.has(num)) return;
+    seen.add(num);
+    out.push(num);
+  };
+  for (const m of String(task.body || '').matchAll(PR_ANCHOR_BODY_RE)) {
+    if (m[1]) push(m[1]);
+  }
+  if (out.length === 0) {
+    for (const m of String(task.title || '').matchAll(PR_ANCHOR_TITLE_RE)) {
+      if (m[1]) push(m[1]);
+    }
+  }
+  return out;
+}
+
+function isOpenBossTodoTaskFields(task: Partial<TaskItem>): boolean {
+  if (task.state && task.state !== 'open') return false;
+  if (task.is_merged) return false;
+  const labels = Array.isArray(task.labels)
+    ? task.labels.map((l) => (typeof l === 'string' ? l : (l as { name?: string })?.name || '').trim()).filter(Boolean)
+    : [];
+  const stage = String(task.stage || '').trim() || labels.find((l) => l.startsWith('stage:')) || '';
+  if (stage === 'stage:done' || labels.includes('stage:done')) return false;
+  if (stage === 'stage:human-gate' || labels.includes('stage:human-gate')) return true;
+  if (stage === 'stage:blocked' || labels.includes('stage:blocked') || labels.includes('叫停')) return true;
+  return task.dependencyState === 'cycle';
+}
+
+/**
+ * Determine whether linking `linkedIssue` in a channel composer targets an existing anchored Boss Todo thread.
+ */
+export function doesLinkedIssueTargetBossTodoThread({
+  sub,
+  channelId = '',
+  linkedIssue,
+  taskChannelThreads = [],
+  bossTodos = [],
+}: {
+  sub?: SubscriptionConfig | null;
+  channelId?: string;
+  linkedIssue?: Partial<TaskItem> | null;
+  taskChannelThreads?: TaskChannelThreadItem[];
+  bossTodos?: BossTodoItem[];
+}): boolean {
+  if (!sub || !linkedIssue) return false;
+  if (sub.role === 'control') return true;
+  const cleanChannelId = String(channelId || sub.humanChannel?.channelId || '').trim();
+  if (!cleanChannelId || sub.humanChannel?.enabled === false) return false;
+  const configuredChannelId = String(sub.humanChannel?.channelId || '').trim();
+  if (configuredChannelId && configuredChannelId !== cleanChannelId) return false;
+  const num = Number(linkedIssue.number || 0);
+  if (!Number.isFinite(num) || num <= 0) return false;
+  const cleanNum = Math.trunc(num);
+  const provider = String(sub.humanChannel?.provider || '').trim();
+  const candidateNumbers = [cleanNum, ...extractPrAnchorNumbers(linkedIssue)];
+
+  let resolvedThreadId = '';
+  for (const candidateNum of candidateNumbers) {
+    let bestThread = '';
+    let bestTs = -1;
+    for (const row of taskChannelThreads || []) {
+      if (!row || !row.thread_id) continue;
+      if (String(row.subscription_id || '').trim() !== sub.id) continue;
+      if (String(row.channel_id || '').trim() !== cleanChannelId) continue;
+      if (provider && row.provider && String(row.provider).trim() !== provider) continue;
+      if (Number(row.number || 0) !== candidateNum) continue;
+      const ts = Number(row.updated_at || row.created_at || 0);
+      if (!bestThread || ts > bestTs) {
+        bestThread = String(row.thread_id).trim();
+        bestTs = ts;
+      }
+    }
+    if (bestThread) {
+      resolvedThreadId = bestThread;
+      break;
+    }
+  }
+  if (!resolvedThreadId) {
+    for (const candidateNum of candidateNumbers) {
+      const matched = (bossTodos || []).find(
+        (t) =>
+          t.thread &&
+          t.thread.subscriptionId === sub.id &&
+          t.thread.channelId === cleanChannelId &&
+          Boolean(t.thread.threadId) &&
+          (!provider || !t.thread.provider || t.thread.provider === provider) &&
+          (t.number === candidateNum || (Array.isArray(t.relatedNumbers) && t.relatedNumbers.includes(candidateNum)))
+      );
+      if (matched?.thread?.threadId) {
+        resolvedThreadId = matched.thread.threadId;
+        break;
+      }
+    }
+  }
+  if (!resolvedThreadId) return false;
+  const hasTodo = (bossTodos || []).some(
+    (t) =>
+      (t.thread &&
+        t.thread.subscriptionId === sub.id &&
+        t.thread.channelId === cleanChannelId &&
+        t.thread.threadId === resolvedThreadId) ||
+      t.number === cleanNum ||
+      (Array.isArray(t.relatedNumbers) && t.relatedNumbers.includes(cleanNum))
+  );
+  return hasTodo || isOpenBossTodoTaskFields(linkedIssue);
+}
+
+/**
+ * Resolve the read-only gate hint for a channel feed composer (Control channels or linked Boss Todo threads).
+ */
+export function resolveChannelComposerDisabledReason({
+  replyWindowContext,
+  selectedSub,
+  channelId = '',
+  linkedIssue = null,
+  taskChannelThreads = [],
+  bossTodos = [],
+  subscriptions = [],
+  controlSubscription = null,
+  controlSubscriptionId = '',
+}: {
+  replyWindowContext?: ControlReplyWindowContext | null;
+  selectedSub?: SubscriptionConfig | null;
+  channelId?: string;
+  linkedIssue?: Partial<TaskItem> | null;
+  taskChannelThreads?: TaskChannelThreadItem[];
+  bossTodos?: BossTodoItem[];
+  subscriptions?: SubscriptionConfig[];
+  controlSubscription?: SubscriptionConfig | null;
+  controlSubscriptionId?: string;
+}): string {
+  if (!replyWindowContext || !selectedSub) return '';
+  const isDirectControl =
+    selectedSub.role === 'control' || Boolean(controlSubscriptionId && selectedSub.id === controlSubscriptionId);
+  const isLinkedTodo =
+    !isDirectControl &&
+    doesLinkedIssueTargetBossTodoThread({
+      sub: selectedSub,
+      channelId,
+      linkedIssue,
+      taskChannelThreads,
+      bossTodos,
+    });
+  if (!isDirectControl && !isLinkedTodo) return '';
+  const gateAuthSub = isDirectControl
+    ? selectedSub
+    : controlSubscription || resolveControlAuthSubscription(subscriptions, controlSubscriptionId);
+  const gate = canReplyInControlChannel({ controlSub: gateAuthSub, ...replyWindowContext });
+  return gate.allowed ? '' : gate.hint;
 }
