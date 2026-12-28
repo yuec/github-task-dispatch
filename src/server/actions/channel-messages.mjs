@@ -13,6 +13,7 @@ import {
   listPanelChannelMessages,
   readControlChannelAttachment,
   relayAssistantChannelReply,
+  resolveEffectiveChannelThreadTarget,
   resolveReplyAuthTargetFromDb,
   sendControlChannelMessage,
   slackTeamId,
@@ -98,6 +99,7 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime, 
         allowGlobalFallback: false,
       });
       const sendSource = extra?._gtdIdentifyNonce ? 'ui_sent' : 'agent_sent';
+      let targetThread = null;
       if (sendSource === 'ui_sent') {
         if (isThinClientConfig(cfg)) {
           return jsonToolResponse({
@@ -108,6 +110,14 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime, 
             state: await stateRuntime.buildStateForCall(db, cfg, extra, { workspaceContext }),
           });
         }
+        targetThread = resolveEffectiveChannelThreadTarget({
+          db,
+          sub,
+          channelId: args.channelId || '',
+          threadId: args.threadId || '',
+          issueNumber: args.issueNumber ?? null,
+          repo: args.repo || '',
+        });
         let localConversations = [];
         const livenessProbe =
           String(hostAdapter?.capabilities?.livenessProbe || stateRuntime?.livenessProbe || '')
@@ -116,7 +126,7 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime, 
         if (
           sub &&
           sub.role !== 'control' &&
-          String(args.threadId || '').trim() &&
+          targetThread.threadId &&
           livenessProbe === 'api' &&
           typeof stateRuntime?.resolveHostSessionsSnapshot === 'function'
         ) {
@@ -127,7 +137,9 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime, 
           cfg,
           sub,
           channelId: args.channelId || '',
-          threadId: args.threadId || '',
+          threadId: targetThread.threadId,
+          issueNumber: args.issueNumber ?? null,
+          repo: args.repo || '',
           localConversations,
           livenessProbe,
         });
@@ -153,13 +165,30 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime, 
             state: await stateRuntime.buildStateForCall(db, cfg, extra, { workspaceContext }),
           });
         }
+        if (targetThread.repoMismatch) {
+          return jsonToolResponse({
+            ok: false,
+            code: 'REPOSITORY_MISMATCH',
+            errorCode: 'REPOSITORY_MISMATCH',
+            error: 'Repository mismatch for target subscription',
+            state: await stateRuntime.buildStateForCall(db, cfg, extra, { workspaceContext }),
+          });
+        }
       }
       let res;
       try {
+        const effectiveThreadId = sendSource === 'ui_sent' && targetThread ? targetThread.threadId : args.threadId || '';
         res = await sendControlChannelMessage(db, cfg, {
           subscriptionId: sub ? sub.id : cleanSubId,
           channelId: args.channelId || '',
-          threadId: args.threadId || '',
+          threadId: effectiveThreadId,
+          ...(sendSource === 'ui_sent' && targetThread?.resolvedFromAnchor
+            ? {
+                threadFromAnchor: targetThread.threadFromAnchor,
+                anchorInherited: targetThread.anchorInherited,
+                anchorOwnerNumber: targetThread.anchorOwnerNumber,
+              }
+            : {}),
           text: args.text || '',
           repo: args.repo || '',
           issueNumber: args.issueNumber ?? null,

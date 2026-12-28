@@ -102,6 +102,7 @@ export {
   evaluateControlReplyWindowGate,
   matchesBossTodoThread,
   normalizeGateHostId,
+  resolveEffectiveChannelThreadTarget,
   resolveReplyAuthTargetFromDb,
   resolveReplyAuthTargetFromScope,
   resolveScopedControlSubscription,

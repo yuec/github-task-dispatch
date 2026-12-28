@@ -847,6 +847,7 @@ export function App() {
                 channelRuntimeStatus={state.channelRuntimeStatus || {}}
                 inboxItems={activeInboxItems}
                 tasks={activeTasks}
+                taskChannelThreads={state?.taskChannelThreads || []}
                 bossTodos={bossTodos}
                 active
                 readonly={isReadonlyOffline}

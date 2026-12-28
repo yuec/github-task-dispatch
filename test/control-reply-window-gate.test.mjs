@@ -2827,3 +2827,961 @@ test('stalled-only Worker Boss Todo uses authoritative liveness across local and
   assert.equal(assistantStalledSend.ok, true);
   assert.equal(slackPosts.length, 5);
 });
+
+test('UI regression (AC-1 & AC-2): ChannelMessagesView linking an anchored Boss Todo in Worker composer enforces read-only gate and unlocks upon unlink', async (t) => {
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = () => 0;
+  t.after(() => {
+    if (prevRaf === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = prevRaf;
+  });
+
+  const harness = createUiTestHarness(t, { prefix: 'gtd-link-todo-ui-' });
+  const ui = await harness.loadBundle({
+    entryCode: `
+      export { App } from '@/App';
+      export { ToastProvider } from '@/components/ui/toaster';
+      export { TooltipProvider } from '@/components/ui/tooltip';
+    `,
+  });
+
+  const now = Date.now();
+  const centerNodeId = 'node:center000011112222';
+  let currentConvId = 'conv-other';
+  const sendCalls = [];
+
+  const makeState = () => ({
+    controlMode: 'standalone',
+    connectionState: 'online',
+    controlOnline: true,
+    readonlySnapshot: false,
+    localNodeId: centerNodeId,
+    centerNodeId,
+    centerHostId: 'antigravity',
+    currentConversationId: currentConvId,
+    sessionRepo: 'acme/app',
+    hostInfo: { id: 'antigravity', label: 'Antigravity', sessionSupport: 'full' },
+    hostRuntimes: [{ nodeId: centerNodeId, hostId: 'antigravity', status: 'online', online: true }],
+    identifiedSession: { conversationId: currentConvId, host: 'antigravity' },
+    workspaceRepo: 'acme/app',
+    activeRepo: 'acme/app',
+    activeScopeKey: 'github.com|default|acme/app',
+    sidecar: { running: true, status: 'running', lastTickAt: now, lastError: '', updatedAt: now, stale: false },
+    auth: { ok: true, login: 'boss', error: '' },
+    channelProviders: [{ id: 'slack', label: 'Slack', configured: true }],
+    channelAccounts: [
+      {
+        id: 'acct-1',
+        provider: 'slack',
+        label: 'CtrlSlack',
+        workspaceId: 'T_GATE',
+        workspaceName: 'Acme',
+        accountId: 'U_BOT',
+        botId: 'B_BOT',
+        appId: 'A_GATE',
+        accountName: 'CtrlBot',
+        scopes: ['chat:write', 'files:write'],
+      },
+    ],
+    channelAccountAvatars: {},
+    channelUserAuth: {
+      slack: {
+        T_GATE: {
+          authorized: true,
+          userId: 'U_BOSS',
+          userName: 'boss',
+          displayName: 'Boss',
+          teamId: 'T_GATE',
+          scopes: ['chat:write', 'files:write'],
+        },
+      },
+    },
+    channelOAuthStatus: null,
+    channelScopeGaps: {},
+    channelCursors: [],
+    channelRuntimeStatus: {},
+    channelInboxSummary: { pendingCount: 0, waitingTargetCount: 0, failedCount: 0, items: [] },
+    channelInboxItems: [],
+    toolchain: { gh: { bin: 'gh', found: true }, git: { bin: 'git', found: true }, agentapi: { bin: 'agentapi', found: true } },
+    syncStates: { 'github.com|default|acme/app': { repo: 'acme/app', scope_key: 'github.com|default|acme/app', last_poll_at: now, last_error: '' } },
+    tasks: [
+      {
+        scope_key: 'github.com|default|acme/app',
+        repo: 'acme/app',
+        number: 296,
+        kind: 'issue',
+        title: 'Human gate todo anchored in Worker',
+        state: 'open',
+        stage: 'stage:human-gate',
+        labels: ['stage:human-gate', 'P1'],
+        priority: 'P1',
+        priority_rank: 1,
+        updated_at_ms: now - 60_000,
+      },
+      {
+        scope_key: 'github.com|default|acme/app',
+        repo: 'acme/app',
+        number: 297,
+        kind: 'issue',
+        title: 'Stalled todo anchored in Worker',
+        state: 'open',
+        stage: 'stage:work',
+        labels: ['stage:work', 'P2'],
+        priority: 'P2',
+        priority_rank: 2,
+        updated_at_ms: now - 90_000,
+      },
+      {
+        scope_key: 'github.com|default|acme/app',
+        repo: 'acme/app',
+        number: 100,
+        kind: 'issue',
+        title: 'Anchored normal work issue',
+        state: 'open',
+        stage: 'stage:work',
+        labels: ['stage:work', 'P2'],
+        priority: 'P2',
+        priority_rank: 2,
+        updated_at_ms: now - 120_000,
+      },
+      {
+        scope_key: 'github.com|default|acme/app',
+        repo: 'acme/app',
+        number: 999,
+        kind: 'issue',
+        title: 'Unanchored human gate issue',
+        state: 'open',
+        stage: 'stage:human-gate',
+        labels: ['stage:human-gate', 'P2'],
+        priority: 'P2',
+        priority_rank: 2,
+        updated_at_ms: now - 150_000,
+      },
+    ],
+    taskChannelThreads: [
+      {
+        scope_key: 'github.com|default|acme/app',
+        repo: 'acme/app',
+        number: 296,
+        subscription_id: 'sub:acme__app:worker',
+        provider: 'slack',
+        channel_id: 'C_WORKER',
+        thread_id: '1700.296',
+        created_at: now - 60_000,
+        updated_at: now - 60_000,
+      },
+      {
+        scope_key: 'github.com|default|acme/app',
+        repo: 'acme/app',
+        number: 297,
+        subscription_id: 'sub:acme__app:worker',
+        provider: 'slack',
+        channel_id: 'C_WORKER',
+        thread_id: '1700.297',
+        created_at: now - 90_000,
+        updated_at: now - 90_000,
+      },
+      {
+        scope_key: 'github.com|default|acme/app',
+        repo: 'acme/app',
+        number: 100,
+        subscription_id: 'sub:acme__app:worker',
+        provider: 'slack',
+        channel_id: 'C_WORKER',
+        thread_id: '1700.100',
+        created_at: now - 120_000,
+        updated_at: now - 120_000,
+      },
+    ],
+    agentStates: {
+      'github.com|default|acme/app': [
+        {
+          subscriptionId: 'sub:acme__app:worker',
+          role: 'worker',
+          unit: 'Worker',
+          name: 'Worker',
+          isStalled: true,
+          activeTasks: [{ number: 297, title: 'Stalled todo anchored in Worker', isStalled: true, liveness: 'stalled' }],
+          pendingTasks: [],
+          memberStates: [],
+        },
+      ],
+    },
+    pendingQuickReplyThreads: [],
+    occupancies: [],
+    dispatchLogs: [],
+    config: {
+      dispatchEnabled: true,
+      repos: [{ id: 'repo:acme/app', scopeKey: 'github.com|default|acme/app', repo: 'acme/app', alias: 'app', enabled: true }],
+      channelAccounts: [
+        {
+          id: 'acct-1',
+          provider: 'slack',
+          label: 'CtrlSlack',
+          workspaceId: 'T_GATE',
+          workspaceName: 'Acme',
+          accountId: 'U_BOT',
+          botId: 'B_BOT',
+          appId: 'A_GATE',
+          accountName: 'CtrlBot',
+          scopes: ['chat:write', 'files:write'],
+        },
+      ],
+      subscriptions: [
+        {
+          id: 'sub:acme__app:worker',
+          scopeKey: 'github.com|default|acme/app',
+          repo: 'acme/app',
+          name: 'Worker',
+          unit: 'Worker',
+          role: 'worker',
+          enabled: true,
+          routeMode: 'per-role',
+          conversationId: 'conv-worker-1',
+          boundNodeId: centerNodeId,
+          boundHostId: 'antigravity',
+          windowBound: true,
+          poolMembers: [],
+          rules: { itemKinds: ['issue'], allLabels: [], anyLabels: ['stage:work'], excludeLabels: [], wakeAgentIds: [], watchMentions: [], allowSelfWakeMarkers: true, respectLeases: true, bestOf2Enabled: false, bestOf2Slots: [] },
+          humanChannel: {
+            enabled: true,
+            provider: 'slack',
+            accountId: 'acct-1',
+            channelId: 'C_WORKER',
+            channelName: 'worker-app',
+            triggerMode: 'all',
+          },
+        },
+        {
+          id: 'sub:acme__app:control',
+          scopeKey: 'github.com|default|acme/app',
+          repo: 'acme/app',
+          name: 'Control',
+          unit: 'Control',
+          role: 'control',
+          enabled: true,
+          routeMode: 'per-role',
+          conversationId: 'conv-ctrl',
+          boundNodeId: centerNodeId,
+          boundHostId: 'antigravity',
+          windowBound: true,
+          poolMembers: [],
+          rules: { itemKinds: ['issue'], allLabels: [], anyLabels: ['stage:human-gate'], excludeLabels: [], wakeAgentIds: [], watchMentions: [], allowSelfWakeMarkers: true, respectLeases: true, bestOf2Enabled: false, bestOf2Slots: [] },
+          humanChannel: {
+            enabled: true,
+            provider: 'slack',
+            accountId: 'acct-1',
+            channelId: 'C_CTRL',
+            channelName: 'ctrl-app',
+            triggerMode: 'all',
+          },
+        },
+      ],
+    },
+  });
+
+  ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+    if (name === 'ui_get_state') {
+      return { content: [{ type: 'text', text: JSON.stringify(makeState()) }] };
+    }
+    if (name === 'ui_channel_action' && args?.action === 'ui_channel_list_messages') {
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, messages: [], knownUsers: [] }) }] };
+    }
+    if (name === 'ui_channel_action' && args?.action === 'ui_channel_send_message') {
+      sendCalls.push(args.params);
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, state: makeState() }) }] };
+    }
+    return { content: [{ type: 'text', text: '{}' }] };
+  };
+
+  const pickIssueInComposer = async (mounted, issueNum) => {
+    const linkBtn = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关联 GitHub 任务')[0];
+    assert.ok(linkBtn, 'Issue picker trigger button should exist');
+    assert.equal(Boolean(linkBtn.props?.disabled), false, 'Issue picker button must be enabled when unlocked');
+    mounted.clickElement(linkBtn);
+    await flushUi(mounted, 10);
+    const pickerContent = mounted.findAll(
+      (el) => el.props?.['data-stub-content'] === '1' && mounted.textOf(el).includes('发送并关联到 GitHub Issue/PR')
+    )[0];
+    assert.ok(pickerContent, 'Issue picker popover content should open');
+    const optionBtn = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).includes(`#${issueNum}`),
+      pickerContent
+    )[0];
+    assert.ok(optionBtn, `Issue #${issueNum} option should appear in picker`);
+    mounted.clickElement(optionBtn);
+    await flushUi(mounted, 12);
+  };
+
+  const selectWorkerChannel = async (mounted) => {
+    const workerOpt = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['data-value'] === 'sub:acme__app:worker'
+    )[0];
+    assert.ok(workerOpt, 'Worker channel option should exist in selector');
+    mounted.clickElement(workerOpt);
+    await flushUi(mounted, 12);
+  };
+
+  // 1. Non-Control window in Worker channel
+  let mounted = await harness.mount(() => wrapProviders(ui, ui.createElement(ui.App, null)), {}, { ui });
+  try {
+    await flushUi(mounted, 20);
+    mounted.clickElement(mounted.findAll((el) => el.tag === 'button' && el.props?.value === 'messages')[0]);
+    await flushUi(mounted, 20);
+
+    // Control channel is selected by default and is locked in non-Control window
+    assert.equal(mounted.findAll((el) => el.props?.['data-slot'] === 'control-reply-readonly-alert').length, 1);
+
+    // Switch to Worker channel -> initially unlocked
+    await selectWorkerChannel(mounted);
+    assert.equal(mounted.findAll((el) => el.props?.['data-slot'] === 'control-reply-readonly-alert').length, 0);
+
+    // 1a. Link #296 (human-gate anchored Boss Todo) -> locks composer immediately
+    await pickIssueInComposer(mounted, 296);
+    const gateAlert = mounted.findAll((el) => el.props?.['data-slot'] === 'control-reply-readonly-alert')[0];
+    assert.ok(gateAlert, 'Linking anchored human-gate Boss Todo must display read-only alert');
+    assert.equal(mounted.textOf(gateAlert).trim(), '当前为只读视图，仅 antigravity 的 Control 绑定窗口可回复');
+    assert.equal(Boolean(mounted.findAll((el) => el.tag === 'textarea')[0]?.props?.disabled), true);
+    assert.equal(Boolean(mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '添加附件')[0]?.props?.disabled), true);
+    assert.equal(Boolean(mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关联 GitHub 任务')[0]?.props?.disabled), true);
+    assert.equal(Boolean(mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '发送')[0]?.props?.disabled), true);
+
+    // Unlink #296 -> unlocks composer
+    const unlinkBtn1 = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '取消关联任务')[0];
+    assert.ok(unlinkBtn1, '取消关联任务 button must remain available when locked by linked todo');
+    assert.equal(Boolean(unlinkBtn1.props?.disabled), false);
+    mounted.clickElement(unlinkBtn1);
+    await flushUi(mounted, 12);
+    assert.equal(mounted.findAll((el) => el.props?.['data-slot'] === 'control-reply-readonly-alert').length, 0);
+    assert.equal(Boolean(mounted.findAll((el) => el.tag === 'textarea')[0]?.props?.disabled), false);
+
+    // 1b. Link #297 (stalled-only anchored Boss Todo) -> ALSO locks composer immediately
+    await pickIssueInComposer(mounted, 297);
+    const stalledAlert = mounted.findAll((el) => el.props?.['data-slot'] === 'control-reply-readonly-alert')[0];
+    assert.ok(stalledAlert, 'Linking anchored stalled Boss Todo must display read-only alert');
+    assert.equal(Boolean(mounted.findAll((el) => el.tag === 'textarea')[0]?.props?.disabled), true);
+    assert.equal(Boolean(mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '发送')[0]?.props?.disabled), true);
+
+    // Unlink #297 and send a normal Worker message -> succeeds without issueNumber or threadId
+    mounted.clickElement(mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '取消关联任务')[0]);
+    await flushUi(mounted, 12);
+    const ta = mounted.findAll((el) => el.tag === 'textarea')[0];
+    mounted.changeValue(ta, 'normal worker message after unlink');
+    await flushUi(mounted, 8);
+    const sendBtn = mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '发送')[0];
+    assert.equal(Boolean(sendBtn?.props?.disabled), false);
+    mounted.clickElement(sendBtn);
+    await flushUi(mounted, 12);
+    assert.equal(sendCalls.length, 1);
+    assert.equal(sendCalls[0].subscriptionId, 'sub:acme__app:worker');
+    assert.equal(sendCalls[0].issueNumber, undefined);
+    assert.equal(sendCalls[0].threadId, undefined);
+    assert.equal(sendCalls[0].text, 'normal worker message after unlink');
+
+    // 1c. Link #100 (anchored normal work issue) & #999 (unanchored human-gate issue) -> remain UNLOCKED
+    await pickIssueInComposer(mounted, 100);
+    assert.equal(mounted.findAll((el) => el.props?.['data-slot'] === 'control-reply-readonly-alert').length, 0);
+    mounted.clickElement(mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '取消关联任务')[0]);
+    await flushUi(mounted, 10);
+
+    await pickIssueInComposer(mounted, 999);
+    assert.equal(mounted.findAll((el) => el.props?.['data-slot'] === 'control-reply-readonly-alert').length, 0);
+    mounted.clickElement(mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '取消关联任务')[0]);
+    await flushUi(mounted, 10);
+  } finally {
+    mounted.unmount();
+  }
+
+  // 2. Bound Control window in Worker channel -> linking #296 stays UNLOCKED and sends with issueNumber=296
+  currentConvId = 'conv-ctrl';
+  mounted = await harness.mount(() => wrapProviders(ui, ui.createElement(ui.App, null)), {}, { ui });
+  try {
+    await flushUi(mounted, 20);
+    mounted.clickElement(mounted.findAll((el) => el.tag === 'button' && el.props?.value === 'messages')[0]);
+    await flushUi(mounted, 20);
+    await selectWorkerChannel(mounted);
+
+    await pickIssueInComposer(mounted, 296);
+    assert.equal(mounted.findAll((el) => el.props?.['data-slot'] === 'control-reply-readonly-alert').length, 0);
+    const ta = mounted.findAll((el) => el.tag === 'textarea')[0];
+    mounted.changeValue(ta, '批准继续');
+    await flushUi(mounted, 8);
+    mounted.clickElement(mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '发送')[0]);
+    await flushUi(mounted, 12);
+    assert.equal(sendCalls.length, 2);
+    assert.equal(sendCalls[1].subscriptionId, 'sub:acme__app:worker');
+    assert.equal(sendCalls[1].issueNumber, 296);
+    assert.equal(sendCalls[1].threadId, undefined);
+  } finally {
+    mounted.unmount();
+  }
+});
+
+test('Local & Paired Thin Client + Center (AC-1..AC-3): issueNumber anchor resolution gates human-gate, stalled, and PR-inherited Boss Todos while preserving unanchored, non-todo, targetIssueNumber-only, and assistant paths', async (t) => {
+  const prevFetch = globalThis.fetch;
+  const slackPosts = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('chat.postMessage')) {
+      slackPosts.push(JSON.parse(String(init?.body || '{}')));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, ts: `1700.${slackPosts.length}`, channel: slackPosts[slackPosts.length - 1].channel }),
+      };
+    }
+    return prevFetch.call(globalThis, url, init);
+  };
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+  });
+
+  const now = Date.now();
+
+  // --- Part A: Local server (human-gate + stalled-only + PR-inherited + unanchored + normal + targetIssueNumber + assistant) ---
+  const localEnv = makeTempEnv('gtd-issue-anchor-local-');
+  t.after(() => localEnv.cleanup());
+
+  setChannelSecret('acct-1', { botToken: 'xoxb-mock-ia-lbot', appId: 'A_IA', teamId: 'T_IA' }, localEnv.secretsPath);
+  setChannelSecret(
+    slackUserSecretKey('T_IA'),
+    { userToken: 'xoxp-mock-ia-luser', userId: 'U_BOSS', userName: 'boss', displayName: 'Boss', teamId: 'T_IA', scopes: ['chat:write', 'files:write'] },
+    localEnv.secretsPath
+  );
+  let localCfg = createDefaultConfig();
+  localCfg.repos.push({ id: 'repo:acme/app', scopeKey: 'github.com|default|acme/app', repo: 'acme/app', enabled: true });
+  localCfg = upsertChannelAccount(localCfg, {
+    id: 'acct-1',
+    provider: 'slack',
+    label: 'CtrlSlack',
+    workspaceId: 'T_IA',
+    workspaceName: 'Acme',
+    accountId: 'U_BOT',
+    botId: 'B_BOT',
+    appId: 'A_IA',
+    accountName: 'CtrlBot',
+    scopes: [...SLACK_BOT_SCOPES],
+  }).config;
+  localCfg.subscriptions.push(
+    {
+      id: 'sub:acme__app:control',
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'acme/app',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      routeMode: 'per-role',
+      hostId: 'antigravity',
+      conversationId: 'conv-local-ctrl',
+      humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-1', channelId: 'C_CTRL', channelName: 'ctrl-app', triggerMode: 'all', triggerKeywords: [], notifyOnEscalation: true, maxAutomatedHops: 8 },
+    },
+    {
+      id: 'sub:acme__app:worker',
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'acme/app',
+      name: 'Worker',
+      unit: 'Worker',
+      role: 'worker',
+      enabled: true,
+      routeMode: 'per-role',
+      hostId: 'antigravity',
+      conversationId: 'conv-local-worker',
+      humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-1', channelId: 'C_WORKER', channelName: 'worker-app', triggerMode: 'all', triggerKeywords: [], notifyOnEscalation: true, maxAutomatedHops: 8 },
+    }
+  );
+  saveConfig(localCfg, localEnv.cfgPath);
+
+  const localDb = new DispatchDb(localEnv.dbPath);
+  localDb.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 296,
+    kind: 'issue',
+    title: 'Human gate todo issue',
+    state: 'open',
+    stage: 'stage:human-gate',
+    labels: ['stage:human-gate', 'P2'],
+    updatedAtMs: now - 300_000,
+  });
+  localDb.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 297,
+    kind: 'issue',
+    title: 'Stalled only todo issue',
+    state: 'open',
+    stage: 'stage:work',
+    labels: ['stage:work', 'P2'],
+    updatedAtMs: now - 300_000,
+  });
+  localDb.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 300,
+    kind: 'pr',
+    title: 'Fix todo (#296)',
+    body: 'Closes #296',
+    state: 'open',
+    stage: 'stage:judge',
+    labels: ['stage:judge', 'P2'],
+    updatedAtMs: now - 120_000,
+  });
+  localDb.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 100,
+    kind: 'issue',
+    title: 'Normal anchored work issue',
+    state: 'open',
+    stage: 'stage:work',
+    labels: ['stage:work', 'P2'],
+    updatedAtMs: now - 60_000,
+  });
+  localDb.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 999,
+    kind: 'issue',
+    title: 'Unanchored human gate issue',
+    state: 'open',
+    stage: 'stage:human-gate',
+    labels: ['stage:human-gate', 'P2'],
+    updatedAtMs: now - 60_000,
+  });
+  localDb.upsertTaskChannelThread({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 296,
+    subscriptionId: 'sub:acme__app:worker',
+    provider: 'slack',
+    channelId: 'C_WORKER',
+    threadId: '1700.296',
+  });
+  localDb.upsertTaskChannelThread({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 297,
+    subscriptionId: 'sub:acme__app:worker',
+    provider: 'slack',
+    channelId: 'C_WORKER',
+    threadId: '1700.297',
+  });
+  localDb.upsertTaskChannelThread({
+    scopeKey: 'github.com|default|acme/app',
+    repo: 'acme/app',
+    number: 100,
+    subscriptionId: 'sub:acme__app:worker',
+    provider: 'slack',
+    channelId: 'C_WORKER',
+    threadId: '1700.100',
+  });
+  localDb.conn
+    .prepare(
+      `INSERT INTO worker_occupancy (scope_key, subscription_id, member_id, unit, repo, number, slot, conversation_id, target_node_id, target_host_id, status, acquired_at, expires_at)
+       VALUES (?, ?, '', ?, ?, ?, 'default', ?, '', 'antigravity', 'busy', ?, ?)`
+    )
+    .run('github.com|default|acme/app', 'sub:acme__app:worker', 'Worker', 'acme/app', 297, 'conv-local-worker', now - 300_000, now + 600_000);
+  localDb.setKv('lease_liveness_observations', {
+    'conv-local-worker:nonce-ia-297': {
+      lastBusyAt: now - 360_000,
+      firstInactiveAt: now - 300_000,
+      updatedAt: now - 60_000,
+    },
+  });
+
+  const apiHostAdapter = {
+    id: 'antigravity',
+    capabilities: { livenessProbe: 'api', dispatchTransport: 'cli-session' },
+    parseConversationId: (v) => String(v || ''),
+    extractMetaConversationId: (meta) => String(meta?.conversationId || ''),
+  };
+  let livenessRefreshCount = 0;
+  const localRuntime = createStateRuntime({
+    hostAdapter: apiHostAdapter,
+    sidecarWatch: { health: () => ({ running: true, status: 'ok', lastTickAt: now, lastError: '', updatedAt: now, stale: false }) },
+    slackOAuthManager: { getStatus: () => null },
+    server: null,
+  });
+  localRuntime.resolveHostSessionsSnapshot = async () => {
+    livenessRefreshCount += 1;
+    return [{ id: 'conv-local-worker', runState: 'RUN_STATE_IDLE', updateTime: new Date(now - 300_000).toISOString() }];
+  };
+
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = localEnv.dir;
+  t.after(() => {
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+  });
+
+  const localHandlers = new Map();
+  registerChannelMessageActions((name, _meta, handler) => localHandlers.set(name, handler), {
+    stateRuntime: localRuntime,
+    hostAdapter: apiHostAdapter,
+  });
+  const localSend = localHandlers.get('ui_channel_send_message');
+
+  // A1. Other window + issueNumber=296 (human-gate) / 297 (stalled) / 300 (PR -> #296) -> CONTROL_WINDOW_REQUIRED, 0 Slack posts
+  for (const num of [296, 297, 300]) {
+    const res = JSON.parse(
+      (await localSend(
+        { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', repo: 'acme/app', issueNumber: num, text: `reject ${num}` },
+        { _gtdIdentifyNonce: `pane-ia-rej-${num}`, _meta: { conversationId: 'conv-local-other' } }
+      )).content[0].text
+    );
+    assert.equal(res.ok, false, `Other window issueNumber=${num} must be rejected`);
+    assert.equal(res.code, 'CONTROL_WINDOW_REQUIRED');
+  }
+  assert.equal(slackPosts.length, 0);
+  assert.ok(livenessRefreshCount >= 3, 'Liveness must be refreshed even when threadId is omitted and resolved via issueNumber');
+
+  // A2. Bound Control window + issueNumber=296 / 297 / 300 -> ok, delivers to original Worker threads (slackPosts = 3)
+  for (const [idx, [num, expectedThread]] of [[296, '1700.296'], [297, '1700.297'], [300, '1700.296']].entries()) {
+    const res = JSON.parse(
+      (await localSend(
+        { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', repo: 'acme/app', issueNumber: num, text: `allow ${num}` },
+        { _gtdIdentifyNonce: `pane-ia-ok-${num}`, _meta: { conversationId: 'conv-local-ctrl' } }
+      )).content[0].text
+    );
+    assert.equal(res.ok, true, `Bound Control window issueNumber=${num} must succeed`);
+    assert.equal(slackPosts.length, idx + 1);
+    assert.equal(slackPosts[idx].channel, 'C_WORKER');
+    assert.equal(slackPosts[idx].thread_ts, expectedThread);
+  }
+
+  // A3. Preserve unanchored (#999), anchored non-todo (#100), targetIssueNumber-only, plain Worker message, and agent_sent
+  const localUnanchored = JSON.parse(
+    (await localSend(
+      { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', repo: 'acme/app', issueNumber: 999, text: 'unanchored ok' },
+      { _gtdIdentifyNonce: 'pane-ia-unanch', _meta: { conversationId: 'conv-local-other' } }
+    )).content[0].text
+  );
+  assert.equal(localUnanchored.ok, true);
+  assert.equal(slackPosts.length, 4);
+  assert.equal(slackPosts[3].thread_ts, undefined);
+
+  const localNormalAnchored = JSON.parse(
+    (await localSend(
+      { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', repo: 'acme/app', issueNumber: 100, text: 'normal anchored ok' },
+      { _gtdIdentifyNonce: 'pane-ia-norm', _meta: { conversationId: 'conv-local-other' } }
+    )).content[0].text
+  );
+  assert.equal(localNormalAnchored.ok, true);
+  assert.equal(slackPosts.length, 5);
+  assert.equal(slackPosts[4].thread_ts, '1700.100');
+
+  const localTargetTagOnly = JSON.parse(
+    (await localSend(
+      { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', repo: 'acme/app', targetIssueNumber: 296, text: 'tag only' },
+      { _gtdIdentifyNonce: 'pane-ia-tag', _meta: { conversationId: 'conv-local-other' } }
+    )).content[0].text
+  );
+  assert.equal(localTargetTagOnly.ok, true);
+  assert.equal(slackPosts.length, 6);
+  assert.equal(slackPosts[5].thread_ts, undefined);
+  assert.equal(slackPosts[5].text, '[#296] tag only');
+
+  const localPlainWorker = JSON.parse(
+    (await localSend(
+      { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', text: 'plain worker' },
+      { _gtdIdentifyNonce: 'pane-ia-plain', _meta: { conversationId: 'conv-local-other' } }
+    )).content[0].text
+  );
+  assert.equal(localPlainWorker.ok, true);
+  assert.equal(slackPosts.length, 7);
+
+  const localAssistant = JSON.parse(
+    (await localSend(
+      { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', repo: 'acme/app', issueNumber: 297, text: 'assistant path' },
+      { _meta: { conversationId: 'conv-local-other' } }
+    )).content[0].text
+  );
+  assert.equal(localAssistant.ok, true);
+  assert.equal(slackPosts.length, 8);
+  assert.equal(slackPosts[7].thread_ts, '1700.297');
+
+  const localAssistantCli = await sendControlChannelMessage(localDb, localCfg, {
+    subscriptionId: 'sub:acme__app:worker',
+    channelId: 'C_WORKER',
+    repo: 'acme/app',
+    issueNumber: 296,
+    noDecision: true,
+    text: 'assistant cli path',
+    source: 'agent_sent',
+    secretsPath: localEnv.secretsPath,
+  });
+  assert.equal(localAssistantCli.ok, true);
+  assert.equal(slackPosts.length, 9);
+  assert.equal(slackPosts[8].thread_ts, '1700.296');
+
+  // --- Part B: Paired Center + Codex Thin Client + Antigravity Thin Client ---
+  const centerEnv = makeTempEnv('gtd-ia-center-');
+  const codexEnv = makeTempEnv('gtd-ia-codex-');
+  const agyEnv = makeTempEnv('gtd-ia-agy-');
+  t.after(() => {
+    centerEnv.cleanup();
+    codexEnv.cleanup();
+    agyEnv.cleanup();
+  });
+
+  const center = loadOrCreateNodeIdentity(centerEnv.dir);
+  const codexId = loadOrCreateNodeIdentity(codexEnv.dir);
+  const agyId = loadOrCreateNodeIdentity(agyEnv.dir);
+  const centerDb = new DispatchDb(centerEnv.dbPath);
+  centerDb.initOrGetClusterState({ clusterId: 'cluster:issue-anchor-e2e', centerNodeId: center.nodeId, nowMs: now });
+  pairNode(centerDb, 'cluster:issue-anchor-e2e', center, codexId, 'codex-thin');
+  pairNode(centerDb, 'cluster:issue-anchor-e2e', center, agyId, 'agy-thin');
+
+  setChannelSecret('acct-1', { botToken: 'xoxb-mock-ia-cbot', appId: 'A_IAC', teamId: 'T_IAC' }, centerEnv.secretsPath);
+  setChannelSecret(
+    slackUserSecretKey('T_IAC'),
+    { userToken: 'xoxp-mock-ia-cuser', userId: 'U_BOSS', userName: 'boss', displayName: 'Boss', teamId: 'T_IAC', scopes: ['chat:write', 'files:write'] },
+    centerEnv.secretsPath
+  );
+
+  let centerCfg = createDefaultConfig();
+  centerCfg.repos.push({ id: 'repo:acme/app', scopeKey: 'github.com|default|acme/app', repo: 'acme/app', enabled: true });
+  centerCfg = upsertChannelAccount(centerCfg, {
+    id: 'acct-1',
+    provider: 'slack',
+    label: 'CtrlSlack',
+    workspaceId: 'T_IAC',
+    workspaceName: 'Acme',
+    accountId: 'U_BOT',
+    botId: 'B_BOT',
+    appId: 'A_IAC',
+    accountName: 'CtrlBot',
+    scopes: [...SLACK_BOT_SCOPES],
+  }).config;
+  centerCfg.subscriptions.push(
+    {
+      id: 'sub:acme__app:control',
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'acme/app',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      routeMode: 'per-role',
+      nodeId: codexId.nodeId,
+      hostId: 'codex',
+      conversationId: 'conv-codex-ctrl',
+      humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-1', channelId: 'C_CTRL', channelName: 'ctrl-app', triggerMode: 'all', triggerKeywords: [], notifyOnEscalation: true, maxAutomatedHops: 8 },
+    },
+    {
+      id: 'sub:acme__app:worker',
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'acme/app',
+      name: 'Worker',
+      unit: 'Worker',
+      role: 'worker',
+      enabled: true,
+      routeMode: 'per-role',
+      nodeId: center.nodeId,
+      hostId: 'antigravity',
+      conversationId: 'conv-center-worker',
+      humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-1', channelId: 'C_WORKER', channelName: 'worker-app', triggerMode: 'all', triggerKeywords: [], notifyOnEscalation: true, maxAutomatedHops: 8 },
+    }
+  );
+  saveConfig(centerCfg, centerEnv.cfgPath);
+
+  for (const item of [
+    { number: 296, kind: 'issue', title: 'Center human-gate todo', stage: 'stage:human-gate', labels: ['stage:human-gate', 'P2'] },
+    { number: 297, kind: 'issue', title: 'Center stalled-only todo', stage: 'stage:work', labels: ['stage:work', 'P2'] },
+    { number: 300, kind: 'pr', title: 'PR for todo (#296)', body: 'Closes #296', stage: 'stage:judge', labels: ['stage:judge', 'P2'] },
+    { number: 100, kind: 'issue', title: 'Center normal anchored work', stage: 'stage:work', labels: ['stage:work', 'P2'] },
+    { number: 999, kind: 'issue', title: 'Center unanchored human-gate', stage: 'stage:human-gate', labels: ['stage:human-gate', 'P2'] },
+  ]) {
+    centerDb.upsertRepoItem({
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'acme/app',
+      state: 'open',
+      updatedAtMs: now - 300_000,
+      ...item,
+    });
+  }
+  for (const [number, threadId] of [[296, '1700.296'], [297, '1700.297'], [100, '1700.100']]) {
+    centerDb.upsertTaskChannelThread({
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'acme/app',
+      number,
+      subscriptionId: 'sub:acme__app:worker',
+      provider: 'slack',
+      channelId: 'C_WORKER',
+      threadId,
+    });
+  }
+  centerDb.conn
+    .prepare(
+      `INSERT INTO worker_occupancy (scope_key, subscription_id, member_id, unit, repo, number, slot, conversation_id, target_node_id, target_host_id, status, acquired_at, expires_at)
+       VALUES (?, ?, '', ?, ?, ?, 'default', ?, ?, 'antigravity', 'busy', ?, ?)`
+    )
+    .run('github.com|default|acme/app', 'sub:acme__app:worker', 'Worker', 'acme/app', 297, 'conv-center-worker', center.nodeId, now - 300_000, now + 600_000);
+  centerDb.setKv('lease_liveness_observations', {
+    'conv-center-worker:nonce-iac-297': {
+      lastBusyAt: now - 360_000,
+      firstInactiveAt: now - 300_000,
+      updatedAt: now - 60_000,
+    },
+  });
+
+  const srv = await createControlServer({
+    db: centerDb,
+    identity: center,
+    clusterId: centerDb.getClusterState().clusterId,
+    host: '127.0.0.1',
+    port: 0,
+    configPath: centerEnv.cfgPath,
+    centerHostId: 'antigravity',
+    sessionLiveness: {
+      getSnapshot: async () => ({
+        livenessProbe: 'api',
+        localConversations: [
+          { id: 'conv-center-worker', runState: 'RUN_STATE_IDLE', updateTime: new Date(now - 300_000).toISOString() },
+        ],
+      }),
+    },
+  });
+  t.after(async () => {
+    await srv.close();
+    centerDb.close();
+  });
+
+  const writeThin = (cfgPath) => {
+    const c = createDefaultConfig();
+    c.controlClient = {
+      discoveryMode: 'manual',
+      manualUrl: srv.url,
+      expectedPubKeyFp: center.pubKeyFp,
+      registryUrl: '',
+      remoteDispatchEnabled: false,
+    };
+    saveConfig(c, cfgPath);
+  };
+  writeThin(codexEnv.cfgPath);
+  writeThin(agyEnv.cfgPath);
+
+  const codexMcp = startMcpStdioClient({ dataDir: codexEnv.dir, env: { GTD_HOST_ID: 'codex' } });
+  const agyMcp = startMcpStdioClient({ dataDir: agyEnv.dir, env: { GTD_HOST_ID: 'antigravity' } });
+  t.after(async () => {
+    await codexMcp.close().catch(() => {});
+    await agyMcp.close().catch(() => {});
+  });
+  await codexMcp.init();
+  await agyMcp.init();
+
+  for (const [idx, client] of [codexMcp, agyMcp].entries()) {
+    let st = await client.rpc(200 + idx, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: { scopeKey: 'github.com|default|acme/app' },
+    });
+    if (!st.result?.structuredContent?.agentStates?.['github.com|default|acme/app']) {
+      st = await client.rpc(210 + idx, 'tools/call', {
+        name: 'ui_get_state',
+        arguments: { scopeKey: 'github.com|default|acme/app' },
+      });
+    }
+    assert.equal(st.result?.structuredContent?.controlOnline, true);
+  }
+
+  // B1. Bound Codex Control window + issueNumber=296 / 297 / 300 (no threadId) -> ok, delivers to original Worker thread (slackPosts 9..11)
+  for (const [idx, [num, expectedThread]] of [[296, '1700.296'], [297, '1700.297'], [300, '1700.296']].entries()) {
+    const res = await codexMcp.rpc(220 + idx, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_send_message',
+        identifyNonce: `pane-iac-ok-${num}`,
+        conversationId: 'conv-codex-ctrl',
+        params: {
+          subscriptionId: 'sub:acme__app:worker',
+          channelId: 'C_WORKER',
+          repo: 'acme/app',
+          issueNumber: num,
+          text: `codex allow ${num}`,
+        },
+      },
+    });
+    assert.equal(res.result?.structuredContent?.ok, true, `Bound Codex issueNumber=${num} failed: ${JSON.stringify(res.result)}`);
+    assert.equal(slackPosts.length, 10 + idx);
+    assert.equal(slackPosts[9 + idx].channel, 'C_WORKER');
+    assert.equal(slackPosts[9 + idx].thread_ts, expectedThread);
+  }
+
+  // B2. Other Codex window & Remote Antigravity window + issueNumber=296 / 297 / 300 -> CONTROL_WINDOW_REQUIRED, 0 Slack posts
+  for (const [idx, num] of [296, 297, 300].entries()) {
+    const otherCodex = await codexMcp.rpc(230 + idx, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_send_message',
+        identifyNonce: `pane-iac-codex-rej-${num}`,
+        conversationId: 'conv-codex-other',
+        params: {
+          subscriptionId: 'sub:acme__app:worker',
+          channelId: 'C_WORKER',
+          repo: 'acme/app',
+          issueNumber: num,
+          text: 'should reject',
+        },
+      },
+    });
+    assert.equal(otherCodex.result?.structuredContent?.ok, false);
+    assert.equal(otherCodex.result?.structuredContent?.code, 'CONTROL_WINDOW_REQUIRED');
+
+    const remoteAgy = await agyMcp.rpc(240 + idx, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_send_message',
+        identifyNonce: `pane-iac-agy-rej-${num}`,
+        conversationId: 'conv-codex-ctrl',
+        params: {
+          subscriptionId: 'sub:acme__app:worker',
+          channelId: 'C_WORKER',
+          repo: 'acme/app',
+          issueNumber: num,
+          text: 'should reject cross-host',
+        },
+      },
+    });
+    assert.equal(remoteAgy.result?.structuredContent?.ok, false);
+    assert.equal(remoteAgy.result?.structuredContent?.code, 'CONTROL_WINDOW_REQUIRED');
+  }
+  assert.equal(slackPosts.length, 12);
+
+  // B3. Unanchored issueNumber=999 (even human-gate), anchored non-todo issueNumber=100, and targetIssueNumber-only MUST NOT open Thin Client write -> CONTROL_WRITE_PENDING
+  for (const [idx, params] of [
+    { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', repo: 'acme/app', issueNumber: 999, text: 'unanchored' },
+    { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', repo: 'acme/app', issueNumber: 100, text: 'normal anchored' },
+    { subscriptionId: 'sub:acme__app:worker', channelId: 'C_WORKER', repo: 'acme/app', targetIssueNumber: 296, text: 'tag only' },
+  ].entries()) {
+    const res = await codexMcp.rpc(250 + idx, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_send_message',
+        identifyNonce: `pane-iac-pending-${idx}`,
+        conversationId: 'conv-codex-ctrl',
+        params,
+      },
+    });
+    assert.equal(res.result?.structuredContent?.ok, false);
+    assert.equal(res.result?.structuredContent?.code, 'CONTROL_WRITE_PENDING');
+  }
+
+  // B4. Mismatched repo fails closed without sending
+  const repoMismatchRes = await codexMcp.rpc(260, 'tools/call', {
+    name: 'ui_channel_action',
+    arguments: {
+      action: 'ui_channel_send_message',
+      identifyNonce: 'pane-iac-mismatch',
+      conversationId: 'conv-codex-ctrl',
+      params: {
+        subscriptionId: 'sub:acme__app:worker',
+        channelId: 'C_WORKER',
+        repo: 'other/evil',
+        issueNumber: 296,
+        text: 'repo mismatch',
+      },
+    },
+  });
+  assert.equal(repoMismatchRes.result?.structuredContent?.ok, false);
+  assert.equal(slackPosts.length, 12);
+});

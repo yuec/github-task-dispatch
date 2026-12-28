@@ -7,7 +7,7 @@ import {
 } from '../dag.mjs';
 import { normalizeLabels } from '../factory-protocol.mjs';
 import { resolveSubscriptionScopeKey } from '../scope-key.mjs';
-import { extractLinkedIssueNumbers, listTasksAnchoredToThread } from './engine/anchoring.mjs';
+import { extractLinkedIssueNumbers, listTasksAnchoredToThread, resolveTaskThreadAnchor } from './engine/anchoring.mjs';
 
 const DELIVERY_ATTENTION_STATUSES = new Set([
   'failed',
@@ -212,6 +212,161 @@ function collectStalledTaskNumbersFromAgentStates(agents = []) {
   return stalledNumbers;
 }
 
+function createScopeAnchorDb(clientState, fallbackScopeKey = '') {
+  const scope = clientState?.scope && typeof clientState.scope === 'object' ? clientState.scope : {};
+  const threads = Array.isArray(scope.taskChannelThreads)
+    ? scope.taskChannelThreads
+    : Array.isArray(clientState?.taskChannelThreads)
+      ? clientState.taskChannelThreads
+      : [];
+  const tasks = Array.isArray(scope.tasks)
+    ? scope.tasks
+    : Array.isArray(clientState?.tasks)
+      ? clientState.tasks
+      : [];
+  return {
+    getTaskChannelThread({
+      scopeKey = '',
+      repo = '',
+      number = 0,
+      subscriptionId = '',
+      provider = '',
+      channelId = '',
+    } = {}) {
+      const targetScope = String(scopeKey || fallbackScopeKey || '').trim();
+      const targetRepoLower = (normalizeRepoSlug(repo || '') || String(repo || '').trim()).toLowerCase();
+      const num = Number(number || 0);
+      const cleanSub = String(subscriptionId || '').trim();
+      const cleanProvider = String(provider || '').trim();
+      const cleanChannel = String(channelId || '').trim();
+      if (!Number.isFinite(num) || num <= 0) return null;
+      let best = null;
+      let bestTs = -1;
+      for (const row of threads) {
+        if (!row) continue;
+        if (Number(row.number || 0) !== num) continue;
+        const rowScope = String(row.scope_key || row.scopeKey || '').trim();
+        if (targetScope && rowScope && rowScope !== targetScope) continue;
+        const rowRepoLower = (normalizeRepoSlug(row.repo || '') || String(row.repo || '').trim()).toLowerCase();
+        if (targetRepoLower && rowRepoLower && rowRepoLower !== targetRepoLower) continue;
+        if (cleanSub && String(row.subscription_id || '').trim() !== cleanSub) continue;
+        if (cleanProvider && row.provider && String(row.provider).trim() !== cleanProvider) continue;
+        if (cleanChannel && String(row.channel_id || '').trim() !== cleanChannel) continue;
+        if (!String(row.thread_id || '').trim()) continue;
+        const ts = Number(row.updated_at || row.created_at || 0);
+        if (!best || ts > bestTs) {
+          best = row;
+          bestTs = ts;
+        }
+      }
+      return best;
+    },
+    getRepoItem(scopeKey = '', number = 0) {
+      const targetScope = String(scopeKey || fallbackScopeKey || '').trim();
+      const num = Number(number || 0);
+      if (!Number.isFinite(num) || num <= 0) return null;
+      return (
+        tasks.find((t) => {
+          if (!t || Number(t.number || 0) !== num) return false;
+          const tScope = String(t.scope_key || t.scopeKey || '').trim();
+          return !targetScope || !tScope || tScope === targetScope;
+        }) || null
+      );
+    },
+  };
+}
+
+/**
+ * Resolve the effective target thread (explicit `threadId` or anchored `issueNumber` thread)
+ * from trusted subscription, scope, channel, and anchor records prior to gate authorization.
+ */
+export function resolveEffectiveChannelThreadTarget({
+  db = null,
+  clientState = null,
+  sub = null,
+  channelId = '',
+  threadId = '',
+  issueNumber = null,
+  repo = '',
+  ignoreExistingAnchor = false,
+} = {}) {
+  const cleanThreadId = String(threadId || '').trim();
+  const cleanChannelId = String(channelId || sub?.humanChannel?.channelId || '').trim();
+  const subRepo = normalizeRepoSlug(sub?.repo || '') || String(sub?.repo || '').trim();
+  const cleanRepoInput = String(repo || '').trim();
+  let repoMismatch = false;
+  if (sub && cleanRepoInput) {
+    const normalizedInputRepo = normalizeRepoSlug(cleanRepoInput);
+    if (!normalizedInputRepo || (subRepo && normalizedInputRepo.toLowerCase() !== subRepo.toLowerCase())) {
+      repoMismatch = true;
+    }
+  }
+  if (cleanThreadId) {
+    return {
+      threadId: cleanThreadId,
+      threadFromAnchor: false,
+      anchorInherited: false,
+      anchorOwnerNumber: null,
+      resolvedFromAnchor: false,
+      repoMismatch,
+    };
+  }
+  const parsedNum = Number(issueNumber);
+  const num = Number.isFinite(parsedNum) && parsedNum > 0 ? Math.trunc(parsedNum) : 0;
+  if (!sub || !cleanChannelId || ignoreExistingAnchor || repoMismatch || num <= 0) {
+    return {
+      threadId: '',
+      threadFromAnchor: false,
+      anchorInherited: false,
+      anchorOwnerNumber: null,
+      resolvedFromAnchor: false,
+      repoMismatch,
+    };
+  }
+  const configuredChannelId = String(sub.humanChannel?.channelId || '').trim();
+  if (sub.humanChannel?.enabled === false || (configuredChannelId && configuredChannelId !== cleanChannelId)) {
+    return {
+      threadId: '',
+      threadFromAnchor: false,
+      anchorInherited: false,
+      anchorOwnerNumber: null,
+      resolvedFromAnchor: false,
+      repoMismatch: false,
+    };
+  }
+  const scopeKey = String(sub.scopeKey || resolveSubscriptionScopeKey(sub) || '').trim();
+  const provider = String(sub.humanChannel?.provider || '').trim();
+  const anchorDb = db || (clientState ? createScopeAnchorDb(clientState, scopeKey) : null);
+  const anchor = anchorDb
+    ? resolveTaskThreadAnchor(anchorDb, {
+        scopeKey,
+        repo: subRepo,
+        number: num,
+        subscriptionId: sub.id,
+        provider,
+        channelId: cleanChannelId,
+      })
+    : null;
+  if (!anchor?.thread_id) {
+    return {
+      threadId: '',
+      threadFromAnchor: false,
+      anchorInherited: false,
+      anchorOwnerNumber: null,
+      resolvedFromAnchor: false,
+      repoMismatch: false,
+    };
+  }
+  return {
+    threadId: String(anchor.thread_id).trim(),
+    threadFromAnchor: true,
+    anchorInherited: Boolean(anchor.inherited),
+    anchorOwnerNumber: Number(anchor.inheritedFromNumber || num),
+    resolvedFromAnchor: true,
+    repoMismatch: false,
+  };
+}
+
 /**
  * Resolve the authoritative Control authorization target for a panel send from local/Center DB state.
  */
@@ -221,6 +376,8 @@ export function resolveReplyAuthTargetFromDb({
   sub,
   channelId = '',
   threadId = '',
+  issueNumber = null,
+  repo = '',
   localConversations = [],
   livenessProbe = 'none',
   nowMs = Date.now(),
@@ -231,7 +388,15 @@ export function resolveReplyAuthTargetFromDb({
   if (sub.role === 'control') {
     return { found: true, requiresControlGate: true, authSub: sub, isBossTodoReply: false };
   }
-  const cleanThreadId = String(threadId || '').trim();
+  const resolvedTarget = resolveEffectiveChannelThreadTarget({
+    db,
+    sub,
+    channelId,
+    threadId,
+    issueNumber,
+    repo,
+  });
+  const cleanThreadId = resolvedTarget.threadId;
   const cleanChannelId = String(channelId || sub.humanChannel?.channelId || '').trim();
   if (!cleanThreadId || !cleanChannelId || !db) {
     return { found: true, requiresControlGate: false, authSub: null, isBossTodoReply: false };
@@ -356,14 +521,29 @@ export function resolveReplyAuthTargetFromDb({
 /**
  * Resolve the authoritative Control authorization target from Thin Client projected scope state.
  */
-export function resolveReplyAuthTargetFromScope({ clientState, sub, channelId = '', threadId = '' } = {}) {
+export function resolveReplyAuthTargetFromScope({
+  clientState,
+  sub,
+  channelId = '',
+  threadId = '',
+  issueNumber = null,
+  repo = '',
+} = {}) {
   if (!sub) {
     return { found: false, requiresControlGate: true, authSub: null, isBossTodoReply: false };
   }
   if (sub.role === 'control') {
     return { found: true, requiresControlGate: true, authSub: sub, isBossTodoReply: false };
   }
-  const cleanThreadId = String(threadId || '').trim();
+  const resolvedTarget = resolveEffectiveChannelThreadTarget({
+    clientState,
+    sub,
+    channelId,
+    threadId,
+    issueNumber,
+    repo,
+  });
+  const cleanThreadId = resolvedTarget.threadId;
   const cleanChannelId = String(channelId || sub.humanChannel?.channelId || '').trim();
   if (!cleanThreadId || !cleanChannelId || !clientState) {
     return { found: true, requiresControlGate: false, authSub: null, isBossTodoReply: false };

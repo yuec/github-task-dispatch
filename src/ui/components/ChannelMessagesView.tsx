@@ -24,10 +24,16 @@ import type {
   SlackScopeGap,
   SlackUserAuthMeta,
   SubscriptionConfig,
+  TaskChannelThreadItem,
   TaskItem,
 } from '@/types';
 import { getConnectionRecoveryAction, getControlChannelHealth } from '@/lib/status';
-import { canReplyInControlChannel, resolveControlAuthSubscription, type ControlReplyWindowContext } from '@/lib/binding-status';
+import {
+  canReplyInControlChannel,
+  resolveChannelComposerDisabledReason,
+  resolveControlAuthSubscription,
+  type ControlReplyWindowContext,
+} from '@/lib/binding-status';
 import { cn } from '@/lib/utils';
 import { useMessageHistory } from '@/components/MessageHistory';
 import { RoleAvatar } from '@/components/RoleAvatar';
@@ -99,6 +105,7 @@ interface ChannelMessagesViewProps {
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   inboxItems: ChannelInboxItem[];
   tasks: TaskItem[];
+  taskChannelThreads?: TaskChannelThreadItem[];
   bossTodos?: BossTodoItem[];
   active: boolean; readonly?: boolean; replyWindowContext?: ControlReplyWindowContext | null;
   onBack?: () => void;
@@ -128,6 +135,7 @@ export function ChannelMessagesView({
   channelRuntimeStatus = {},
   inboxItems,
   tasks,
+  taskChannelThreads = [],
   bossTodos = [],
   active, readonly = false, replyWindowContext = null,
   onBack,
@@ -164,6 +172,7 @@ export function ChannelMessagesView({
     threadId: string;
   } | null>(null);
   const [replyTarget, setReplyTarget] = React.useState<ChannelReplyTarget | null>(null);
+  const [composerLinkedIssue, setComposerLinkedIssue] = React.useState<TaskItem | null>(null);
 
   const feedScrollRef = React.useRef<HTMLDivElement | null>(null);
   const wasNearBottomRef = React.useRef<boolean>(true);
@@ -227,11 +236,21 @@ export function ChannelMessagesView({
       Boolean(sub && (sub.role === 'control' || (controlSubscriptionId && sub.id === controlSubscriptionId))),
     [controlSubscriptionId]
   );
-  const composerDisabledReason = React.useMemo(() => {
-    if (!replyWindowContext || !selectedSub || !isControlGateTarget(selectedSub)) return '';
-    const gate = canReplyInControlChannel({ controlSub: selectedSub, ...replyWindowContext });
-    return gate.allowed ? '' : gate.hint;
-  }, [replyWindowContext, selectedSub, isControlGateTarget]);
+  const composerDisabledReason = React.useMemo(
+    () =>
+      resolveChannelComposerDisabledReason({
+        replyWindowContext,
+        selectedSub,
+        channelId: channelMeta.channelId || selectedSub?.humanChannel?.channelId || '',
+        linkedIssue: composerLinkedIssue,
+        taskChannelThreads,
+        bossTodos,
+        subscriptions,
+        controlSubscription,
+        controlSubscriptionId,
+      }),
+    [replyWindowContext, selectedSub, channelMeta.channelId, composerLinkedIssue, taskChannelThreads, bossTodos, subscriptions, controlSubscription, controlSubscriptionId]
+  );
   const composerLocked = Boolean(readonly || composerDisabledReason);
 
   const selectedAccount = React.useMemo(() => {
@@ -499,6 +518,10 @@ export function ChannelMessagesView({
       scopeGap: null,
     });
   }, [selectedSub?.id, selectedSub?.humanChannel?.channelId, selectedSub?.humanChannel?.channelName]);
+
+  React.useEffect(() => {
+    setComposerLinkedIssue(null);
+  }, [selectedSub?.id, effectiveChannelId]);
 
   React.useEffect(() => {
     loadGenRef.current += 1;
@@ -1018,6 +1041,7 @@ export function ChannelMessagesView({
             oauthStatus={channelOAuthStatus} readonly={readonly} replyDisabledReason={composerDisabledReason}
             replyTarget={replyTarget}
             onClearReplyTarget={() => setReplyTarget(null)}
+            onLinkedIssueChange={setComposerLinkedIssue}
             callUiTool={callUiTool}
             onStateUpdated={onStateUpdated}
             onOpenExternalUrl={onOpenExternalUrl}

@@ -10,6 +10,7 @@ import {
   lacksFileWriteScope,
   listPanelChannelMessages,
   normalizeGateHostId,
+  resolveEffectiveChannelThreadTarget,
   resolveReplyAuthTargetFromDb,
   sendControlChannelMessage,
   slackTeamId,
@@ -182,10 +183,20 @@ export function registerControlChannelRoutes(
             },
           };
         }
+        const targetThread = resolveEffectiveChannelThreadTarget({
+          db: dbFacade,
+          sub,
+          channelId: typeof payload.channelId === 'string' ? payload.channelId : '',
+          threadId: typeof payload.threadId === 'string' ? payload.threadId : '',
+          issueNumber: payload.issueNumber ?? null,
+          repo: typeof payload.repo === 'string' ? payload.repo : '',
+        });
+        if (targetThread.repoMismatch) {
+          throw makeHttpError(400, 'REPOSITORY_MISMATCH', 'Repository mismatch for target subscription');
+        }
         let livenessProbe = 'none';
         let localConversations = [];
-        const threadId = typeof payload.threadId === 'string' ? payload.threadId : '';
-        if (sub.role !== 'control' && threadId.trim()) {
+        if (sub.role !== 'control' && targetThread.threadId) {
           const livenessSnap =
             typeof getLivenessSnapshotFresh === 'function'
               ? await getLivenessSnapshotFresh()
@@ -217,7 +228,9 @@ export function registerControlChannelRoutes(
           cfg,
           sub,
           channelId: typeof payload.channelId === 'string' ? payload.channelId : '',
-          threadId,
+          threadId: targetThread.threadId,
+          issueNumber: payload.issueNumber ?? null,
+          repo: typeof payload.repo === 'string' ? payload.repo : '',
           localConversations,
           livenessProbe,
         });
@@ -327,7 +340,14 @@ export function registerControlChannelRoutes(
           sendRes = await sendControlChannelMessage(dbFacade, cfg, {
             subscriptionId: sub.id,
             channelId: typeof payload.channelId === 'string' ? payload.channelId : '',
-            threadId: typeof payload.threadId === 'string' ? payload.threadId : '',
+            threadId: targetThread.threadId,
+            ...(targetThread.resolvedFromAnchor
+              ? {
+                  threadFromAnchor: targetThread.threadFromAnchor,
+                  anchorInherited: targetThread.anchorInherited,
+                  anchorOwnerNumber: targetThread.anchorOwnerNumber,
+                }
+              : {}),
             text: typeof payload.text === 'string' ? payload.text : '',
             repo: typeof payload.repo === 'string' ? payload.repo : '',
             issueNumber: payload.issueNumber ?? null,

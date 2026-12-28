@@ -1,5 +1,6 @@
 import {
   evaluateControlReplyWindowGate,
+  resolveEffectiveChannelThreadTarget,
   resolveReplyAuthTargetFromScope,
 } from '../shared/channels/index.mjs';
 import {
@@ -571,11 +572,24 @@ export async function handleThinClientChannelAction({
 
   const identifyNonce = normalizeIdentifyNonce(args?.identifyNonce || extra?._gtdIdentifyNonce || '');
   if (action === 'ui_channel_send_message' && identifyNonce) {
-    const authTarget = resolveReplyAuthTargetFromScope({
+    const targetThread = resolveEffectiveChannelThreadTarget({
       clientState,
       sub,
       channelId: rawParams.channelId || '',
       threadId: rawParams.threadId || '',
+      issueNumber: rawParams.issueNumber ?? null,
+      repo: rawParams.repo || '',
+    });
+    if (targetThread.repoMismatch) {
+      return buildThinClientErrorResponse(action, new Error('Repository mismatch for target subscription'));
+    }
+    const authTarget = resolveReplyAuthTargetFromScope({
+      clientState,
+      sub,
+      channelId: rawParams.channelId || '',
+      threadId: targetThread.threadId,
+      issueNumber: rawParams.issueNumber ?? null,
+      repo: rawParams.repo || '',
     });
     if (authTarget.requiresControlGate) {
       let convId = stateRuntime.extractCallConversationId(extra, args?.conversationId);

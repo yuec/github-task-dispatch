@@ -59,6 +59,7 @@ export interface ChannelComposerProps {
   onClearReplyTarget?: () => void;
   targetIssueNumber?: number | null;
   onClearTargetIssue?: () => void;
+  onLinkedIssueChange?: (issue: TaskItem | null) => void;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onSent: (res: any) => void;
   onStateUpdated?: (next: AppState) => void;
@@ -84,6 +85,7 @@ export function ChannelComposer({
   onClearReplyTarget,
   targetIssueNumber = null,
   onClearTargetIssue,
+  onLinkedIssueChange,
   callUiTool,
   onSent,
   onStateUpdated,
@@ -95,6 +97,13 @@ export function ChannelComposer({
   const [sending, setSending] = React.useState(false);
   const [pendingFiles, setPendingFiles] = React.useState<PendingOutgoingFile[]>([]);
   const [linkedIssue, setLinkedIssue] = React.useState<TaskItem | null>(null);
+  const updateLinkedIssue = React.useCallback(
+    (next: TaskItem | null) => {
+      setLinkedIssue(next);
+      onLinkedIssueChange?.(next);
+    },
+    [onLinkedIssueChange]
+  );
   const [issuePickerOpen, setIssuePickerOpen] = React.useState(false);
   const [issuePickerQuery, setIssuePickerQuery] = React.useState('');
   const [missingScopeError, setMissingScopeError] = React.useState('');
@@ -616,7 +625,7 @@ export function ChannelComposer({
       }
       setPendingFiles([]);
       setText('');
-      setLinkedIssue(null);
+      updateLinkedIssue(null);
       setMentionOpen(false);
       onClearReplyTarget?.();
       onSent(res);
@@ -980,7 +989,8 @@ export function ChannelComposer({
               type="button"
               variant="ghost"
               size="icon-xs"
-              onClick={() => setLinkedIssue(null)}
+              disabled={Boolean(readonly)}
+              onClick={() => updateLinkedIssue(null)}
               className="ml-0.5 h-3.5 w-3.5 shrink-0 text-primary hover:bg-primary/15 hover:text-primary"
               aria-label="取消关联任务"
             >
@@ -1126,7 +1136,7 @@ export function ChannelComposer({
                               key={`${t.repo}#${t.number}`}
                               type="button"
                               onClick={() => {
-                                setLinkedIssue(t);
+                                updateLinkedIssue(t);
                                 setIssuePickerOpen(false);
                                 setIssuePickerQuery('');
                               }}
