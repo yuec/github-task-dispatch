@@ -121,20 +121,22 @@ export function SettingsDialog({
         <DialogHeader>
           <div className="flex min-w-0 items-center gap-2">
             <DialogTitle className="shrink-0">设置中心</DialogTitle>
-            {repoConfig ? (
-              <Badge variant="outline" className="min-w-0 truncate font-mono text-[11px]">
-                {repoConfig.repo}
-              </Badge>
-            ) : (
+            {effectiveTab === 'connection' || !repoConfig ? (
               <Badge variant="secondary" className="shrink-0 text-[10px]">
                 全局设置
+              </Badge>
+            ) : (
+              <Badge variant="outline" className="min-w-0 truncate font-mono text-[11px]">
+                {repoConfig.repo}
               </Badge>
             )}
           </div>
           <DialogDescription>
-            {repoConfig
-              ? '按模块管理仓库配置、账户渠道与全局会话策略'
-              : '未打开仓库，当前仅可配置全局账户与会话策略'}
+            {effectiveTab === 'connection'
+              ? '全局宿主连接、配对与网络诊断（覆盖本机全部托管仓库）'
+              : repoConfig
+                ? '按模块管理仓库配置、账户渠道与全局会话策略'
+                : '未打开仓库，当前仅可配置全局账户与会话策略'}
           </DialogDescription>
         </DialogHeader>
 

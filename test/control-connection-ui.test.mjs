@@ -1039,5 +1039,237 @@ test('Issue #324 AC-1..AC-3: ThinClientScopePlaceholder renders revoked state wi
   setupMount.unmount();
 });
 
+test('Issue #327 AC-1..AC-3: SettingsDialog connection badge, ControlCenterCard global pairing copy, and MISSING_REPOS_ON_CENTER cancel label by isThinClient', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react';
+     export { ToastProvider } from '@/components/ui/toaster';
+     export { TooltipProvider } from '@/components/ui/tooltip';
+     export { SettingsDialog } from '@/components/settings/SettingsDialog';
+     export { ControlCenterCard } from '@/components/settings/ControlCenterCard';
+     export { ThinClientPairCard } from '@/components/settings/ThinClientPairCard';`
+  );
+
+  // AC-1: SettingsDialog shows repo badge on repo/accounts tabs, 全局设置 on connection tab, and restores repo badge when switching back
+  const dlgBaseProps = {
+    open: true,
+    activeTab: 'repo',
+    controlMode: 'control',
+    connectionState: 'online',
+    repoConfig: {
+      id: 'repo:acme/app',
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'acme/app',
+      alias: 'app',
+      localPath: '/tmp/app',
+      enabled: true,
+      factoryConfigPath: 'factory/config.json',
+      allowSelfWakeMarkers: true,
+      githubAccountId: '',
+    },
+    subscriptions: [],
+    globalConfig: { repos: [], subscriptions: [], dispatchEnabled: false },
+    callUiTool: async () => ({ ok: true }),
+    onStateUpdated: () => {},
+    onClose: () => {},
+    onOpenFactoryInit: () => {},
+    onDeleteRepo: async () => {},
+  };
+
+  const dlg = ui.__mount(
+    (p) =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.SettingsDialog, p))
+      ),
+    dlgBaseProps
+  );
+  t.after(() => dlg.unmount());
+
+  const getHeaderText = () => {
+    const titleNode = dlg.findAll((n) => n.tag === 'h2' && /设置中心/.test(dlg.textOf(n)))[0];
+    return titleNode?.parent?.parent ? dlg.textOf(titleNode.parent.parent) : dlg.textOf();
+  };
+
+  assert.match(getHeaderText(), /acme\/app/);
+  assert.match(getHeaderText(), /按模块管理仓库配置/);
+  assert.equal(/全局设置/.test(getHeaderText()), false);
+
+  dlg.update({ ...dlgBaseProps, activeTab: 'accounts' });
+  assert.match(getHeaderText(), /acme\/app/);
+  assert.equal(/全局设置/.test(getHeaderText()), false);
+
+  dlg.update({ ...dlgBaseProps, activeTab: 'connection' });
+  const connHeaderText = getHeaderText();
+  assert.match(connHeaderText, /全局设置/);
+  assert.match(connHeaderText, /全局宿主连接、配对与网络诊断（覆盖本机全部托管仓库）/);
+  assert.equal(/acme\/app/.test(connHeaderText), false, 'Connection tab header must not show single repo badge');
+
+  dlg.update({ ...dlgBaseProps, activeTab: 'repo' });
+  assert.match(getHeaderText(), /acme\/app/);
+  assert.equal(/全局设置/.test(getHeaderText()), false);
+
+  // Boundary: no active repoConfig on session vs connection tabs
+  dlg.update({ ...dlgBaseProps, repoConfig: null, activeTab: 'session' });
+  assert.match(getHeaderText(), /全局设置/);
+  assert.match(getHeaderText(), /未打开仓库，当前仅可配置全局账户与会话策略/);
+  dlg.update({ ...dlgBaseProps, repoConfig: null, activeTab: 'connection' });
+  assert.match(getHeaderText(), /全局设置/);
+  assert.match(getHeaderText(), /全局宿主连接、配对与网络诊断（覆盖本机全部托管仓库）/);
+
+  // AC-2: ControlCenterCard highlights global host pairing code and scopeKey isolation
+  const ccMount = ui.__mount(
+    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ControlCenterCard, p)),
+    {
+      baseId: 'cc-327',
+      open: true,
+      isOffline: false,
+      isReadonly: false,
+      isThinClient: false,
+      isCenterRunning: true,
+      controlRuntime: {
+        listening: true,
+        url: 'https://192.168.1.10:9443',
+        host: '0.0.0.0',
+        port: 9443,
+        pid: 101,
+        mode: 'standalone-control',
+        nodeId: 'node:1111222233334444',
+        instanceBootId: 'boot-327',
+        pubKeyFp: FAKE_FP,
+        displayName: 'Center 327',
+        lastError: '',
+      },
+      scope: 'lan',
+      scopeSyncHint: '',
+      toggling: false,
+      errorMsg: '',
+      pairedPeersCount: 0,
+      inFlightRef: { current: false },
+      mountedRef: { current: true },
+      openRef: { current: true },
+      callUiTool: async (name) => {
+        if (name === 'ui_control_peers_list') return { ok: true, peers: [] };
+        if (name === 'ui_control_pair_create') {
+          return {
+            ok: true,
+            voucherId: 'v-327',
+            url: 'https://192.168.1.10:9443',
+            candidateUrls: ['https://192.168.1.10:9443'],
+            pubKeyFp: FAKE_FP,
+            pairingCode: FAKE_PAIR_CODE,
+            expiresAt: Date.now() + 300_000,
+          };
+        }
+        return { ok: true };
+      },
+      onStateUpdated: () => {},
+      onScopeChange: () => {},
+      onExecuteToggleServer: async () => true,
+      onClearServerError: () => {},
+      onSetServerError: () => {},
+      formatControlFailureMessage: (r, fb) => r?.error || fb,
+      formatShortFp: (fp) => String(fp || '').slice(0, 8),
+    }
+  );
+  t.after(() => ccMount.unmount());
+
+  await new Promise((r) => setTimeout(r, 15));
+  ccMount.settle();
+  assert.match(ccMount.textOf(), /全局宿主一次性配对码/);
+  ccMount.clickElement(findButtonByText(ccMount, /^生成配对码$/));
+  await new Promise((r) => setTimeout(r, 15));
+  ccMount.settle();
+  const ccText = ccMount.textOf();
+  assert.match(ccText, /全局宿主配对码（5 分钟有效）/);
+  assert.match(ccText, /一次配对覆盖本中心全部托管仓库；各仓库数据仍按 scopeKey 严格隔离/);
+  const ccInput = ccMount.findAll((n) => n.tag === 'input' && n.props?.readOnly)[0];
+  assert.equal(ccInput?.props?.['aria-label'], '全局宿主配对码');
+
+  // AC-3: ThinClientPairCard MISSING_REPOS_ON_CENTER distinguishes standalone vs re-pair cancel label
+  const makePairProps = (isThinClient) => ({
+    baseId: isThinClient ? 'tc-repair' : 'tc-standalone',
+    open: true,
+    isOffline: false,
+    isReadonly: false,
+    isThinClient,
+    centerNodeId: isThinClient ? 'node:aaaa1111bbbb2222' : '',
+    inFlightRef: { current: false },
+    mountedRef: { current: true },
+    callUiTool: async (name) => {
+      if (name === 'ui_control_pair_accept') {
+        return {
+          ok: false,
+          code: 'MISSING_REPOS_ON_CENTER',
+          pairingAccepted: true,
+          url: 'https://192.168.1.20:49889',
+          pubKeyFp: FAKE_FP,
+          centerNodeId: 'node:9999888877776666',
+          centerDisplayName: 'Remote Center',
+          controlEpoch: 4,
+          missingScopeKeys: ['github.com|default|acme/alpha', 'github.com|default|acme/beta'],
+          missingCount: 2,
+        };
+      }
+      return { ok: true };
+    },
+    onStateUpdated: () => {},
+    onPairSuccess: async () => {},
+    onDisconnectSuccess: () => {},
+    formatControlFailureMessage: (r, fb) => r?.error || fb,
+    sanitizeMessageSecret: (msg) => msg,
+    formatShortFp: (fp) => String(fp || '').slice(0, 8),
+  });
+
+  // Standalone (isThinClient=false) -> cancel button says 保留当前单机模式
+  const standalonePair = ui.__mount(
+    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ThinClientPairCard, p)),
+    makePairProps(false)
+  );
+  t.after(() => standalonePair.unmount());
+  standalonePair.changeValue(standalonePair.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
+  standalonePair.submitForm(standalonePair.findAll((n) => n.tag === 'form')[0]);
+  await new Promise((r) => setTimeout(r, 15));
+  standalonePair.settle();
+  const standaloneText = standalonePair.textOf();
+  assert.match(standaloneText, /配对作用于整个宿主（各仓库数据仍按 scopeKey 隔离）；接入后侧栏将显示 Center 托管的仓库列表/);
+  assert.match(standaloneText, /github\.com\|default\|acme\/alpha/);
+  assert.match(standaloneText, /github\.com\|default\|acme\/beta/);
+  assert.ok(findButtonByText(standalonePair, /^保留当前单机模式$/));
+  assert.equal(findButtonByText(standalonePair, /^取消切换$/), undefined);
+  assert.ok(findButtonByText(standalonePair, /^仍要切换$/));
+
+  // Re-pairing (isThinClient=true) -> cancel button says 取消切换 (must NOT say 保留当前单机模式)
+  const repairCalls = [];
+  const repairMount = ui.__mount(
+    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ThinClientPairCard, p)),
+    {
+      ...makePairProps(true),
+      callUiTool: async (name, args) => {
+        repairCalls.push({ name, args });
+        return makePairProps(true).callUiTool(name, args);
+      },
+    }
+  );
+  t.after(() => repairMount.unmount());
+  repairMount.changeValue(repairMount.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
+  repairMount.submitForm(repairMount.findAll((n) => n.tag === 'form')[0]);
+  await new Promise((r) => setTimeout(r, 15));
+  repairMount.settle();
+  const repairText = repairMount.textOf();
+  assert.match(repairText, /配对作用于整个宿主（各仓库数据仍按 scopeKey 隔离）；接入后侧栏将显示 Center 托管的仓库列表/);
+  assert.match(repairText, /github\.com\|default\|acme\/alpha/);
+  assert.equal(/保留当前单机模式/.test(repairText), false, 'Re-pairing Thin Client modal must NOT show 保留当前单机模式');
+  const cancelSwitchBtn = findButtonByText(repairMount, /^取消切换$/);
+  assert.ok(cancelSwitchBtn, 'Re-pairing modal cancel button must say 取消切换');
+  assert.ok(findButtonByText(repairMount, /^仍要切换$/));
+
+  // Clicking 取消切换 closes the modal cleanly without calling confirmMissingRepos
+  repairMount.clickElement(cancelSwitchBtn);
+  assert.equal(/Center 缺少部分本地仓库/.test(repairMount.textOf()), false);
+  assert.equal(repairCalls.some((c) => c.args?.confirmMissingRepos), false);
+});
+
 
 

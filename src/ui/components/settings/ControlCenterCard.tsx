@@ -347,7 +347,7 @@ export function ControlCenterCard({
           </div>
           <CardDescription className="text-[11px]">
             {isCenterRunning
-              ? '本机已作为 Control 中心监听请求，可生成一次性配对码供其他设备接入。'
+              ? '本机已作为 Control 中心监听请求，可生成全局宿主一次性配对码供其他设备接入（覆盖本中心全部托管仓库，数据仍按 scopeKey 隔离）。'
               : '默认一键启动即可作为中心协调其他设备；局域网设备接入请选择 0.0.0.0。'}
           </CardDescription>
         </CardHeader>
@@ -468,11 +468,14 @@ export function ControlCenterCard({
               {activePair && (
                 <div className="space-y-2 rounded-md border border-border p-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    <span className="text-[11px] font-medium">一次性配对码（5 分钟有效）</span>
+                    <span className="text-[11px] font-medium">全局宿主配对码（5 分钟有效）</span>
                     <Badge variant="info" className="font-mono text-[10px]">
                       剩余 {formatCountdown(activePair.expiresAt, nowMs)}
                     </Badge>
                   </div>
+                  <p className="text-[10px] text-muted-foreground">
+                    一次配对覆盖本中心全部托管仓库；各仓库数据仍按 scopeKey 严格隔离。
+                  </p>
 
                   {activePair.switchedUrl && (
                     <p className="text-[10px] text-sky-700 dark:text-sky-300">
@@ -529,7 +532,7 @@ export function ControlCenterCard({
                       ref={pairCodeInputRef}
                       readOnly
                       value={activePair.pairingCode}
-                      aria-label="一次性配对码"
+                      aria-label="全局宿主配对码"
                       aria-invalid={Boolean(copyError)}
                       onFocus={(e) => e.currentTarget.select()}
                       className={`h-7 min-w-0 flex-1 font-mono text-[11px] ${
