@@ -389,6 +389,8 @@ test('AC-2: ControlCenterCard writes activePair.pairingCode on writeText success
   m.clickElement(genBtn);
   await new Promise((r) => setTimeout(r, 15));
   m.settle();
+  assert.match(m.textOf(), /全局宿主配对码（5 分钟有效）/);
+  assert.match(m.textOf(), /各仓库数据仍按 scopeKey 严格隔离/);
 
   // Failure path: writeText rejects and document is undefined -> selects input & shows Cmd+C guidance, never 已复制
   const copyBtnBefore = m.findAll((n) => n.tag === 'button' && /^复制$/.test(m.textOf(n)))[0];

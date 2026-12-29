@@ -455,7 +455,7 @@ export function ThinClientPairCard({
             <AlertDialogTitle>Center 缺少部分本地仓库</AlertDialogTitle>
             <AlertDialogDescription>
               Center（{missingReposConfirm?.centerDisplayName || formatShortFp(missingReposConfirm?.centerNodeId)}）未配置以下{' '}
-              {missingReposConfirm?.missingCount ?? 0} 个本地已启用仓库。本机已完成 Center 侧信任注册；若取消或重试，须先在 Center 撤销本节点后才能使用新配对码。
+              {missingReposConfirm?.missingCount ?? 0} 个本地已启用仓库。配对作用于整个宿主（各仓库数据仍按 scopeKey 隔离）；接入后侧栏将显示 Center 托管的仓库列表。本机已完成 Center 侧信任注册；若取消或重试，须先在 Center 撤销本节点后才能使用新配对码。
             </AlertDialogDescription>
           </AlertDialogHeader>
 
@@ -480,7 +480,7 @@ export function ThinClientPairCard({
               disabled={confirmingMissingRepos}
               onClick={() => setMissingReposConfirm(null)}
             >
-              保留当前单机模式
+              {isThinClient ? '取消切换' : '保留当前单机模式'}
             </AlertDialogCancel>
             <AlertDialogAction
               disabled={confirmingMissingRepos}
