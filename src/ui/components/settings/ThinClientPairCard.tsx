@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Eye, EyeOff, Link2, Unplug, X } from 'lucide-react';
+import { AlertTriangle, Eye, EyeOff, Link2, RefreshCw, Unplug, X } from 'lucide-react';
 import type { AppState } from '@/types';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
@@ -20,6 +20,14 @@ import { Label } from '@/components/ui/label';
 import { Spinner } from '@/components/ui/spinner';
 import { useToast } from '@/components/ui/toaster';
 
+export interface PendingPairResume {
+  url: string;
+  pubKeyFp: string;
+  centerNodeId: string;
+  controlEpoch: number;
+  centerDisplayName: string;
+}
+
 export interface MissingReposConfirmation {
   url: string;
   pubKeyFp: string;
@@ -38,6 +46,8 @@ export interface ThinClientPairCardProps {
   isReadonly: boolean;
   canEditLocalConnection?: boolean;
   isThinClient: boolean;
+  isCenterRunning?: boolean;
+  localCenterStartedSeq?: number;
   centerNodeId: string;
   inFlightRef: React.MutableRefObject<boolean>;
   mountedRef: React.MutableRefObject<boolean>;
@@ -146,6 +156,8 @@ export function ThinClientPairCard({
   isReadonly,
   canEditLocalConnection,
   isThinClient,
+  isCenterRunning = false,
+  localCenterStartedSeq = 0,
   centerNodeId,
   inFlightRef,
   mountedRef,
@@ -162,22 +174,24 @@ export function ThinClientPairCard({
   const [pairingCode, setPairingCode] = React.useState('');
   const [showPairingCode, setShowPairingCode] = React.useState(false);
   const [pairing, setPairing] = React.useState(false);
+  const [resuming, setResuming] = React.useState(false);
   const [disconnecting, setDisconnecting] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState('');
-  const [trustRegisteredNotice, setTrustRegisteredNotice] = React.useState('');
+  const [pendingResume, setPendingResume] = React.useState<PendingPairResume | null>(null);
   const [missingReposConfirm, setMissingReposConfirm] = React.useState<MissingReposConfirmation | null>(
     null
   );
   const [confirmingMissingRepos, setConfirmingMissingRepos] = React.useState(false);
   const [disconnectOpen, setDisconnectOpen] = React.useState(false);
   const pairingInputRef = React.useRef<HTMLInputElement | null>(null);
+  const prevCenterRunningRef = React.useRef(isCenterRunning);
 
   React.useEffect(() => {
     if (!open) {
       setPairingCode('');
       setShowPairingCode(false);
       setErrorMsg('');
-      setTrustRegisteredNotice('');
+      setPendingResume(null);
       setMissingReposConfirm(null);
       setDisconnectOpen(false);
     }
@@ -188,6 +202,86 @@ export function ThinClientPairCard({
       setDisconnectOpen(false);
     }
   }, [isThinClient]);
+
+  React.useEffect(() => {
+    if (localCenterStartedSeq > 0) {
+      setPendingResume(null);
+      setMissingReposConfirm(null);
+    }
+  }, [localCenterStartedSeq]);
+
+  React.useEffect(() => {
+    if (isCenterRunning && !prevCenterRunningRef.current) {
+      setPendingResume(null);
+      setMissingReposConfirm(null);
+    }
+    prevCenterRunningRef.current = isCenterRunning;
+  }, [isCenterRunning]);
+
+  const buildPendingResume = (res: any, fallback?: PendingPairResume | null): PendingPairResume | null => {
+    const url = String(res?.url || fallback?.url || '').trim();
+    const pubKeyFp = String(res?.pubKeyFp || fallback?.pubKeyFp || '').trim();
+    if (!url || !pubKeyFp) return null;
+    return {
+      url,
+      pubKeyFp,
+      centerNodeId: String(res?.centerNodeId || fallback?.centerNodeId || ''),
+      controlEpoch: Number(res?.controlEpoch || fallback?.controlEpoch || 1),
+      centerDisplayName: String(res?.centerDisplayName || fallback?.centerDisplayName || ''),
+    };
+  };
+
+  const applyPairAcceptedOutcome = async (
+    res: any,
+    submittedSecret = '',
+    resumeFallback: PendingPairResume | null = null
+  ) => {
+    if (res?.pairingAccepted === true) {
+      setPairingCode('');
+      const nextResume = buildPendingResume(res, resumeFallback);
+      if (nextResume) setPendingResume(nextResume);
+    }
+
+    if (res?.ok === true) {
+      setPairingCode('');
+      setErrorMsg('');
+      setPendingResume(null);
+      setMissingReposConfirm(null);
+      await onPairSuccess(res);
+      toast({ title: '已配对并接入 Control 中心' });
+      return;
+    }
+
+    if (res?.code === 'MISSING_REPOS_ON_CENTER') {
+      setErrorMsg('');
+      const missingList = Array.isArray(res.missingScopeKeys) ? res.missingScopeKeys : [];
+      const resolvedResume = buildPendingResume(res, resumeFallback);
+      setMissingReposConfirm({
+        url: resolvedResume?.url || String(res.url || ''),
+        pubKeyFp: resolvedResume?.pubKeyFp || String(res.pubKeyFp || ''),
+        controlEpoch: resolvedResume?.controlEpoch || Number(res.controlEpoch || 1),
+        centerNodeId: resolvedResume?.centerNodeId || String(res.centerNodeId || ''),
+        centerDisplayName: resolvedResume?.centerDisplayName || String(res.centerDisplayName || ''),
+        missingScopeKeys: missingList,
+        missingCount: Number(res.missingCount ?? missingList.length),
+        confirmError: '',
+      });
+      return;
+    }
+
+    const code = String(res?.code || '').trim();
+    if (resumeFallback && (code === 'PEER_REVOKED' || code === 'NODE_NOT_PAIRED' || res?.pairingAccepted === false)) {
+      setPendingResume(null);
+      setMissingReposConfirm(null);
+      setErrorMsg(
+        `当前节点已被 Center 撤销或未完成配对（${code || 'NODE_NOT_PAIRED'}），已清除待续接状态，请在 Center 重新生成配对码后再次配对。`
+      );
+      return;
+    }
+
+    const rawErr = formatControlFailureMessage(res, '配对接入失败');
+    setErrorMsg(formatPairingCodeFailure(rawErr, submittedSecret, sanitizeMessageSecret, showPairingCode));
+  };
 
   const handlePairSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -204,41 +298,7 @@ export function ThinClientPairCard({
     try {
       const res = await callUiTool('ui_control_pair_accept', { pairingCode: trimmed });
       if (!mountedRef.current) return;
-
-      if (res?.pairingAccepted === true) {
-        setPairingCode('');
-        setTrustRegisteredNotice(
-          '本机已完成 Center 侧信任注册（若取消或重试，须先在 Center 撤销该节点后才能使用新配对码）。'
-        );
-      }
-
-      if (res?.ok === true) {
-        setPairingCode('');
-        setErrorMsg('');
-        setTrustRegisteredNotice('');
-        setMissingReposConfirm(null);
-        await onPairSuccess(res);
-        toast({ title: '已配对并接入 Control 中心' });
-        return;
-      }
-
-      if (res?.code === 'MISSING_REPOS_ON_CENTER') {
-        const missingList = Array.isArray(res.missingScopeKeys) ? res.missingScopeKeys : [];
-        setMissingReposConfirm({
-          url: String(res.url || ''),
-          pubKeyFp: String(res.pubKeyFp || ''),
-          controlEpoch: Number(res.controlEpoch || 1),
-          centerNodeId: String(res.centerNodeId || ''),
-          centerDisplayName: String(res.centerDisplayName || ''),
-          missingScopeKeys: missingList,
-          missingCount: Number(res.missingCount ?? missingList.length),
-          confirmError: '',
-        });
-        return;
-      }
-
-      const rawErr = formatControlFailureMessage(res, '配对接入失败');
-      setErrorMsg(formatPairingCodeFailure(rawErr, trimmed, sanitizeMessageSecret, showPairingCode));
+      await applyPairAcceptedOutcome(res, trimmed, null);
     } catch (err: any) {
       if (!mountedRef.current) return;
       setErrorMsg(
@@ -253,6 +313,36 @@ export function ThinClientPairCard({
       inFlightRef.current = false;
       if (mountedRef.current) setPairing(false);
     }
+  };
+
+  const handleResumePair = async () => {
+    if (!canEditLocal || !pendingResume || inFlightRef.current) return;
+    const target = pendingResume;
+    inFlightRef.current = true;
+    setResuming(true);
+    setErrorMsg('');
+    try {
+      const res = await callUiTool('ui_control_pair_accept', {
+        url: target.url,
+        pubKeyFp: target.pubKeyFp,
+        controlEpoch: target.controlEpoch,
+        resumeAfterPair: true,
+      });
+      if (!mountedRef.current) return;
+      await applyPairAcceptedOutcome(res, '', target);
+    } catch (err: any) {
+      if (!mountedRef.current) return;
+      setErrorMsg(sanitizeMessageSecret(err?.message || '续接核对失败，请重试', ''));
+    } finally {
+      inFlightRef.current = false;
+      if (mountedRef.current) setResuming(false);
+    }
+  };
+
+  const handleClearPendingResume = () => {
+    setPendingResume(null);
+    setErrorMsg('');
+    pairingInputRef.current?.focus?.();
   };
 
   const handleConfirmMissingRepos = async () => {
@@ -271,11 +361,15 @@ export function ThinClientPairCard({
       if (res?.ok === true) {
         setPairingCode('');
         setErrorMsg('');
-        setTrustRegisteredNotice('');
+        setPendingResume(null);
         setMissingReposConfirm(null);
         await onPairSuccess(res);
         toast({ title: '已配对并接入 Control 中心' });
         return;
+      }
+      const code = String(res?.code || '').trim();
+      if (code === 'PEER_REVOKED' || code === 'NODE_NOT_PAIRED') {
+        setPendingResume(null);
       }
       const msg = formatControlFailureMessage(res, '确认切换 Thin Client 失败');
       setMissingReposConfirm((prev) => (prev ? { ...prev, confirmError: msg } : null));
@@ -305,7 +399,7 @@ export function ThinClientPairCard({
         setErrorMsg(formatControlFailureMessage(res, '断开 Thin Client 失败'));
         return;
       }
-      setTrustRegisteredNotice('');
+      setPendingResume(null);
       onDisconnectSuccess();
       toast({ title: '已断开 Thin Client，返回单机模式' });
     } catch (err: any) {
@@ -346,10 +440,37 @@ export function ThinClientPairCard({
             </Alert>
           )}
 
-          {trustRegisteredNotice && (
+          {pendingResume && (
             <Alert variant="warning" className="py-2">
-              <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
-                {trustRegisteredNotice}
+              <AlertTriangle />
+              <AlertDescription className="min-w-0 flex-1 space-y-2 text-[11px] [overflow-wrap:anywhere]">
+                <div>
+                  本机已完成 Center 侧信任注册（
+                  {pendingResume.centerDisplayName || formatShortFp(pendingResume.centerNodeId) || pendingResume.url}
+                  ），无需去 Center 撤销；可直接继续完成仓库核对并切换，或清除后使用新配对码。
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    disabled={!canEditLocal || pairing || resuming || disconnecting || confirmingMissingRepos}
+                    onClick={() => void handleResumePair()}
+                    className="shrink-0"
+                  >
+                    {resuming ? <Spinner className="h-3 w-3" /> : <RefreshCw className="h-3 w-3" />}
+                    <span>{resuming ? '续接核对中...' : '继续完成切换'}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={!canEditLocal || pairing || resuming || disconnecting || confirmingMissingRepos}
+                    onClick={handleClearPendingResume}
+                    className="shrink-0"
+                  >
+                    <span>清除并重来</span>
+                  </Button>
+                </div>
               </AlertDescription>
             </Alert>
           )}
@@ -364,7 +485,7 @@ export function ThinClientPairCard({
                   type={showPairingCode ? 'text' : 'password'}
                   autoComplete="off"
                   value={pairingCode}
-                  disabled={!canEditLocal || pairing || disconnecting}
+                  disabled={!canEditLocal || pairing || resuming || disconnecting}
                   onChange={(e) => setPairingCode(e.target.value)}
                   placeholder="gtd-pair://v1/..."
                   className="min-w-0 flex-1 font-mono"
@@ -376,7 +497,7 @@ export function ThinClientPairCard({
                   aria-label={showPairingCode ? '隐藏配对码' : '显示配对码'}
                   title={showPairingCode ? '隐藏配对码' : '显示配对码'}
                   aria-pressed={showPairingCode}
-                  disabled={!canEditLocal || pairing || disconnecting}
+                  disabled={!canEditLocal || pairing || resuming || disconnecting}
                   onClick={() => setShowPairingCode((prev) => !prev)}
                   className="h-8 w-8 shrink-0"
                 >
@@ -389,7 +510,7 @@ export function ThinClientPairCard({
                     variant="outline"
                     aria-label="清空配对码"
                     title="清空配对码"
-                    disabled={!canEditLocal || pairing || disconnecting}
+                    disabled={!canEditLocal || pairing || resuming || disconnecting}
                     onClick={() => {
                       setPairingCode('');
                       setErrorMsg('');
@@ -415,7 +536,7 @@ export function ThinClientPairCard({
                   type="button"
                   size="xs"
                   variant="outline"
-                  disabled={!canEditLocal || pairing || disconnecting}
+                  disabled={!canEditLocal || pairing || resuming || disconnecting}
                   onClick={() => setDisconnectOpen(true)}
                   className="shrink-0"
                 >
@@ -431,7 +552,7 @@ export function ThinClientPairCard({
               <Button
                 type="submit"
                 size="sm"
-                disabled={!canEditLocal || pairing || disconnecting || !pairingCode.trim()}
+                disabled={!canEditLocal || pairing || resuming || disconnecting || !pairingCode.trim()}
                 className="shrink-0"
               >
                 {pairing ? <Spinner className="h-3 w-3" /> : <Link2 className="h-3 w-3" />}
@@ -455,7 +576,7 @@ export function ThinClientPairCard({
             <AlertDialogTitle>Center 缺少部分本地仓库</AlertDialogTitle>
             <AlertDialogDescription>
               Center（{missingReposConfirm?.centerDisplayName || formatShortFp(missingReposConfirm?.centerNodeId)}）未配置以下{' '}
-              {missingReposConfirm?.missingCount ?? 0} 个本地已启用仓库。配对作用于整个宿主（各仓库数据仍按 scopeKey 隔离）；接入后侧栏将显示 Center 托管的仓库列表。本机已完成 Center 侧信任注册；若取消或重试，须先在 Center 撤销本节点后才能使用新配对码。
+              {missingReposConfirm?.missingCount ?? 0} 个本地已启用仓库。配对作用于整个宿主（各仓库数据仍按 scopeKey 隔离）；接入后侧栏将显示 Center 托管的仓库列表。本机已完成 Center 侧信任注册；若暂时取消，稍后可直接点击「继续完成切换」重跑仓库核对，无需去 Center 撤销本节点。
             </AlertDialogDescription>
           </AlertDialogHeader>
 

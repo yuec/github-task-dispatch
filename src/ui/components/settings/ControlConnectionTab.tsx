@@ -274,6 +274,7 @@ export function ControlConnectionTab({
   const [serverErrorMsg, setServerErrorMsg] = React.useState('');
   const [standaloneControlAlert, setStandaloneControlAlert] = React.useState('');
   const [postPairRefreshWarning, setPostPairRefreshWarning] = React.useState('');
+  const [localCenterStartedSeq, setLocalCenterStartedSeq] = React.useState(0);
 
   const mountedRef = React.useRef(true);
   const openRef = React.useRef(open);
@@ -407,6 +408,7 @@ export function ControlConnectionTab({
       setScopeSyncHint('');
       if (enabled) {
         setStandaloneControlAlert('');
+        setLocalCenterStartedSeq((seq) => seq + 1);
         toast({ title: 'Control 中心已启动' });
       } else {
         toast({ title: '已停止 Control 中心' });
@@ -680,6 +682,8 @@ export function ControlConnectionTab({
         isReadonly={isRemoteReadonly}
         canEditLocalConnection={isLocalConnectionEditable}
         isThinClient={isThinClient}
+        isCenterRunning={isCenterRunning}
+        localCenterStartedSeq={localCenterStartedSeq}
         centerNodeId={centerNodeId}
         inFlightRef={inFlightRef}
         mountedRef={mountedRef}

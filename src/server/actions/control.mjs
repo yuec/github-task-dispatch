@@ -304,16 +304,25 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
       description: 'Pair this host with a Control Center and verify repository scope overlap.',
       inputSchema: {
         pairingCode: z.string().optional(), url: z.string().optional(), voucherId: z.string().optional(), token: z.string().optional(),
-        pubKeyFp: z.string().optional(), displayName: z.string().optional(), confirmMissingRepos: z.boolean().optional(), controlEpoch: z.number().int().positive().optional(),
+        pubKeyFp: z.string().optional(), displayName: z.string().optional(), confirmMissingRepos: z.boolean().optional(),
+        resumeAfterPair: z.boolean().optional(), controlEpoch: z.number().int().positive().optional(),
       },
       _meta: APP_ONLY_META,
     },
     async (args, extra) => {
       const confirmMissing = Boolean(args.confirmMissingRepos);
+      const resumeAfterPair = Boolean(args.resumeAfterPair);
+      const skipPairAccept = confirmMissing || resumeAfterPair;
       const explicitKeys = ['url', 'voucherId', 'token', 'pubKeyFp'].filter((k) => args[k] !== undefined);
       const secretList = [args.pairingCode, args.token];
       if (args.pairingCode !== undefined && explicitKeys.length > 0) {
         throw new Error(`pairingCode cannot be combined with explicit parameters (${explicitKeys.join(', ')})`);
+      }
+      if (resumeAfterPair) {
+        const forbiddenResumeKeys = ['pairingCode', 'token', 'voucherId'].filter((k) => args[k] !== undefined);
+        if (forbiddenResumeKeys.length > 0) {
+          throw new Error(`resumeAfterPair cannot be combined with ${forbiddenResumeKeys.join(', ')}`);
+        }
       }
 
       const clientDisplayName = validateControlDisplayName(args.displayName) || resolveDefaultControlDisplayName(hostAdapter);
@@ -325,7 +334,7 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
         url = normalizeEndpointUrlStrict(args.url, 'url');
         centerPubKeyFp = normalizeExpectedPubKeyFp(args.pubKeyFp, 'pubKeyFp');
         if (!centerPubKeyFp) throw new Error('pubKeyFp is required');
-        if (!confirmMissing) {
+        if (!skipPairAccept) {
           voucherId = String(args.voucherId || '').trim();
           pairingToken = String(args.token || '').trim();
           if (!voucherId) throw new Error('voucherId is required');
@@ -335,13 +344,18 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
 
       const localScopeKeys = collectEnabledLocalScopeKeys(loadConfig());
       const dataDir = getDataDir();
-      const identity = loadOrCreateNodeIdentity(dataDir);
       const centerNodeId = deriveNodeId(centerPubKeyFp);
       const failOut = (code, err, extraFields = {}) =>
         jsonToolResponse({ ok: false, code: String(code), error: sanitizeSecretText(err, secretList), ...extraFields });
 
       let controlEpoch = Number(args.controlEpoch || 1);
-      if (!confirmMissing) {
+      if (resumeAfterPair && !confirmMissing && !fs.existsSync(path.join(dataDir, 'identity', 'node.key'))) {
+        return failOut('NODE_NOT_PAIRED', 'Local node identity is missing; pair again with a new pairing code.', {
+          pairingAccepted: false, centerNodeId, controlEpoch, centerDisplayName, url, pubKeyFp: centerPubKeyFp,
+        });
+      }
+      const identity = loadOrCreateNodeIdentity(dataDir);
+      if (!skipPairAccept) {
         const tsMs = Date.now();
         const nonce = crypto.randomBytes(16).toString('hex');
         const signature = signPairingProof({ voucherId, centerNodeId, nodeId: identity.nodeId, pubKeyFp: identity.pubKeyFp, tsMs, nonce, privKeyPem: identity.privKeyPem });
@@ -367,7 +381,13 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
         return failOut(err?.code || 'SCOPES_CHECK_FAILED', err?.message || err, { pairingAccepted: !confirmMissing, centerNodeId, controlEpoch, centerDisplayName, url, pubKeyFp: centerPubKeyFp });
       }
       if (!scopeCheckRes.ok) {
-        return failOut(scopeCheckRes.code, scopeCheckRes.error, { pairingAccepted: !confirmMissing, centerNodeId, controlEpoch, centerDisplayName, url, pubKeyFp: centerPubKeyFp });
+        const rawCode = String(scopeCheckRes.code || 'SCOPES_CHECK_FAILED');
+        const isUnpaired = rawCode === 'PEER_REVOKED' || rawCode === 'NODE_NOT_PAIRED' || rawCode === 'UNTRUSTED_PEER';
+        const outCode = rawCode === 'UNTRUSTED_PEER' ? 'NODE_NOT_PAIRED' : rawCode;
+        return failOut(outCode, scopeCheckRes.error, {
+          pairingAccepted: !confirmMissing && !isUnpaired,
+          centerNodeId, controlEpoch, centerDisplayName, url, pubKeyFp: centerPubKeyFp,
+        });
       }
       if (!confirmMissing && scopeCheckRes.missingScopeKeys.length > 0) {
         return jsonToolResponse({
