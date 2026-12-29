@@ -19,6 +19,7 @@ import { createScopesCheckHandler } from './scopes-check.mjs';
 import { registerControlChannelRoutes } from './channel-routes.mjs';
 import { registerControlMutationRoutes } from './mutations.mjs';
 import { createControlAutoPromoter } from './pending-rebind-routes.mjs';
+import { registerControlRepoRoutes } from './repo-routes.mjs';
 import { setupControlSessionLiveness } from './session-liveness.mjs';
 import { buildSanitizedDirectoryProjection, buildSanitizedScopeProjection, readControlConfig, sanitizeProjectionText } from './state-projection.mjs';
 import { CONTROL_ENVELOPE_HEADER } from './tls-pin.mjs';
@@ -554,6 +555,7 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
     centerLivenessProbe, autoPromoter, onRebindSettled,
   });
   registerControlChannelRoutes(routeTable, { ...routeDeps, getLivenessSnapshotFresh: liveness ? () => liveness.refresh({ force: true }) : null });
+  registerControlRepoRoutes(routeTable, routeDeps);
 
   const extraEntries = routes instanceof Map ? [...routes.entries()] : Object.entries(routes || {});
   for (const [rawKey, entry] of extraEntries) {
