@@ -39,6 +39,7 @@ import {
 } from '@/lib/status';
 import { formatElapsedDuration } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
+import type { UnbindConfirmContext } from '@/lib/per-role-bind-guard';
 import { DeskConfirmDialogs, DeskMoreMenu } from '@/components/TeamOfficeMenu';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -53,6 +54,7 @@ export interface OfficeActions {
   controlOnline?: boolean;
   isThinClient?: boolean;
   conversationTitles?: Record<string, string>;
+  unbindContext?: UnbindConfirmContext;
   pendingRebinds?: PendingRebindRecord[];
   identifying?: boolean;
   onOpenTeam?: () => void;
@@ -778,6 +780,7 @@ export function TeamOffice(props: OfficeProps) {
         pendingSwitch={pendingSwitch}
         pendingUnbind={pendingUnbind}
         conversationTitles={props.conversationTitles}
+        unbindContext={props.unbindContext}
         onClearSwitch={() => setPendingSwitch(null)}
         onClearUnbind={() => setPendingUnbind(null)}
         onConfirmSwitch={(pair) => {

@@ -1,9 +1,36 @@
-import type { RoleKind, RouteMode } from '@/types';
+import type {
+  EphemeralSessionCleanupMode,
+  HostAdapterInfo,
+  HostRuntimeItem,
+  RoleKind,
+  RouteMode,
+} from '@/types';
 
 export const REMOTE_REDACTED_NODE_LABEL = '远端节点（已脱敏）';
+export const DEFAULT_CENTER_HOST_LABEL = '本机默认宿主';
+export const CLEANUP_NONE_WARNING =
+  '当前宿主不支持自动归档或删除旧对话，需手动清理';
+export const CLEANUP_ARCHIVE_ONLY_DELETE_WARNING =
+  '当前宿主仅支持归档，不会自动删除旧对话';
 export const CONTROL_UNBIND_WARNING =
   '解绑后将暂停老板待办与 Control 渠道回复写权限，直至重新绑定。';
 export const PENDING_UNBIND_TOAST_DESC = '已加入待解绑队列，空闲后自动解除';
+
+export type CenterSessionCleanupCapability =
+  | 'archive-and-delete'
+  | 'archive-only'
+  | 'none'
+  | '';
+
+export interface UnbindConfirmContext {
+  centerNodeId?: string;
+  centerHostId?: string;
+  hostRuntimes?: HostRuntimeItem[];
+  availableHostAdapters?: HostAdapterInfo[];
+  hostInfo?: HostAdapterInfo | null;
+  isThinClient?: boolean;
+  ephemeralSessionCleanup?: EphemeralSessionCleanupMode | string;
+}
 
 export interface PerRoleBindGuardInput {
   role?: RoleKind;
@@ -38,6 +65,9 @@ export interface UnbindConfirmCopy {
   title: string;
   description: string;
   boundSummary: string;
+  resetTargetSummary: string;
+  cleanupPolicySummary: string;
+  cleanupWarning: string;
   controlWarning: string;
   confirmLabel: string;
   cancelLabel: string;
@@ -157,32 +187,192 @@ export function getPerRoleBindGuard(
   };
 }
 
+function cleanCleanupCapability(val: unknown): CenterSessionCleanupCapability {
+  const cap = cleanStr(val);
+  if (cap === 'archive-and-delete' || cap === 'archive-only' || cap === 'none') {
+    return cap;
+  }
+  return '';
+}
+
+function normalizeCleanupPolicy(val: unknown): EphemeralSessionCleanupMode {
+  const policy = cleanStr(val);
+  if (policy === 'delete' || policy === 'keep' || policy === 'archive') {
+    return policy;
+  }
+  return 'archive';
+}
+
+/**
+ * Resolve the authoritative `sessionCleanup` capability of the Center host without
+ * ever borrowing local `hostInfo` on a Thin Client.
+ */
+export function resolveCenterSessionCleanupCapability(
+  ctx: UnbindConfirmContext | null | undefined
+): CenterSessionCleanupCapability {
+  if (!ctx) return '';
+  const centerNodeId = cleanStr(ctx.centerNodeId);
+  const centerHostId = cleanStr(ctx.centerHostId);
+  const hostRuntimes = Array.isArray(ctx.hostRuntimes) ? ctx.hostRuntimes : [];
+  const adapters = Array.isArray(ctx.availableHostAdapters) ? ctx.availableHostAdapters : [];
+  const isThinClient = Boolean(ctx.isThinClient);
+
+  const matchedRuntime =
+    (centerNodeId
+      ? hostRuntimes.find((r) => cleanStr(r?.nodeId) === centerNodeId)
+      : undefined) ??
+    (centerHostId
+      ? hostRuntimes.find((r) => !cleanStr(r?.nodeId) && cleanStr(r?.hostId) === centerHostId)
+      : undefined);
+
+  const runtimeCap = cleanCleanupCapability(matchedRuntime?.capabilities?.sessionCleanup);
+  if (runtimeCap) return runtimeCap;
+
+  const lookupHostId = centerHostId || cleanStr(matchedRuntime?.hostId);
+  if (lookupHostId) {
+    const adapter = adapters.find((a) => cleanStr(a?.id) === lookupHostId);
+    const adapterCap = cleanCleanupCapability(adapter?.capabilities?.sessionCleanup);
+    if (adapterCap) return adapterCap;
+  }
+
+  if (!isThinClient && (!centerHostId || cleanStr(ctx.hostInfo?.id) === centerHostId)) {
+    const localCap = cleanCleanupCapability(ctx.hostInfo?.capabilities?.sessionCleanup);
+    if (localCap) return localCap;
+  }
+
+  return '';
+}
+
+function resolveCleanupDegradationWarning(
+  policy: EphemeralSessionCleanupMode,
+  cap: CenterSessionCleanupCapability
+): string {
+  if (policy === 'keep') return '';
+  if (cap === 'none') return CLEANUP_NONE_WARNING;
+  if (cap === 'archive-only' && policy === 'delete') return CLEANUP_ARCHIVE_ONLY_DELETE_WARNING;
+  return '';
+}
+
+/**
+ * Extract `UnbindConfirmContext` fields from `AppState`-like data.
+ */
+export function buildUnbindContextFromState(
+  state:
+    | {
+        centerNodeId?: string;
+        controlNodeId?: string;
+        centerHostId?: string;
+        hostRuntimes?: HostRuntimeItem[];
+        availableHostAdapters?: HostAdapterInfo[];
+        hostInfo?: HostAdapterInfo | null;
+        controlMode?: string;
+        config?: { ephemeralSessionCleanup?: EphemeralSessionCleanupMode | string } | null;
+      }
+    | null
+    | undefined
+): UnbindConfirmContext {
+  return {
+    centerNodeId: cleanStr(state?.centerNodeId) || cleanStr(state?.controlNodeId),
+    centerHostId: cleanStr(state?.centerHostId),
+    hostRuntimes: Array.isArray(state?.hostRuntimes) ? state.hostRuntimes : [],
+    availableHostAdapters: Array.isArray(state?.availableHostAdapters)
+      ? state.availableHostAdapters
+      : [],
+    hostInfo: state?.hostInfo ?? null,
+    isThinClient: state?.controlMode === 'thin-client',
+    ephemeralSessionCleanup: state?.config?.ephemeralSessionCleanup,
+  };
+}
+
 /**
  * Build unified confirmation dialog copy for `UnbindConfirmAlertDialog`.
  */
 export function buildUnbindConfirmCopy(
   target: PerRoleBindGuardInput | null | undefined,
-  opts: PerRoleBindGuardContext & {
-    isThisWindow?: boolean;
-    confirmLabel?: string;
-  } = {}
+  opts: PerRoleBindGuardContext &
+    UnbindConfirmContext & {
+      isThisWindow?: boolean;
+      confirmLabel?: string;
+    } = {}
 ): UnbindConfirmCopy {
   const label = cleanStr(target?.label ?? target?.name) || '该角色';
   const parts = resolveBoundSummaryParts(target, opts.conversationTitles);
   const isThisWindow = Boolean(opts.isThisWindow);
   const isControl = target?.role === 'control';
+  const isPoolMember = Boolean(cleanStr(target?.memberId)) || target?.routeMode === 'pool';
   const defaultConfirm =
-    target?.routeMode === 'per-role' && !isThisWindow ? '确认解绑' : '确认解除';
+    !isPoolMember && target?.routeMode === 'per-role' && !isThisWindow ? '确认解绑' : '确认解除';
+
+  if (isControl) {
+    return {
+      title: isThisWindow ? '解除本窗口绑定？' : '解除窗口绑定？',
+      description: isThisWindow
+        ? `解除后「${label}」将变为待绑定状态，不再向当前对话派发新任务，请尽快重新绑定窗口。`
+        : `解除后「${label}」将变为待绑定状态，需尽快重新绑定窗口。`,
+      boundSummary: parts.boundSummary,
+      resetTargetSummary: '',
+      cleanupPolicySummary: '',
+      cleanupWarning: '',
+      controlWarning: CONTROL_UNBIND_WARNING,
+      confirmLabel: cleanStr(opts.confirmLabel) || defaultConfirm,
+      cancelLabel: '取消',
+    };
+  }
+
+  const hostLabel = cleanStr(opts.centerHostId) || DEFAULT_CENTER_HOST_LABEL;
+  const policy = normalizeCleanupPolicy(opts.ephemeralSessionCleanup);
+  const policyWord = policy === 'delete' ? '删除' : policy === 'keep' ? '保留' : '归档';
+  const cleanupCap = resolveCenterSessionCleanupCapability(opts);
+  const cleanupWarning = resolveCleanupDegradationWarning(policy, cleanupCap);
+
+  let cleanupPolicySummary = '';
+  if (policy === 'keep') {
+    cleanupPolicySummary = '保留旧对话';
+  } else if (cleanupCap === 'none') {
+    cleanupPolicySummary = `策略：${policyWord}（需手动清理）`;
+  } else if (cleanupCap === 'archive-only' && policy === 'delete') {
+    cleanupPolicySummary = '策略：删除（宿主仅支持归档）';
+  } else if (cleanupCap === '') {
+    cleanupPolicySummary = `策略：${policyWord}（按宿主支持能力处理）`;
+  } else {
+    cleanupPolicySummary = `策略：${policyWord}（解绑后将自动${policyWord}旧对话）`;
+  }
 
   return {
     title: isThisWindow ? '解除本窗口绑定？' : '解除窗口绑定？',
     description: isThisWindow
-      ? `解除后「${label}」将变为待绑定状态，不再向当前对话派发新任务。`
-      : `解除后「${label}」将变为待绑定状态，需要重新绑定或设为自动新开窗口。`,
+      ? `解除后「${label}」将退出当前窗口，恢复至 Control 所在端（${hostLabel}）并按任务自动新开窗口。`
+      : `解除后「${label}」将恢复至 Control 所在端（${hostLabel}）并按任务自动新开窗口。`,
     boundSummary: parts.boundSummary,
-    controlWarning: isControl ? CONTROL_UNBIND_WARNING : '',
+    resetTargetSummary: `${hostLabel}（自动新开窗口）`,
+    cleanupPolicySummary,
+    cleanupWarning,
+    controlWarning: '',
     confirmLabel: cleanStr(opts.confirmLabel) || defaultConfirm,
     cancelLabel: '取消',
+  };
+}
+
+/**
+ * Build completion toast payload after an immediate unbind succeeds.
+ */
+export function buildUnbindSuccessToast(
+  target: PerRoleBindGuardInput | null | undefined,
+  ctx?: UnbindConfirmContext | null
+): string | { title: string; description: string } {
+  const label = cleanStr(target?.label ?? target?.name) || '该角色';
+  const title = `已解除 ${label} 的窗口绑定`;
+  if (target?.role === 'control') {
+    return title;
+  }
+  const hostLabel = cleanStr(ctx?.centerHostId) || DEFAULT_CENTER_HOST_LABEL;
+  const policy = normalizeCleanupPolicy(ctx?.ephemeralSessionCleanup);
+  const cleanupCap = resolveCenterSessionCleanupCapability(ctx);
+  const degradation = resolveCleanupDegradationWarning(policy, cleanupCap);
+  const baseDesc = `已恢复至 ${hostLabel} 按任务自动新开窗口`;
+  return {
+    title,
+    description: degradation ? `${baseDesc}；${degradation}` : baseDesc,
   };
 }
 

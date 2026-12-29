@@ -91,7 +91,7 @@ function makeAgent(sub, overrides = {}) {
     boundNodeId: sub.boundNodeId || '',
     boundHostId: sub.boundHostId || '',
     maxConcurrent: sub.maxConcurrent || 1,
-    status: sub.enabled === false ? 'disabled' : isPool ? 'idle' : sub.windowBound ? 'idle' : 'unbound',
+    status: sub.enabled === false ? 'disabled' : isPool || sub.routeMode !== 'per-role' || sub.windowBound ? 'idle' : 'unbound',
     busyCount: 0,
     idleCount: 1,
     readyCount: 1,

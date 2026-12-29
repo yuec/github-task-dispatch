@@ -34,7 +34,7 @@ import {
   resolveRoleHostDisplay,
   summarizePendingRebindsForRole,
 } from '@/lib/binding-status';
-import { getPerRoleBindGuard } from '@/lib/per-role-bind-guard';
+import { getPerRoleBindGuard, type UnbindConfirmContext } from '@/lib/per-role-bind-guard';
 import { PendingRebindBlock } from '@/components/PendingRebindBlock';
 import { formatTriggerSummary, ROLE_DESC_FALLBACK } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
@@ -85,6 +85,7 @@ interface RoleDetailSheetProps {
   isThinClient?: boolean;
   hostRuntimes?: HostRuntimeItem[];
   availableHostAdapters?: HostAdapterInfo[];
+  unbindContext?: UnbindConfirmContext;
   pendingRebinds?: PendingRebindRecord[];
   readonly?: boolean;
   thisWindowConvId?: string;
@@ -126,6 +127,7 @@ export function RoleDetailSheet({
   isThinClient = false,
   hostRuntimes = [],
   availableHostAdapters = [],
+  unbindContext,
   pendingRebinds = [],
   readonly = false,
   thisWindowConvId = '',
@@ -733,7 +735,7 @@ export function RoleDetailSheet({
       <UnbindConfirmAlertDialog
         target={confirmUnbind}
         conversationTitles={conversationTitles}
-        confirmLabel={confirmUnbind?.routeMode === 'per-role' ? '确认解绑' : '确认解除'}
+        unbindContext={unbindContext ?? { centerNodeId: effectiveCenterNodeId, centerHostId, hostRuntimes, availableHostAdapters, hostInfo, isThinClient }}
         onCancel={() => setConfirmUnbind(null)}
         onOpenChange={(open) => !open && setConfirmUnbind(null)}
         onConfirm={(target) => {
