@@ -47,7 +47,7 @@ const DIAGNOSTIC_GUIDANCE_MAP: Record<string, string> = {
   EPERM: 'macOS Sequoia 等系统限制了本地网络广播权限，请在「系统设置 -> 隐私与安全性 -> 本地网络」授权，或下方改填手动 HTTPS Control URL。',
   EACCES: '局域网 UDP 套接字权限被拒绝，请检查系统防火墙/网络策略，或改用手动 Control HTTPS URL。',
   ENETUNREACH: '当前网卡或 VPN 路由不可达，请检查局域网接口状态并点击重新检测。',
-  salt_epoch_mismatch: 'Control 集群盐值已轮换（可能节点已被撤销或 Control 重建），需重新扫码/凭证配对。',
+  salt_epoch_mismatch: 'Control 集群盐值已轮换（可能节点已被撤销或 Control 重建），需重新使用配对码配对。',
   ONE_WAY_UNREACHABLE: 'LAN 信标单向不可达，常见于 Wi-Fi AP 客户端隔离或跨子网隔离，建议改用手动 HTTPS URL 直连。',
 };
 

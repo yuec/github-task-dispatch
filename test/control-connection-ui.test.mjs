@@ -1100,6 +1100,12 @@ test('Issue #327 AC-1..AC-3: SettingsDialog connection badge, ControlCenterCard 
   assert.match(getHeaderText(), /acme\/app/);
   assert.equal(/全局设置/.test(getHeaderText()), false);
 
+  dlg.update({ ...dlgBaseProps, activeTab: 'session' });
+  const sessionHeaderText = getHeaderText();
+  assert.match(sessionHeaderText, /全局设置/);
+  assert.match(sessionHeaderText, /全局会话、轮询与调度策略（作用于本机所有仓库）/);
+  assert.equal(/acme\/app/.test(sessionHeaderText), false, 'Session tab header must not show single repo badge');
+
   dlg.update({ ...dlgBaseProps, activeTab: 'connection' });
   const connHeaderText = getHeaderText();
   assert.match(connHeaderText, /全局设置/);
@@ -1269,6 +1275,175 @@ test('Issue #327 AC-1..AC-3: SettingsDialog connection badge, ControlCenterCard 
   repairMount.clickElement(cancelSwitchBtn);
   assert.equal(/Center 缺少部分本地仓库/.test(repairMount.textOf()), false);
   assert.equal(repairCalls.some((c) => c.args?.confirmMissingRepos), false);
+});
+
+test('Issue #329 (AC-2 & AC-3): clean user-facing copy in connection tab, advanced section, center card, and thin client pair card', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react';
+     export { ToastProvider } from '@/components/ui/toaster';
+     export { ControlConnectionTab } from '@/components/settings/ControlConnectionTab';
+     export { ControlCenterCard } from '@/components/settings/ControlCenterCard';
+     export { ThinClientPairCard } from '@/components/settings/ThinClientPairCard';`
+  );
+
+  // Source-level negative checks (no stale 扫码 or internal validation fn names)
+  const tabSrc = readSrc('src/ui/components/settings/ControlConnectionTab.tsx');
+  assert.equal(tabSrc.includes('扫码'), false, 'ControlConnectionTab.tsx must not mention 扫码');
+  const advSrc = readSrc('src/ui/components/settings/ControlAdvancedSection.tsx');
+  assert.equal(advSrc.includes('normalizeEndpointUrlStrict'), false);
+  assert.equal(advSrc.includes('normalizeHttpsEndpointUrl'), false);
+  assert.match(advSrc, /保留既有发现模式/);
+  assert.match(advSrc, /根路径合法 HTTPS 非通配地址/);
+
+  // 1. ControlConnectionTab: salt_epoch_mismatch guidance uses 配对码配对 + ControlAdvancedSection clean note
+  const tabMount = ui.__mount(
+    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ControlConnectionTab, p)),
+    {
+      open: true,
+      controlMode: 'thin-client',
+      connectionState: 'online',
+      diagnostics: [{ code: 'salt_epoch_mismatch', detail: 'salt mismatch' }],
+      callUiTool: async () => ({ ok: true }),
+      onStateUpdated: () => {},
+    }
+  );
+  t.after(() => tabMount.unmount());
+  assert.match(tabMount.textOf(), /需重新使用配对码配对/);
+  assert.equal(tabMount.textOf().includes('扫码'), false);
+  tabMount.clickElement(findButtonByText(tabMount, /高级自定义网络配置/));
+  assert.match(tabMount.textOf(), /保留既有发现模式/);
+  assert.equal(tabMount.textOf().includes('normalizeEndpointUrlStrict'), false);
+  assert.equal(tabMount.textOf().includes('normalizeHttpsEndpointUrl'), false);
+
+  // 2. ThinClientPairCard: symmetric global host pairing subtitle + clean disconnect modal copy
+  const tcMount = ui.__mount(
+    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ThinClientPairCard, p)),
+    {
+      baseId: 'tc-329',
+      open: true,
+      isOffline: false,
+      isReadonly: false,
+      isThinClient: true,
+      centerNodeId: 'node:1111222233334444',
+      inFlightRef: { current: false },
+      mountedRef: { current: true },
+      callUiTool: async () => ({ ok: true }),
+      onStateUpdated: () => {},
+      onPairSuccess: async () => {},
+      onDisconnectSuccess: () => {},
+      formatControlFailureMessage: (r, fb) => r?.error || fb,
+      sanitizeMessageSecret: (m) => m,
+      formatShortFp: (fp) => String(fp || '').slice(0, 8),
+    }
+  );
+  t.after(() => tcMount.unmount());
+  assert.match(tcMount.textOf(), /全局宿主配对，一次接入覆盖 Center 全部托管仓库；各仓库数据仍按 scopeKey 严格隔离/);
+  tcMount.clickElement(findButtonByText(tcMount, /断开并返回单机/));
+  const disconnectDialogText = tcMount.textOf();
+  assert.match(disconnectDialogText, /保留局域网自动发现模式与已保存的 Registry 地址/);
+  assert.equal(disconnectDialogText.includes('discoveryMode'), false);
+  assert.equal(disconnectDialogText.includes('registryUrl'), false);
+
+  // 3. ControlCenterCard: switch-to-center modal & revoke peer modal copy
+  const ccSwitchMount = ui.__mount(
+    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ControlCenterCard, p)),
+    {
+      baseId: 'cc-329-switch',
+      open: true,
+      isOffline: false,
+      isReadonly: false,
+      isThinClient: true,
+      isCenterRunning: false,
+      controlRuntime: null,
+      scope: 'lan',
+      scopeSyncHint: '',
+      toggling: false,
+      errorMsg: '',
+      pairedPeersCount: 0,
+      inFlightRef: { current: false },
+      mountedRef: { current: true },
+      openRef: { current: true },
+      callUiTool: async () => ({ ok: true }),
+      onStateUpdated: () => {},
+      onScopeChange: () => {},
+      onExecuteToggleServer: async () => true,
+      onClearServerError: () => {},
+      onSetServerError: () => {},
+      formatControlFailureMessage: (r, fb) => r?.error || fb,
+      formatShortFp: (fp) => String(fp || '').slice(0, 8),
+    }
+  );
+  t.after(() => ccSwitchMount.unmount());
+  ccSwitchMount.clickElement(findButtonByText(ccSwitchMount, /一键启动 Control 中心/));
+  const switchDialogText = ccSwitchMount.textOf();
+  assert.match(switchDialogText, /清空本地远程连接目标地址（保留当前发现模式与 Registry 地址）/);
+  assert.equal(switchDialogText.includes('controlClient'), false);
+  assert.equal(switchDialogText.includes('discoveryMode'), false);
+  assert.equal(switchDialogText.includes('registryUrl'), false);
+
+  const ccRevokeMount = ui.__mount(
+    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ControlCenterCard, p)),
+    {
+      baseId: 'cc-329-revoke',
+      open: true,
+      isOffline: false,
+      isReadonly: false,
+      isThinClient: false,
+      isCenterRunning: true,
+      controlRuntime: {
+        listening: true,
+        url: 'https://192.168.1.10:9443',
+        host: '0.0.0.0',
+        port: 9443,
+        pid: 101,
+        mode: 'standalone-control',
+        nodeId: 'node:1111222233334444',
+        instanceBootId: 'boot-329',
+        pubKeyFp: FAKE_FP,
+        displayName: 'Center 329',
+        lastError: '',
+      },
+      scope: 'lan',
+      scopeSyncHint: '',
+      toggling: false,
+      errorMsg: '',
+      pairedPeersCount: 1,
+      inFlightRef: { current: false },
+      mountedRef: { current: true },
+      openRef: { current: true },
+      callUiTool: async (name) => {
+        if (name === 'ui_control_peers_list') {
+          return {
+            ok: true,
+            peers: [
+              {
+                nodeId: 'node:peer111122223333',
+                displayName: 'Peer Laptop',
+                status: 'active',
+                lastSeenAt: Date.now(),
+              },
+            ],
+          };
+        }
+        return { ok: true };
+      },
+      onStateUpdated: () => {},
+      onScopeChange: () => {},
+      onExecuteToggleServer: async () => true,
+      onClearServerError: () => {},
+      onSetServerError: () => {},
+      formatControlFailureMessage: (r, fb) => r?.error || fb,
+      formatShortFp: (fp) => String(fp || '').slice(0, 8),
+    }
+  );
+  t.after(() => ccRevokeMount.unmount());
+  await new Promise((r) => setTimeout(r, 15));
+  ccRevokeMount.settle();
+  ccRevokeMount.clickElement(findButtonByText(ccRevokeMount, /^撤销$/));
+  const revokeDialogText = ccRevokeMount.textOf();
+  assert.match(revokeDialogText, /PEER_REVOKED/);
+  assert.match(revokeDialogText, /需在对方端重新配对或断开返回单机/);
 });
 
 

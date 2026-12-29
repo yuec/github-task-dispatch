@@ -121,7 +121,7 @@ export function SettingsDialog({
         <DialogHeader>
           <div className="flex min-w-0 items-center gap-2">
             <DialogTitle className="shrink-0">设置中心</DialogTitle>
-            {effectiveTab === 'connection' || !repoConfig ? (
+            {effectiveTab === 'connection' || effectiveTab === 'session' || !repoConfig ? (
               <Badge variant="secondary" className="shrink-0 text-[10px]">
                 全局设置
               </Badge>
@@ -134,9 +134,11 @@ export function SettingsDialog({
           <DialogDescription>
             {effectiveTab === 'connection'
               ? '全局宿主连接、配对与网络诊断（覆盖本机全部托管仓库）'
-              : repoConfig
-                ? '按模块管理仓库配置、账户渠道与全局会话策略'
-                : '未打开仓库，当前仅可配置全局账户与会话策略'}
+              : effectiveTab === 'session' && repoConfig
+                ? '全局会话、轮询与调度策略（作用于本机所有仓库）'
+                : repoConfig
+                  ? '按模块管理仓库配置、账户渠道与全局会话策略'
+                  : '未打开仓库，当前仅可配置全局账户与会话策略'}
           </DialogDescription>
         </DialogHeader>
 
