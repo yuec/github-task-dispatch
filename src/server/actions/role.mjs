@@ -552,6 +552,25 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
           const payload = toRoleGuardErrorPayload(err);
           return jsonToolResponse(payload, `${payload.code}: ${payload.error}`);
         }
+        if (err?.code === 'TARGET_NODE_REVOKED') {
+          const latestCfg = loadConfig();
+          const conversationTitles = await stateRuntime.resolveConversationTitles(db);
+          return jsonToolResponse(
+            {
+              ok: false,
+              code: 'TARGET_NODE_REVOKED',
+              errorCode: 'TARGET_NODE_REVOKED',
+              pruned: Boolean(err?.pruned),
+              error: err?.message || 'Target node has been revoked and cannot be bound',
+              state: await stateRuntime.buildStateForCall(db, latestCfg, extra, {
+                currentConversationId: callerConvId,
+                workspaceContext,
+                conversationTitles,
+              }),
+            },
+            `TARGET_NODE_REVOKED: ${err?.message || 'Target node has been revoked and cannot be bound'}`
+          );
+        }
         throw err;
       }
       const latestCfg = loadConfig();

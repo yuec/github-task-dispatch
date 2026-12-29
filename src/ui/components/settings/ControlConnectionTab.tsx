@@ -7,6 +7,7 @@ import type {
   ControlConnectionState,
   ControlRuntimeSummary,
   ControlServerConfig,
+  SubscriptionConfig,
 } from '@/types';
 import { formatTimeAgo } from '@/lib/utils';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -38,6 +39,7 @@ export interface ControlConnectionTabProps {
   controlEpoch?: number;
   controlClient?: ControlClientConfig;
   diagnostics?: ClusterDiagnosticItem[];
+  subscriptions?: SubscriptionConfig[];
   readonly?: boolean;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onStateUpdated: (next: AppState) => void;
@@ -238,6 +240,7 @@ export function ControlConnectionTab({
   controlEpoch = 0,
   controlClient,
   diagnostics = [],
+  subscriptions = [],
   readonly = false,
   callUiTool,
   onStateUpdated,
@@ -662,6 +665,7 @@ export function ControlConnectionTab({
         toggling={toggling}
         errorMsg={serverErrorMsg}
         pairedPeersCount={pairedPeersCount}
+        subscriptions={subscriptions}
         inFlightRef={inFlightRef}
         mountedRef={mountedRef}
         openRef={openRef}

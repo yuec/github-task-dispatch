@@ -19,6 +19,88 @@ import {
 } from './pending-rebinds-store.mjs';
 
 /**
+ * Check if a pending `bound` target points to a revoked remote peer and prune it immediately.
+ */
+export function pruneIfTargetNodeRevoked({
+  dbTarget,
+  sqlConn,
+  isBoundPending,
+  pendingTargetNodeId,
+  cleanCenterNodeId,
+  subscriptionId,
+  memberId,
+  expectedRevision,
+  role = '',
+  scopeKey = '',
+  windowMode = 'bound',
+  hostId = '',
+  nowMs = Date.now(),
+  force = false,
+}) {
+  if (
+    !force &&
+    (!isBoundPending ||
+      !pendingTargetNodeId ||
+      pendingTargetNodeId === cleanCenterNodeId ||
+      !isTrustedPeerRevoked(sqlConn, pendingTargetNodeId))
+  ) {
+    return null;
+  }
+  const del = deletePendingRebind(dbTarget, {
+    subscriptionId,
+    memberId,
+    expectedRevision,
+    nowMs,
+  });
+  return {
+    promoted: false,
+    deferred: false,
+    pruned: true,
+    deleted: del.deleted,
+    reason: 'target_node_revoked',
+    subscriptionId,
+    memberId,
+    revision: Number(expectedRevision || 0),
+    role,
+    scopeKey,
+    windowMode,
+    nodeId: pendingTargetNodeId,
+    hostId,
+  };
+}
+
+export function buildRevokedTargetTxGuard({ sqlConn, isBoundPending, cleanCenterNodeId }) {
+  if (!isBoundPending) return null;
+  return ({ existing, effectiveNodeId }) =>
+    effectiveNodeId &&
+    effectiveNodeId !== cleanCenterNodeId &&
+    isTrustedPeerRevoked(sqlConn, effectiveNodeId)
+      ? { busyInTx: true, busyReason: 'target_node_revoked', existingPending: existing }
+      : null;
+}
+
+export function emitPrunedPendingRebindEvent({ kvTarget, events, lockRes }) {
+  if (!lockRes?.scopeKey) return;
+  emitOutcomeSignalAndEvents({
+    kvTarget,
+    events,
+    emitSignal: false,
+    scopeKey: lockRes.scopeKey,
+    subscriptionId: lockRes.subscriptionId,
+    memberId: lockRes.memberId || '',
+    windowMode: lockRes.windowMode || '',
+    nodeId: lockRes.nodeId || '',
+    hostId: lockRes.hostId || '',
+    extra: {
+      cancelled: true,
+      pruned: true,
+      reason: lockRes.reason || '',
+      ...(lockRes.revision > 0 ? { revision: lockRes.revision } : {}),
+    },
+  });
+}
+
+/**
  * Attempt to promote a queued `pending_rebinds` entry to an active binding once both
  * the target and any conflicting displaced target are idle.
  */
@@ -201,19 +283,22 @@ export async function promotePendingRebind({
     }
 
     const pendingTargetNodeId = String(norm.targetNodeId || pendingRebind.targetNodeId || '').trim();
-    if (
-      isBoundPending &&
-      pendingTargetNodeId &&
-      pendingTargetNodeId !== cleanCenterNodeId &&
-      isTrustedPeerRevoked(sqlConn, pendingTargetNodeId)
-    ) {
-      return {
-        promoted: false,
-        deferred: false,
-        reason: 'target_node_revoked',
-        pendingRebind,
-      };
-    }
+    const revokedPruned = pruneIfTargetNodeRevoked({
+      dbTarget,
+      sqlConn,
+      isBoundPending,
+      pendingTargetNodeId,
+      cleanCenterNodeId,
+      subscriptionId: existingSub.id,
+      memberId: resolvedMemberId,
+      expectedRevision: pendingRebind.revision,
+      role: existingSub.role || '',
+      scopeKey: targetScopeKey,
+      windowMode: norm.effectiveWindowMode,
+      hostId: norm.targetHostId,
+      nowMs: lockNowMs,
+    });
+    if (revokedPruned) return revokedPruned;
 
     const busyCheckArgs = {
       conn: sqlConn,
@@ -295,22 +380,33 @@ export async function promotePendingRebind({
       recheckBusyInTx: true,
       busyCheckArgs,
       displacedBusyChecks,
-      beforeCommitInTx: isBoundPending
-        ? ({ existing, effectiveNodeId }) =>
-            effectiveNodeId &&
-            effectiveNodeId !== cleanCenterNodeId &&
-            isTrustedPeerRevoked(sqlConn, effectiveNodeId)
-              ? { busyInTx: true, busyReason: 'target_node_revoked', existingPending: existing }
-              : null
-        : null,
+      beforeCommitInTx: buildRevokedTargetTxGuard({ sqlConn, isBoundPending, cleanCenterNodeId }),
       lockNowMs,
     });
 
     if (committed.busyInTx) {
-      const isRevokedTarget = committed.busyReason === 'target_node_revoked';
+      if (committed.busyReason === 'target_node_revoked') {
+        const targetPending = committed.existingPending || pendingRebind;
+        return pruneIfTargetNodeRevoked({
+          dbTarget,
+          sqlConn,
+          isBoundPending,
+          pendingTargetNodeId,
+          cleanCenterNodeId,
+          subscriptionId: existingSub.id,
+          memberId: resolvedMemberId,
+          expectedRevision: targetPending.revision,
+          role: existingSub.role || '',
+          scopeKey: targetScopeKey,
+          windowMode: norm.effectiveWindowMode,
+          hostId: norm.targetHostId,
+          nowMs: lockNowMs,
+          force: true,
+        });
+      }
       return {
         promoted: false,
-        deferred: !isRevokedTarget,
+        deferred: true,
         reason: committed.busyReason || 'target_busy',
         ...(committed.displacedTarget ? { displacedTarget: committed.displacedTarget } : {}),
         pendingRebind: committed.existingPending || pendingRebind,
@@ -365,6 +461,8 @@ export async function promotePendingRebind({
       displaced: lockRes.nextBound.displaced || [],
       subScopeById: lockRes.subScopeById,
     });
+  } else if (lockRes.pruned && lockRes.scopeKey) {
+    emitPrunedPendingRebindEvent({ kvTarget, events, lockRes });
   }
 
   return lockRes.promoted

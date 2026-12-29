@@ -10,8 +10,8 @@ import { normalizeExpectedPubKeyFp, normalizeHttpsEndpointUrl } from '../../shar
 import { signEnvelope } from '../../shared/cluster/envelope.mjs';
 import { createSelfSignedTlsCert, deriveNodeId, loadOrCreateNodeIdentity } from '../../shared/cluster/identity.mjs';
 import { createPairingVoucher, decodePairingCode, encodePairingCode, isWildcardHost, signPairingProof } from '../../shared/cluster/pairing.mjs';
-import { NODE_ID_RE } from '../../shared/cluster/target-binding.mjs';
-import { applyGlobalConfigPatch, loadConfig, saveConfig, withConfigLock } from '../../shared/config.mjs';
+import { NODE_ID_RE, resolveTargetScope } from '../../shared/cluster/target-binding.mjs';
+import { applyGlobalConfigPatch, loadConfig, normalizeConversationId, saveConfig, withConfigLock } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
 import { isProcessAlive, readSidecarLockMetadata } from '../../shared/hosts/sidecar-launcher.mjs';
 import { getSidecarHealth } from '../../shared/operations.mjs';
@@ -91,6 +91,44 @@ const runtimeMatchesRequest = (rt, { targetHost, targetPort, targetDisplayName }
 
 const hasStandaloneConflict = (rt, targetHost, targetPort) =>
   !hostsMatch(rt.host, targetHost) || (targetPort > 0 && Number(rt.port) !== targetPort);
+
+function collectBoundRolesForNode(cfg, targetNodeId) {
+  const cleanNodeId = String(targetNodeId || '').trim();
+  if (!cleanNodeId) return [];
+  const affected = [];
+  for (const sub of Array.isArray(cfg?.subscriptions) ? cfg.subscriptions : []) {
+    if (!sub || typeof sub !== 'object') continue;
+    const repo = String(sub.repo || '').trim();
+    const role = String(sub.role || '').trim();
+    if (sub.routeMode === 'pool') {
+      for (const m of Array.isArray(sub.poolMembers) ? sub.poolMembers : []) {
+        if (!m || typeof m !== 'object') continue;
+        const scope = resolveTargetScope(sub, m);
+        const convId = normalizeConversationId(m.conversationId);
+        if (m.windowMode !== 'ephemeral' && scope.nodeId === cleanNodeId && Boolean(convId)) {
+          affected.push({
+            repo,
+            unit: String(m.unit || sub.unit || '').trim(),
+            role,
+            ...(m.memberId ? { memberId: String(m.memberId).trim() } : {}),
+          });
+        }
+      }
+      continue;
+    }
+    if (sub.routeMode === 'ephemeral') continue;
+    const scope = resolveTargetScope(sub);
+    const convId = normalizeConversationId(sub.conversationId);
+    if (scope.nodeId === cleanNodeId && Boolean(convId)) {
+      affected.push({
+        repo,
+        unit: String(sub.unit || '').trim(),
+        role,
+      });
+    }
+  }
+  return affected;
+}
 
 function sanitizeSecretText(message, secrets = []) {
   let out = String(message || 'Operation failed');
@@ -477,13 +515,17 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
         });
         promotedRebindCount = Array.isArray(promoRes?.promoted) ? promoRes.promoted.length : 0;
       }
+      const latestCfg = loadConfig();
+      const affectedRoles = collectBoundRolesForNode(latestCfg, nodeId);
       return jsonToolResponse({
         ok: true, status: res.status, nodeId,
         ...(res.revokedAt !== undefined ? { revokedAt: res.revokedAt } : {}),
         ...(res.saltEpoch !== undefined ? { saltEpoch: res.saltEpoch } : {}),
         ...(res.reconciledDispatchCount !== undefined ? { reconciledDispatchCount: res.reconciledDispatchCount } : {}),
         ...(promotedRebindCount > 0 ? { promotedRebindCount } : {}),
-        state: await stateRuntime.buildStateForCall(db, loadConfig(), extra),
+        affectedBoundCount: affectedRoles.length,
+        affectedRoles,
+        state: await stateRuntime.buildStateForCall(db, latestCfg, extra),
       });
     }
   );

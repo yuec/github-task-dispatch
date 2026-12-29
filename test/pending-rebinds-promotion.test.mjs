@@ -1698,3 +1698,62 @@ test('AC-1 & AC-3: non-noop direct bind and noop bind clearing control pendingRe
   assert.equal(clearedEvents2[0].data?.noop, true);
   assert.equal(receivedSse.length, 4, `expected 4 total SSE events across both rounds, got ${receivedSse.length}`);
 });
+
+test('Issue #332 AC-2: watcher & promoteReadyPendingRebinds prune target_node_revoked with SSE refresh and zero ghost bind', async (t) => {
+  const { createSidecarPendingRebindsWatcher } = await import('../src/sidecar/pending-rebinds-watch.mjs');
+  const poolSub = makePoolSub({
+    poolMembers: [
+      { memberId: 'worker-a', unit: 'Worker-A', windowMode: 'bound', conversationId: CONV_A, hostId: 'antigravity', enabled: true, maxConcurrent: 1 },
+    ],
+  });
+  const { dir, configPath, db } = setupDbAndConfig(t, [poolSub]);
+  const center = loadOrCreateNodeIdentity(dir);
+  const peer = loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-332-promo-peer-'));
+  const now = Date.now();
+  db.initOrGetClusterState({ clusterId: 'cluster-332-promo', centerNodeId: center.nodeId, nowMs: now });
+  db.conn.prepare(
+    `INSERT INTO trusted_peers (node_id, pub_key_pem, pub_key_fp, display_name, cluster_id, locality, paired_at, revoked_at)
+     VALUES (?, ?, ?, ?, ?, 'local', ?, ?)`
+  ).run(peer.nodeId, peer.pubKeyPem, peer.pubKeyFp, 'Revoked Peer', 'cluster-332-promo', now, now + 5);
+
+  seedPendingRebindKv(db, {
+    subscriptionId: poolSub.id,
+    memberId: 'worker-a',
+    targetNodeId: peer.nodeId,
+    targetHostId: 'codex',
+    targetConversationId: CONV_B,
+    windowMode: 'bound',
+    revision: 7,
+    requestedAtMs: now,
+  });
+
+  const published = [];
+  const watcher = createSidecarPendingRebindsWatcher({
+    getDbFn: () => db,
+    loadConfigFn: () => loadConfig(configPath),
+    configPath,
+    hostAdapter: makeFakeApiHost(() => ({ available: true, sessions: [] })),
+    controlHost: {
+      publishEvent: (evt) => published.push(evt),
+      subscribeEvents: () => () => {},
+    },
+  });
+
+  const res = await watcher.promoteWithSnapshot({ nowMs: now + 10, livenessAvailable: true, localConversations: [] });
+  assert.equal(res.promoted.length, 0);
+  assert.equal(res.pruned.length, 1);
+  assert.equal(res.pruned[0].reason, 'target_node_revoked');
+  assert.equal(getPendingRebind(db, { subscriptionId: poolSub.id, memberId: 'worker-a' }), null);
+
+  const bindingEvts = published.filter((e) => e?.type === 'binding_updated');
+  assert.equal(bindingEvts.length, 1);
+  assert.equal(bindingEvts[0].data?.cancelled, true);
+  assert.equal(bindingEvts[0].data?.pruned, true);
+  assert.equal(bindingEvts[0].data?.reason, 'target_node_revoked');
+  assert.notEqual(bindingEvts[0].data?.promoted, true);
+  assert.notEqual(bindingEvts[0].data?.applied, true);
+
+  // Subsequent watcher tick must NOT double-emit SSE
+  await watcher.checkWatchTick();
+  assert.equal(published.filter((e) => e?.type === 'binding_updated').length, 1);
+});

@@ -1,6 +1,12 @@
 import { normalizeConversationId } from '../config.mjs';
 import { countActiveOccupancyForMember, countActiveOccupancyForSubscription } from '../db/layer2-subscriptions.mjs';
-import { promotePendingRebind, promoteReadyPendingRebinds } from '../pending-rebinds-promote.mjs';
+import {
+  buildRevokedTargetTxGuard,
+  emitPrunedPendingRebindEvent,
+  promotePendingRebind,
+  promoteReadyPendingRebinds,
+  pruneIfTargetNodeRevoked,
+} from '../pending-rebinds-promote.mjs';
 import {
   PENDING_REBINDS_KV_KEY,
   allocateNextPendingRevisionInTx,
@@ -602,6 +608,23 @@ export async function applyPendingRebind({
       model: pendingRebind.model,
       fallbackModels: pendingRebind.fallbackModels,
     });
+    const pendingTargetNodeId = String(norm.targetNodeId || pendingRebind.targetNodeId || '').trim();
+    const revokedPruned = pruneIfTargetNodeRevoked({
+      dbTarget,
+      sqlConn,
+      isBoundPending,
+      pendingTargetNodeId,
+      cleanCenterNodeId,
+      subscriptionId: existingSub.id,
+      memberId: resolvedMemberId,
+      expectedRevision: pendingRebind.revision,
+      role: existingSub.role || '',
+      scopeKey: targetScopeKey,
+      windowMode: norm.effectiveWindowMode,
+      hostId: norm.targetHostId,
+      nowMs: Number(nowMs) || Date.now(),
+    });
+    if (revokedPruned) return { rejectedTargetRevoked: true, ...revokedPruned };
     isPerRoleOverwriteBlocked({
       existingSub,
       existingMember,
@@ -677,8 +700,32 @@ export async function applyPendingRebind({
       cleanCenterHostId,
       callerNodeId: actorNodeId,
       expectedPendingRevision: pendingRebind.revision,
+      beforeCommitInTx: buildRevokedTargetTxGuard({ sqlConn, isBoundPending, cleanCenterNodeId }),
       lockNowMs,
     });
+
+    if (committed.busyInTx && committed.busyReason === 'target_node_revoked') {
+      const targetPending = committed.existingPending || pendingRebind;
+      return {
+        rejectedTargetRevoked: true,
+        ...pruneIfTargetNodeRevoked({
+          dbTarget,
+          sqlConn,
+          isBoundPending,
+          pendingTargetNodeId,
+          cleanCenterNodeId,
+          subscriptionId: existingSub.id,
+          memberId: resolvedMemberId,
+          expectedRevision: targetPending.revision,
+          role: existingSub.role || '',
+          scopeKey: targetScopeKey,
+          windowMode: norm.effectiveWindowMode,
+          hostId: norm.targetHostId,
+          nowMs: lockNowMs,
+          force: true,
+        }),
+      };
+    }
 
     return {
       ...committed,
@@ -690,6 +737,16 @@ export async function applyPendingRebind({
       beforeBusyCheckResult,
     };
   });
+
+  if (lockRes.rejectedTargetRevoked) {
+    if (lockRes.deleted) emitPrunedPendingRebindEvent({ kvTarget, events, lockRes });
+    throw makePendingRebindError(409, 'TARGET_NODE_REVOKED', 'Target node has been revoked and cannot be bound', {
+      pruned: Boolean(lockRes.deleted),
+      subscriptionId: lockRes.subscriptionId,
+      memberId: lockRes.memberId,
+      targetNodeId: lockRes.nodeId,
+    });
+  }
 
   emitOutcomeSignalAndEvents({
     kvTarget,

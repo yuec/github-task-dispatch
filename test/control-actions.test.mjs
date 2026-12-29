@@ -2124,4 +2124,117 @@ test('Issue #331 AC-1..AC-4: ui_control_pair_accept resumeAfterPair recovers fro
   assert.equal(loadConfig(path.join(untrustedDir, 'config.json')).controlClient.manualUrl, '');
 });
 
+test('Issue #332 AC-3: ui_control_peers_revoke returns sanitized affectedBoundCount & affectedRoles (zero conversationId) without auto-unbinding', async (t) => {
+  const dataDir = makeTmpDir(t, 'gtd-332-ctrl-revoke-');
+  const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
+  onCleanup(t, () => db.close());
 
+  const localId = loadOrCreateNodeIdentity(dataDir);
+  const peerA = loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-332-peera-'));
+  const peerB = loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-332-peerb-'));
+  const cluster = db.initOrGetClusterState({ clusterId: 'cluster-332-ctrl', centerNodeId: localId.nodeId });
+  const now = Date.now();
+  for (const [peer, name] of [[peerA, 'Peer A'], [peerB, 'Peer B']]) {
+    db.conn.prepare(
+      `INSERT INTO trusted_peers (node_id, pub_key_pem, pub_key_fp, display_name, cluster_id, locality, paired_at, revoked_at)
+       VALUES (?, ?, ?, ?, ?, 'lan', ?, NULL)`
+    ).run(peer.nodeId, peer.pubKeyPem, peer.pubKeyFp, name, cluster.clusterId, now);
+  }
+
+  const secretConv1 = '11111111-1111-4111-8111-111111111111';
+  const secretConv2 = '22222222-2222-4222-8222-222222222222';
+  const secretConv3 = '33333333-3333-4333-8333-333333333333';
+  const cfgPath = path.join(dataDir, 'config.json');
+  saveConfig({
+    version: 1,
+    dispatchEnabled: true,
+    repos: [
+      { id: 'repo:alpha', scopeKey: 'github.com|default|acme/alpha', repo: 'acme/alpha', enabled: true },
+      { id: 'repo:beta', scopeKey: 'github.com|default|acme/beta', repo: 'acme/beta', enabled: true },
+    ],
+    subscriptions: [
+      {
+        id: 'sub:alpha:judge',
+        name: 'Judge',
+        repo: 'acme/alpha',
+        scopeKey: 'github.com|default|acme/alpha',
+        unit: 'Judge',
+        role: 'judge',
+        routeMode: 'per-role',
+        conversationId: secretConv1,
+        nodeId: peerA.nodeId,
+        hostId: 'codex',
+        enabled: true,
+      },
+      {
+        id: 'sub:alpha:eph',
+        name: 'Planner',
+        repo: 'acme/alpha',
+        scopeKey: 'github.com|default|acme/alpha',
+        unit: 'Planner',
+        role: 'planner',
+        routeMode: 'ephemeral',
+        conversationId: '',
+        nodeId: peerA.nodeId,
+        hostId: 'codex',
+        enabled: true,
+      },
+      {
+        id: 'sub:beta:worker',
+        name: 'Worker Pool',
+        repo: 'acme/beta',
+        scopeKey: 'github.com|default|acme/beta',
+        unit: 'Worker',
+        role: 'worker',
+        routeMode: 'pool',
+        enabled: true,
+        poolMembers: [
+          {
+            memberId: 'w-a',
+            unit: 'Worker-A',
+            windowMode: 'bound',
+            conversationId: secretConv2,
+            nodeId: peerA.nodeId,
+            hostId: 'codex',
+            enabled: true,
+            maxConcurrent: 1,
+          },
+          {
+            memberId: 'w-b',
+            unit: 'Worker-B',
+            windowMode: 'bound',
+            conversationId: secretConv3,
+            nodeId: peerB.nodeId,
+            hostId: 'codex',
+            enabled: true,
+            maxConcurrent: 1,
+          },
+        ],
+      },
+    ],
+  }, cfgPath);
+
+  const { callAction } = createInProcessControlRegistry(t, { dataDir, hostId: 'codex' });
+  const revRes = await callAction('ui_control_peers_revoke', { nodeId: peerA.nodeId });
+  assert.equal(revRes.body?.ok, true);
+  assert.equal(revRes.body?.status, 'revoked');
+  assert.equal(revRes.body?.affectedBoundCount, 2);
+  assert.deepEqual(revRes.body?.affectedRoles, [
+    { repo: 'acme/alpha', unit: 'Judge', role: 'judge' },
+    { repo: 'acme/beta', unit: 'Worker-A', role: 'worker', memberId: 'w-a' },
+  ]);
+  for (const item of revRes.body.affectedRoles) {
+    assert.equal('conversationId' in item, false, 'affectedRoles must never include conversationId');
+  }
+  const rolesJson = JSON.stringify(revRes.body.affectedRoles);
+  assert.equal(rolesJson.includes(secretConv1), false);
+  assert.equal(rolesJson.includes(secretConv2), false);
+
+  // Anti-goal: revoking peerA must NOT auto-unbind roles in config.json
+  const cfgAfter = loadConfig(cfgPath);
+  assert.equal(cfgAfter.subscriptions.find((s) => s.id === 'sub:alpha:judge').conversationId, secretConv1);
+  assert.equal(
+    cfgAfter.subscriptions.find((s) => s.id === 'sub:beta:worker').poolMembers.find((m) => m.memberId === 'w-a').conversationId,
+    secretConv2
+  );
+});

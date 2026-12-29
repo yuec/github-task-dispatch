@@ -1747,6 +1747,221 @@ test('Issue #331 AC-1..AC-4: ThinClientPairCard pendingResume retry, cancel-afte
   assert.equal(findButtonByText(tabMount, /^继续完成切换$/), undefined, 'Starting local Control Center must clear pendingResume');
 });
 
+test('Issue #332 AC-3: SettingsDialog & ControlCenterCard display sanitized affected bound roles in revoke dialog and toast', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react';
+     export { ToastProvider } from '@/components/ui/toaster';
+     export { TooltipProvider } from '@/components/ui/tooltip';
+     export { SettingsDialog } from '@/components/settings/SettingsDialog';`
+  );
 
+  const peer1Id = 'node:peer111122223333';
+  const peer2Id = 'node:peer444455556666';
+  const secretConvA = 'conv-secret-judge-9999';
+  const secretConvB = 'conv-secret-worker-8888';
 
+  const dlg = ui.__mount(
+    (p) =>
+      ui.createElement(
+        ui.TooltipProvider,
+        null,
+        ui.createElement(ui.ToastProvider, null, ui.createElement(ui.SettingsDialog, p))
+      ),
+    {
+      open: true,
+      activeTab: 'connection',
+      controlMode: 'control',
+      connectionState: 'online',
+      repoConfig: {
+        id: 'repo:acme/alpha',
+        scopeKey: 'github.com|default|acme/alpha',
+        repo: 'acme/alpha',
+        alias: 'alpha',
+        localPath: '/tmp/alpha',
+        enabled: true,
+        factoryConfigPath: 'factory/config.json',
+        allowSelfWakeMarkers: true,
+        githubAccountId: '',
+      },
+      subscriptions: [],
+      allSubscriptions: [
+        {
+          id: 'sub:alpha:judge',
+          name: 'Judge',
+          repo: 'acme/alpha',
+          scopeKey: 'github.com|default|acme/alpha',
+          unit: 'Judge',
+          role: 'judge',
+          routeMode: 'per-role',
+          enabled: true,
+          conversationId: '',
+          windowBound: true,
+          boundNodeId: peer1Id,
+          nodeId: peer1Id,
+          hostId: 'codex',
+          maxConcurrent: 1,
+          model: 'inherit',
+          fallbackModels: [],
+          playbookPath: '',
+          promptTemplate: '',
+          cooldownSec: 0,
+          rules: {
+            itemKinds: ['pr'],
+            allLabels: [],
+            anyLabels: [],
+            excludeLabels: [],
+            wakeAgentIds: [],
+            watchMentions: [],
+            allowSelfWakeMarkers: false,
+            respectLeases: true,
+            bestOf2Enabled: false,
+            bestOf2Slots: [],
+          },
+        },
+        {
+          id: 'sub:beta:worker',
+          name: 'Worker',
+          repo: 'acme/beta',
+          scopeKey: 'github.com|default|acme/beta',
+          unit: 'Worker',
+          role: 'worker',
+          routeMode: 'pool',
+          enabled: true,
+          conversationId: '',
+          windowBound: true,
+          boundNodeId: peer1Id,
+          maxConcurrent: 1,
+          model: 'inherit',
+          fallbackModels: [],
+          playbookPath: '',
+          promptTemplate: '',
+          cooldownSec: 0,
+          poolMembers: [
+            {
+              memberId: 'w-a',
+              unit: 'Worker-A',
+              windowMode: 'bound',
+              conversationId: secretConvB,
+              windowBound: true,
+              boundNodeId: peer1Id,
+              nodeId: peer1Id,
+              hostId: 'codex',
+              model: 'inherit',
+              fallbackModels: [],
+              modelFamily: '',
+              capabilities: [],
+              maxConcurrent: 1,
+              enabled: true,
+            },
+          ],
+          rules: {
+            itemKinds: ['issue'],
+            allLabels: [],
+            anyLabels: [],
+            excludeLabels: [],
+            wakeAgentIds: [],
+            watchMentions: [],
+            allowSelfWakeMarkers: false,
+            respectLeases: true,
+            bestOf2Enabled: false,
+            bestOf2Slots: [],
+          },
+        },
+      ],
+      controlServer: { enabled: true, host: '0.0.0.0', port: 9443, displayName: 'Center 332' },
+      controlRuntime: {
+        listening: true,
+        url: 'https://192.168.1.10:9443',
+        host: '0.0.0.0',
+        port: 9443,
+        pid: 101,
+        mode: 'standalone-control',
+        nodeId: 'node:1111222233334444',
+        instanceBootId: 'boot-332',
+        pubKeyFp: FAKE_FP,
+        displayName: 'Center 332',
+        lastError: '',
+      },
+      pairedPeersCount: 2,
+      globalConfig: { repos: [], subscriptions: [], dispatchEnabled: false },
+      callUiTool: async (name, args) => {
+        if (name === 'ui_control_peers_list') {
+          return {
+            ok: true,
+            peers: [
+              { nodeId: peer1Id, pubKeyFp: FAKE_FP, displayName: 'Peer One', locality: 'lan', pairedAt: 1000, revokedAt: null },
+              { nodeId: peer2Id, pubKeyFp: FAKE_FP, displayName: 'Peer Two', locality: 'lan', pairedAt: 1000, revokedAt: null },
+            ],
+          };
+        }
+        if (name === 'ui_control_peers_revoke') {
+          if (args?.nodeId === peer1Id) {
+            return {
+              ok: true,
+              status: 'revoked',
+              nodeId: peer1Id,
+              saltEpoch: 4,
+              affectedBoundCount: 2,
+              affectedRoles: [
+                { repo: 'acme/alpha', unit: 'Judge', role: 'judge' },
+                { repo: 'acme/beta', unit: 'Worker-A', role: 'worker', memberId: 'w-a' },
+              ],
+            };
+          }
+          return {
+            ok: true,
+            status: 'revoked',
+            nodeId: peer2Id,
+            saltEpoch: 5,
+            affectedBoundCount: 0,
+            affectedRoles: [],
+          };
+        }
+        return { ok: true };
+      },
+      onStateUpdated: () => {},
+      onClose: () => {},
+      onOpenFactoryInit: () => {},
+      onDeleteRepo: async () => {},
+    }
+  );
+  t.after(() => dlg.unmount());
+  await new Promise((r) => setTimeout(r, 20));
+  dlg.settle();
 
+  // Open revoke dialog for Peer One (has 2 bound roles)
+  const revokeBtns = findButtonsByText(dlg, /^撤销$/);
+  assert.equal(revokeBtns.length, 2);
+  dlg.clickElement(revokeBtns[0]);
+  const dialogText = dlg.textOf();
+  assert.match(dialogText, /该设备名下仍有 2 个已绑定角色或池成员/);
+  assert.match(dialogText, /acme\/alpha \/ Judge/);
+  assert.match(dialogText, /acme\/beta \/ Worker-A/);
+  assert.match(dialogText, /撤销不会自动解绑角色/);
+  assert.equal(dialogText.includes(secretConvA), false);
+  assert.equal(dialogText.includes(secretConvB), false);
+
+  // Confirm revoke -> toast includes affected roles & no auto-unbind hint
+  dlg.clickElement(findButtonByText(dlg, /确认撤销/));
+  await new Promise((r) => setTimeout(r, 20));
+  dlg.settle();
+  const afterToastText = dlg.textOf();
+  assert.match(afterToastText, /已撤销配对设备/);
+  assert.match(afterToastText, /saltEpoch 4/);
+  assert.match(afterToastText, /名下仍有 2 个已绑定角色/);
+  assert.match(afterToastText, /acme\/alpha \/ Judge/);
+  assert.match(afterToastText, /acme\/beta \/ Worker-A/);
+  assert.match(afterToastText, /不会自动解绑/);
+  assert.equal(afterToastText.includes(secretConvA), false);
+  assert.equal(afterToastText.includes(secretConvB), false);
+
+  // Open revoke dialog for Peer Two (0 bound roles) -> no affected warning alert
+  dlg.clickElement(findButtonsByText(dlg, /^撤销$/)[1]);
+  const dialog2Text = dlg.textOf();
+  assert.equal(dialog2Text.includes('该设备名下仍有'), false);
+  dlg.clickElement(findButtonByText(dlg, /确认撤销/));
+  await new Promise((r) => setTimeout(r, 20));
+  dlg.settle();
+  assert.match(dlg.textOf(), /saltEpoch 5/);
+});
