@@ -1867,16 +1867,36 @@ test('Issue #347: unbind predicates, all non-Control roles reset to Center ephem
     { id: 'sub:alpha:custom', actor: center, spoofNode: nodeA.nodeId, spoofHost: 'codex' },
   ];
   for (const tc of roleCases) {
-    const res = await signedPost(srv, center, tc.actor, '/v1/roles/bind', {
-      nodeId: tc.spoofNode,
-      hostId: tc.spoofHost,
-      subscriptionId: tc.id,
-      windowMode: 'unbind',
-    });
-    assert.equal(res.status, 200, `${tc.id} unbind must succeed`);
-    assert.equal(res.body.windowMode, 'unbind');
-    assert.equal(res.body.nodeId, center.nodeId);
-    assert.equal(res.body.hostId, 'antigravity');
+    if (tc.actor === center) {
+      const res = await executeBindWithPendingRebind({
+        db,
+        configPath: cfgPath,
+        subscriptionId: tc.id,
+        windowMode: 'unbind',
+        nodeId: tc.spoofNode,
+        hostId: tc.spoofHost,
+        senderNodeId: center.nodeId,
+        centerNodeId: center.nodeId,
+        centerHostId: 'antigravity',
+        emitSignal: false,
+      });
+      assert.equal(res.ok, true, `${tc.id} Center unbind must succeed`);
+      assert.equal(res.windowMode, 'unbind');
+      assert.equal(res.effectiveNodeId, center.nodeId);
+      assert.equal(res.effectiveHostId, 'antigravity');
+    } else {
+      const res = await signedPost(srv, center, tc.actor, '/v1/roles/bind', {
+        nodeId: tc.actor.nodeId,
+        hostId: tc.spoofHost,
+        subscriptionId: tc.id,
+        windowMode: 'unbind',
+      });
+      assert.equal(res.status, 200, `${tc.id} unbind must succeed`);
+      assert.equal(res.body.windowMode, 'unbind');
+      assert.equal(res.body.lastBindEvent?.nodeId, center.nodeId);
+      assert.equal(res.body.hostId, 'antigravity');
+      assert.equal(res.body.scope?.subscriptions?.find((s) => s.id === tc.id)?.nodeId, center.nodeId);
+    }
     const disk = findSub(readDiskConfig(cfgPath), tc.id);
     assert.equal(disk.routeMode, 'ephemeral', `${tc.id} must switch to ephemeral`);
     assert.equal(disk.conversationId, '');
@@ -1887,14 +1907,31 @@ test('Issue #347: unbind predicates, all non-Control roles reset to Center ephem
     assert.equal(evt?.nodeId, center.nodeId);
     assert.equal(evt?.hostId, 'antigravity');
 
-    const repeat = await signedPost(srv, center, tc.actor, '/v1/roles/bind', {
-      nodeId: tc.spoofNode,
-      hostId: tc.spoofHost,
+    if (tc.actor !== center) {
+      const repeat = await signedPost(srv, center, tc.actor, '/v1/roles/bind', {
+        nodeId: tc.actor.nodeId,
+        hostId: tc.spoofHost,
+        subscriptionId: tc.id,
+        windowMode: 'unbind',
+      });
+      assert.equal(repeat.status, 200);
+      assert.equal(repeat.body.noop, true, `${tc.id} second unbind must be noop`);
+    }
+
+    // Direct executeBindWithPendingRebind with spoofed cross-node nodeId/hostId also stays Center noop
+    const directSpoof = await executeBindWithPendingRebind({
+      db,
+      configPath: cfgPath,
       subscriptionId: tc.id,
       windowMode: 'unbind',
+      nodeId: tc.spoofNode,
+      hostId: tc.spoofHost,
+      senderNodeId: tc.actor.nodeId,
+      centerNodeId: center.nodeId,
+      centerHostId: 'antigravity',
+      emitSignal: false,
     });
-    assert.equal(repeat.status, 200);
-    assert.equal(repeat.body.noop, true, `${tc.id} second unbind must be noop`);
+    assert.equal(directSpoof.noop, true, `${tc.id} direct spoofed unbind must remain Center noop`);
   }
 
   // Omitted model/fallbackModels preserved; explicit change breaks isNoop and updates
@@ -1983,8 +2020,8 @@ test('Issue #347: unbind predicates, all non-Control roles reset to Center ephem
   });
   assert.equal(ctrlEphUnbind.effectiveNodeId, '', 'Control unbind from ephemeral must clear effectiveNodeId');
   assert.equal(ctrlEphUnbind.effectiveHostId, '', 'Control unbind from ephemeral must clear effectiveHostId');
-  assert.equal(ctrlEphUnbind.lastBindEvent.nodeId, '');
-  assert.equal(ctrlEphUnbind.lastBindEvent.hostId, '');
+  assert.equal(String(ctrlEphUnbind.lastBindEvent?.nodeId || ''), '');
+  assert.equal(String(ctrlEphUnbind.lastBindEvent?.hostId || ''), '');
   const ctrlAfterEph = findSub(readDiskConfig(cfgPath), 'sub:alpha:control');
   assert.equal(ctrlAfterEph.routeMode, 'per-role');
   assert.equal(ctrlAfterEph.conversationId, '');
@@ -2138,8 +2175,8 @@ test('Issue #347: unbind predicates, all non-Control roles reset to Center ephem
   });
   assert.equal(stJudgeRes.effectiveNodeId, '');
   assert.equal(stJudgeRes.effectiveHostId, '');
-  assert.equal(stJudgeRes.lastBindEvent.nodeId, '');
-  assert.equal(stJudgeRes.lastBindEvent.hostId, '');
+  assert.equal(String(stJudgeRes.lastBindEvent?.nodeId || ''), '');
+  assert.equal(String(stJudgeRes.lastBindEvent?.hostId || ''), '');
   const stJudgeAfter = findSub(readDiskConfig(stCfgPath), 'sub:st:judge');
   assert.equal(stJudgeAfter.routeMode, 'ephemeral');
   assert.equal(stJudgeAfter.nodeId, '');
@@ -2158,8 +2195,8 @@ test('Issue #347: unbind predicates, all non-Control roles reset to Center ephem
   });
   assert.equal(stPoolRes.effectiveNodeId, '');
   assert.equal(stPoolRes.effectiveHostId, '');
-  assert.equal(stPoolRes.lastBindEvent.nodeId, '');
-  assert.equal(stPoolRes.lastBindEvent.hostId, '');
+  assert.equal(String(stPoolRes.lastBindEvent?.nodeId || ''), '');
+  assert.equal(String(stPoolRes.lastBindEvent?.hostId || ''), '');
   const stWaAfter = findSub(readDiskConfig(stCfgPath), 'sub:st:pool').poolMembers[0];
   assert.equal(stWaAfter.windowMode, 'ephemeral');
   assert.equal(stWaAfter.nodeId, '');

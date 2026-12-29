@@ -497,7 +497,7 @@ export async function opBindConversation(
   if (effectiveHostId === undefined || effectiveHostId === '') {
     if (!isClearingMode && isLocalNodeArg) {
       effectiveHostId = resolvedHostId || '';
-    } else if (isClearingMode && isLocalNodeArg && isCurrentCenterOwned && resolvedHostId) {
+    } else if (mode === 'ephemeral' && isLocalNodeArg && isCurrentCenterOwned && resolvedHostId) {
       effectiveHostId = resolvedHostId;
     }
   }

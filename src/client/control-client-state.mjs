@@ -2,6 +2,7 @@ import { pinnedHttpsRequest } from '../control/tls-pin.mjs';
 import { signEnvelope } from '../shared/cluster/envelope.mjs';
 import { normalizeHttpsEndpointUrl } from '../shared/cluster/discovery-config.mjs';
 import { normalizeCenterHostId } from '../shared/cluster/target-binding.mjs';
+import { DEFAULT_EPHEMERAL_SESSION_CLEANUP, resolveEphemeralSessionCleanup } from '../shared/config.mjs';
 import { parseScopeKey } from '../shared/scope-key.mjs';
 export { normalizeInvalidationScopeKeys, resolveAgentLivenessInvalidation } from './event-invalidation.mjs';
 
@@ -454,6 +455,7 @@ export function createInitialDirectoryState() {
     dispatchEnabled: false,
     pollIntervalSec: 60,
     channelPollIntervalSec: 3,
+    ephemeralSessionCleanup: DEFAULT_EPHEMERAL_SESSION_CLEANUP,
     channelProviders: [],
     channelAccounts: [],
     channelAccountAvatars: {},
@@ -564,6 +566,7 @@ export function extractDirectoryPayload(body, prevDirectory = createInitialDirec
   const base = createInitialDirectoryState();
   const nextHash = typeof body.directoryHash === 'string' ? body.directoryHash : '';
   const prevHash = String(prevDirectory.directoryHash || '');
+  const prevCleanup = resolveEphemeralSessionCleanup(prevDirectory.ephemeralSessionCleanup);
   const next = {
     directoryHash: nextHash || prevHash,
     configuredScopeKeys: Array.isArray(body.configuredScopeKeys) ? [...body.configuredScopeKeys] : [...(prevDirectory.configuredScopeKeys || [])],
@@ -571,6 +574,7 @@ export function extractDirectoryPayload(body, prevDirectory = createInitialDirec
     dispatchEnabled: body.dispatchEnabled !== undefined ? Boolean(body.dispatchEnabled) : Boolean(prevDirectory.dispatchEnabled),
     pollIntervalSec: Number(body.pollIntervalSec ?? prevDirectory.pollIntervalSec ?? base.pollIntervalSec),
     channelPollIntervalSec: Number(body.channelPollIntervalSec ?? prevDirectory.channelPollIntervalSec ?? base.channelPollIntervalSec),
+    ephemeralSessionCleanup: body.ephemeralSessionCleanup !== undefined ? resolveEphemeralSessionCleanup(body.ephemeralSessionCleanup, prevCleanup) : prevCleanup,
     channelProviders: Array.isArray(body.channelProviders) ? [...body.channelProviders] : [...(prevDirectory.channelProviders || [])],
     channelAccounts: Array.isArray(body.channelAccounts) ? body.channelAccounts.map((a) => ({ ...a })) : [...(prevDirectory.channelAccounts || [])],
     channelAccountAvatars: isPlainObject(body.channelAccountAvatars) ? { ...body.channelAccountAvatars } : { ...(prevDirectory.channelAccountAvatars || {}) },
@@ -625,6 +629,7 @@ export function extractDirectoryPayload(body, prevDirectory = createInitialDirec
     next.dispatchEnabled = Boolean(prevDirectory.dispatchEnabled);
     next.pollIntervalSec = Number(prevDirectory.pollIntervalSec ?? base.pollIntervalSec);
     next.channelPollIntervalSec = Number(prevDirectory.channelPollIntervalSec ?? base.channelPollIntervalSec);
+    next.ephemeralSessionCleanup = prevCleanup;
     next._bareLoaded = true;
   }
   return next;
@@ -714,6 +719,7 @@ export function buildPublicDirectory(directory) {
   const { _bareLoaded: _ignored, ...rest } = d;
   return {
     ...rest,
+    ephemeralSessionCleanup: resolveEphemeralSessionCleanup(d.ephemeralSessionCleanup),
     configuredScopeKeys: [...(d.configuredScopeKeys || [])],
     repos: (d.repos || []).map((r) => ({ ...r })),
     channelProviders: [...(d.channelProviders || [])],
@@ -745,6 +751,7 @@ export function buildClientSnapshotState({
     dispatchEnabled: Boolean(pubDir.dispatchEnabled),
     pollIntervalSec: Number(pubDir.pollIntervalSec || 60),
     channelPollIntervalSec: Number(pubDir.channelPollIntervalSec || 3),
+    ephemeralSessionCleanup: pubDir.ephemeralSessionCleanup,
     githubAccounts: pubDir.githubAccounts,
     channelAccounts: pubDir.channelAccounts,
   };

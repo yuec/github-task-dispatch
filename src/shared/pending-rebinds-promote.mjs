@@ -4,6 +4,7 @@ import { getConfigPath } from './paths.mjs';
 import { assertNoPerRoleDisplacement, checkPerRoleOverwrite } from './role-bind-guard.mjs';
 import { resolveSubscriptionScopeKey } from './scope-key.mjs';
 import {
+  buildScopePatchForPendingRecord,
   commitBindConfigAndKv,
   computeNormalizedBindTarget,
   createKvTarget,
@@ -315,6 +316,13 @@ export async function promotePendingRebind({
       return { promoted: false, deferred: true, reason: 'target_busy', pendingRebind };
     }
 
+    const scopePatch = buildScopePatchForPendingRecord(
+      pendingRebind,
+      existingSub,
+      existingMember,
+      cleanCenterNodeId,
+      cleanCenterHostId
+    );
     const dryBound = bindConversation(currentCfg, {
       subscriptionId: existingSub.id,
       memberId: resolvedMemberId,
@@ -324,7 +332,7 @@ export async function promotePendingRebind({
       ...(Array.isArray(pendingRebind.fallbackModels)
         ? { fallbackModels: pendingRebind.fallbackModels }
         : {}),
-      ...norm.bindScopePatch,
+      ...scopePatch,
       centerNodeId: cleanCenterNodeId,
       centerHostId: cleanCenterHostId,
     });
@@ -371,9 +379,9 @@ export async function promotePendingRebind({
       windowMode: pendingRebind.windowMode || 'bound',
       model: pendingRebind.model,
       fallbackModels: Array.isArray(pendingRebind.fallbackModels) ? pendingRebind.fallbackModels : undefined,
-      scopePatch: norm.bindScopePatch,
-      fallbackNodeId: String(pendingRebind.targetNodeId || '').trim(),
-      fallbackHostId: String(pendingRebind.targetHostId || '').trim(),
+      scopePatch,
+      fallbackNodeId: norm.targetNodeId,
+      fallbackHostId: norm.targetHostId,
       cleanCenterNodeId,
       cleanCenterHostId,
       expectedPendingRevision: pendingRebind.revision,
@@ -477,6 +485,8 @@ export async function promotePendingRebind({
         revision: lockRes.promotedRevision || 0,
         role: lockRes.nextBound.subscription.role || '',
         scopeKey: lockRes.targetScopeKey || '',
+        effectiveNodeId: lockRes.effectiveNodeId,
+        effectiveHostId: lockRes.effectiveHostId,
       }
     : lockRes;
 }

@@ -36,7 +36,9 @@ import {
 import {
   assertNoPerRoleDisplacement,
   isControlProtectedFromActor,
+  isControlUnbind,
   isPerRoleOverwriteBlocked,
+  isResetToCenterEphemeralUnbind,
 } from '../role-bind-guard.mjs';
 import {
   getIdentifyNonceResult,
@@ -162,10 +164,9 @@ export async function executeBindWithPendingRebind({
 
     const lockNowMs = Date.now();
     const effectiveActorNode = actorNodeId || norm.targetNodeId || cleanCenterNodeId;
-    const isPerRoleUnbind = Boolean(
-      !existingMember && existingSub.routeMode === 'per-role' && norm.effectiveWindowMode === 'unbind'
-    );
-    const eventOwnerNode = isPerRoleUnbind ? '' : norm.targetNodeId || cleanCenterNodeId;
+    const ctrlUnbind = isControlUnbind(existingSub, existingMember, norm.effectiveWindowMode);
+    const resetEphemeralUnbind = isResetToCenterEphemeralUnbind(existingSub, existingMember, norm.effectiveWindowMode);
+    const eventOwnerNode = ctrlUnbind ? '' : resetEphemeralUnbind ? norm.targetNodeId : norm.targetNodeId || cleanCenterNodeId;
 
     if (cleanNonce) {
       const existingNonce = getIdentifyNonceResult(kvTarget, cleanNonce, { nowMs: lockNowMs });
@@ -237,6 +238,7 @@ export async function executeBindWithPendingRebind({
         effectiveHostId: norm.targetHostId,
         effectiveNodeId: norm.targetNodeId,
         effectiveWindowMode: norm.effectiveWindowMode,
+        windowMode: norm.effectiveWindowMode,
         cleanConvId: norm.cleanConvId,
         config: currentCfg,
       };
@@ -326,6 +328,7 @@ export async function executeBindWithPendingRebind({
         effectiveHostId: norm.targetHostId,
         effectiveNodeId: norm.targetNodeId,
         effectiveWindowMode: norm.effectiveWindowMode,
+        windowMode: norm.effectiveWindowMode,
         cleanConvId: norm.cleanConvId,
         config: currentCfg,
         beforeBusyCheckResult,
@@ -385,6 +388,7 @@ export async function executeBindWithPendingRebind({
       effectiveHostId: committed.effectiveHostId,
       effectiveNodeId: committed.effectiveNodeId,
       effectiveWindowMode: committed.effectiveWindowMode,
+      windowMode: committed.effectiveWindowMode,
       cleanConvId: committed.cleanConvId,
       config: committed.savedCfg,
       beforeBusyCheckResult,
@@ -693,9 +697,9 @@ export async function applyPendingRebind({
       windowMode: pendingRebind.windowMode || 'bound',
       model: pendingRebind.model,
       fallbackModels: Array.isArray(pendingRebind.fallbackModels) ? pendingRebind.fallbackModels : undefined,
-      scopePatch: buildScopePatchForPendingRecord(pendingRebind, existingSub, existingMember, cleanCenterNodeId),
-      fallbackNodeId: String(pendingRebind.targetNodeId || '').trim(),
-      fallbackHostId: String(pendingRebind.targetHostId || '').trim(),
+      scopePatch: buildScopePatchForPendingRecord(pendingRebind, existingSub, existingMember, cleanCenterNodeId, cleanCenterHostId),
+      fallbackNodeId: norm.targetNodeId,
+      fallbackHostId: norm.targetHostId,
       cleanCenterNodeId,
       cleanCenterHostId,
       callerNodeId: actorNodeId,

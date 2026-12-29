@@ -360,7 +360,7 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
       if (effectiveHostId === undefined || effectiveHostId === '') {
         if (!isClearingMode && isLocalNodeArg) {
           effectiveHostId = hostAdapter?.id || '';
-        } else if (isClearingMode && isLocalNodeArg && hostAdapter?.id) {
+        } else if (windowMode === 'ephemeral' && isLocalNodeArg && hostAdapter?.id) {
           const curCfg = loadConfig();
           const sub = (curCfg.subscriptions || []).find((s) => s.id === args.subscriptionId);
           const mem = args.memberId && sub?.poolMembers ? sub.poolMembers.find((m) => m.memberId === args.memberId) : null;

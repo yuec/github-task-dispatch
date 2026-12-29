@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildAgentStatesForRepo } from '../shared/agent-state.mjs';
 import { computeSlackScopeGap, listChannelProviders, normalizeQuickReplies, projectScopedSlackUserAuth, readCachedAvatarDataUrl, resolveTaskThreadAnchor } from '../shared/channels/index.mjs';
-import { GLOBAL_CONFIG_LIMITS, normalizeConversationId, normalizeGithubAccountConfig, normalizeHumanChannelConfig, normalizeRepoGithubProject, normalizeSubscriptionRules } from '../shared/config.mjs';
+import { GLOBAL_CONFIG_LIMITS, normalizeConversationId, normalizeGithubAccountConfig, normalizeHumanChannelConfig, normalizeRepoGithubProject, normalizeSubscriptionRules, resolveEphemeralSessionCleanup } from '../shared/config.mjs';
 import { attachDependencyStateToTasks, evaluateRepoDagFromDb, resolveStrictPriorityBarrier } from '../shared/dag.mjs';
 import { listChannelInboxItems } from '../shared/db/channel-inbox.mjs';
 import { listChannelCursors, listChannelMessages, listPendingQuickReplyThreads } from '../shared/db/channels.mjs';
@@ -40,12 +40,7 @@ const positiveIntOrDefault = (val, fallback) => {
 function isProcessAliveSafe(pid) {
   const n = Number(pid);
   if (!Number.isInteger(n) || n <= 0) return null;
-  try {
-    process.kill(n, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
+  try { process.kill(n, 0); return true; } catch (err) { return err?.code === 'EPERM'; }
 }
 
 function resolveSubscriptionScope(sub) {
@@ -261,10 +256,11 @@ export function buildSanitizedDirectoryProjection(connOrDb, configPath = '', { s
   const dispatchEnabled = Boolean(rawCfg?.dispatchEnabled);
   const pollIntervalSec = positiveIntOrDefault(rawCfg?.pollIntervalSec, GLOBAL_CONFIG_LIMITS.pollIntervalSec.default);
   const channelPollIntervalSec = positiveIntOrDefault(rawCfg?.channelPollIntervalSec, GLOBAL_CONFIG_LIMITS.channelPollIntervalSec.default);
+  const ephemeralSessionCleanup = resolveEphemeralSessionCleanup(rawCfg?.ephemeralSessionCleanup);
   const directoryHash = crypto.createHash('sha256').update(JSON.stringify({
     configuredScopeKeys: allRepos.map((r) => r.scopeKey).sort(),
     repos: [...allRepos].sort((a, b) => a.scopeKey.localeCompare(b.scopeKey)),
-    dispatchEnabled, pollIntervalSec, channelPollIntervalSec,
+    dispatchEnabled, pollIntervalSec, channelPollIntervalSec, ephemeralSessionCleanup,
     channelAccounts: [...allChannelAccounts].sort((a, b) => a.id.localeCompare(b.id)),
     githubAccounts: [...allGithubAccounts].sort((a, b) => a.id.localeCompare(b.id)),
   })).digest('hex');
@@ -312,7 +308,7 @@ export function buildSanitizedDirectoryProjection(connOrDb, configPath = '', { s
   });
 
   return {
-    directoryHash, configuredScopeKeys, repos, dispatchEnabled, pollIntervalSec, channelPollIntervalSec,
+    directoryHash, configuredScopeKeys, repos, dispatchEnabled, pollIntervalSec, channelPollIntervalSec, ephemeralSessionCleanup,
     channelProviders: listChannelProviders(), channelAccounts, channelAccountAvatars, channelScopeGaps,
     ...(channelUserAuth ? { channelUserAuth } : {}),
     githubAccounts, sidecar: buildSanitizedSidecar(conn, rawCfg, extraPrefixes, nowMs),

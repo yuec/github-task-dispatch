@@ -24,6 +24,7 @@ import {
 import { getConfigPath } from './paths.mjs';
 import { createDefaultControlClientConfig, normalizeControlClientConfig } from './cluster/discovery-config.mjs';
 import { displaceConflictingBindings, normalizeTargetBinding, resolveTargetScope } from './cluster/target-binding.mjs';
+import { resolveUnbindModeState } from './role-bind-guard.mjs';
 
 export {
   GLOBAL_CONFIG_LIMITS,
@@ -59,6 +60,10 @@ export function normalizeEphemeralSessionCleanup(
     );
   }
   return normalized;
+}
+
+export function resolveEphemeralSessionCleanup(raw, fallback = DEFAULT_EPHEMERAL_SESSION_CLEANUP) {
+  try { return normalizeEphemeralSessionCleanup(raw, { fallback }); } catch { return fallback; }
 }
 
 export function normalizeGithubLogin(raw = '') {
@@ -1045,37 +1050,29 @@ export function bindConversation(
       throw err;
     }
     const member = sub.poolMembers.find(
-      (m) =>
-        m.memberId === targetMemberId ||
-        m.unit.toLowerCase() === targetMemberId.toLowerCase()
+      (m) => m.memberId === targetMemberId || m.unit.toLowerCase() === targetMemberId.toLowerCase()
     );
-
-    if (!member) {
-      throw new Error(`Pool member not found: ${targetMemberId}`);
-    }
-    const nextBinding = normalizeTargetBinding({
+    if (!member) throw new Error(`Pool member not found: ${targetMemberId}`);
+    const { resetScope } = resolveUnbindModeState(sub, member, targetMode, { centerNodeId, centerHostId });
+    const nextBinding = resetScope || normalizeTargetBinding({
       nodeId: nodeId !== undefined ? nodeId : member.nodeId,
       hostId: hostId !== undefined ? hostId : member.hostId,
     });
     const effectiveScope = resolveTargetScope(sub, nextBinding);
-    const displaced =
-      !isClearingMode && cleanConvId
-        ? displaceConflictingBindings(next.subscriptions, {
-            targetSubId: sub.id, targetMemberId: member.memberId, conversationId: cleanConvId,
-            ...effectiveScope, centerNodeId, centerHostId, callerNodeId,
-          })
-        : [];
-    if (nodeId !== undefined) member.nodeId = nextBinding.nodeId;
-    if (hostId !== undefined) member.hostId = nextBinding.hostId;
-    if (targetMode === 'ephemeral') {
+    const displaced = !isClearingMode && cleanConvId
+      ? displaceConflictingBindings(next.subscriptions, {
+          targetSubId: sub.id, targetMemberId: member.memberId, conversationId: cleanConvId,
+          ...effectiveScope, centerNodeId, centerHostId, callerNodeId,
+        })
+      : [];
+    if (resetScope || nodeId !== undefined) member.nodeId = nextBinding.nodeId;
+    if (resetScope || hostId !== undefined) member.hostId = nextBinding.hostId;
+    if (targetMode === 'ephemeral' || resetScope) {
       member.windowMode = 'ephemeral';
-      member.conversationId = '';
-    } else if (targetMode === 'unbind') {
-      member.windowMode = 'bound';
       member.conversationId = '';
     } else {
       member.windowMode = 'bound';
-      member.conversationId = cleanConvId;
+      member.conversationId = targetMode === 'unbind' ? '' : cleanConvId;
     }
     if (hasModel) member.model = cleanModel;
     if (hasFallbackModels) member.fallbackModels = cleanFallbackModels;
@@ -1083,36 +1080,29 @@ export function bindConversation(
     return { config: next, subscription: sub, member, displaced };
   }
 
-  const nextBinding = normalizeTargetBinding({
-    nodeId: nodeId !== undefined ? nodeId : sub.nodeId,
-    hostId: hostId !== undefined ? hostId : sub.hostId,
-  });
-  const displaced =
-    !isClearingMode && cleanConvId
-      ? displaceConflictingBindings(next.subscriptions, {
-          targetSubId: sub.id, conversationId: cleanConvId, ...nextBinding,
-          centerNodeId, centerHostId, callerNodeId,
-        })
-      : [];
-  const wasPerRole = sub.routeMode === 'per-role';
-  if (nodeId !== undefined) sub.nodeId = nextBinding.nodeId;
-  if (hostId !== undefined) sub.hostId = nextBinding.hostId;
-  if (targetMode === 'ephemeral') {
+  const { ctrlUnbind, resetScope } = resolveUnbindModeState(sub, null, targetMode, { centerNodeId, centerHostId });
+  const nextBinding = ctrlUnbind
+    ? { nodeId: '', hostId: '' }
+    : resetScope || normalizeTargetBinding({
+        nodeId: nodeId !== undefined ? nodeId : sub.nodeId,
+        hostId: hostId !== undefined ? hostId : sub.hostId,
+      });
+  const displaced = !isClearingMode && cleanConvId
+    ? displaceConflictingBindings(next.subscriptions, {
+        targetSubId: sub.id, conversationId: cleanConvId, ...nextBinding, centerNodeId, centerHostId, callerNodeId,
+      })
+    : [];
+  if (ctrlUnbind || resetScope || nodeId !== undefined) sub.nodeId = nextBinding.nodeId;
+  if (ctrlUnbind || resetScope || hostId !== undefined) sub.hostId = nextBinding.hostId;
+  if (targetMode === 'ephemeral' || resetScope) {
     sub.routeMode = 'ephemeral';
     sub.conversationId = '';
   } else if (targetMode === 'unbind') {
     sub.conversationId = '';
-    if (wasPerRole) {
-      sub.nodeId = '';
-      sub.hostId = '';
-    } else if (sub.routeMode === 'ephemeral') {
-      sub.routeMode = 'per-role';
-    }
+    if (ctrlUnbind) sub.routeMode = 'per-role';
   } else {
     sub.conversationId = cleanConvId;
-    if (sub.routeMode === 'ephemeral') {
-      sub.routeMode = 'per-role';
-    }
+    if (sub.routeMode === 'ephemeral') sub.routeMode = 'per-role';
   }
   if (hasModel) sub.model = cleanModel;
   if (hasFallbackModels) sub.fallbackModels = cleanFallbackModels;

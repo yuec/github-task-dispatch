@@ -1108,10 +1108,12 @@ test('AC-1/AC-2/AC-3 Judge regressions: CLI probe, cross-node redaction, local p
   db.conn.exec('DROP TRIGGER fail_conv_repo_binding; DROP TRIGGER fail_conv_repo_binding_upd;');
 
   // 6. Remote unbind on pool member w-a resets it to Center ephemeral (no longer preserves remote nodeA/codex)
+  db.releaseOccupancy({ scopeKey: SCOPE_ALPHA, subscriptionId: 'sub:alpha:worker', memberId: 'w-a' });
   const remoteUnbindCodex = await signedPost(srv, center, nodeB, '/v1/roles/bind', {
     nodeId: nodeB.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', hostId: 'codex', windowMode: 'unbind',
   });
   assert.equal(remoteUnbindCodex.status, 200);
+  assert.equal(remoteUnbindCodex.body.pending, false);
   const waAfterUnbind = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:worker').poolMembers.find((m) => m.memberId === 'w-a');
   assert.equal(waAfterUnbind.windowMode, 'ephemeral');
   assert.equal(waAfterUnbind.conversationId, '');
@@ -1538,7 +1540,7 @@ test('AC-1/AC-3 Judge Round-3 regressions: implicit Center empty hostId probes a
 });
 
 test('AC-3 r3 CLI explicit --conversation anti-pollution regression matrix', async (t) => {
-  const { centerDir, cfgPath, db } = seedFixture(t);
+  const { centerDir, cfgPath, db, center } = seedFixture(t);
   useIsolatedDataDir(t, centerDir);
   const { upsertSubscription, saveConfig } = await import('../src/shared/config.mjs');
 
@@ -1682,7 +1684,7 @@ test('AC-3 r3 CLI explicit --conversation anti-pollution regression matrix', asy
     assert.equal(getIdentifyNonceResult(db, nonce)?.host, undefined, `${label}: identify_nonces KV must omit host`);
   }
 
-  // 4. Clearing mode isolation (standalone --mode unbind resets non-Control to ephemeral with empty nodeId/hostId; bound per-role cannot switch directly to ephemeral)
+  // 4. Clearing mode isolation (clustered --mode unbind resets non-Control to Center ephemeral; bound per-role cannot switch directly to ephemeral)
   lsMode = 'idle';
   for (const rawMode of ['unbind', ' unbind ']) {
     for (const extraConvArgs of [[], ['--conversation', 'cx-clear-1']]) {
@@ -1694,8 +1696,8 @@ test('AC-3 r3 CLI explicit --conversation anti-pollution regression matrix', asy
       assert.equal(clearRes.data.pending, false, `mode=${JSON.stringify(rawMode)} must not queue pendingRebind`);
       assert.equal(clearRes.data.host, undefined, `mode=${JSON.stringify(rawMode)} must not leak env host`);
       const diskSub = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner');
-      assert.equal(diskSub.hostId, '', `mode=${JSON.stringify(rawMode)} must clear hostId in standalone mode`);
-      assert.equal(diskSub.nodeId, '', `mode=${JSON.stringify(rawMode)} must clear nodeId in standalone mode`);
+      assert.equal(diskSub.hostId, 'antigravity', `mode=${JSON.stringify(rawMode)} must reset hostId to Center`);
+      assert.equal(diskSub.nodeId, center.nodeId, `mode=${JSON.stringify(rawMode)} must reset nodeId to Center`);
       assert.equal(diskSub.conversationId, '', `mode=${JSON.stringify(rawMode)} must clear conversationId`);
       assert.equal(diskSub.routeMode, 'ephemeral');
     }
