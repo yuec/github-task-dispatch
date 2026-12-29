@@ -65,7 +65,7 @@ function makeTmpDir(t, prefix = 'gtd-repo-routes-') {
 }
 
 function createGhStub(t, rootDir) {
-  const stubPath = path.join(rootDir, 'fake-gh.mjs');
+  const stubPath = path.join(rootDir, 'fake-gh.cjs');
   const scenarioFile = path.join(rootDir, 'gh-scenario.json');
   const logFile = path.join(rootDir, 'gh-calls.ndjson');
   fs.writeFileSync(stubPath, GH_STUB_SOURCE, { mode: 0o755 });
@@ -99,7 +99,7 @@ function insertPeer(conn, peer, clusterId, displayName, nowMs = Date.now(), revo
     .run(peer.nodeId, peer.pubKeyPem, peer.pubKeyFp, displayName, clusterId, nowMs, revokedAt);
 }
 
-async function signedPost(srv, center, sender, reqPath, payload, controlEpoch = 1) {
+async function signedPost(srv, center, sender, reqPath, payload, controlEpoch = 1, timeoutMs = 25_000) {
   const rawBody = Buffer.from(JSON.stringify(payload), 'utf8');
   const envelope = signEnvelope({
     senderNodeId: sender.nodeId,
@@ -118,6 +118,7 @@ async function signedPost(srv, center, sender, reqPath, payload, controlEpoch = 
     path: reqPath,
     body: rawBody,
     envelope,
+    timeoutMs,
   });
 }
 
