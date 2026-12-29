@@ -610,6 +610,7 @@ test('discovery-config: validates controlClient URLs/pubKeyFp fail-closed and pe
     expectedPubKeyFp: '',
     registryUrl: '',
     remoteDispatchEnabled: true,
+    scopeMappings: [],
   });
 
   const valid = mod.normalizeControlClientConfig({
