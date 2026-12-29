@@ -496,7 +496,16 @@ test('E2E: Antigravity Control <-> Codex Thin Client full HTTP/SSE projection, s
     }
     if (name === 'ui_action') {
       const action = args?.action;
-      if (['ui_save_config', 'ui_bind_conversation_repo', 'ui_list_github_repos', 'ui_save_subscription', 'ui_bind_conversation'].includes(action)) {
+      if (action === 'ui_list_github_repos') {
+        return toolJson({
+          ok: true,
+          repos: [
+            { nameWithOwner: 'acme/alpha', description: 'Alpha repo', isPrivate: false, updatedAt: '' },
+            { nameWithOwner: 'acme/beta', description: 'Beta repo', isPrivate: true, updatedAt: '' },
+          ],
+        });
+      }
+      if (['ui_save_config', 'ui_bind_conversation_repo', 'ui_save_subscription', 'ui_bind_conversation'].includes(action)) {
         return toolJson({
           ok: false,
           code: 'CONTROL_WRITE_PENDING',
