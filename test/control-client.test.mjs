@@ -2024,7 +2024,6 @@ test('MCP Thin Client: dynamic scopeKey/repo fetch, concurrent multi-window isol
   // 4. Wave 2 online writes pass through to Center; Non-Goals stay CONTROL_WRITE_PENDING.
   for (const [action, params] of [
     ['ui_sync_now', { repo: 'acme/alpha' }],
-    ['ui_connect_repo', { repo: 'acme/alpha' }],
     ['ui_save_repo', { repo: { scopeKey: SCOPE_A, repo: 'acme/alpha' } }],
     ['ui_delete_repo', { scopeKey: SCOPE_A }],
     ['ui_init_factory', { repo: 'acme/alpha' }],
@@ -5180,4 +5179,837 @@ test('issue #302: resolveThinClientState retries once on invalidation, keeps sco
   assert.equal(offlineUncached.connectionState, 'control_offline');
   assert.equal(offlineUncached.scope, null, 'uncached offline state must keep scope: null');
   assert.deepEqual(offlineUncached.config.subscriptions, []);
+});
+
+const GH_STUB_337_SOURCE = `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const scenarioFile = process.env.GH_STUB_SCENARIO_FILE || '';
+const scenario = scenarioFile && fs.existsSync(scenarioFile) ? JSON.parse(fs.readFileSync(scenarioFile, 'utf8')) : {};
+if (scenario.logFile) {
+  fs.appendFileSync(scenario.logFile, JSON.stringify({
+    args,
+    ghToken: process.env.GH_TOKEN || '',
+    ghHost: process.env.GH_HOST || '',
+  }) + '\\n');
+}
+const target = args[1] || '';
+let rule = null;
+if (Array.isArray(scenario.rules)) {
+  rule = scenario.rules.find((r) => target.includes(r.match)) || null;
+}
+if (!rule) rule = scenario.default || { exitCode: 0, stdout: '[]', stderr: '' };
+if (rule.stdout !== undefined && rule.stdout !== '') process.stdout.write(String(rule.stdout));
+if (rule.stderr !== undefined && rule.stderr !== '') process.stderr.write(String(rule.stderr));
+process.exit(Number(rule.exitCode || 0));
+`;
+
+function createGhStub337(t, rootDir, name = 'gh') {
+  const stubPath = path.join(rootDir, `fake-${name}.cjs`);
+  const scenarioFile = path.join(rootDir, `${name}-scenario.json`);
+  const logFile = path.join(rootDir, `${name}-calls.ndjson`);
+  fs.writeFileSync(stubPath, GH_STUB_337_SOURCE, { mode: 0o755 });
+  const setScenario = (data) => {
+    if (fs.existsSync(logFile)) fs.unlinkSync(logFile);
+    fs.writeFileSync(scenarioFile, JSON.stringify({ logFile, ...data }), 'utf8');
+  };
+  const readCalls = () => {
+    if (!fs.existsSync(logFile)) return [];
+    return fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  };
+  setScenario({});
+  return { stubPath, scenarioFile, logFile, setScenario, readCalls };
+}
+
+function createCleanConvEnv() {
+  const env = {
+    CLAUDE_CODE_SESSION_ID: '',
+    GTD_CONVERSATION_ID: '',
+    MCP_CONVERSATION_ID: '',
+  };
+  for (const a of listHostAdapters()) {
+    const k = getHostAdapter(a.id)?.getConversationEnvVar?.() || '';
+    if (k) env[k] = '';
+  }
+  return env;
+}
+
+function readHttpsJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) return resolve(null);
+      try {
+        resolve(JSON.parse(raw));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+test('issue #337: Thin Client online ui_list_github_repos & ui_connect_repo forward signed requests, strip local fields, preserve multi-repo directory, and avoid local writes', async (t) => {
+  const mods = await loadClusterModules();
+  const writesMod = await import(urlFor('src/server/thin-client-writes.mjs'));
+  const secretStoreMod = await import(urlFor('src/shared/channels/secret-store.mjs'));
+  const ghAccountsMod = await import(urlFor('src/shared/github-accounts.mjs'));
+
+  assert.equal(writesMod.THIN_CLIENT_WRITE_ACTIONS.has('ui_list_github_repos'), true, 'THIN_CLIENT_WRITE_ACTIONS must include ui_list_github_repos');
+  assert.equal(writesMod.THIN_CLIENT_WRITE_ACTIONS.has('ui_connect_repo'), true, 'THIN_CLIENT_WRITE_ACTIONS must include ui_connect_repo');
+
+  for (const rel of ['src/client/control-client.mjs', 'src/server/mcp-server.mjs', 'src/control/server.mjs']) {
+    assert.ok(lineCount(rel) <= 800, `${rel}=${lineCount(rel)} > 800`);
+  }
+
+  const { db, center, client } = await seedPairedServer(t, mods, { epoch: 2 });
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  const SCOPE_B = 'github.com|default|acme/beta';
+  const SCOPE_G = 'github.com|default|acme/gamma';
+  const SCOPE_D = 'github.com|default|acme/delta';
+  const FAKE_ACCT_A_CRED = 'fake-acct-a-cred-337';
+
+  const centerDir = makeTmpDir(t, 'gtd-337-center-');
+  const centerCfgPath = path.join(centerDir, 'config.json');
+  const centerSecretsPath = path.join(centerDir, 'channel-secrets.json');
+  secretStoreMod.setChannelSecret(ghAccountsMod.githubSecretKey('acct-a'), { token: FAKE_ACCT_A_CRED, host: 'github.com' }, centerSecretsPath);
+  fs.writeFileSync(
+    centerCfgPath,
+    JSON.stringify({
+      version: 3,
+      dispatchEnabled: false,
+      pollIntervalSec: 42,
+      channelPollIntervalSec: 7,
+      githubAccounts: [
+        { id: 'acct-a', label: 'Account A', login: 'octo-a', host: 'github.com', source: 'token', createdAt: 1, updatedAt: 1 },
+      ],
+      repos: [
+        { id: 'ra', scopeKey: SCOPE_A, gitHost: 'github.com', accountId: 'default', repo: 'acme/alpha', enabled: true },
+        { id: 'rb', scopeKey: SCOPE_B, gitHost: 'github.com', accountId: 'default', repo: 'acme/beta', enabled: true },
+      ],
+      subscriptions: [
+        { id: 'sub:a:ctrl', scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'Control', role: 'control', enabled: true, routeMode: 'per-role', conversationId: 'conv-keep-a', rules: { itemKinds: ['issue'], allLabels: [], anyLabels: [], excludeLabels: [] } },
+      ],
+    }),
+    'utf8'
+  );
+
+  const centerGh = createGhStub337(t, centerDir, 'center-gh');
+  const thinDir = makeTmpDir(t, 'gtd-337-thin-');
+  const thinGh = createGhStub337(t, thinDir, 'thin-gh');
+
+  const prevGhBin = process.env.GITHUB_TASK_DISPATCH_GH_BIN;
+  const prevGhScenario = process.env.GH_STUB_SCENARIO_FILE;
+  process.env.GITHUB_TASK_DISPATCH_GH_BIN = centerGh.stubPath;
+  process.env.GH_STUB_SCENARIO_FILE = centerGh.scenarioFile;
+  t.after(() => {
+    if (prevGhBin === undefined) delete process.env.GITHUB_TASK_DISPATCH_GH_BIN;
+    else process.env.GITHUB_TASK_DISPATCH_GH_BIN = prevGhBin;
+    if (prevGhScenario === undefined) delete process.env.GH_STUB_SCENARIO_FILE;
+    else process.env.GH_STUB_SCENARIO_FILE = prevGhScenario;
+  });
+
+  const deltaFactoryDoc = {
+    version: '3.0.0',
+    repo: 'acme/delta',
+    units: {
+      control: { id: 'Control' },
+      workers: [{ id: 'Worker-A', capabilities: ['fullstack'] }],
+    },
+  };
+  centerGh.setScenario({
+    rules: [
+      {
+        match: '/user/repos',
+        exitCode: 0,
+        stdout: JSON.stringify([
+          { full_name: 'acme/gamma', description: `Located at ${centerDir}/secret-repo`, private: true, pushed_at: '2026-12-29T00:00:00Z' },
+          { full_name: 'acme/delta', description: 'Factory repo', private: false, pushed_at: '2026-12-28T00:00:00Z' },
+        ]),
+      },
+      {
+        match: '/repos/acme/gamma/contents/factory/config.json',
+        exitCode: 1,
+        stderr: 'gh: Not Found (HTTP 404)',
+      },
+      {
+        match: '/repos/acme/delta/contents/factory/config.json',
+        exitCode: 0,
+        stdout: JSON.stringify(deltaFactoryDoc),
+      },
+    ],
+  });
+
+  const repoSrv = await mods.serverMod.createControlServer({
+    db,
+    identity: center,
+    clusterId: db.getClusterState().clusterId,
+    host: '127.0.0.1',
+    port: 0,
+    configPath: centerCfgPath,
+  });
+  t.after(() => repoSrv.close());
+
+  const idDir = path.join(thinDir, 'identity');
+  fs.mkdirSync(idDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(idDir, 'node.key'), client.privKeyPem, { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(path.join(idDir, 'node.pub'), client.pubKeyPem, { encoding: 'utf8', mode: 0o644 });
+
+  const thinCfgPath = path.join(thinDir, 'config.json');
+  fs.writeFileSync(
+    thinCfgPath,
+    `${JSON.stringify({
+      version: 3,
+      dispatchEnabled: true,
+      pollIntervalSec: 5,
+      repos: [{ id: 'stale', scopeKey: 'github.com|default|stale/ghost', repo: 'stale/ghost', enabled: true }],
+      controlClient: { discoveryMode: 'manual', manualUrl: repoSrv.url, expectedPubKeyFp: center.pubKeyFp, registryUrl: '' },
+    }, null, 2)}\n`,
+    'utf8'
+  );
+
+  const mcp = startMcpStdioClient(t, {
+    dataDir: thinDir,
+    extraEnv: {
+      ...createCleanConvEnv(),
+      GITHUB_TASK_DISPATCH_GH_BIN: thinGh.stubPath,
+      GH_STUB_SCENARIO_FILE: thinGh.scenarioFile,
+    },
+  });
+  await mcp.init();
+
+  const openRes = parseToolPayload(
+    await mcp.rpc('tools/call', { name: 'open_task_dispatch', arguments: { scopeKey: SCOPE_A } })
+  );
+  assert.equal(openRes.body?.controlOnline, true);
+  assert.deepEqual(openRes.body?.configuredScopeKeys?.slice().sort(), [SCOPE_A, SCOPE_B].sort());
+
+  // 1. ui_list_github_repos forwards signed request with optional accountId/limit, strips localPath, and returns sanitized repos.
+  const listRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_list_github_repos', params: { accountId: 'acct-a', limit: 15, localPath: '/tmp/must-strip' } },
+    })
+  );
+  assert.equal(listRes.body?.ok, true, `ui_list_github_repos failed: ${JSON.stringify(listRes.body)}`);
+  assert.equal(listRes.body?.repos?.length, 2);
+  assert.equal(listRes.body?.repos?.[0]?.nameWithOwner, 'acme/gamma');
+  assert.equal(String(listRes.body?.repos?.[0]?.description || '').includes(centerDir), false, 'Center path must be sanitized from description');
+  const listCalls = centerGh.readCalls();
+  assert.equal(listCalls.length, 1);
+  assert.equal(listCalls[0].ghToken, FAKE_ACCT_A_CRED);
+  assert.match(String(listCalls[0].args?.[1] || ''), /per_page=15/);
+
+  // 2. ui_connect_repo strips all 6 local fields, connects plain repo, and preserves multi-repo directory immediately.
+  const connectPlain = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_connect_repo',
+        params: {
+          repo: 'acme/gamma',
+          localPath: '/tmp/must-strip-local',
+          workspacePath: '/tmp/must-strip-ws',
+          hostPaths: { local: '/tmp/must-strip-hp' },
+          factoryConfigPath: 'factory/config.json',
+          hostProjectId: 'hp-should-strip',
+          projectId: 'p-should-strip',
+        },
+      },
+    })
+  );
+  assert.equal(connectPlain.body?.ok, true, `ui_connect_repo (plain) failed: ${JSON.stringify(connectPlain.body)}`);
+  assert.equal(connectPlain.body?.alreadyConfigured, false);
+  assert.equal(connectPlain.body?.connectResult?.mode, 'plain');
+  assert.deepEqual(
+    (connectPlain.body?.state?.configuredScopeKeys || []).slice().sort(),
+    [SCOPE_A, SCOPE_B, SCOPE_G].sort(),
+    'configuredScopeKeys must immediately include gamma and retain alpha/beta'
+  );
+  assert.deepEqual(
+    (connectPlain.body?.state?.config?.repos || []).map((r) => r.scopeKey).sort(),
+    [SCOPE_A, SCOPE_B, SCOPE_G].sort(),
+    'state.config.repos must immediately include gamma and retain alpha/beta'
+  );
+
+  // 3. Re-connecting existing repo returns alreadyConfigured=true and keeps all repos.
+  const connectExisting = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_connect_repo', params: { repo: 'acme/gamma' } },
+    })
+  );
+  assert.equal(connectExisting.body?.ok, true);
+  assert.equal(connectExisting.body?.alreadyConfigured, true);
+  assert.equal(connectExisting.body?.connectResult?.mode, 'existing');
+  assert.deepEqual(
+    (connectExisting.body?.state?.configuredScopeKeys || []).slice().sort(),
+    [SCOPE_A, SCOPE_B, SCOPE_G].sort()
+  );
+
+  // 4. Connecting factory repo returns imported subscriptions and preserves all 4 repos.
+  const connectFactory = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_connect_repo', params: { repo: 'acme/delta', localPath: '/tmp/strip-factory-local' } },
+    })
+  );
+  assert.equal(connectFactory.body?.ok, true, `ui_connect_repo (factory) failed: ${JSON.stringify(connectFactory.body)}`);
+  assert.equal(connectFactory.body?.alreadyConfigured, false);
+  assert.equal(connectFactory.body?.connectResult?.mode, 'factory');
+  assert.deepEqual(
+    (connectFactory.body?.state?.configuredScopeKeys || []).slice().sort(),
+    [SCOPE_A, SCOPE_B, SCOPE_D, SCOPE_G].sort()
+  );
+  assert.equal(connectFactory.body?.state?.scope?.scopeKey, SCOPE_D);
+  assert.ok((connectFactory.body?.state?.config?.subscriptions || []).length >= 2, 'factory repo state must include imported subscriptions');
+
+  // 5. Thin Client performed zero local gh invocations and zero local DB/config writes.
+  assert.equal(thinGh.readCalls().length, 0, 'Thin Client must never invoke local gh');
+  assert.equal(fs.existsSync(path.join(thinDir, 'dispatch.db')), false, 'Thin Client must never create local dispatch.db');
+  const diskAfter = JSON.parse(fs.readFileSync(thinCfgPath, 'utf8'));
+  assert.equal(diskAfter.dispatchEnabled, true);
+  assert.equal(diskAfter.pollIntervalSec, 5);
+  assert.equal(diskAfter.repos?.[0]?.repo, 'stale/ghost');
+});
+
+test('issue #337: offline, PEER_REVOKED, and HTTP error passthrough (401/400/409/504 GH_TIMEOUT != CONTROL_OFFLINE)', async (t) => {
+  const mods = await loadClusterModules();
+  const writesMod = await import(urlFor('src/server/thin-client-writes.mjs'));
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-337-err-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-337-err-client-'));
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center.privKeyPem,
+    pubKeyPem: center.pubKeyPem,
+    nodeId: center.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+  const SCOPE_A = 'github.com|default|acme/alpha';
+
+  // 1. Offline Thin Client MCP returns CONTROL_OFFLINE for both actions with zero local gh calls.
+  const offlineDir = makeTmpDir(t, 'gtd-337-offline-');
+  const offlineGh = createGhStub337(t, offlineDir, 'offline-gh');
+  const offIdDir = path.join(offlineDir, 'identity');
+  fs.mkdirSync(offIdDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(offIdDir, 'node.key'), client.privKeyPem, { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(path.join(offIdDir, 'node.pub'), client.pubKeyPem, { encoding: 'utf8', mode: 0o644 });
+  fs.writeFileSync(
+    path.join(offlineDir, 'config.json'),
+    JSON.stringify({
+      version: 3,
+      controlClient: { discoveryMode: 'manual', manualUrl: 'https://127.0.0.1:1', expectedPubKeyFp: center.pubKeyFp, registryUrl: '' },
+    }),
+    'utf8'
+  );
+  const offlineMcp = startMcpStdioClient(t, {
+    dataDir: offlineDir,
+    extraEnv: {
+      ...createCleanConvEnv(),
+      GITHUB_TASK_DISPATCH_GH_BIN: offlineGh.stubPath,
+      GH_STUB_SCENARIO_FILE: offlineGh.scenarioFile,
+    },
+  });
+  await offlineMcp.init();
+  for (const [action, params] of [
+    ['ui_list_github_repos', {}],
+    ['ui_connect_repo', { repo: 'acme/gamma' }],
+  ]) {
+    const res = parseToolPayload(await offlineMcp.rpc('tools/call', { name: 'ui_action', arguments: { action, params } }));
+    assert.equal(res.body?.ok, false, `${action} offline must fail`);
+    assert.equal(res.body?.code, 'CONTROL_OFFLINE', `${action} offline code`);
+    assert.equal(res.body?.errorCode, 'CONTROL_OFFLINE', `${action} offline errorCode`);
+  }
+  assert.equal(offlineGh.readCalls().length, 0, 'Offline Thin Client must never fall back to local gh');
+
+  // 2. Mock HTTPS server verifies outbound local-field stripping and exact HTTP non-200 error passthrough.
+  let nextResp = { status: 200, body: { ok: true, proto: 1, repos: [] } };
+  const receivedRequests = [];
+  const mockSrv = https.createServer({ key: center.privKeyPem, cert: tlsCert.certPem }, async (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    if (url.pathname === '/v1/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 2 }));
+      return;
+    }
+    if (url.pathname === '/v1/clients/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, runtime: { nodeId: client.nodeId, hostId: 'custom.337' } }));
+      return;
+    }
+    if (url.pathname === '/v1/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(': ok\n\n');
+      return;
+    }
+    if (url.pathname === '/v1/state') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        proto: 1,
+        centerNodeId: center.nodeId,
+        controlEpoch: 2,
+        saltEpoch: 1,
+        instanceBootId: 'boot-337-err',
+        hostRuntimes: [],
+        directoryHash: 'hash-err-1',
+        configuredScopeKeys: [SCOPE_A],
+        repos: [{ id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true }],
+        scope: null,
+      }));
+      return;
+    }
+    if (url.pathname === '/v1/github/repos' || url.pathname === '/v1/repos/connect') {
+      const body = await readHttpsJsonBody(req);
+      receivedRequests.push({ path: url.pathname, body });
+      res.writeHead(nextResp.status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(nextResp.body));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `https://127.0.0.1:${mockSrv.address().port}`;
+  t.after(() => {
+    mockSrv.closeAllConnections?.();
+    return new Promise((resolve) => mockSrv.close(() => resolve()));
+  });
+
+  const cc = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.337'),
+    eventMode: 'sse',
+    heartbeatIntervalMs: 60_000,
+  });
+  t.after(() => cc.stop());
+  await cc.start();
+
+  assert.equal(typeof cc.listGithubRepos, 'function', 'control-client must expose listGithubRepos');
+  assert.equal(typeof cc.connectRepo, 'function', 'control-client must expose connectRepo');
+
+  // Verify local fields are stripped before wire transmission.
+  const localExtras = {
+    localPath: '/tmp/l',
+    workspacePath: '/tmp/w',
+    hostPaths: { a: '/tmp/h' },
+    factoryConfigPath: 'factory/config.json',
+    hostProjectId: 'hp-1',
+    projectId: 'p-1',
+  };
+  await cc.listGithubRepos({ accountId: 'acct-a', repo: 'acme/alpha', scopeKey: SCOPE_A, limit: 20, ...localExtras });
+  nextResp = {
+    status: 200,
+    body: {
+      ok: true,
+      proto: 1,
+      alreadyConfigured: true,
+      connectResult: { mode: 'existing', repo: { scopeKey: SCOPE_A, repo: 'acme/alpha' }, importedSubscriptions: [], syncResult: null, syncError: '', factoryProbeError: '' },
+      directoryHash: 'hash-err-1',
+      directory: { directoryHash: 'hash-err-1', configuredScopeKeys: [SCOPE_A], repos: [{ id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true }] },
+      scope: { scopeKey: SCOPE_A, subscriptions: [], tasks: [], occupancies: [] },
+      controlEpoch: 2,
+    },
+  };
+  await cc.connectRepo({ repo: 'acme/alpha', githubAccountId: 'acct-a', scopeKey: SCOPE_A, ...localExtras });
+  assert.equal(receivedRequests.length, 2);
+  for (const field of Object.keys(localExtras)) {
+    assert.equal(Object.prototype.hasOwnProperty.call(receivedRequests[0].body, field), false, `/v1/github/repos leaked ${field}`);
+    assert.equal(Object.prototype.hasOwnProperty.call(receivedRequests[1].body, field), false, `/v1/repos/connect leaked ${field}`);
+  }
+  assert.deepEqual(receivedRequests[0].body, { accountId: 'acct-a', repo: 'acme/alpha', scopeKey: SCOPE_A, limit: 20 });
+
+  // Verify exact error passthrough via handleThinClientUiAction (including PEER_REVOKED and 504 GH_TIMEOUT != CONTROL_OFFLINE).
+  const cfg = { version: 3, controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp } };
+  const errorCases = [
+    { action: 'ui_list_github_repos', params: {}, status: 403, code: 'PEER_REVOKED', error: '节点已被撤销' },
+    { action: 'ui_connect_repo', params: { repo: 'acme/gamma' }, status: 403, code: 'PEER_REVOKED', error: '节点已被撤销' },
+    { action: 'ui_list_github_repos', params: {}, status: 401, code: 'github_account_auth_failed', error: 'GitHub 账号认证失败' },
+    { action: 'ui_list_github_repos', params: { accountId: 'missing' }, status: 400, code: 'GITHUB_ACCOUNT_NOT_FOUND', error: '未找到指定 GitHub 账号' },
+    { action: 'ui_connect_repo', params: { repo: 'acme/alpha' }, status: 409, code: 'REPO_ACCOUNT_AMBIGUOUS', error: '仓库存在多个账号绑定，请指定账号' },
+    { action: 'ui_list_github_repos', params: {}, status: 504, code: 'GH_TIMEOUT', error: 'GitHub 查询超时' },
+    { action: 'ui_connect_repo', params: { repo: 'acme/gamma' }, status: 504, code: 'GH_TIMEOUT', error: '远程接入探测超时' },
+    { action: 'ui_connect_repo', params: { repo: 'acme/gamma' }, status: 400, code: 'LOCAL_PATH_FORBIDDEN', error: '禁止传入本地路径' },
+  ];
+  for (const ec of errorCases) {
+    nextResp = { status: ec.status, body: { ok: false, code: ec.code, errorCode: ec.code, error: ec.error } };
+    const toolRes = parseToolPayload({
+      result: await writesMod.handleThinClientUiAction({
+        action: ec.action,
+        args: { action: ec.action, params: ec.params },
+        extra: {},
+        cfg,
+        hostAdapter: makeCustomHostAdapter('custom.337'),
+        getActiveThinClient: () => cc,
+      }),
+    });
+    assert.equal(toolRes.body?.ok, false, `${ec.action} ${ec.status} ${ec.code} must fail`);
+    assert.equal(toolRes.body?.code, ec.code, `${ec.action} ${ec.status} must preserve ${ec.code}`);
+    assert.equal(toolRes.body?.errorCode, ec.code, `${ec.action} ${ec.status} must preserve errorCode ${ec.code}`);
+    assert.equal(toolRes.body?.error, ec.error, `${ec.action} ${ec.status} must preserve message`);
+    if (ec.code === 'GH_TIMEOUT') {
+      assert.notEqual(toolRes.body?.code, 'CONTROL_OFFLINE', '504 GH_TIMEOUT must NOT be disguised as CONTROL_OFFLINE');
+    }
+  }
+});
+
+test('issue #337: per-request timeout keeps DEFAULT_WRITE_TIMEOUT_MS=10000 while listGithubRepos & connectRepo survive short writeTimeoutMs', async (t) => {
+  const mods = await loadClusterModules();
+  const mutationsMod = await import(urlFor('src/client/control-client-mutations.mjs'));
+  assert.equal(mutationsMod.DEFAULT_WRITE_TIMEOUT_MS, 10_000, 'Global DEFAULT_WRITE_TIMEOUT_MS must stay 10_000ms');
+
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-337-to-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-337-to-client-'));
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center.privKeyPem,
+    pubKeyPem: center.pubKeyPem,
+    nodeId: center.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+  const SCOPE_A = 'github.com|default|acme/alpha';
+
+  const mockSrv = https.createServer({ key: center.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    if (url.pathname === '/v1/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 2 }));
+      return;
+    }
+    if (url.pathname === '/v1/clients/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, runtime: { nodeId: client.nodeId, hostId: 'custom.337' } }));
+      return;
+    }
+    if (url.pathname === '/v1/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(': ok\n\n');
+      return;
+    }
+    if (url.pathname === '/v1/state') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 2, saltEpoch: 1, instanceBootId: 'boot-337-to',
+        hostRuntimes: [], directoryHash: 'hash-to-1', configuredScopeKeys: [SCOPE_A],
+        repos: [{ id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true }], scope: null,
+      }));
+      return;
+    }
+    if (url.pathname === '/v1/subscriptions/save' || url.pathname === '/v1/github/repos' || url.pathname === '/v1/repos/connect') {
+      const timer = setTimeout(() => {
+        if (res.writableEnded || res.destroyed) return;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (url.pathname === '/v1/github/repos') {
+          res.end(JSON.stringify({ ok: true, proto: 1, repos: [{ nameWithOwner: 'acme/gamma', description: '', isPrivate: false, updatedAt: '' }] }));
+        } else if (url.pathname === '/v1/repos/connect') {
+          res.end(JSON.stringify({
+            ok: true, proto: 1, alreadyConfigured: true,
+            connectResult: { mode: 'existing', repo: { scopeKey: SCOPE_A, repo: 'acme/alpha' }, importedSubscriptions: [], syncResult: null, syncError: '', factoryProbeError: '' },
+            directoryHash: 'hash-to-1',
+            directory: { directoryHash: 'hash-to-1', configuredScopeKeys: [SCOPE_A], repos: [{ id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true }] },
+            scope: { scopeKey: SCOPE_A, subscriptions: [], tasks: [], occupancies: [] },
+            controlEpoch: 2,
+          }));
+        } else {
+          res.end(JSON.stringify({ ok: true, proto: 1, scopeKey: SCOPE_A, scope: { scopeKey: SCOPE_A, subscriptions: [] }, controlEpoch: 2 }));
+        }
+      }, 260);
+      res.on('close', () => clearTimeout(timer));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `https://127.0.0.1:${mockSrv.address().port}`;
+  t.after(() => {
+    mockSrv.closeAllConnections?.();
+    return new Promise((resolve) => mockSrv.close(() => resolve()));
+  });
+
+  const cc = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.337'),
+    eventMode: 'sse',
+    writeTimeoutMs: 120,
+    heartbeatIntervalMs: 60_000,
+  });
+  t.after(() => cc.stop());
+  await cc.start();
+
+  assert.equal(typeof cc.listGithubRepos, 'function', 'control-client must expose listGithubRepos');
+  assert.equal(typeof cc.connectRepo, 'function', 'control-client must expose connectRepo');
+
+  await assert.rejects(
+    () => cc.saveSubscription({ subscription: { scopeKey: SCOPE_A, repo: 'acme/alpha', unit: 'Worker-1', role: 'worker' } }),
+    (err) => err?.code === 'CONTROL_OFFLINE',
+    'fast write saveSubscription must still time out at writeTimeoutMs (120ms)'
+  );
+
+  const listRes = await cc.listGithubRepos({});
+  assert.equal(listRes.ok, true, 'listGithubRepos must survive short writeTimeoutMs via per-request timeoutMs');
+  const connectRes = await cc.connectRepo({ repo: 'acme/alpha' });
+  assert.equal(connectRes.ok, true, 'connectRepo must survive short writeTimeoutMs via per-request timeoutMs');
+});
+
+test('issue #337: atomic bare directory commit blocks late stale bare GET /v1/state rollback and ignores malformed directory', async (t) => {
+  const mods = await loadClusterModules();
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-337-race-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-337-race-client-'));
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center.privKeyPem,
+    pubKeyPem: center.pubKeyPem,
+    nodeId: center.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  const SCOPE_B = 'github.com|default|acme/beta';
+  const SCOPE_G = 'github.com|default|acme/gamma';
+  const REPO_A = { id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true };
+  const REPO_B = { id: 'rb', scopeKey: SCOPE_B, repo: 'acme/beta', enabled: true };
+  const REPO_G = { id: 'rg', scopeKey: SCOPE_G, repo: 'acme/gamma', enabled: true };
+
+  let scopedHash = 'hash-v1';
+  let holdNextBare = false;
+  let releaseHeldBare = null;
+  let connectCount = 0;
+
+  const mockSrv = https.createServer({ key: center.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    if (url.pathname === '/v1/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 2 }));
+      return;
+    }
+    if (url.pathname === '/v1/clients/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, runtime: { nodeId: client.nodeId, hostId: 'custom.337' } }));
+      return;
+    }
+    if (url.pathname === '/v1/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(': ok\n\n');
+      return;
+    }
+    if (url.pathname === '/v1/state') {
+      const sk = url.searchParams.get('scopeKey') || '';
+      if (!sk && holdNextBare) {
+        holdNextBare = false;
+        releaseHeldBare = () => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 2, saltEpoch: 1, instanceBootId: 'boot-337-race',
+            hostRuntimes: [], directoryHash: 'hash-v2-stale',
+            configuredScopeKeys: [SCOPE_A, SCOPE_B],
+            repos: [REPO_A, REPO_B],
+            scope: null,
+          }));
+        };
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 2, saltEpoch: 1, instanceBootId: 'boot-337-race',
+        hostRuntimes: [],
+        directoryHash: scopedHash,
+        configuredScopeKeys: sk ? [sk] : [SCOPE_A, SCOPE_B],
+        repos: sk ? [REPO_A] : [REPO_A, REPO_B],
+        scope: sk ? { scopeKey: sk, subscriptions: [], tasks: [], occupancies: [] } : null,
+      }));
+      return;
+    }
+    if (url.pathname === '/v1/repos/connect') {
+      connectCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (connectCount === 1) {
+        res.end(JSON.stringify({
+          ok: true,
+          proto: 1,
+          alreadyConfigured: false,
+          connectResult: { mode: 'plain', repo: REPO_G, importedSubscriptions: [], syncResult: null, syncError: '', factoryProbeError: '' },
+          directoryHash: 'hash-v3-gamma',
+          directory: {
+            directoryHash: 'hash-v3-gamma',
+            configuredScopeKeys: [SCOPE_A, SCOPE_B, SCOPE_G],
+            repos: [REPO_A, REPO_B, REPO_G],
+          },
+          scope: { scopeKey: SCOPE_G, subscriptions: [], tasks: [], occupancies: [] },
+          controlEpoch: 2,
+        }));
+        return;
+      }
+      // Second call returns malformed directory (missing arrays) -> must NOT wipe existing [alpha, beta, gamma].
+      res.end(JSON.stringify({
+        ok: true,
+        proto: 1,
+        alreadyConfigured: true,
+        connectResult: { mode: 'existing', repo: REPO_G, importedSubscriptions: [], syncResult: null, syncError: '', factoryProbeError: '' },
+        directoryHash: 'hash-v3-gamma',
+        directory: { directoryHash: 'hash-bad', repos: 'not-an-array' },
+        scope: { scopeKey: SCOPE_G, subscriptions: [], tasks: [], occupancies: [] },
+        controlEpoch: 2,
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `https://127.0.0.1:${mockSrv.address().port}`;
+  t.after(() => {
+    mockSrv.closeAllConnections?.();
+    return new Promise((resolve) => mockSrv.close(() => resolve()));
+  });
+
+  const cc = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.337'),
+    eventMode: 'sse',
+    heartbeatIntervalMs: 60_000,
+  });
+  t.after(() => cc.stop());
+  await cc.start();
+  await cc.fetchScopeState(SCOPE_A);
+  assert.deepEqual(cc.getState().configuredScopeKeys.slice().sort(), [SCOPE_A, SCOPE_B].sort());
+  assert.equal(typeof cc.connectRepo, 'function', 'control-client must expose connectRepo');
+
+  // Trigger held stale bare GET /v1/state.
+  scopedHash = 'hash-v2-stale';
+  holdNextBare = true;
+  const staleFetchPromise = cc.fetchScopeState(SCOPE_A);
+  await waitForCondition(() => typeof releaseHeldBare === 'function');
+
+  // While stale bare GET is in-flight, connectRepo commits complete directory [alpha, beta, gamma].
+  await cc.connectRepo({ repo: 'acme/gamma' });
+  assert.equal(cc.getState().directoryHash, 'hash-v3-gamma');
+  assert.deepEqual(cc.getState().configuredScopeKeys.slice().sort(), [SCOPE_A, SCOPE_B, SCOPE_G].sort());
+  assert.deepEqual(cc.getState().config.repos.map((r) => r.scopeKey).sort(), [SCOPE_A, SCOPE_B, SCOPE_G].sort());
+
+  // Release delayed stale bare GET -> must NOT roll back directoryHash or repos.
+  const finishStaleBare = releaseHeldBare;
+  releaseHeldBare = null;
+  finishStaleBare();
+  await staleFetchPromise;
+
+  assert.equal(cc.getState().directoryHash, 'hash-v3-gamma', 'delayed stale bare GET must NOT roll back directoryHash');
+  assert.deepEqual(cc.getState().configuredScopeKeys.slice().sort(), [SCOPE_A, SCOPE_B, SCOPE_G].sort(), 'delayed stale bare GET must NOT roll back configuredScopeKeys');
+  assert.deepEqual(cc.getState().config.repos.map((r) => r.scopeKey).sort(), [SCOPE_A, SCOPE_B, SCOPE_G].sort(), 'delayed stale bare GET must NOT roll back repos');
+
+  // Malformed directory payload must be ignored without wiping existing bare directory.
+  await cc.connectRepo({ repo: 'acme/gamma' });
+  assert.equal(cc.getState().directoryHash, 'hash-v3-gamma');
+  assert.deepEqual(cc.getState().configuredScopeKeys.slice().sort(), [SCOPE_A, SCOPE_B, SCOPE_G].sort());
+  assert.deepEqual(cc.getState().config.repos.map((r) => r.scopeKey).sort(), [SCOPE_A, SCOPE_B, SCOPE_G].sort());
+});
+
+test('issue #337: commitThinClientScopeSnapshot rejects scope=null and ui_connect_repo falls back to res.scope across scope_updated SSE race', async (t) => {
+  const runtimeMod = await import(urlFor('src/server/thin-client-runtime.mjs'));
+  const writesMod = await import(urlFor('src/server/thin-client-writes.mjs'));
+  t.after(() => runtimeMod.invalidateScopeSnapshotCache(''));
+
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  const SCOPE_G = 'github.com|default|acme/gamma';
+  const REPO_A = { id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true };
+  const REPO_G = { id: 'rg', scopeKey: SCOPE_G, repo: 'acme/gamma', enabled: true };
+  const importedSub = { id: 'sub:g:ctrl', scopeKey: SCOPE_G, repo: 'acme/gamma', unit: 'Control', role: 'control', enabled: true };
+
+  // 1. commitThinClientScopeSnapshot must ignore snapshot with scope == null.
+  runtimeMod.invalidateScopeSnapshotCache('');
+  runtimeMod.commitThinClientScopeSnapshot(SCOPE_G, { activeScopeKey: SCOPE_G, scope: null, config: { subscriptions: [] } });
+  assert.equal(runtimeMod.hasCachedScopeSnapshot(SCOPE_G), false, 'scope: null snapshot must not be cached');
+
+  runtimeMod.commitThinClientScopeSnapshot(SCOPE_G, {
+    activeScopeKey: SCOPE_G,
+    scope: { scopeKey: SCOPE_G, subscriptions: [importedSub] },
+    config: { subscriptions: [importedSub] },
+  });
+  assert.equal(runtimeMod.hasCachedScopeSnapshot(SCOPE_G), true);
+  runtimeMod.commitThinClientScopeSnapshot(SCOPE_G, { activeScopeKey: SCOPE_G, scope: null, config: { subscriptions: [] } });
+  assert.equal(runtimeMod.hasCachedScopeSnapshot(SCOPE_G), true, 'scope: null snapshot must not evict an existing valid snapshot');
+
+  // 2. ui_connect_repo SSE race: scope_updated arrives between connectRepo returning and buildMutationUiState.
+  runtimeMod.invalidateScopeSnapshotCache('');
+  const raceDirectory = {
+    directoryHash: 'hash-race-g',
+    configuredScopeKeys: [SCOPE_A, SCOPE_G],
+    repos: [REPO_A, REPO_G],
+    dispatchEnabled: false,
+    pollIntervalSec: 60,
+    channelPollIntervalSec: 3,
+    githubAccounts: [],
+    channelAccounts: [],
+  };
+  const fakeResScope = {
+    scopeKey: SCOPE_G,
+    subscriptions: [importedSub],
+    tasks: [],
+    occupancies: [],
+  };
+  const fakeClient = {
+    getState: () => ({
+      connectionState: 'online',
+      directory: raceDirectory,
+      configuredScopeKeys: [SCOPE_A, SCOPE_G],
+      config: { repos: [REPO_A, REPO_G], subscriptions: [] },
+      scope: null,
+      hostRuntimes: [],
+    }),
+    getScopeSnapshot: (sk) => ({
+      connectionState: 'online',
+      activeScopeKey: sk,
+      scopeKey: sk,
+      directory: raceDirectory,
+      configuredScopeKeys: [SCOPE_A, SCOPE_G],
+      config: { repos: [REPO_A, REPO_G], subscriptions: [] },
+      // Simulate scope_updated SSE clearing scopeCache before buildMutationUiState reads it.
+      scope: null,
+      hostRuntimes: [],
+    }),
+    connectRepo: async () => ({
+      ok: true,
+      proto: 1,
+      alreadyConfigured: false,
+      connectResult: {
+        mode: 'factory',
+        repo: REPO_G,
+        importedSubscriptions: [importedSub],
+        syncResult: null,
+        syncError: '',
+        factoryProbeError: '',
+      },
+      directoryHash: 'hash-race-g',
+      directory: raceDirectory,
+      scope: fakeResScope,
+      controlEpoch: 2,
+    }),
+  };
+
+  const toolRes = parseToolPayload({
+    result: await writesMod.handleThinClientUiAction({
+      action: 'ui_connect_repo',
+      args: { action: 'ui_connect_repo', params: { repo: 'acme/gamma', localPath: '/tmp/strip-me' } },
+      extra: {},
+      cfg: { version: 3, controlClient: { discoveryMode: 'manual', manualUrl: 'https://127.0.0.1:1', expectedPubKeyFp: TEST_FAKE_FP } },
+      hostAdapter: makeCustomHostAdapter('custom.337'),
+      getActiveThinClient: () => fakeClient,
+    }),
+  });
+  assert.equal(toolRes.body?.ok, true, `ui_connect_repo failed: ${JSON.stringify(toolRes.body)}`);
+  assert.equal(toolRes.body?.alreadyConfigured, false);
+  assert.equal(toolRes.body?.connectResult?.mode, 'factory');
+  assert.equal(toolRes.body?.state?.scope?.scopeKey, SCOPE_G, 'ui_connect_repo must fall back to res.scope when SSE clears scope cache');
+  assert.equal(toolRes.body?.state?.config?.subscriptions?.[0]?.id, 'sub:g:ctrl', 'returned state must retain factory subscriptions across SSE race');
+  assert.deepEqual(
+    (toolRes.body?.state?.configuredScopeKeys || []).slice().sort(),
+    [SCOPE_A, SCOPE_G].sort()
+  );
 });

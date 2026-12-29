@@ -7,6 +7,7 @@ import {
   DEFAULT_WRITE_TIMEOUT_MS,
   stripThinClientLocalFields,
 } from '../client/control-client-mutations.mjs';
+import { handleThinClientRepoAction } from './thin-client-repo-writes.mjs';
 import { normalizeConversationId } from '../shared/config.mjs';
 import { getHostAdapters } from '../shared/hosts/index.mjs';
 import {
@@ -35,6 +36,8 @@ export const THIN_CLIENT_WRITE_ACTIONS = new Set([
   'ui_delete_subscription',
   'ui_apply_preset',
   'ui_release_slot',
+  'ui_list_github_repos',
+  'ui_connect_repo',
 ]);
 
 export { cancelAllThinClientHandshakeWaits };
@@ -112,11 +115,35 @@ function resolveUniqueRepoScopeKey(clientState, rawRepo) {
   return '';
 }
 
-function buildMutationUiState({ client, cfg, hostAdapter, extra, args, scopeKey = '', extraClientFields = {} }) {
-  const baseClientState =
+function buildMutationUiState({
+  client,
+  cfg,
+  hostAdapter,
+  extra,
+  args,
+  scopeKey = '',
+  extraClientFields = {},
+  fallbackScope = null,
+}) {
+  let baseClientState =
     scopeKey && typeof client.getScopeSnapshot === 'function'
       ? client.getScopeSnapshot(scopeKey)
       : client.getState();
+  if (baseClientState?.scope == null && fallbackScope) {
+    const baseCfg =
+      baseClientState?.config && typeof baseClientState.config === 'object'
+        ? baseClientState.config
+        : {};
+    baseClientState = {
+      ...(baseClientState && typeof baseClientState === 'object' ? baseClientState : {}),
+      ...(scopeKey ? { activeScopeKey: scopeKey, scopeKey } : {}),
+      scope: fallbackScope,
+      config: {
+        ...baseCfg,
+        subscriptions: Array.isArray(fallbackScope.subscriptions) ? fallbackScope.subscriptions : [],
+      },
+    };
+  }
   const convId =
     extractCallConversationIdCompat(extra, args?.conversationId, hostAdapter) ||
     normalizeConversationId(extraClientFields?.identifiedSession?.conversationId || '');
@@ -359,10 +386,10 @@ export async function handleThinClientUiAction({
     });
   }
 
-  const finalizeMutationState = (res, fallbackScopeKey = '', extraClientFields = {}) => {
+  const finalizeMutationState = (res, fallbackScopeKey = '', extraClientFields = {}, fallbackScope = null) => {
     const scopeKey = resolveMutationScopeKey(res, fallbackScopeKey);
     const { clientSnapshot, uiState } = buildMutationUiState({
-      client, cfg, hostAdapter, extra, args, scopeKey, extraClientFields,
+      client, cfg, hostAdapter, extra, args, scopeKey, extraClientFields, fallbackScope,
     });
     if (
       scopeKey &&
@@ -523,6 +550,16 @@ export async function handleThinClientUiAction({
         ok: true,
         released: res.released,
         state,
+      });
+    }
+
+    if (action === 'ui_list_github_repos' || action === 'ui_connect_repo') {
+      return await handleThinClientRepoAction({
+        action,
+        rawParams,
+        client,
+        resolveMutationScopeKey,
+        finalizeMutationState,
       });
     }
 

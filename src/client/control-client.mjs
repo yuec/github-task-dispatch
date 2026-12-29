@@ -2,6 +2,7 @@ import { pinnedHttpsRequest, pinnedHttpsStreamRequest } from '../control/tls-pin
 import { signEnvelope } from '../shared/cluster/envelope.mjs';
 import { getDefaultHostRegistry, getHostAdapter } from '../shared/hosts/index.mjs';
 import { DEFAULT_WRITE_TIMEOUT_MS, createControlClientMutations } from './control-client-mutations.mjs';
+import { applyBareDirectoryMutation } from './control-client-directory.mjs';
 import {
   abortStreamResources, buildClientEventsPath, buildClientHeartbeatPayload, buildClientSnapshotState,
   computeJitteredBackoffMs, consumeSseStream, createBoundedScopeCache, createInitialClientState,
@@ -731,7 +732,7 @@ export function createControlClient({
     notifyEventListeners({ type: 'control_offline', data: { reason: 'STOPPED' }, seq: null });
   }
 
-  function commitMutationState({ targetScopeKey, nextScope, hasScopeField, directoryHash, validatedHeader }) {
+  function commitMutationState({ targetScopeKey, nextScope, hasScopeField, directoryHash, nextDirectory = null, validatedHeader }) {
     if (stopped || state.connectionState !== 'online') return;
     if (validatedHeader) commitStateHeader(validatedHeader);
     let nextSeq = null;
@@ -751,10 +752,11 @@ export function createControlClient({
       scopeCache.delete(targetScopeKey);
       if (targetScopeKey === activeScopeKey) state.scope = null;
     }
-    const prevDirHash = String(bareDirectoryHash || directory.directoryHash || '').trim();
-    if (directoryHash && directoryHash !== prevDirHash) {
-      bareDirectoryHash = ''; bareDirectoryInFlight = null; bareInvalidationGen += 1;
-    }
+    ({ directory, bareDirectoryHash } = applyBareDirectoryMutation({
+      nextDirectory, currentDirectory: directory, currentBareHash: bareDirectoryHash, directoryHash,
+      bumpBareGuards: () => { bareInvalidationGen += 1; bareCompletedSeq = ++bareRequestSeq; bareDirectoryInFlight = null; },
+      clearBareStaleHash: () => { bareDirectoryInFlight = null; bareInvalidationGen += 1; },
+    }));
     state.lastSyncedAt = Date.now();
     onStateInvalidated?.({ type: 'mutation', scopeKey: targetScopeKey, cacheGeneration });
   }
