@@ -1949,3 +1949,179 @@ test('Issue #308: MCP server allows local recovery actions (re-pair, start local
   await mcpLocal.close();
 });
 
+test('Issue #331 AC-1..AC-4: ui_control_pair_accept resumeAfterPair recovers from SCOPES_CHECK_FAILED & cancelled MISSING_REPOS_ON_CENTER without re-consuming voucher, and fails closed on PEER_REVOKED/NODE_NOT_PAIRED', async (t) => {
+  const centerEnv = await createCenterServer(t, {
+    repos: [{ repo: 'org/shared-repo', scopeKey: 'github.com|default|org/shared-repo', enabled: true }],
+    epoch: 3,
+  });
+
+  const createCode = async () => {
+    const prev = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    closeSharedDb();
+    process.env.GITHUB_TASK_DISPATCH_DATA_DIR = centerEnv.centerDir;
+    try {
+      const reg = createInProcessControlRegistry(t, { dataDir: centerEnv.centerDir, hostId: 'codex' });
+      centerEnv.db.setKv('control_runtime', {
+        listening: true, url: centerEnv.srv.url, host: '127.0.0.1', port: centerEnv.srv.port, displayName: 'Center 331', updatedAt: Date.now(),
+      });
+      return await reg.callAction('ui_control_pair_create', {});
+    } finally {
+      closeSharedDb();
+      if (prev === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+      else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prev;
+    }
+  };
+
+  // AC-4: resumeAfterPair combined with pairingCode / token / voucherId must reject before touching identity
+  const rejectDir = makeTmpDir(t, 'gtd-331-reject-');
+  saveConfig({ version: 1, dispatchEnabled: false, repos: [], subscriptions: [] }, path.join(rejectDir, 'config.json'));
+  const voucherReject = await createCode();
+  const { callAction: rejectCall } = createInProcessControlRegistry(t, { dataDir: rejectDir, hostId: 'codex' });
+  for (const badParams of [
+    { resumeAfterPair: true, pairingCode: voucherReject.body.pairingCode },
+    { resumeAfterPair: true, url: centerEnv.srv.url, pubKeyFp: centerEnv.center.pubKeyFp, token: voucherReject.body.pairingToken },
+    { resumeAfterPair: true, url: centerEnv.srv.url, pubKeyFp: centerEnv.center.pubKeyFp, voucherId: voucherReject.body.voucherId },
+  ]) {
+    await assert.rejects(
+      () => rejectCall('ui_control_pair_accept', badParams),
+      (err) => {
+        const msg = String(err?.message || '');
+        assert.match(msg, /resumeAfterPair cannot be combined/);
+        assert.equal(msg.includes(voucherReject.body.pairingToken), false);
+        assert.equal(msg.includes(voucherReject.body.pairingCode), false);
+        return true;
+      }
+    );
+  }
+  assert.equal(fs.existsSync(path.join(rejectDir, 'identity', 'node.key')), false);
+
+  // AC-3 (unpaired without local identity): returns NODE_NOT_PAIRED with pairingAccepted: false
+  const noIdentityRes = await rejectCall('ui_control_pair_accept', {
+    url: centerEnv.srv.url, pubKeyFp: centerEnv.center.pubKeyFp, controlEpoch: 3, resumeAfterPair: true,
+  });
+  assert.equal(noIdentityRes.body?.ok, false);
+  assert.equal(noIdentityRes.body?.code, 'NODE_NOT_PAIRED');
+  assert.equal(noIdentityRes.body?.pairingAccepted, false);
+  assert.equal(fs.existsSync(path.join(rejectDir, 'identity', 'node.key')), false);
+
+  // AC-1: pair/accept succeeds + scopes/check fails -> resumeAfterPair retries & succeeds without Center revoke
+  const client1Dir = makeTmpDir(t, 'gtd-331-scopes-fail-');
+  saveConfig({ version: 1, dispatchEnabled: false, repos: [{ repo: 'org/shared-repo', enabled: true }], subscriptions: [] }, path.join(client1Dir, 'config.json'));
+  const code1 = await createCode();
+  const { callAction: call1 } = createInProcessControlRegistry(t, { dataDir: client1Dir, hostId: 'codex' });
+
+  const centerCfgPath = path.join(centerEnv.centerDir, 'config.json');
+  const origCenterCfg = fs.readFileSync(centerCfgPath, 'utf8');
+  fs.writeFileSync(centerCfgPath, '{broken-json', 'utf8');
+  let fail1;
+  try {
+    fail1 = await call1('ui_control_pair_accept', { pairingCode: code1.body.pairingCode, displayName: 'Client 1' });
+  } finally {
+    fs.writeFileSync(centerCfgPath, origCenterCfg, 'utf8');
+  }
+  assert.equal(fail1.body?.ok, false);
+  assert.equal(fail1.body?.pairingAccepted, true);
+  assert.equal(fail1.body?.url, centerEnv.srv.url);
+  assert.equal(fail1.body?.pubKeyFp, centerEnv.center.pubKeyFp);
+  assert.equal(fail1.body?.controlEpoch, 3);
+  assert.equal(loadConfig(path.join(client1Dir, 'config.json')).controlClient.manualUrl, '');
+  assert.equal(JSON.stringify(fail1.body).includes(code1.body.pairingToken), false);
+  assert.equal(JSON.stringify(fail1.body).includes(code1.body.pairingCode), false);
+
+  // Transient error during resumeAfterPair still keeps pairingAccepted: true
+  fs.writeFileSync(centerCfgPath, '{still-broken', 'utf8');
+  let retryTransientFail;
+  try {
+    retryTransientFail = await call1('ui_control_pair_accept', {
+      url: fail1.body.url, pubKeyFp: fail1.body.pubKeyFp, controlEpoch: fail1.body.controlEpoch, resumeAfterPair: true,
+    });
+  } finally {
+    fs.writeFileSync(centerCfgPath, origCenterCfg, 'utf8');
+  }
+  assert.equal(retryTransientFail.body?.ok, false);
+  assert.equal(retryTransientFail.body?.pairingAccepted, true);
+
+  // Once Center recovers, resumeAfterPair completes switch without needing Center revoke
+  const resumeOk = await call1('ui_control_pair_accept', {
+    url: fail1.body.url, pubKeyFp: fail1.body.pubKeyFp, controlEpoch: fail1.body.controlEpoch, resumeAfterPair: true,
+  });
+  assert.equal(resumeOk.body?.ok, true);
+  assert.equal(resumeOk.body?.confirmedMissingRepos, false);
+  assert.equal(resumeOk.body?.state?.controlMode, 'thin-client');
+  assert.equal(loadConfig(path.join(client1Dir, 'config.json')).controlClient.manualUrl, centerEnv.srv.url);
+  assert.equal(JSON.stringify(resumeOk.body).includes(code1.body.pairingToken), false);
+
+  // AC-2: MISSING_REPOS_ON_CENTER -> resumeAfterPair does NOT skip confirmation; succeeds once Center adds repo
+  const client2Dir = makeTmpDir(t, 'gtd-331-missing-resume-');
+  saveConfig({
+    version: 1, dispatchEnabled: false,
+    repos: [
+      { repo: 'org/shared-repo', enabled: true },
+      { repo: 'org/added-later', enabled: true },
+    ],
+    subscriptions: [],
+  }, path.join(client2Dir, 'config.json'));
+  const code2 = await createCode();
+  const { callAction: call2 } = createInProcessControlRegistry(t, { dataDir: client2Dir, hostId: 'codex' });
+  const stepMissing = await call2('ui_control_pair_accept', { pairingCode: code2.body.pairingCode, displayName: 'Client 2' });
+  assert.equal(stepMissing.body?.ok, false);
+  assert.equal(stepMissing.body?.code, 'MISSING_REPOS_ON_CENTER');
+  assert.equal(stepMissing.body?.pairingAccepted, true);
+
+  // Still missing on Center -> resumeAfterPair MUST still return MISSING_REPOS_ON_CENTER (never skip)
+  const resumeStillMissing = await call2('ui_control_pair_accept', {
+    url: stepMissing.body.url, pubKeyFp: stepMissing.body.pubKeyFp, controlEpoch: stepMissing.body.controlEpoch, resumeAfterPair: true,
+  });
+  assert.equal(resumeStillMissing.body?.ok, false);
+  assert.equal(resumeStillMissing.body?.code, 'MISSING_REPOS_ON_CENTER');
+  assert.equal(resumeStillMissing.body?.pairingAccepted, true);
+  assert.equal(loadConfig(path.join(client2Dir, 'config.json')).controlClient.manualUrl, '');
+
+  // Add missing repo on Center -> resumeAfterPair completes without confirmMissingRepos
+  saveConfig({
+    version: 1,
+    repos: [
+      { repo: 'org/shared-repo', scopeKey: 'github.com|default|org/shared-repo', enabled: true },
+      { repo: 'org/added-later', scopeKey: 'github.com|default|org/added-later', enabled: true },
+    ],
+    subscriptions: [],
+  }, centerCfgPath);
+  const resumeAdded = await call2('ui_control_pair_accept', {
+    url: stepMissing.body.url, pubKeyFp: stepMissing.body.pubKeyFp, controlEpoch: stepMissing.body.controlEpoch, resumeAfterPair: true,
+  });
+  assert.equal(resumeAdded.body?.ok, true);
+  assert.equal(resumeAdded.body?.confirmedMissingRepos, false);
+  assert.equal(loadConfig(path.join(client2Dir, 'config.json')).controlClient.manualUrl, centerEnv.srv.url);
+
+  // AC-3: Revoked peer calling resumeAfterPair fails closed with PEER_REVOKED & pairingAccepted: false
+  const id2 = loadOrCreateNodeIdentity(client2Dir);
+  centerEnv.db.revokePeerAndRotateSalt(id2.nodeId);
+  saveConfig({
+    version: 1, dispatchEnabled: false,
+    repos: [{ repo: 'org/shared-repo', enabled: true }],
+    controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '' },
+    subscriptions: [],
+  }, path.join(client2Dir, 'config.json'));
+  const revokedResume = await call2('ui_control_pair_accept', {
+    url: stepMissing.body.url, pubKeyFp: stepMissing.body.pubKeyFp, controlEpoch: stepMissing.body.controlEpoch, resumeAfterPair: true,
+  });
+  assert.equal(revokedResume.body?.ok, false);
+  assert.equal(revokedResume.body?.code, 'PEER_REVOKED');
+  assert.equal(revokedResume.body?.pairingAccepted, false);
+  assert.equal(loadConfig(path.join(client2Dir, 'config.json')).controlClient.manualUrl, '');
+
+  // AC-3: Peer never registered in trusted_peers (Center DB deleted/untrusted) -> NODE_NOT_PAIRED & pairingAccepted: false
+  const untrustedDir = makeTmpDir(t, 'gtd-331-untrusted-');
+  saveConfig({ version: 1, dispatchEnabled: false, repos: [], subscriptions: [] }, path.join(untrustedDir, 'config.json'));
+  loadOrCreateNodeIdentity(untrustedDir);
+  const { callAction: untrustedCall } = createInProcessControlRegistry(t, { dataDir: untrustedDir, hostId: 'codex' });
+  const untrustedResume = await untrustedCall('ui_control_pair_accept', {
+    url: centerEnv.srv.url, pubKeyFp: centerEnv.center.pubKeyFp, controlEpoch: 3, resumeAfterPair: true,
+  });
+  assert.equal(untrustedResume.body?.ok, false);
+  assert.equal(untrustedResume.body?.code, 'NODE_NOT_PAIRED');
+  assert.equal(untrustedResume.body?.pairingAccepted, false);
+  assert.equal(loadConfig(path.join(untrustedDir, 'config.json')).controlClient.manualUrl, '');
+});
+
+

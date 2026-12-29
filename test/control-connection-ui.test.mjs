@@ -1446,5 +1446,307 @@ test('Issue #329 (AC-2 & AC-3): clean user-facing copy in connection tab, advanc
   assert.match(revokeDialogText, /需在对方端重新配对或断开返回单机/);
 });
 
+test('Issue #331 AC-1..AC-4: ThinClientPairCard pendingResume retry, cancel-after-missing-repos resume, PEER_REVOKED/NODE_NOT_PAIRED clear, and local-center/disconnect cleanup', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react';
+     export { ToastProvider } from '@/components/ui/toaster';
+     export { ControlConnectionTab } from '@/components/settings/ControlConnectionTab';
+     export { ThinClientPairCard } from '@/components/settings/ThinClientPairCard';`
+  );
+
+  // Source-level security check: PendingPairResume must never reference pairingToken or pairingCode
+  const pairCardSrc = readSrc('src/ui/components/settings/ThinClientPairCard.tsx');
+  const pendingInterface = pairCardSrc.match(/export interface PendingPairResume\s*\{[\s\S]*?\}/)?.[0] || '';
+  assert.ok(pendingInterface.length > 0);
+  assert.equal(/pairingToken|pairingCode/.test(pendingInterface), false);
+
+  // 1. SCOPES_CHECK_FAILED -> keeps pendingResume with 继续完成切换 & 清除并重来 -> transient fail preserves -> recovery succeeds
+  const calls1 = [];
+  let pairSuccessCount1 = 0;
+  let resumeStage = 'transient_fail';
+  const m1 = ui.__mount(
+    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ThinClientPairCard, p)),
+    {
+      baseId: 'tc-331-scopes',
+      open: true,
+      isOffline: false,
+      isReadonly: false,
+      isThinClient: false,
+      centerNodeId: '',
+      inFlightRef: { current: false },
+      mountedRef: { current: true },
+      callUiTool: async (name, args) => {
+        calls1.push({ name, args });
+        if (args.pairingCode) {
+          return {
+            ok: false,
+            code: 'SCOPES_CHECK_FAILED',
+            error: 'Temporary timeout',
+            pairingAccepted: true,
+            url: 'https://192.168.1.30:49889',
+            pubKeyFp: FAKE_FP,
+            centerNodeId: 'node:3333444455556666',
+            centerDisplayName: 'Studio Center',
+            controlEpoch: 5,
+          };
+        }
+        if (args.resumeAfterPair) {
+          if (resumeStage === 'transient_fail') {
+            return {
+              ok: false,
+              code: 'SCOPES_CHECK_FAILED',
+              error: 'Still unreachable',
+              pairingAccepted: true,
+              url: 'https://192.168.1.30:49889',
+              pubKeyFp: FAKE_FP,
+              centerNodeId: 'node:3333444455556666',
+              controlEpoch: 5,
+            };
+          }
+          return {
+            ok: true,
+            pairingAccepted: true,
+            confirmedMissingRepos: false,
+            url: 'https://192.168.1.30:49889',
+            pubKeyFp: FAKE_FP,
+            state: { controlMode: 'thin-client', connectionState: 'online', config: { repos: [], subscriptions: [], dispatchEnabled: false } },
+          };
+        }
+        return { ok: true };
+      },
+      onStateUpdated: () => {},
+      onPairSuccess: async () => {
+        pairSuccessCount1 += 1;
+      },
+      onDisconnectSuccess: () => {},
+      formatControlFailureMessage: (r, fb) => `${r?.error || fb}${r?.code ? ` [${r.code}]` : ''}`,
+      sanitizeMessageSecret: (msg) => msg,
+      formatShortFp: (fp) => String(fp || '').slice(0, 8),
+    }
+  );
+  t.after(() => m1.unmount());
+
+  m1.changeValue(m1.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
+  m1.submitForm(m1.findAll((n) => n.tag === 'form')[0]);
+  await new Promise((r) => setTimeout(r, 15));
+  m1.settle();
+
+  assert.match(m1.textOf(), /已完成 Center 侧信任注册/);
+  assert.match(m1.textOf(), /Studio Center/);
+  assert.equal(m1.textOf().includes(FAKE_PAIR_CODE), false);
+  const resumeBtn1 = findButtonByText(m1, /^继续完成切换$/);
+  const clearBtn1 = findButtonByText(m1, /^清除并重来$/);
+  assert.ok(resumeBtn1 && clearBtn1);
+
+  // First retry hits transient SCOPES_CHECK_FAILED -> keeps pendingResume & 继续完成切换
+  m1.clickElement(resumeBtn1);
+  await new Promise((r) => setTimeout(r, 15));
+  m1.settle();
+  assert.match(m1.textOf(), /Still unreachable \[SCOPES_CHECK_FAILED\]/);
+  assert.ok(findButtonByText(m1, /^继续完成切换$/));
+  const retryCall1 = calls1.find((c) => c.args?.resumeAfterPair === true);
+  assert.deepEqual(retryCall1.args, {
+    url: 'https://192.168.1.30:49889',
+    pubKeyFp: FAKE_FP,
+    controlEpoch: 5,
+    resumeAfterPair: true,
+  });
+
+  // Network recovers -> second retry succeeds and clears pendingResume
+  resumeStage = 'ok';
+  m1.clickElement(findButtonByText(m1, /^继续完成切换$/));
+  await new Promise((r) => setTimeout(r, 15));
+  m1.settle();
+  assert.equal(pairSuccessCount1, 1);
+  assert.equal(findButtonByText(m1, /^继续完成切换$/), undefined);
+  assert.equal(/Still unreachable/.test(m1.textOf()), false);
+
+  // 2. Cancel MISSING_REPOS_ON_CENTER -> keeps 继续完成切换 -> retry does NOT skip confirmation -> opens modal again
+  const calls2 = [];
+  const m2 = ui.__mount(
+    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ThinClientPairCard, p)),
+    {
+      baseId: 'tc-331-missing',
+      open: true,
+      isOffline: false,
+      isReadonly: false,
+      isThinClient: true,
+      centerNodeId: 'node:aaaa1111bbbb2222',
+      inFlightRef: { current: false },
+      mountedRef: { current: true },
+      callUiTool: async (name, args) => {
+        calls2.push({ name, args });
+        if (name === 'ui_control_pair_accept' && !args.confirmMissingRepos) {
+          return {
+            ok: false,
+            code: 'MISSING_REPOS_ON_CENTER',
+            pairingAccepted: true,
+            url: 'https://192.168.1.31:49889',
+            pubKeyFp: FAKE_FP,
+            centerNodeId: 'node:7777888899990000',
+            centerDisplayName: args.resumeAfterPair ? '' : 'Missing Center',
+            controlEpoch: 6,
+            missingScopeKeys: ['github.com|default|acme/missing'],
+            missingCount: 1,
+          };
+        }
+        return { ok: true, state: { controlMode: 'control', connectionState: 'online', config: { repos: [], subscriptions: [], dispatchEnabled: false } } };
+      },
+      onStateUpdated: () => {},
+      onPairSuccess: async () => {},
+      onDisconnectSuccess: () => {},
+      formatControlFailureMessage: (r, fb) => r?.error || fb,
+      sanitizeMessageSecret: (msg) => msg,
+      formatShortFp: (fp) => String(fp || '').slice(0, 8),
+    }
+  );
+  t.after(() => m2.unmount());
+
+  m2.changeValue(m2.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
+  m2.submitForm(m2.findAll((n) => n.tag === 'form')[0]);
+  await new Promise((r) => setTimeout(r, 15));
+  m2.settle();
+  m2.clickElement(findButtonByText(m2, /^取消切换$/));
+  assert.equal(/Center 缺少部分本地仓库/.test(m2.textOf()), false);
+  assert.ok(findButtonByText(m2, /^继续完成切换$/));
+
+  m2.clickElement(findButtonByText(m2, /^继续完成切换$/));
+  await new Promise((r) => setTimeout(r, 15));
+  m2.settle();
+  const resumeMissingCall = calls2.find((c) => c.args?.resumeAfterPair === true);
+  assert.equal(resumeMissingCall.args.confirmMissingRepos, undefined);
+  assert.match(m2.textOf(), /Center 缺少部分本地仓库/);
+  assert.match(m2.textOf(), /Missing Center/);
+
+  // Cancelling again and clicking 断开并返回单机 clears pendingResume
+  m2.clickElement(findButtonByText(m2, /^取消切换$/));
+  assert.ok(findButtonByText(m2, /^继续完成切换$/));
+  m2.clickElement(findButtonByText(m2, /断开并返回单机/));
+  m2.clickElement(findButtonByText(m2, /确认断开/));
+  await new Promise((r) => setTimeout(r, 15));
+  m2.settle();
+  assert.equal(findButtonByText(m2, /^继续完成切换$/), undefined);
+
+  // 3. PEER_REVOKED / NODE_NOT_PAIRED on resume clears pendingResume and guides user to re-pair
+  for (const revokeCode of ['PEER_REVOKED', 'NODE_NOT_PAIRED']) {
+    const m3 = ui.__mount(
+      (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ThinClientPairCard, p)),
+      {
+        baseId: `tc-331-${revokeCode}`,
+        open: true,
+        isOffline: false,
+        isReadonly: false,
+        isThinClient: false,
+        centerNodeId: '',
+        inFlightRef: { current: false },
+        mountedRef: { current: true },
+        callUiTool: async (_name, args) => {
+          if (args.pairingCode) {
+            return {
+              ok: false,
+              code: 'SCOPES_CHECK_FAILED',
+              error: 'Net blip',
+              pairingAccepted: true,
+              url: 'https://192.168.1.32:49889',
+              pubKeyFp: FAKE_FP,
+              centerNodeId: 'node:1234123412341234',
+              controlEpoch: 2,
+            };
+          }
+          return {
+            ok: false,
+            code: revokeCode,
+            error: `Rejected: ${revokeCode}`,
+            pairingAccepted: false,
+          };
+        },
+        onStateUpdated: () => {},
+        onPairSuccess: async () => {},
+        onDisconnectSuccess: () => {},
+        formatControlFailureMessage: (r, fb) => r?.error || fb,
+        sanitizeMessageSecret: (msg) => msg,
+        formatShortFp: (fp) => String(fp || '').slice(0, 8),
+      }
+    );
+    m3.changeValue(m3.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
+    m3.submitForm(m3.findAll((n) => n.tag === 'form')[0]);
+    await new Promise((r) => setTimeout(r, 15));
+    m3.settle();
+    assert.ok(findButtonByText(m3, /^继续完成切换$/));
+
+    m3.clickElement(findButtonByText(m3, /^继续完成切换$/));
+    await new Promise((r) => setTimeout(r, 15));
+    m3.settle();
+    assert.equal(findButtonByText(m3, /^继续完成切换$/), undefined, `${revokeCode} must clear pendingResume`);
+    assert.match(m3.textOf(), new RegExp(`${revokeCode}.*已清除待续接状态`));
+    assert.match(m3.textOf(), /重新生成配对码/);
+    m3.unmount();
+  }
+
+  // 4. 清除并重来 clears pendingResume & errorMsg, and ControlConnectionTab start local Center clears pendingResume
+  const tabMount = ui.__mount(
+    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ControlConnectionTab, p)),
+    {
+      open: true,
+      controlMode: 'control',
+      connectionState: 'online',
+      controlServer: { enabled: false, host: '127.0.0.1', port: 0, displayName: '' },
+      controlRuntime: null,
+      callUiTool: async (name) => {
+        if (name === 'ui_control_pair_accept') {
+          return {
+            ok: false,
+            code: 'SCOPES_CHECK_FAILED',
+            error: 'Net blip',
+            pairingAccepted: true,
+            url: 'https://192.168.1.33:49889',
+            pubKeyFp: FAKE_FP,
+            centerNodeId: 'node:5555666677778888',
+            controlEpoch: 2,
+          };
+        }
+        if (name === 'ui_control_server_toggle') {
+          return {
+            ok: true,
+            state: {
+              controlMode: 'control',
+              connectionState: 'online',
+              controlServer: { enabled: true, host: '127.0.0.1', port: 9555, displayName: 'Local' },
+              controlRuntime: { listening: true, url: 'https://127.0.0.1:9555', host: '127.0.0.1', port: 9555, pid: 10, mode: 'host-managed', nodeId: 'node:1111222233334444', instanceBootId: 'b', pubKeyFp: FAKE_FP, displayName: 'Local', lastError: '' },
+              config: { repos: [], subscriptions: [], dispatchEnabled: false },
+            },
+          };
+        }
+        return { ok: true, peers: [] };
+      },
+      onStateUpdated: () => {},
+    }
+  );
+  t.after(() => tabMount.unmount());
+
+  tabMount.changeValue(tabMount.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
+  tabMount.submitForm(tabMount.findAll((n) => n.tag === 'form')[0]);
+  await new Promise((r) => setTimeout(r, 15));
+  tabMount.settle();
+  assert.ok(findButtonByText(tabMount, /^继续完成切换$/));
+  tabMount.clickElement(findButtonByText(tabMount, /^清除并重来$/));
+  assert.equal(findButtonByText(tabMount, /^继续完成切换$/), undefined);
+  assert.equal(/Net blip/.test(tabMount.textOf()), false);
+
+  // Trigger pendingResume again, then start local Control Center -> clears pendingResume
+  tabMount.changeValue(tabMount.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
+  tabMount.submitForm(tabMount.findAll((n) => n.tag === 'form')[0]);
+  await new Promise((r) => setTimeout(r, 15));
+  tabMount.settle();
+  assert.ok(findButtonByText(tabMount, /^继续完成切换$/));
+
+  tabMount.clickElement(findButtonByText(tabMount, /一键启动 Control 中心/));
+  await new Promise((r) => setTimeout(r, 15));
+  tabMount.settle();
+  assert.equal(findButtonByText(tabMount, /^继续完成切换$/), undefined, 'Starting local Control Center must clear pendingResume');
+});
+
+
 
 
