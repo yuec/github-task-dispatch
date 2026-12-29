@@ -66,6 +66,7 @@ export function createControlEventBus({
   centerNodeId = '',
   maxBufferSize = DEFAULT_EVENTS_BUFFER_SIZE,
   onPeerRevoked = null,
+  getClusterStateFn = null,
 } = {}) {
   const effectiveMax = Number.isInteger(Number(maxBufferSize)) && Number(maxBufferSize) > 0
     ? Number(maxBufferSize)
@@ -207,19 +208,22 @@ export function createControlEventBus({
     }
   }
 
-  function close() {
+  function closeAllSessions(code = 'CONTROL_FENCED') {
     for (const sessions of [...peerSessions.values()]) {
-      for (const closeFn of [...sessions]) {
-        closeFn('SERVER_CLOSING');
-      }
+      for (const closeFn of [...sessions]) closeFn(code);
     }
     peerSessions.clear();
+  }
+
+  function close() {
+    closeAllSessions('SERVER_CLOSING');
     listeners.clear();
   }
 
   return {
     instanceBootId: bootId,
-    controlEpoch: Number(controlEpoch) || 1,
+    get controlEpoch() { return Number(getClusterStateFn?.()?.controlEpoch || controlEpoch) || 1; },
+    get clusterRole() { return String(getClusterStateFn?.()?.clusterRole || 'center'); },
     maxBufferSize: effectiveMax,
     publish,
     getLatestSeq: () => latestSeq,
@@ -228,6 +232,7 @@ export function createControlEventBus({
     registerPeerSession,
     hasSubscribers: () => listeners.size > 0 || peerSessions.size > 0,
     closePeer,
+    closeAllSessions,
     close,
   };
 }
@@ -237,9 +242,13 @@ function checkPeerStillActive(conn, senderNodeId, expectedControlEpoch) {
   if (!peer || (peer.revoked_at !== null && peer.revoked_at !== undefined)) {
     return { ok: false, code: 'PEER_REVOKED', error: 'Peer has been revoked' };
   }
-  const cs = conn.prepare('SELECT control_epoch, salt_epoch FROM cluster_state WHERE id = 1').get();
+  const cs = conn.prepare('SELECT control_epoch, salt_epoch, cluster_role FROM cluster_state WHERE id = 1').get();
   if (!cs || Number(cs.control_epoch) !== Number(expectedControlEpoch)) {
     return { ok: false, code: 'STALE_CONTROL_EPOCH', error: 'Control epoch changed' };
+  }
+  if (cs.cluster_role && cs.cluster_role !== 'center') {
+    const code = cs.cluster_role === 'split_brain_conflict' ? 'SPLIT_BRAIN_CONFLICT' : 'CONTROL_FENCED';
+    return { ok: false, code, error: 'Control node is fenced' };
   }
   return { ok: true, saltEpoch: Number(cs.salt_epoch) };
 }
@@ -340,7 +349,13 @@ export async function handleControlEventsRequest(
   const checkPollPeer = () => {
     const active = checkPeerStillActive(conn, senderNodeId, expectedEpoch);
     if (!active.ok) {
-      sendError(res, 403, active.code, active.error);
+      const status =
+        active.code === 'STALE_CONTROL_EPOCH' ||
+        active.code === 'CONTROL_FENCED' ||
+        active.code === 'SPLIT_BRAIN_CONFLICT'
+          ? 409
+          : 403;
+      sendError(res, status, active.code, active.error);
       return null;
     }
     if (active.saltEpoch !== baselineSaltEpoch) {
@@ -366,27 +381,19 @@ export async function handleControlEventsRequest(
       sendPollBody({ resync: true, ...buildSaltResync(Number(clusterState.saltEpoch)), events: [] });
       return { handled: true };
     }
-
-    if (initial.events.length > 0) {
-      if (!checkPollPeer()) return { handled: true };
-      sendPollBody({
-        resync: false,
-        latestSeq: initial.latestSeq,
-        instanceBootId: initial.instanceBootId,
-        events: initial.events,
-      });
+    if (clusterState.clusterRole && clusterState.clusterRole !== 'center') {
+      sendPollBody({ resync: true, reason: clusterState.clusterRole, latestSeq: bus.getLatestSeq(), instanceBootId: bus.instanceBootId, controlEpoch: expectedEpoch, events: [] });
       return { handled: true };
     }
-
+    if (initial.events.length > 0) {
+      if (!checkPollPeer()) return { handled: true };
+      sendPollBody({ resync: false, latestSeq: initial.latestSeq, instanceBootId: initial.instanceBootId, events: initial.events });
+      return { handled: true };
+    }
     const timeoutMs = resolveEventPollTimeoutMs(query.get('timeoutMs'));
     if (timeoutMs === 0) {
       if (!checkPollPeer()) return { handled: true };
-      sendPollBody({
-        resync: false,
-        latestSeq: initial.latestSeq,
-        instanceBootId: initial.instanceBootId,
-        events: [],
-      });
+      sendPollBody({ resync: false, latestSeq: initial.latestSeq, instanceBootId: initial.instanceBootId, events: [] });
       return { handled: true };
     }
 
@@ -436,8 +443,13 @@ export async function handleControlEventsRequest(
 
       const onPeerClosed = (code) => {
         if (!cleanup()) return;
-        if (code === 'SERVER_CLOSING') {
-          sendError(res, 503, 'SERVER_CLOSING', 'Control server closing');
+        if (code === 'SERVER_CLOSING') sendError(res, 503, 'SERVER_CLOSING', 'Control server closing');
+        else if (
+          code === 'STALE_CONTROL_EPOCH' ||
+          code === 'CONTROL_FENCED' ||
+          code === 'SPLIT_BRAIN_CONFLICT'
+        ) {
+          sendError(res, 409, code, code === 'STALE_CONTROL_EPOCH' ? 'Control epoch changed' : 'Control node is fenced');
         } else {
           sendError(res, 403, code || 'PEER_REVOKED', 'Peer session closed');
         }
@@ -471,10 +483,12 @@ export async function handleControlEventsRequest(
   req.setTimeout?.(0);
   res.setTimeout?.(0);
 
-  if (initial.resync || Number(clusterState.saltEpoch) !== baselineSaltEpoch) {
+  if (initial.resync || Number(clusterState.saltEpoch) !== baselineSaltEpoch || (clusterState.clusterRole && clusterState.clusterRole !== 'center')) {
     const payload = initial.resync
       ? { reason: initial.reason, latestSeq: initial.latestSeq, instanceBootId: initial.instanceBootId }
-      : buildSaltResync(Number(clusterState.saltEpoch));
+      : Number(clusterState.saltEpoch) !== baselineSaltEpoch
+        ? buildSaltResync(Number(clusterState.saltEpoch))
+        : { reason: clusterState.clusterRole, latestSeq: bus.getLatestSeq(), instanceBootId: bus.instanceBootId };
     writeResyncSseEvent(res, payload);
     if (!res.writableEnded && !res.destroyed) res.end();
     return { handled: true };
@@ -515,13 +529,13 @@ export async function handleControlEventsRequest(
   }
 
   const verifyOrCut = () => {
-    if (closed || res.writableEnded || res.destroyed) {
-      closeStream(false);
-      return false;
-    }
+    if (closed || res.writableEnded || res.destroyed) { closeStream(false); return false; }
     const active = checkPeerStillActive(conn, senderNodeId, expectedEpoch);
     if (!active.ok) {
-      closeStream(true);
+      if (active.code === 'CONTROL_FENCED' || active.code === 'SPLIT_BRAIN_CONFLICT' || active.code === 'STALE_CONTROL_EPOCH') {
+        writeResyncSseEvent(res, { reason: active.code.toLowerCase(), latestSeq: bus.getLatestSeq(), instanceBootId: bus.instanceBootId, controlEpoch: bus.controlEpoch }, () => closeStream(true));
+        closeStream(false);
+      } else { closeStream(true); }
       return false;
     }
     if (active.saltEpoch !== baselineSaltEpoch) {
@@ -558,7 +572,12 @@ export async function handleControlEventsRequest(
     }
     writeSseEvent(res, evt, () => closeStream(true));
   });
-  unregister = bus.registerPeerSession(senderNodeId, () => closeStream(true));
+  unregister = bus.registerPeerSession(senderNodeId, (code) => {
+    if (code === 'CONTROL_FENCED' || code === 'SPLIT_BRAIN_CONFLICT' || code === 'STALE_CONTROL_EPOCH') {
+      writeResyncSseEvent(res, { reason: String(code).toLowerCase(), latestSeq: bus.getLatestSeq(), instanceBootId: bus.instanceBootId, controlEpoch: bus.controlEpoch }, () => closeStream(true));
+      closeStream(false);
+    } else { closeStream(true); }
+  });
   req.on('close', onClose);
   res.on('close', onClose);
   res.on('error', onStreamError);

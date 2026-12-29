@@ -42,6 +42,7 @@ export const CLI_COMMANDS = Object.freeze([
   'flow history',
   'db prune-orphans',
   'control init',
+  'control claim',
   'control pair create',
   'control pair accept',
   'control peers list',

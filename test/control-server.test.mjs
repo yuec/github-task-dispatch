@@ -286,7 +286,7 @@ test('control-server: health, pairing, signed state, cluster salt, and extensibl
   assert.equal(srv.pubKeyFp, center.pubKeyFp);
   assert.ok(typeof srv.instanceBootId === 'string' && srv.instanceBootId.length > 0);
 
-  // 1. GET /v1/health strictly returns minimal 4 fields (both with explicit path and omitted path using url)
+  // 1. GET /v1/health strictly returns non-sensitive health + epoch fields
   const healthExplicit = await tlsPinMod.pinnedHttpsRequest({
     url: srv.url,
     expectedPubKeyFp: center.pubKeyFp,
@@ -300,12 +300,25 @@ test('control-server: health, pairing, signed state, cluster salt, and extensibl
     method: 'GET',
   });
   assert.equal(health.status, 200);
-  assert.deepEqual(Object.keys(health.body).sort(), ['instanceBootId', 'ok', 'proto', 'status']);
+  assert.deepEqual(Object.keys(health.body).sort(), [
+    'centerNodeId',
+    'clusterRole',
+    'controlEpoch',
+    'fencedReason',
+    'instanceBootId',
+    'ok',
+    'proto',
+    'status',
+  ]);
   assert.deepEqual(health.body, {
     ok: true,
     proto: 1,
     status: 'ok',
     instanceBootId: srv.instanceBootId,
+    centerNodeId: center.nodeId,
+    controlEpoch: 1,
+    clusterRole: 'center',
+    fencedReason: '',
   });
 
   // 2. Unpaired client cannot read /v1/state or /v1/cluster/salt

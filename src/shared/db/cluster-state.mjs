@@ -1,15 +1,28 @@
 import crypto from 'node:crypto';
+import {
+  CLUSTER_ROLES,
+  FENCED_REASONS,
+  VALID_FENCED_REASONS,
+  computeNextClaimEpoch,
+  serializeConflictJson,
+} from '../cluster/epoch-guard.mjs';
 import { runImmediateWithRetry } from './migrations.mjs';
 
 function formatClusterStateRow(row) {
   if (!row) return null;
+  const controlEpoch = Number(row.control_epoch);
   return {
     id: Number(row.id),
     clusterId: row.cluster_id,
     centerNodeId: row.center_node_id,
-    controlEpoch: Number(row.control_epoch),
+    controlEpoch,
     clusterSalt: row.cluster_salt,
     saltEpoch: Number(row.salt_epoch),
+    clusterRole: row.cluster_role || CLUSTER_ROLES.CENTER,
+    maxKnownEpoch: Number(row.max_known_epoch ?? controlEpoch ?? 1),
+    fencedReason: row.fenced_reason || '',
+    conflictJson: row.conflict_json || '{}',
+    fencedAt: row.fenced_at === null || row.fenced_at === undefined ? null : Number(row.fenced_at),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
@@ -366,5 +379,183 @@ export function revokePeerAndRotateSalt(conn, nodeId, { nowMs = Date.now() } = {
       unconfirmedDispatchCount: reconciled.unconfirmedCount,
       releasedOccupancyCount: reconciled.releasedOccupancyCount,
     };
+  });
+}
+
+function normalizePositiveEpoch(val, fallback = 1) {
+  const n = Number(val);
+  return Number.isSafeInteger(n) && n >= 1 ? n : fallback;
+}
+
+/**
+ * Monotonically raise `cluster_state.max_known_epoch` inside a serialized transaction.
+ */
+export function recordMaxKnownEpoch(conn, { epoch, nowMs = Date.now() } = {}) {
+  const candidate = Number(epoch);
+  if (!Number.isSafeInteger(candidate) || candidate < 1) {
+    throw new Error('epoch must be a positive integer');
+  }
+  const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  return runImmediateWithRetry(conn, () => {
+    const row = conn.prepare('SELECT * FROM cluster_state WHERE id = 1').get();
+    if (!row) {
+      throw new Error('cluster_state is not initialized');
+    }
+    const curMax = Math.max(normalizePositiveEpoch(row.max_known_epoch, 1), normalizePositiveEpoch(row.control_epoch, 1));
+    if (candidate > curMax) {
+      conn
+        .prepare('UPDATE cluster_state SET max_known_epoch = ?, updated_at = ? WHERE id = 1')
+        .run(candidate, ts);
+    }
+    return formatClusterStateRow(conn.prepare('SELECT * FROM cluster_state WHERE id = 1').get());
+  });
+}
+
+/**
+ * Atomically transition `cluster_state` into `fenced_standby` (preserving `split_brain_conflict` if already set).
+ */
+export function recordClusterFence(
+  conn,
+  { reason = FENCED_REASONS.HIGHER_EPOCH, maxKnownEpoch = undefined, conflict = {}, nowMs = Date.now() } = {}
+) {
+  const cleanReason = String(reason || FENCED_REASONS.HIGHER_EPOCH).trim();
+  if (!cleanReason || !VALID_FENCED_REASONS.has(cleanReason)) {
+    throw new Error(`Invalid fenced reason: ${cleanReason}`);
+  }
+  const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const safeConflictJson = serializeConflictJson({ ...conflict, reason: cleanReason }, ts);
+  return runImmediateWithRetry(conn, () => {
+    const row = conn.prepare('SELECT * FROM cluster_state WHERE id = 1').get();
+    if (!row) {
+      throw new Error('cluster_state is not initialized');
+    }
+    const curMax = Math.max(
+      normalizePositiveEpoch(row.max_known_epoch, 1),
+      normalizePositiveEpoch(row.control_epoch, 1)
+    );
+    const nextMax = Math.max(curMax, normalizePositiveEpoch(maxKnownEpoch, 1));
+    const curRole = String(row.cluster_role || CLUSTER_ROLES.CENTER);
+    const curReason = String(row.fenced_reason || '');
+
+    if (curRole === CLUSTER_ROLES.SPLIT_BRAIN_CONFLICT) {
+      if (nextMax > curMax) {
+        conn
+          .prepare('UPDATE cluster_state SET max_known_epoch = ?, updated_at = ? WHERE id = 1')
+          .run(nextMax, ts);
+        return formatClusterStateRow(conn.prepare('SELECT * FROM cluster_state WHERE id = 1').get());
+      }
+      return formatClusterStateRow(row);
+    }
+
+    const preserveHigherOverSame =
+      curRole === CLUSTER_ROLES.FENCED_STANDBY &&
+      curReason === FENCED_REASONS.HIGHER_EPOCH &&
+      cleanReason === FENCED_REASONS.SAME_EPOCH_CENTER_CONFLICT;
+    if (
+      preserveHigherOverSame ||
+      (curRole === CLUSTER_ROLES.FENCED_STANDBY && curReason === cleanReason && nextMax <= curMax)
+    ) {
+      if (nextMax > curMax) {
+        conn
+          .prepare('UPDATE cluster_state SET max_known_epoch = ?, updated_at = ? WHERE id = 1')
+          .run(nextMax, ts);
+        return formatClusterStateRow(conn.prepare('SELECT * FROM cluster_state WHERE id = 1').get());
+      }
+      return formatClusterStateRow(row);
+    }
+
+    conn
+      .prepare(
+        `UPDATE cluster_state
+            SET cluster_role = ?,
+                fenced_reason = ?,
+                max_known_epoch = ?,
+                conflict_json = ?,
+                fenced_at = ?,
+                updated_at = ?
+          WHERE id = 1`
+      )
+      .run(CLUSTER_ROLES.FENCED_STANDBY, cleanReason, nextMax, safeConflictJson, ts, ts);
+    return formatClusterStateRow(conn.prepare('SELECT * FROM cluster_state WHERE id = 1').get());
+  });
+}
+
+/**
+ * Atomically transition `cluster_state` into `split_brain_conflict` with sanitized diagnostics.
+ */
+export function recordSplitBrainConflict(
+  conn,
+  { reason = FENCED_REASONS.SPLIT_BRAIN_CONFLICT, maxKnownEpoch = undefined, conflict = {}, nowMs = Date.now() } = {}
+) {
+  const cleanReason = String(reason || FENCED_REASONS.SPLIT_BRAIN_CONFLICT).trim();
+  if (!cleanReason || !VALID_FENCED_REASONS.has(cleanReason)) {
+    throw new Error(`Invalid split-brain reason: ${cleanReason}`);
+  }
+  const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const safeConflictJson = serializeConflictJson({ ...conflict, reason: cleanReason }, ts);
+  return runImmediateWithRetry(conn, () => {
+    const row = conn.prepare('SELECT * FROM cluster_state WHERE id = 1').get();
+    if (!row) {
+      throw new Error('cluster_state is not initialized');
+    }
+    const nextMax = Math.max(
+      normalizePositiveEpoch(row.max_known_epoch, 1),
+      normalizePositiveEpoch(row.control_epoch, 1),
+      normalizePositiveEpoch(maxKnownEpoch, 1)
+    );
+    conn
+      .prepare(
+        `UPDATE cluster_state
+            SET cluster_role = ?,
+                fenced_reason = ?,
+                max_known_epoch = ?,
+                conflict_json = ?,
+                fenced_at = ?,
+                updated_at = ?
+          WHERE id = 1`
+      )
+      .run(CLUSTER_ROLES.SPLIT_BRAIN_CONFLICT, cleanReason, nextMax, safeConflictJson, ts, ts);
+    return formatClusterStateRow(conn.prepare('SELECT * FROM cluster_state WHERE id = 1').get());
+  });
+}
+
+/**
+ * Atomically promote this node to active `center` with `control_epoch = max(...) + 1` and clear fence state.
+ */
+export function claimControlEpoch(
+  conn,
+  { centerNodeId = '', explicitMaxKnownEpoch = undefined, reason = '', nowMs = Date.now() } = {}
+) {
+  const cleanCenterNodeId = String(centerNodeId || '').trim();
+  if (!cleanCenterNodeId) {
+    throw new Error('centerNodeId is required to claim control epoch');
+  }
+  const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  return runImmediateWithRetry(conn, () => {
+    const row = conn.prepare('SELECT * FROM cluster_state WHERE id = 1').get();
+    if (!row) {
+      throw new Error('cluster_state is not initialized');
+    }
+    const nextEpoch = computeNextClaimEpoch({
+      controlEpoch: row.control_epoch,
+      maxKnownEpoch: row.max_known_epoch,
+      explicitMaxKnownEpoch,
+    });
+    void reason;
+    conn
+      .prepare(
+        `UPDATE cluster_state
+            SET center_node_id = ?,
+                control_epoch = ?,
+                max_known_epoch = ?,
+                cluster_role = ?,
+                fenced_reason = '',
+                conflict_json = '{}',
+                fenced_at = NULL,
+                updated_at = ?
+          WHERE id = 1`
+      )
+      .run(cleanCenterNodeId, nextEpoch, nextEpoch, CLUSTER_ROLES.CENTER, ts);
+    return formatClusterStateRow(conn.prepare('SELECT * FROM cluster_state WHERE id = 1').get());
   });
 }

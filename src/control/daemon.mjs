@@ -11,6 +11,7 @@ import {
   parseExplicitControlPort,
 } from '../sidecar/control-host.mjs';
 import { createSidecarRunner } from '../sidecar/daemon.mjs';
+import { createEpochFence } from '../sidecar/epoch-fence.mjs';
 import { publishDispatchQueued } from './events.mjs';
 
 const STANDALONE_MODE = 'standalone-control';
@@ -150,9 +151,18 @@ export async function startControlDaemon({
       controlHost,
     });
 
+    const daemonFence = createEpochFence({
+      getDbFn: effectiveGetDbFn,
+      onEnterFence: () => runner.reconcileNow?.(),
+    });
+    controlHost.setOnFenceChanged?.(() => {
+      daemonFence.isFenced();
+    });
+
     const bootDb = effectiveGetDbFn();
     if (typeof bootDb?.setDispatchQueuedListener === 'function') {
       bootDb.setDispatchQueuedListener((evt) => {
+        if (daemonFence.isFenced()) return;
         const centerNodeId = bootDb.getClusterState?.()?.centerNodeId || '';
         publishDispatchQueued({ publish: (e) => controlHost.publishEvent?.(e) }, evt, centerNodeId);
       });

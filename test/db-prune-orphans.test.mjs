@@ -568,10 +568,10 @@ test('AC-3: --apply creates 0o600 backup, atomically prunes orphans (and rolls b
     assert.equal(secondRes.totalDeleted, 0);
     assert.equal(secondRes.backupPath, null);
 
-    // Immediately open DispatchDb -> Schema v7 -> v10 lossless migration succeeds!
+    // Immediately open DispatchDb -> Schema v7 -> v12 lossless migration succeeds!
     const db = new DispatchDb(dbPath, { configPath: cfgPath });
     try {
-      assert.equal(db.getSchemaVersion(), 11);
+      assert.equal(db.getSchemaVersion(), 12);
       const alphaScope = 'github.com|ghacct:work|acme/alpha';
       const pausedScope = 'github.com|default|acme/paused';
       assert.equal(db.getRepoItem(alphaScope, 10)?.title, 'Managed Alpha');
@@ -625,7 +625,7 @@ test('Schema v8 pruning isolates dual-account same-slug scopes accurately withou
     db.close();
 
     const dry = pruneOrphans({ dataDir, apply: false });
-    assert.equal(dry.schemaVersion, 11);
+    assert.equal(dry.schemaVersion, 12);
     assert.deepEqual(dry.orphanRepos, [scopeB]);
     assert.deepEqual(dry.orphanSubscriptions, ['sub:b']);
     assert.equal(dry.tables.repo_items.orphanRows, 1);
@@ -755,10 +755,10 @@ test('AC-1 & AC-3: nested dag_alert_dedup and pr_misplaced_work_alert_dedup buck
     assert.equal(applied.applied, true);
     assert.equal(applied.deleted.kv_store, 5);
 
-    // After pruning, v7 -> v10 migration succeeds and retains managed nested entries
+    // After pruning, v7 -> v12 migration succeeds and retains managed nested entries
     const db = new DispatchDb(dbPath, { configPath: cfgPath });
     try {
-      assert.equal(db.getSchemaVersion(), 11);
+      assert.equal(db.getSchemaVersion(), 12);
       const alphaScope = 'github.com|ghacct:work|acme/alpha';
       assert.deepEqual(db.getKv('dag_alert_dedup', {}), {
         [alphaScope]: {
@@ -844,7 +844,7 @@ test('AC-1 & AC-3: GHE gitHost with :port and accountId with : in flat and neste
     db.close();
 
     const dry = pruneOrphans({ dataDir, apply: false });
-    assert.equal(dry.schemaVersion, 11);
+    assert.equal(dry.schemaVersion, 12);
     assert.deepEqual(dry.orphanRepos, [orphanPortScope]);
     assert.equal(dry.tables.kv_store.orphanRows, 3);
 

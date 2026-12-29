@@ -593,7 +593,7 @@ rl.on('line', (line) => {
 
     const removeRepoRes = JSON.parse(runBin(['repo', 'remove', '--repo', 'acme/cli-repo'], { dataDir }));
     assert.equal(removeRepoRes.removed, true);
-    assert.equal(CLI_COMMANDS.length, 54);
+    assert.equal(CLI_COMMANDS.length, 55);
     assert.equal(CLI_COMMANDS.includes('db prune-orphans'), true);
     assert.equal(CLI_COMMANDS.includes('sessions cleanup'), true);
     assert.equal(CLI_COMMANDS.includes('channel anchor'), true);
@@ -608,6 +608,7 @@ rl.on('line', (line) => {
     assert.equal(CLI_COMMANDS.includes('flow history'), true);
     for (const ctrlCmd of [
       'control init',
+      'control claim',
       'control pair create',
       'control pair accept',
       'control peers list',

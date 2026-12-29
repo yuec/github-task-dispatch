@@ -35,6 +35,7 @@ import { runTickOnce } from '../shared/orchestrator.mjs';
 import { getConfigPath, getDataDir } from '../shared/paths.mjs';
 import { publishDispatchQueued } from '../control/events.mjs';
 import { createControlHost, updatePollingRuntimeStatus } from './control-host.mjs';
+import { createEpochFence } from './epoch-fence.mjs';
 import {
   createSidecarPendingRebindsWatcher,
   fetchDaemonConversationsSnapshot,
@@ -144,8 +145,22 @@ export function createSidecarRunner({
   let currentChannelIntervalMs = 3000;
   let activeSocketManager = socketManager;
 
+  function clearPollingTimers() {
+    if (githubTimer) { clearTimeout(githubTimer); githubTimer = null; }
+    if (channelTimer) { clearTimeout(channelTimer); channelTimer = null; }
+    channelTickQueued = false;
+    busyReleaseDrainQueued = false;
+  }
+
+  const epochFence = createEpochFence({
+    getDbFn,
+    onEnterFence: () => { clearPollingTimers(); activeSocketManager?.stop?.(); },
+    onRecoverCenter: () => { if (running && !stopping) { reconcileChannelServices(loadConfigFn()); void runGithubTick(); } },
+  });
+  controlHost?.setOnFenceChanged?.(() => { epochFence.isFenced(); });
+
   function scheduleBusyReleaseDrain() {
-    if (stopping || !running) return;
+    if (stopping || !running || epochFence.isFenced()) return;
     if (busyReleaseDrainPromise) {
       busyReleaseDrainQueued = true;
       return;
@@ -166,7 +181,7 @@ export function createSidecarRunner({
             coordinator: activeDispatchCoordinator,
             awaitInboxDrain,
           });
-        } while (busyReleaseDrainQueued && !stopping && running);
+        } while (busyReleaseDrainQueued && !stopping && running && !epochFence.isFenced());
       })
       .catch(() => {
         // ignore re-drain errors so coordinator and daemon remain healthy
@@ -315,7 +330,7 @@ export function createSidecarRunner({
   }
 
   function reconcileChannelServices(cfg) {
-    if (stopping || !running) return;
+    if (stopping || !running || epochFence.isFenced()) return;
 
     const active = hasActiveControlChannel(cfg);
     reconcileSocketManager(cfg);
@@ -346,7 +361,7 @@ export function createSidecarRunner({
   }
 
   async function runChannelTick({ forcePoll = false } = {}) {
-    if (stopping || !running) return;
+    if (stopping || !running || epochFence.isFenced()) return;
     if (channelTickInFlight) {
       channelTickQueued = true;
       return channelTickInFlight;
@@ -369,7 +384,7 @@ export function createSidecarRunner({
 
         reconcileSocketManager(cfg);
 
-        if (!hasActiveControlChannel(cfg)) {
+        if (!hasActiveControlChannel(cfg) || epochFence.isFenced()) {
           stillActive = false;
           updatePollingRuntimeStatus(db, cfg, [], Date.now());
           return;
@@ -604,7 +619,7 @@ export function createSidecarRunner({
         }
       } finally {
         channelTickInFlight = null;
-        if (!stopping && running && stillActive) {
+        if (!stopping && running && stillActive && !epochFence.isFenced()) {
           if (channelTickQueued) {
             channelTickQueued = false;
             scheduleChannelTick(0);
@@ -623,7 +638,7 @@ export function createSidecarRunner({
 
   function triggerChannelPollNow() {
     catchUpSignalSeq++;
-    if (stopping || !running) return Promise.resolve();
+    if (stopping || !running || epochFence.isFenced()) return Promise.resolve();
     if (channelTickInFlight) {
       channelTickQueued = true;
       return channelTickInFlight;
@@ -636,7 +651,7 @@ export function createSidecarRunner({
   }
 
   async function runGithubTick() {
-    if (stopping || !running) return;
+    if (stopping || !running || epochFence.isFenced()) return;
     if (githubTickInFlight) return githubTickInFlight;
 
     if (githubTimer) {
@@ -662,11 +677,13 @@ export function createSidecarRunner({
           fetchFn,
         });
         const tickNowMs = nowFn();
+        if (epochFence.isFenced()) return;
         await pendingWatcher.promoteWithSnapshot({
           nowMs: tickNowMs,
           livenessAvailable,
           localConversations: conversationsSnapshot || [],
         });
+        if (epochFence.isFenced()) return;
         const activeCfg = readEffectiveConfig();
         nextDelayMs = getGithubDelayMs(activeCfg);
         await runTickFn(db, activeCfg, {
@@ -683,7 +700,7 @@ export function createSidecarRunner({
           ...(livenessGraceMs !== undefined ? { livenessGraceMs } : {}),
         });
         for (const repoCfg of cfg?.repos || []) {
-          if (repoCfg?.enabled === false) continue;
+          if (repoCfg?.enabled === false || epochFence.isFenced()) continue;
           await checkFactoryConfigDrift(db, repoCfg, {
             nowMs: tickNowMs,
             ...(execFn ? { execFn } : {}),
@@ -716,7 +733,7 @@ export function createSidecarRunner({
         }
       } finally {
         githubTickInFlight = null;
-        if (!stopping && running) {
+        if (!stopping && running && !epochFence.isFenced()) {
           githubTimer = setTimeout(() => {
             githubTimer = null;
             void runGithubTick();
@@ -731,7 +748,7 @@ export function createSidecarRunner({
   }
 
   function checkConfigChange() {
-    if (stopping || !running) return;
+    if (stopping || !running || epochFence.isFenced()) return;
     const mtimeMs = readMtimeMs(effectiveConfigPath);
     if (mtimeMs !== lastConfigMtimeMs) {
       lastConfigMtimeMs = mtimeMs;
@@ -757,7 +774,8 @@ export function createSidecarRunner({
     const thresholdMs =
       Math.max(100, Number(sleepWatchIntervalMs) || 5_000) +
       Math.max(500, Number(sleepDriftThresholdMs) || 15_000);
-    if (elapsedMs > thresholdMs) {
+    const fenced = epochFence.isFenced();
+    if (elapsedMs > thresholdMs && !fenced) {
       try {
         if (hasActiveControlChannel(loadConfigFn())) {
           activeSocketManager?.forceReconnectAll?.('sleep_wake_detected');
@@ -777,6 +795,7 @@ export function createSidecarRunner({
     running = true;
     if (controlHost) {
       getDbFn()?.setDispatchQueuedListener?.((evt) => {
+        if (epochFence.isFenced()) return;
         const centerNodeId = getDbFn()?.getClusterState?.()?.centerNodeId || '';
         publishDispatchQueued({ publish: (e) => controlHost.publishEvent?.(e) }, evt, centerNodeId);
       });
@@ -787,8 +806,10 @@ export function createSidecarRunner({
     ensureSocketManager();
 
     const initialCfg = loadConfigFn();
-    reconcileChannelServices(initialCfg);
-    void runGithubTick();
+    if (!epochFence.isFenced()) {
+      reconcileChannelServices(initialCfg);
+      void runGithubTick();
+    }
 
     if (effectiveConfigPath && Number(configWatchIntervalMs) > 0) {
       configWatchTimer = setInterval(checkConfigChange, Math.max(50, Number(configWatchIntervalMs)));
@@ -808,17 +829,7 @@ export function createSidecarRunner({
   } = {}) {
     stopping = true;
     running = false;
-    channelTickQueued = false;
-    busyReleaseDrainQueued = false;
-
-    if (githubTimer) {
-      clearTimeout(githubTimer);
-      githubTimer = null;
-    }
-    if (channelTimer) {
-      clearTimeout(channelTimer);
-      channelTimer = null;
-    }
+    clearPollingTimers();
     if (configWatchTimer) {
       clearInterval(configWatchTimer);
       configWatchTimer = null;

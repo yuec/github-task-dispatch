@@ -121,10 +121,10 @@ test('Schema v11: fresh empty DB creates active_panes, target/claimed columns, i
   const { dir, cleanup } = makeTmpDir('gtd-v11-fresh-');
   try {
     assert.equal(PANE_OWNER_TTL_MS, 90_000);
-    assert.equal(LATEST_SCHEMA_VERSION, 11);
+    assert.equal(LATEST_SCHEMA_VERSION, 12);
     const db = new DispatchDb(path.join(dir, 'fresh.db'));
     try {
-      assert.equal(db.getSchemaVersion(), 11);
+      assert.equal(db.getSchemaVersion(), 12);
       assert.equal(db.conn.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
       assert.equal(listTables(db.conn).includes('active_panes'), true, 'missing active_panes table');
 
@@ -185,7 +185,7 @@ test('Schema v11: upgrades from v7, v8, v9, and synthetic v10 atomically migrate
     v7Conn.close();
     const db7 = new DispatchDb(v7DbPath, { configPath: v7CfgPath, nowMs });
     try {
-      assert.equal(db7.getSchemaVersion(), 11);
+      assert.equal(db7.getSchemaVersion(), 12);
       assert.equal(db7.conn.prepare("SELECT COUNT(*) AS cnt FROM kv_store WHERE key = 'active_pane_owners'").get().cnt, 0);
       const rows = db7.conn.prepare('SELECT * FROM active_panes').all();
       assert.equal(rows.length, 1);
@@ -215,7 +215,7 @@ test('Schema v11: upgrades from v7, v8, v9, and synthetic v10 atomically migrate
       });
       const db = new DispatchDb(p, { nowMs });
       try {
-        assert.equal(db.getSchemaVersion(), 11, `${tc.name} -> 11`);
+        assert.equal(db.getSchemaVersion(), 12, `${tc.name} -> 12`);
         assert.equal(db.conn.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
         assert.equal(db.conn.prepare("SELECT COUNT(*) AS cnt FROM kv_store WHERE key = 'active_pane_owners'").get().cnt, 0);
         if (tc.version >= 10) {
@@ -256,7 +256,7 @@ test('Schema v11 migration: skips corrupt/non-object/invalid/expired entries, ke
     });
     const dbMixed = new DispatchDb(mixedPath, { nowMs });
     try {
-      assert.equal(dbMixed.getSchemaVersion(), 11);
+      assert.equal(dbMixed.getSchemaVersion(), 12);
       assert.equal(dbMixed.conn.prepare("SELECT COUNT(*) AS cnt FROM kv_store WHERE key = 'active_pane_owners'").get().cnt, 0);
       const rows = dbMixed.conn.prepare('SELECT * FROM active_panes').all();
       assert.equal(rows.length, 1);
@@ -278,7 +278,7 @@ test('Schema v11 migration: skips corrupt/non-object/invalid/expired entries, ke
       seedV8Raw(p, { version: 9, withCluster: true, centerNodeId: 'node:abcd', kvRaw: raw });
       const db = new DispatchDb(p, { nowMs });
       try {
-        assert.equal(db.getSchemaVersion(), 11);
+        assert.equal(db.getSchemaVersion(), 12);
         assert.equal(db.conn.prepare("SELECT COUNT(*) AS cnt FROM kv_store WHERE key = 'active_pane_owners'").get().cnt, 0);
         assert.equal(db.conn.prepare('SELECT COUNT(*) AS cnt FROM active_panes').get().cnt, 0);
         assert.equal(warnings.length, 1);
@@ -637,7 +637,7 @@ test('purge & prune-orphans: deleteRepoData, rescopeRepoData, and v11 pruneOrpha
 
     db.close();
     const dry = pruneOrphans({ dataDir, apply: false });
-    assert.equal(dry.schemaVersion, 11);
+    assert.equal(dry.schemaVersion, 12);
     assert.equal(dry.tables.active_panes?.orphanRows, 1);
     assert.deepEqual(dry.orphanRepos, [SCOPE_A2]);
 

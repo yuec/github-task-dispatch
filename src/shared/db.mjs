@@ -138,12 +138,16 @@ import {
 } from './db/escalations.mjs';
 import { deleteRepoData, deleteSubscriptionData, rescopeRepoData } from './db/purge.mjs';
 import {
+  claimControlEpoch,
   getClusterState,
   getTrustedPeer,
   initOrGetClusterState,
   isTrustedPeerRevoked,
   listTrustedPeers,
   reconcileRevokedPeerDispatches,
+  recordClusterFence,
+  recordMaxKnownEpoch,
+  recordSplitBrainConflict,
   revokePeerAndRotateSalt,
 } from './db/cluster-state.mjs';
 import { getHostRuntime, listHostRuntimes, upsertHostRuntime } from './db/host-runtimes.mjs';
@@ -716,6 +720,22 @@ export class DispatchDb {
 
   reconcileRevokedPeerDispatches(opts = {}) {
     return reconcileRevokedPeerDispatches(this.conn, opts);
+  }
+
+  recordMaxKnownEpoch(opts = {}) {
+    return recordMaxKnownEpoch(this.conn, opts);
+  }
+
+  recordClusterFence(opts = {}) {
+    return recordClusterFence(this.conn, opts);
+  }
+
+  recordSplitBrainConflict(opts = {}) {
+    return recordSplitBrainConflict(this.conn, opts);
+  }
+
+  claimControlEpoch(opts = {}) {
+    return claimControlEpoch(this.conn, opts);
   }
 
   // ---------- Global Host Runtimes ----------
