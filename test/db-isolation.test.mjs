@@ -243,6 +243,7 @@ test('src/shared/db.mjs facade preserves exports and src/shared/db/*.mjs remain 
     'migration-v9.mjs',
     'migration-v10.mjs',
     'migration-v11.mjs',
+    'migration-v12.mjs',
     'host-runtimes.mjs',
     'cluster-state.mjs',
     'coordination.mjs',

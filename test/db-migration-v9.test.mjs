@@ -127,6 +127,11 @@ test('Schema v9: fresh empty DB initializes at user_version=9 with 4 global tabl
         'salt_epoch',
         'created_at',
         'updated_at',
+        'cluster_role',
+        'max_known_epoch',
+        'fenced_reason',
+        'conflict_json',
+        'fenced_at',
       ]);
       assert.throws(() =>
         db.conn

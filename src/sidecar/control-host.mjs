@@ -11,6 +11,7 @@ import { loadConfig, selectActiveControlChannelSubs } from '../shared/config.mjs
 import { getSharedDb } from '../shared/db.mjs';
 import { getClusterState, initOrGetClusterState, listTrustedPeers } from '../shared/db/cluster-state.mjs';
 import { getDataDir } from '../shared/paths.mjs';
+import { createEpochFence } from './epoch-fence.mjs';
 
 export { isWildcardHost };
 
@@ -159,9 +160,19 @@ export function createControlHost({
   onRebindSettled = null,
 } = {}) {
   let lateOnRebindSettled = null;
+  const fenceListeners = new Set();
   const handleRebindSettled = async (evt) => {
     if (typeof onRebindSettled === 'function') await onRebindSettled(evt);
     if (typeof lateOnRebindSettled === 'function') await lateOnRebindSettled(evt);
+  };
+  const notifyFenceListeners = (evt) => {
+    for (const fn of [...fenceListeners]) {
+      try {
+        fn(evt);
+      } catch (err) {
+        console.error('[control-host] fence listener failed:', err?.message || err);
+      }
+    }
   };
   const eventSubscribers = new Set();
   let activeEventsUnsub = null;
@@ -392,6 +403,7 @@ export function createControlHost({
         hostAdapter,
         livenessPollIntervalMs: hostAdapter?.capabilities?.livenessProbe === 'api' ? 4000 : 0,
         onRebindSettled: handleRebindSettled,
+        onFenceChanged: notifyFenceListeners,
       });
 
       if (closed) {
@@ -417,6 +429,18 @@ export function createControlHost({
       };
 
       if (discoveryMode === 'lan' && typeof createDiscoveryFn === 'function') {
+        const beaconFence = createEpochFence({
+          getDbFn,
+          getDataDirFn,
+          getIdentityFn: () => identity,
+          instanceBootId: server.instanceBootId,
+          onFenceChanged: (evt) => {
+            server?.events?.closeAllSessions?.(
+              evt?.reason === 'SPLIT_BRAIN_CONFLICT' ? 'SPLIT_BRAIN_CONFLICT' : 'CONTROL_FENCED'
+            );
+            notifyFenceListeners(evt);
+          },
+        });
         discovery = createDiscoveryFn({
           nodeId: identity.nodeId,
           pubKeyFp: server.pubKeyFp,
@@ -424,6 +448,7 @@ export function createControlHost({
           controlEpoch: Number(clusterState.controlEpoch || 1),
           instanceBootId: server.instanceBootId,
           httpsPort: server.port,
+          onBeacon: (beacon) => void beaconFence.handleBeacon(beacon),
           getBeaconSnapshot: () => {
             const curConn = db?.conn || db;
             let curState = null;
@@ -647,6 +672,11 @@ export function createControlHost({
     },
     setOnRebindSettled: (fn) => {
       lateOnRebindSettled = typeof fn === 'function' ? fn : null;
+    },
+    setOnFenceChanged: (fn) => {
+      if (typeof fn !== 'function') return () => {};
+      fenceListeners.add(fn);
+      return () => fenceListeners.delete(fn);
     },
   };
 }

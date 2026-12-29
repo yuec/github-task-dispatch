@@ -37,6 +37,7 @@ Use `window_handshake` (cross-host MCP tool) for interactive `gtd: handshake` (`
 ## Control Plane Identity, Pairing & Standalone Daemon
 
 - `control init` (`$GTD control init [--data-dir <dir>]`) - Idempotently initialize the node's Ed25519 identity, `cluster_state`, and self-signed TLS certificate (`{ nodeId, pubKeyFp, clusterId, controlEpoch }`).
+- `control claim` (`$GTD control claim [--data-dir <dir>] [--max-known-epoch <n>] [--reason <text>]`) - Monotonically promote this node to active `center` (`control_epoch = max(...) + 1`) and clear `fenced_standby` / `split_brain_conflict` fence state.
 - `control daemon start` (`$GTD control daemon start [--data-dir <dir>] [--host <ip>] [--port <port>]`) - Start the standalone Control Daemon acquiring `sidecar.lock` (`mode: "standalone-control"`), failing closed with `CONTROL_ALREADY_RUNNING` if a host-managed Sidecar is already active.
 - `control daemon status` (`$GTD control daemon status [--data-dir <dir>]`) - Inspect live lock and `kv_store['control_runtime']` status (`running`, `mode`, `pid`, `url`, `pubKeyFp`).
 - `control daemon stop` (`$GTD control daemon stop [--data-dir <dir>]`) - Send `SIGTERM` to whichever live process currently holds `sidecar.lock` (both `host-managed` and `standalone-control`), wait for lock release, and clear `control_runtime` and `sidecar.lock`.

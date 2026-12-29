@@ -40,7 +40,7 @@ export const COMMAND_HELP = {
     '  github exec --account <id> -- <gh|git> ...   Execute gh or git under an isolated GitHub identity',
     '  flow init|validate|diff|render|history       Manage Business Flow Map v1 specs, receipts, and history',
     '  db prune-orphans [--data-dir <dir>] [flags]  Inspect (--dry-run) or prune orphan DB rows safely',
-    '  control init|pair|peers|daemon|scope-map   Manage Control Plane identity, pairing, peers, daemon, and scope mappings',
+    '  control init|claim|pair|peers|daemon|scope-map Manage Control Plane identity, claim, pairing, peers, daemon, and scope mappings',
     '',
     'Run "dispatch <command> --help" for command details.',
   ].join('\n'),
@@ -120,6 +120,7 @@ export const COMMAND_HELP = {
   control: [
     'control commands:',
     '  control init [--data-dir <dir>]',
+    '  control claim [--data-dir <dir>] [--max-known-epoch <n>] [--reason <text>]',
     '  control pair create [--data-dir <dir>] [--ttl-ms <ms>] [--max-attempts <n>] [--url <https://...>]',
     '  control pair accept [--data-dir <dir>] (--code <pairingCode> | --url <https://...> --voucher-id <id> --token <tok> --pub-key-fp <hex>) [--display-name <name>]',
     '  control peers list [--data-dir <dir>] [--include-revoked]',

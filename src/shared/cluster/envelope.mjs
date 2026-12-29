@@ -165,56 +165,9 @@ export function signEnvelope({
   };
 }
 
-/**
- * Verify a `proto: 1` signed envelope using the 4-step fail-closed sequence:
- * 1) trusted_peers active check; 2) centerNodeId + controlEpoch;
- * 3) time window + bodySha256 + Ed25519 signature; 4) BEGIN IMMEDIATE nonce_cache insert + prune.
- * Never inserts into nonce_cache before signature verification succeeds.
- */
-export function verifyEnvelope(
-  conn,
-  {
-    envelope,
-    method,
-    path,
-    rawBody = Buffer.alloc(0),
-    localCenterNodeId,
-    localControlEpoch,
-    nowMs = Date.now(),
-  } = {}
-) {
-  if (!envelope || typeof envelope !== 'object' || envelope.proto !== ENVELOPE_PROTO_VERSION) {
-    return { ok: false, code: 'BAD_SIGNATURE' };
-  }
-
-  const senderNodeId = String(envelope.senderNodeId || '').trim();
-  if (!senderNodeId) {
-    return { ok: false, code: 'UNTRUSTED_PEER' };
-  }
-
-  // Step 1: trusted_peers check
-  const peer = conn.prepare('SELECT * FROM trusted_peers WHERE node_id = ?').get(senderNodeId);
-  if (!peer) {
-    return { ok: false, code: 'UNTRUSTED_PEER' };
-  }
-  if (peer.revoked_at !== null && peer.revoked_at !== undefined) {
-    return { ok: false, code: 'PEER_REVOKED' };
-  }
-
-  // Step 2: centerNodeId and controlEpoch exact match
-  if (String(envelope.centerNodeId || '') !== String(localCenterNodeId || '')) {
-    return { ok: false, code: 'WRONG_CENTER_NODE' };
-  }
-  if (
-    typeof envelope.controlEpoch !== 'number' ||
-    !Number.isFinite(envelope.controlEpoch) ||
-    envelope.controlEpoch !== Number(localControlEpoch)
-  ) {
-    return { ok: false, code: 'STALE_CONTROL_EPOCH' };
-  }
-
-  // Step 3: time window, body hash, and Ed25519 signature
-  const tsMs = typeof envelope.tsMs === 'number' ? envelope.tsMs : Number.NaN;
+function checkEnvelopeCryptoProof(peer, { envelope, method, path, rawBody = Buffer.alloc(0), nowMs = Date.now() } = {}) {
+  const senderNodeId = String(envelope?.senderNodeId || '').trim();
+  const tsMs = typeof envelope?.tsMs === 'number' ? envelope.tsMs : Number.NaN;
   const clockSkewMs = Number.isFinite(nowMs) && Number.isFinite(tsMs) ? nowMs - tsMs : Number.NaN;
   if (!Number.isFinite(nowMs) || !Number.isFinite(tsMs) || Math.abs(clockSkewMs) > ENVELOPE_TIME_WINDOW_MS) {
     return {
@@ -265,6 +218,97 @@ export function verifyEnvelope(
   if (!crypto.verify(null, Buffer.from(header, 'utf8'), pubKey, sigBuf)) {
     return { ok: false, code: 'BAD_SIGNATURE' };
   }
+
+  return { ok: true, senderNodeId, peer, canonicalPath, tsMs, nonce };
+}
+
+/**
+ * Verify-first cryptographic check for `STALE_CONTROL_EPOCH` / `WRONG_CENTER_NODE` observations.
+ * Enforces `revoked_at IS NULL`, `controlEpoch >= 1`, `tsMs` window, `bodySha256`, and Ed25519 signature,
+ * and NEVER writes to `nonce_cache`.
+ */
+export function verifyEpochObservationEnvelope(
+  conn,
+  { envelope, method, path, rawBody = Buffer.alloc(0), nowMs = Date.now() } = {}
+) {
+  if (!envelope || typeof envelope !== 'object' || envelope.proto !== ENVELOPE_PROTO_VERSION) {
+    return { ok: false, code: 'BAD_SIGNATURE' };
+  }
+  const senderNodeId = String(envelope.senderNodeId || '').trim();
+  if (!senderNodeId) {
+    return { ok: false, code: 'UNTRUSTED_PEER' };
+  }
+  const peer = conn.prepare('SELECT * FROM trusted_peers WHERE node_id = ?').get(senderNodeId);
+  if (!peer) {
+    return { ok: false, code: 'UNTRUSTED_PEER' };
+  }
+  if (peer.revoked_at !== null && peer.revoked_at !== undefined) {
+    return { ok: false, code: 'PEER_REVOKED' };
+  }
+  if (
+    typeof envelope.controlEpoch !== 'number' ||
+    !Number.isInteger(envelope.controlEpoch) ||
+    envelope.controlEpoch < 1
+  ) {
+    return { ok: false, code: 'INVALID_CONTROL_EPOCH' };
+  }
+  return checkEnvelopeCryptoProof(peer, { envelope, method, path, rawBody, nowMs });
+}
+
+/**
+ * Verify a `proto: 1` signed envelope using the 4-step fail-closed sequence:
+ * 1) trusted_peers active check; 2) centerNodeId + controlEpoch;
+ * 3) time window + bodySha256 + Ed25519 signature; 4) BEGIN IMMEDIATE nonce_cache insert + prune.
+ * Never inserts into nonce_cache before signature verification succeeds.
+ */
+export function verifyEnvelope(
+  conn,
+  {
+    envelope,
+    method,
+    path,
+    rawBody = Buffer.alloc(0),
+    localCenterNodeId,
+    localControlEpoch,
+    nowMs = Date.now(),
+  } = {}
+) {
+  if (!envelope || typeof envelope !== 'object' || envelope.proto !== ENVELOPE_PROTO_VERSION) {
+    return { ok: false, code: 'BAD_SIGNATURE' };
+  }
+
+  const senderNodeId = String(envelope.senderNodeId || '').trim();
+  if (!senderNodeId) {
+    return { ok: false, code: 'UNTRUSTED_PEER' };
+  }
+
+  // Step 1: trusted_peers check
+  const peer = conn.prepare('SELECT * FROM trusted_peers WHERE node_id = ?').get(senderNodeId);
+  if (!peer) {
+    return { ok: false, code: 'UNTRUSTED_PEER' };
+  }
+  if (peer.revoked_at !== null && peer.revoked_at !== undefined) {
+    return { ok: false, code: 'PEER_REVOKED' };
+  }
+
+  // Step 2: centerNodeId and controlEpoch exact match
+  if (String(envelope.centerNodeId || '') !== String(localCenterNodeId || '')) {
+    return { ok: false, code: 'WRONG_CENTER_NODE' };
+  }
+  if (
+    typeof envelope.controlEpoch !== 'number' ||
+    !Number.isFinite(envelope.controlEpoch) ||
+    envelope.controlEpoch !== Number(localControlEpoch)
+  ) {
+    return { ok: false, code: 'STALE_CONTROL_EPOCH' };
+  }
+
+  // Step 3: time window, body hash, and Ed25519 signature
+  const proof = checkEnvelopeCryptoProof(peer, { envelope, method, path, rawBody, nowMs });
+  if (!proof.ok) {
+    return proof;
+  }
+  const { canonicalPath, tsMs, nonce } = proof;
 
   // Step 4: BEGIN IMMEDIATE re-check revocation, prune expired nonces, and insert nonce atomically
   return runImmediateWithRetry(conn, () => {

@@ -92,7 +92,7 @@ function makeControlConfigWithSlack(cfgPath, { enabled = true, port = 0 } = {}) 
         unit: 'Control',
         role: 'control',
         enabled: true,
-        humanChannel: { provider: 'slack', accountId: 'slack-a', channelId: 'C1' },
+        humanChannel: { enabled: true, provider: 'slack', accountId: 'slack-a', channelId: 'C1' },
       },
     ],
   };
@@ -377,7 +377,8 @@ test('sidecar/daemon.mjs: fences all ticks/timers/sleep-wake/config-watch/onNeed
 
   releaseMidTick = () => {};
   runner.start();
-  await waitFor(() => githubTickCount >= 1 && channelTickCount >= 1);
+  const startedBoth = await waitFor(() => githubTickCount >= 1 && channelTickCount >= 1);
+  assert.equal(startedBoth, true, 'both github and channel ticks must start before fencing');
 
   // Fence mid-flight during githubTick #1 -> finally must NOT reschedule timers.
   db.conn
@@ -473,7 +474,8 @@ test('standalone-control daemon (src/control/daemon.mjs): enforces epoch-fence o
   t.after(() => daemon.stop());
   assert.equal(daemon.started, true);
 
-  await waitFor(() => ghCount >= 1 && chCount >= 1);
+  const standaloneStarted = await waitFor(() => ghCount >= 1 && chCount >= 1);
+  assert.equal(standaloneStarted, true, 'standalone-control ticks must start before fencing');
 
   // Trigger fence over standalone daemon's real HTTPS server with a signed epoch=2 request.
   const rawBody = Buffer.alloc(0);

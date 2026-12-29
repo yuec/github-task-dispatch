@@ -3,12 +3,13 @@ import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import { z } from 'zod';
-import { buildCanonicalPath, verifyEnvelope } from '../shared/cluster/envelope.mjs';
+import { buildCanonicalPath, verifyEnvelope, verifyEpochObservationEnvelope } from '../shared/cluster/envelope.mjs';
+import { CLUSTER_ROLES, FENCED_REASONS, evaluateEpochObservation } from '../shared/cluster/epoch-guard.mjs';
 import { createSelfSignedTlsCert } from '../shared/cluster/identity.mjs';
 import { parseStrictJson, redeemPairingVoucher } from '../shared/cluster/pairing.mjs';
 import { normalizeCenterHostId } from '../shared/cluster/target-binding.mjs';
 import { ROUTE_MODES } from '../shared/config.mjs';
-import { getClusterState, initOrGetClusterState } from '../shared/db/cluster-state.mjs';
+import { getClusterState, initOrGetClusterState, recordClusterFence, recordSplitBrainConflict } from '../shared/db/cluster-state.mjs';
 import { registerActivePaneOwner } from '../shared/db/coordination.mjs';
 import { listHostRuntimes, upsertHostRuntime } from '../shared/db/host-runtimes.mjs';
 import { checkBodyNodeId, parseHeartbeatActivePanes } from '../shared/dispatch-routing.mjs';
@@ -31,6 +32,12 @@ export const DEFAULT_HEADERS_TIMEOUT_MS = 10_000;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 5_000;
 const ALLOWED_AUTH_MODES = new Set(['public', 'pairing', 'envelope']);
+const FENCED_BLOCKED_ROUTES = new Set([
+  'POST /v1/pair/accept', 'POST /v1/dispatches/claim', 'POST /v1/handshakes/identify',
+  'POST /v1/handshakes/bind', 'POST /v1/roles/bind', 'POST /v1/roles/pending-rebind',
+  'POST /v1/subscriptions/save', 'POST /v1/subscriptions/delete', 'POST /v1/repos/preset',
+  'POST /v1/slots/release', 'POST /v1/channels/send', 'POST /v1/repos/connect',
+]);
 
 const PairAcceptBodySchema = z.object({
   voucherId: z.string().trim().min(1), pairingToken: z.string().trim().min(1), nodeId: z.string().trim().min(1),
@@ -156,6 +163,7 @@ function mapVerifyFailureToStatus(code) {
       return 403;
     case 'NONCE_REPLAY':
     case 'STALE_CONTROL_EPOCH':
+    case 'INVALID_CONTROL_EPOCH':
       return 409;
     case 'BODY_HASH_MISMATCH':
     case 'BAD_SIGNATURE':
@@ -172,7 +180,7 @@ function mapPairingErrorStatus(message) {
   return 400;
 }
 
-function resolveClusterStateOrInit(db, conn, identity, clusterId) {
+function resolveClusterStateOrInit(db, conn, identity, clusterId, onFenceChanged = null) {
   const existing = db?.getClusterState ? db.getClusterState() : getClusterState(conn);
   if (!existing) {
     if (!String(clusterId || '').trim()) {
@@ -182,10 +190,31 @@ function resolveClusterStateOrInit(db, conn, identity, clusterId) {
       ? db.initOrGetClusterState({ clusterId, centerNodeId: identity.nodeId })
       : initOrGetClusterState(conn, { clusterId, centerNodeId: identity.nodeId });
   }
-  if (clusterId && existing.clusterId !== String(clusterId).trim()) {
+  const cleanCid = String(clusterId || '').trim();
+  if (cleanCid && existing.clusterId !== cleanCid) {
+    recordSplitBrainConflict(conn, {
+      reason: FENCED_REASONS.CLUSTER_IDENTITY_MISMATCH,
+      maxKnownEpoch: existing.maxKnownEpoch,
+      conflict: {
+        reason: FENCED_REASONS.CLUSTER_IDENTITY_MISMATCH, source: 'startup_cluster_id_check',
+        localNodeId: identity.nodeId, localClusterId: cleanCid, remoteClusterId: existing.clusterId,
+        remoteCenterNodeId: existing.centerNodeId, localEpoch: existing.controlEpoch, localPubKeyFp: identity.pubKeyFp,
+      },
+    });
+    onFenceChanged?.({ reason: FENCED_REASONS.CLUSTER_IDENTITY_MISMATCH });
     throw new Error(`clusterId mismatch: DB has ${existing.clusterId}, got ${clusterId}`);
   }
   if (existing.centerNodeId !== identity.nodeId) {
+    recordSplitBrainConflict(conn, {
+      reason: FENCED_REASONS.CLUSTER_IDENTITY_MISMATCH,
+      maxKnownEpoch: existing.maxKnownEpoch,
+      conflict: {
+        reason: FENCED_REASONS.CLUSTER_IDENTITY_MISMATCH, source: 'startup_identity_check',
+        localNodeId: identity.nodeId, remoteNodeId: existing.centerNodeId, localCenterNodeId: identity.nodeId,
+        remoteCenterNodeId: existing.centerNodeId, localEpoch: existing.controlEpoch, localPubKeyFp: identity.pubKeyFp,
+      },
+    });
+    onFenceChanged?.({ reason: FENCED_REASONS.CLUSTER_IDENTITY_MISMATCH });
     throw new Error(`centerNodeId mismatch: DB has ${existing.centerNodeId}, identity is ${identity.nodeId}`);
   }
   return existing;
@@ -196,7 +225,22 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
 
   routeTable.set('GET /v1/health', {
     authMode: 'public',
-    handler: async () => ({ status: 200, body: { ok: true, proto: 1, status: 'ok', instanceBootId } }),
+    handler: async () => {
+      const cs = db?.getClusterState ? db.getClusterState() : getClusterState(conn);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          proto: 1,
+          status: 'ok',
+          instanceBootId,
+          centerNodeId: cs?.centerNodeId || '',
+          controlEpoch: cs ? Number(cs.controlEpoch) : 1,
+          clusterRole: cs?.clusterRole || CLUSTER_ROLES.CENTER,
+          fencedReason: cs?.fencedReason || '',
+        },
+      };
+    },
   });
 
   routeTable.set('POST /v1/pair/accept', {
@@ -400,6 +444,7 @@ export async function createControlServer({
   sessionLiveness = null,
   livenessPollIntervalMs = 0,
   onRebindSettled = null,
+  onFenceChanged = null,
 } = {}) {
   const cleanCenterHostId = normalizeCenterHostId(centerHostId);
   const conn = db?.conn || db;
@@ -410,19 +455,21 @@ export async function createControlServer({
   const effectiveMaxBodyBytes = Number(maxBodyBytes);
   if (!Number.isInteger(effectiveMaxBodyBytes) || effectiveMaxBodyBytes <= 0) throw new Error('maxBodyBytes must be a positive integer');
 
-  const initialClusterState = resolveClusterStateOrInit(db, conn, identity, clusterId);
+  const initialClusterState = resolveClusterStateOrInit(db, conn, identity, clusterId, onFenceChanged);
 
   const cleanHost = String(host || '127.0.0.1').trim();
   const extraIps = net.isIP(cleanHost) !== 0 && cleanHost !== '0.0.0.0' && cleanHost !== '::' ? [cleanHost] : [];
   const tlsCert = createSelfSignedTlsCert({ privKeyPem: identity.privKeyPem, pubKeyPem: identity.pubKeyPem, nodeId: identity.nodeId, extraIps });
 
   const instanceBootId = crypto.randomUUID();
+  const readLiveClusterState = () => (db?.getClusterState ? db.getClusterState() : getClusterState(conn));
   const events = createControlEventBus({
     instanceBootId,
     controlEpoch: initialClusterState.controlEpoch,
     centerNodeId: identity.nodeId,
     maxBufferSize: maxEventsBuffer,
     onPeerRevoked,
+    getClusterStateFn: readLiveClusterState,
   });
   let autoPromoter = null;
   const liveness = setupControlSessionLiveness({
@@ -507,6 +554,34 @@ export async function createControlServer({
             localCenterNodeId: liveClusterState.centerNodeId, localControlEpoch: liveClusterState.controlEpoch,
           });
           if (!verified.ok) {
+            if (verified.code === 'STALE_CONTROL_EPOCH' || verified.code === 'WRONG_CENTER_NODE') {
+              const obs = verifyEpochObservationEnvelope(conn, {
+                envelope: parsedEnv.envelope, method, path: canonicalPath, rawBody,
+              });
+              if (!obs.ok) {
+                return void sendError(
+                  res, mapVerifyFailureToStatus(obs.code), obs.code,
+                  `Envelope verification failed: ${obs.code}`,
+                  obs.clockSkewMs !== undefined ? { clockSkewMs: obs.clockSkewMs } : {}
+                );
+              }
+              const decision = evaluateEpochObservation({
+                localState: liveClusterState,
+                incoming: {
+                  nodeId: obs.senderNodeId, senderNodeId: obs.senderNodeId, pubKeyFp: obs.peer?.pub_key_fp || '',
+                  centerNodeId: parsedEnv.envelope.centerNodeId, controlEpoch: parsedEnv.envelope.controlEpoch,
+                },
+                localNodeId: identity.nodeId, localPubKeyFp: identity.pubKeyFp, localBootId: instanceBootId,
+                verified: true, source: 'envelope',
+              });
+              if (decision.fence) {
+                recordClusterFence(conn, {
+                  reason: decision.fencedReason, maxKnownEpoch: decision.maxKnownEpoch, conflict: decision.conflict,
+                });
+                events.closeAllSessions(decision.splitBrain ? 'SPLIT_BRAIN_CONFLICT' : 'CONTROL_FENCED');
+                onFenceChanged?.(decision);
+              }
+            }
             return void sendError(
               res, mapVerifyFailureToStatus(verified.code), verified.code,
               `Envelope verification failed: ${verified.code}`,
@@ -516,6 +591,13 @@ export async function createControlServer({
           authInfo = { envelope: parsedEnv.envelope, senderNodeId: verified.senderNodeId, peer: verified.peer };
         } else if (route.authMode !== 'public' && route.authMode !== 'pairing') {
           return void sendError(res, 500, 'INTERNAL_ERROR', 'Unsupported route authMode');
+        }
+
+        if (liveClusterState?.clusterRole && liveClusterState.clusterRole !== CLUSTER_ROLES.CENTER && FENCED_BLOCKED_ROUTES.has(`${method} ${pathname}`)) {
+          const fenceCode = liveClusterState.clusterRole === CLUSTER_ROLES.SPLIT_BRAIN_CONFLICT ? 'SPLIT_BRAIN_CONFLICT' : 'CONTROL_FENCED';
+          return void sendError(res, 409, fenceCode, `Control node is ${liveClusterState.clusterRole}`, {
+            clusterRole: liveClusterState.clusterRole, fencedReason: liveClusterState.fencedReason || '',
+          });
         }
 
         const locality = deriveLocalityFromRemoteAddress(req.socket?.remoteAddress);
@@ -583,6 +665,7 @@ export async function createControlServer({
       getLatestSeq: events.getLatestSeq,
       getEventsSince: events.getEventsSince,
       closePeer: events.closePeer,
+      closeAllSessions: events.closeAllSessions,
     },
     close,
   };

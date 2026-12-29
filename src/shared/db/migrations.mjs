@@ -2,6 +2,7 @@ import { migrateToSchemaV8, preflightSchemaV8 } from './migration-v8.mjs';
 import { migrateToSchemaV9 } from './migration-v9.mjs';
 import { migrateToSchemaV10 } from './migration-v10.mjs';
 import { migrateToSchemaV11 } from './migration-v11.mjs';
+import { migrateToSchemaV12 } from './migration-v12.mjs';
 import { ensureColumn, initPreV6BaselineSchema, readUserVersion } from './schema.mjs';
 
 export { ensureColumn, readUserVersion };
@@ -129,6 +130,13 @@ export const SCHEMA_MIGRATIONS = Object.freeze([
     name: 'active_panes_and_dispatch_targets_v11',
     up(conn, options) {
       migrateToSchemaV11(conn, options);
+    },
+  },
+  {
+    version: 12,
+    name: 'cluster_state_epoch_fence_v12',
+    up(conn) {
+      migrateToSchemaV12(conn);
     },
   },
 ]);

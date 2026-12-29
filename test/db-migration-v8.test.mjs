@@ -801,8 +801,8 @@ test('Schema v8 concurrent DispatchDb opens serialize cleanly across processes w
     const [r1, r2] = await Promise.all([runChild(), runChild()]);
     assert.equal(r1.code, 0, `child 1 failed: ${r1.stderr}`);
     assert.equal(r2.code, 0, `child 2 failed: ${r2.stderr}`);
-    assert.equal(JSON.parse(r1.stdout.trim()).uv, 11);
-    assert.equal(JSON.parse(r2.stdout.trim()).uv, 11);
+    assert.equal(JSON.parse(r1.stdout.trim()).uv, 12);
+    assert.equal(JSON.parse(r2.stdout.trim()).uv, 12);
     assert.equal(JSON.parse(r1.stdout.trim()).cnt, 50);
     assert.equal(JSON.parse(r2.stdout.trim()).cnt, 50);
     assert.equal(fs.existsSync(getStagedConfigPath(cfgPath)), false);

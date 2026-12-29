@@ -3,11 +3,12 @@ import { signEnvelope } from '../shared/cluster/envelope.mjs';
 import { getDefaultHostRegistry, getHostAdapter } from '../shared/hosts/index.mjs';
 import { DEFAULT_WRITE_TIMEOUT_MS, createControlClientMutations } from './control-client-mutations.mjs';
 import { applyBareDirectoryMutation } from './control-client-directory.mjs';
+import { sendStateGetWithEpochRecovery, syncEpochViaHealth } from './control-client-epoch.mjs';
 import {
   abortStreamResources, applyValidatedStateHeader, buildClientEventsPath, buildClientHeartbeatPayload, buildClientSnapshotState,
   computeJitteredBackoffMs, consumeSseStream, createBoundedScopeCache, createInitialClientState,
   createInitialDirectoryState, executeCliDispatchOnce, extractDirectoryPayload, extractScopePayload,
-  failWithCode, fetchAndValidateHealth, mergeHostRuntimeEntry, normalizeFp, normalizeScopeKeyInput,
+  failWithCode, mergeHostRuntimeEntry, normalizeFp, normalizeScopeKeyInput,
   parseNonNegativeSeq, readStreamErrorBody, resolveAgentLivenessInvalidation, resolveClientHostAdapter,
   resolveControlTarget, sendSignedClientRequest, toPositiveNumber, validateStateHeaderPayload,
 } from './control-client-state.mjs';
@@ -15,7 +16,6 @@ import {
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_POLL_TIMEOUT_MS = 20_000;
-const MAX_EPOCH_PROBE_ATTEMPTS = 16;
 const RESYNC_EVENT_TYPES = new Set(['resync', 'host_runtime_updated', 'host_runtime', 'binding_updated', 'scope_updated']);
 
 const resolveAdapter = ({ hostRegistry, hostAdapter, hostId }) =>
@@ -214,7 +214,7 @@ export function createControlClient({
   }
 
   async function verifyHealthAndEpoch(targetUrl, target = null) {
-    const { body, nextActiveEpoch } = await fetchAndValidateHealth({
+    const { body, nextActiveEpoch } = await syncEpochViaHealth({
       targetUrl, cleanExpectedFp, timeoutMs: effectiveRequestTimeoutMs,
       cleanCenterNodeId, currentControlEpoch: state.controlEpoch, activeEpoch, target,
     });
@@ -224,27 +224,15 @@ export function createControlClient({
 
   const buildStatePath = (sk = activeScopeKey) => (sk ? `/v1/state?scopeKey=${encodeURIComponent(sk)}` : '/v1/state');
 
-  async function sendStateGetWithEpochSync(targetUrl, statePath, { myEpoch, myConnEpoch } = {}) {
-    const minEpoch = state.controlEpoch > 0 ? state.controlEpoch : 1;
-    if (activeEpoch < minEpoch) activeEpoch = minEpoch;
-    for (let attempt = 0; attempt < MAX_EPOCH_PROBE_ATTEMPTS; attempt += 1) {
-      if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return null;
-      const res = await sendSignedJson(targetUrl, 'GET', statePath);
-      if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return null;
-      if (res.status === 200 && res.body?.ok) return res.body;
-      if (res.body?.code === 'STALE_CONTROL_EPOCH') {
-        activeEpoch += 1;
-        continue;
-      }
-      throw failWithCode(res.body?.code || 'STATE_SYNC_FAILED', res.body?.error || `State sync failed (${res.status})`);
-    }
-    throw failWithCode(
-      'STALE_CONTROL_EPOCH',
-      state.controlEpoch > 0
-        ? `STALE_CONTROL_EPOCH: server rejected epoch in [${minEpoch}, ${minEpoch + MAX_EPOCH_PROBE_ATTEMPTS - 1}]`
-        : `STALE_CONTROL_EPOCH: controlEpoch exceeds bounded probe window (${MAX_EPOCH_PROBE_ATTEMPTS})`
-    );
-  }
+  const sendStateGetWithEpochSync = (targetUrl, statePath, { myEpoch, myConnEpoch } = {}) =>
+    sendStateGetWithEpochRecovery({
+      targetUrl, statePath, sendSignedJson,
+      getMinEpoch: () => (state.controlEpoch > 0 ? state.controlEpoch : 1),
+      getActiveEpoch: () => activeEpoch,
+      setActiveEpoch: (v) => { activeEpoch = v; },
+      syncHealthFn: (url) => verifyHealthAndEpoch(url),
+      isAlive: () => (myEpoch === undefined ? true : isConnAlive(myEpoch, myConnEpoch)),
+    });
 
   async function ensureBareDirectory(
     targetUrl,
@@ -621,7 +609,8 @@ export function createControlClient({
     if (res.status !== 200 || !res.body?.ok) {
       const code = res.body?.code || `POLL_HTTP_${res.status}`;
       if (code === 'STALE_CONTROL_EPOCH') {
-        activeEpoch = state.controlEpoch > 0 ? state.controlEpoch : 1;
+        await verifyHealthAndEpoch(targetUrl);
+        if (!isConnAlive(myEpoch, myConnEpoch)) return;
         await pullStateWithEpochSync(targetUrl, { markOnline: true, myEpoch, myConnEpoch });
         return;
       }

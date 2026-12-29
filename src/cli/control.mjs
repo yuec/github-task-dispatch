@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pinnedHttpsRequest } from '../control/tls-pin.mjs';
+import { parseExplicitMaxKnownEpoch } from '../shared/cluster/epoch-guard.mjs';
 import { createSelfSignedTlsCert, deriveNodeId, loadOrCreateNodeIdentity } from '../shared/cluster/identity.mjs';
 import {
   createPairingVoucher,
@@ -12,7 +13,13 @@ import {
   signPairingProof,
 } from '../shared/cluster/pairing.mjs';
 import { DispatchDb } from '../shared/db.mjs';
-import { getClusterState, initOrGetClusterState, listTrustedPeers, revokePeerAndRotateSalt } from '../shared/db/cluster-state.mjs';
+import {
+  claimControlEpoch,
+  getClusterState,
+  initOrGetClusterState,
+  listTrustedPeers,
+  revokePeerAndRotateSalt,
+} from '../shared/db/cluster-state.mjs';
 import {
   isProcessAlive,
   readSidecarLockMetadata,
@@ -138,6 +145,46 @@ async function handleControlInit({ flags, env }) {
         pubKeyFp: identity.pubKeyFp,
         clusterId: clusterState.clusterId,
         controlEpoch: clusterState.controlEpoch,
+      },
+      text: '',
+    };
+  } finally {
+    db.close();
+  }
+}
+
+async function handleControlClaim({ flags, env }) {
+  const hasExplicitMax = Object.prototype.hasOwnProperty.call(flags, 'max-known-epoch');
+  const explicitMaxKnownEpoch = hasExplicitMax
+    ? parseExplicitMaxKnownEpoch(flags['max-known-epoch'])
+    : undefined;
+  const rawReason = getStrFlag(flags, 'reason');
+  const reason = rawReason !== undefined ? String(rawReason).trim() : '';
+  const dataDir = resolveControlDataDir(flags, env, { ensureDir: false });
+  const dbPath = path.join(dataDir, 'dispatch.db');
+  if (!fs.existsSync(dbPath)) {
+    throw new Error(`Control database not found at ${dbPath}; run "dispatch control init" first`);
+  }
+  const identity = loadOrCreateNodeIdentity(dataDir);
+  const db = openControlDb(dataDir);
+  try {
+    const existing = getClusterState(db.conn);
+    if (!existing) {
+      throw new Error('cluster_state is not initialized; run "dispatch control init" first');
+    }
+    const claimed = claimControlEpoch(db.conn, {
+      centerNodeId: identity.nodeId,
+      explicitMaxKnownEpoch,
+      reason,
+      nowMs: Date.now(),
+    });
+    return {
+      ok: true,
+      exitCode: 0,
+      data: {
+        ok: true,
+        ...claimed,
+        ...(reason ? { reason } : {}),
       },
       text: '',
     };
@@ -549,6 +596,7 @@ async function handleDaemonStop({ flags, env }) {
 
 const CONTROL_HANDLERS = {
   'control init': handleControlInit,
+  'control claim': handleControlClaim,
   'control pair create': handlePairCreate,
   'control pair accept': handlePairAccept,
   'control peers list': handlePeersList,
@@ -561,6 +609,7 @@ const CONTROL_HANDLERS = {
 
 const CONTROL_ALLOWED_FLAGS = {
   'control init': new Set(['data-dir', 'help']),
+  'control claim': new Set(['data-dir', 'max-known-epoch', 'reason', 'help']),
   'control pair create': new Set(['data-dir', 'ttl-ms', 'max-attempts', 'url', 'help']),
   'control pair accept': new Set([
     'data-dir',
