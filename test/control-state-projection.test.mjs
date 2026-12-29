@@ -5,12 +5,13 @@ import path from 'node:path';
 import test from 'node:test';
 import { createControlServer } from '../src/control/server.mjs';
 import { buildSanitizedScopeProjection as eventsBuildProjection } from '../src/control/events.mjs';
-import { buildSanitizedScopeProjection } from '../src/control/state-projection.mjs';
+import { buildSanitizedDirectoryProjection, buildSanitizedScopeProjection } from '../src/control/state-projection.mjs';
 import { pinnedHttpsRequest } from '../src/control/tls-pin.mjs';
 import { getAvatarCacheDir } from '../src/shared/channels/avatar-cache.mjs';
 import { signEnvelope } from '../src/shared/cluster/envelope.mjs';
 import { loadOrCreateNodeIdentity } from '../src/shared/cluster/identity.mjs';
 import { createPairingVoucher } from '../src/shared/cluster/pairing.mjs';
+import { DEFAULT_EPHEMERAL_SESSION_CLEANUP } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 
 function makeTmpDir(t, prefix = 'gtd-state-proj-') {
@@ -918,4 +919,59 @@ test('state-projection: filters localConversations by Center ownership & hostId 
   const idleCtrl = idleProj.agentStates[scopeKey].find((a) => a.subscriptionId === 'sub:ctrl');
   assert.equal(idleCtrl.status, 'idle');
   assert.equal(idleCtrl.isConversationActive, false);
+});
+
+test('Issue #347: buildSanitizedDirectoryProjection and GET /v1/state project normalized ephemeralSessionCleanup and include it in directoryHash', async (t) => {
+  const { centerDir, db, center, client, clusterId } = seedPairedClusterClean(t);
+  const alphaScope = 'github.com|default|acme/alpha';
+  const cfgPath = path.join(centerDir, 'config.json');
+  const writeCfg = (cleanupVal) => {
+    const obj = {
+      version: 3,
+      dispatchEnabled: true,
+      ...(cleanupVal !== undefined ? { ephemeralSessionCleanup: cleanupVal } : {}),
+      repos: [{ id: `repo:${alphaScope}`, scopeKey: alphaScope, repo: 'acme/alpha', enabled: true }],
+      subscriptions: [],
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(obj, null, 2), 'utf8');
+  };
+
+  writeCfg(undefined);
+  const dirDefault = buildSanitizedDirectoryProjection(db, cfgPath);
+  assert.equal(dirDefault.ephemeralSessionCleanup, DEFAULT_EPHEMERAL_SESSION_CLEANUP);
+
+  writeCfg(' KEEP ');
+  const dirKeep = buildSanitizedDirectoryProjection(db, cfgPath);
+  assert.equal(dirKeep.ephemeralSessionCleanup, 'keep');
+  assert.notEqual(dirKeep.directoryHash, dirDefault.directoryHash, 'directoryHash must change when ephemeralSessionCleanup changes');
+
+  writeCfg('delete');
+  const dirDelete = buildSanitizedDirectoryProjection(db, cfgPath, { scopeKey: alphaScope });
+  assert.equal(dirDelete.ephemeralSessionCleanup, 'delete');
+  assert.notEqual(dirDelete.directoryHash, dirKeep.directoryHash);
+
+  const srv = await createControlServer({ db, identity: center, clusterId, port: 0, configPath: cfgPath, centerHostId: 'antigravity' });
+  t.after(() => srv.close());
+
+  const bareRes = await pinnedHttpsRequest({
+    url: srv.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    method: 'GET',
+    path: '/v1/state',
+    envelope: signGet('GET', '/v1/state', client, center),
+  });
+  assert.equal(bareRes.status, 200);
+  assert.equal(bareRes.body.ephemeralSessionCleanup, 'delete');
+
+  const scopedPath = `/v1/state?scopeKey=${encodeURIComponent(alphaScope)}`;
+  const scopedRes = await pinnedHttpsRequest({
+    url: srv.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    method: 'GET',
+    path: scopedPath,
+    envelope: signGet('GET', scopedPath, client, center),
+  });
+  assert.equal(scopedRes.status, 200);
+  assert.equal(scopedRes.body.ephemeralSessionCleanup, 'delete');
+  assert.equal(scopedRes.body.directoryHash, bareRes.body.directoryHash);
 });

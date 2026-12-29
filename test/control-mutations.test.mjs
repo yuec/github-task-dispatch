@@ -297,7 +297,9 @@ test('Positive-1: signed identify/bind/roles-bind, handshake.seq wakeup, status 
   assert.equal(workerAfterUnbind.playbookPath, '/secret/center/worker.md');
   assert.equal(workerAfterUnbind.promptTemplate, 'WORKER_SECRET_TEMPLATE');
   assert.equal(workerAfterUnbind.poolMembers.find((m) => m.memberId === 'w-a').conversationId, '');
-  assert.equal(workerAfterUnbind.poolMembers.find((m) => m.memberId === 'w-a').windowMode, 'bound');
+  assert.equal(workerAfterUnbind.poolMembers.find((m) => m.memberId === 'w-a').windowMode, 'ephemeral');
+  assert.equal(workerAfterUnbind.poolMembers.find((m) => m.memberId === 'w-a').nodeId, center.nodeId);
+  assert.equal(workerAfterUnbind.poolMembers.find((m) => m.memberId === 'w-a').hostId, '');
   assert.equal(workerAfterUnbind.poolMembers.find((m) => m.memberId === 'w-b').conversationId, 'conv-sibling-keep');
 
   const ephRes = await signedPost(srv, center, nodeA, '/v1/roles/bind', {
@@ -325,7 +327,9 @@ test('Positive-1: signed identify/bind/roles-bind, handshake.seq wakeup, status 
     windowMode: 'unbind',
   });
   assert.equal(unbindCfg.member.conversationId, '');
-  assert.equal(unbindCfg.member.windowMode, 'bound');
+  assert.equal(unbindCfg.member.windowMode, 'ephemeral');
+  assert.equal(unbindCfg.member.nodeId, '');
+  assert.equal(unbindCfg.member.hostId, '');
   assert.throws(
     () => bindConversation(diskAfterEph, { subscriptionId: 'sub:alpha:worker', conversationId: 'c1', windowMode: 'bound' }),
     (err) => err?.code === 'MEMBER_ID_REQUIRED'

@@ -1107,14 +1107,16 @@ test('AC-1/AC-2/AC-3 Judge regressions: CLI probe, cross-node redaction, local p
   assert.deepEqual(getBindEventRecord(db, { subscriptionId: 'sub:alpha:planner' }), beforeFailEvt);
   db.conn.exec('DROP TRIGGER fail_conv_repo_binding; DROP TRIGGER fail_conv_repo_binding_upd;');
 
-  // 6. Remote clearing mode (unbind & ephemeral) by nodeB on nodeA/codex target preserves hostId='codex'
+  // 6. Remote unbind on pool member w-a resets it to Center ephemeral (no longer preserves remote nodeA/codex)
   const remoteUnbindCodex = await signedPost(srv, center, nodeB, '/v1/roles/bind', {
-    nodeId: nodeB.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', hostId: 'antigravity', windowMode: 'unbind',
+    nodeId: nodeB.nodeId, subscriptionId: 'sub:alpha:worker', memberId: 'w-a', hostId: 'codex', windowMode: 'unbind',
   });
   assert.equal(remoteUnbindCodex.status, 200);
   const waAfterUnbind = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:worker').poolMembers.find((m) => m.memberId === 'w-a');
-  assert.equal(waAfterUnbind.nodeId, nodeA.nodeId);
-  assert.equal(waAfterUnbind.hostId, 'codex');
+  assert.equal(waAfterUnbind.windowMode, 'ephemeral');
+  assert.equal(waAfterUnbind.conversationId, '');
+  assert.equal(waAfterUnbind.nodeId, center.nodeId);
+  assert.equal(waAfterUnbind.hostId, 'antigravity');
 
   // 7. Exact subscriptionId matching in deleteSubscriptionData & pruneOrphanPendingRebindsForSubscription (sub:alpha vs sub:alpha:worker)
   db.setKv('pending_rebinds', {
@@ -1680,7 +1682,7 @@ test('AC-3 r3 CLI explicit --conversation anti-pollution regression matrix', asy
     assert.equal(getIdentifyNonceResult(db, nonce)?.host, undefined, `${label}: identify_nonces KV must omit host`);
   }
 
-  // 4. Clearing mode isolation (--mode unbind clears 3 fields; bound per-role cannot switch directly to ephemeral; unbound -> ephemeral works)
+  // 4. Clearing mode isolation (standalone --mode unbind resets non-Control to ephemeral with empty nodeId/hostId; bound per-role cannot switch directly to ephemeral)
   lsMode = 'idle';
   for (const rawMode of ['unbind', ' unbind ']) {
     for (const extraConvArgs of [[], ['--conversation', 'cx-clear-1']]) {
@@ -1692,10 +1694,10 @@ test('AC-3 r3 CLI explicit --conversation anti-pollution regression matrix', asy
       assert.equal(clearRes.data.pending, false, `mode=${JSON.stringify(rawMode)} must not queue pendingRebind`);
       assert.equal(clearRes.data.host, undefined, `mode=${JSON.stringify(rawMode)} must not leak env host`);
       const diskSub = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner');
-      assert.equal(diskSub.hostId, '', `mode=${JSON.stringify(rawMode)} must clear hostId on per-role`);
-      assert.equal(diskSub.nodeId, '', `mode=${JSON.stringify(rawMode)} must clear nodeId on per-role`);
+      assert.equal(diskSub.hostId, '', `mode=${JSON.stringify(rawMode)} must clear hostId in standalone mode`);
+      assert.equal(diskSub.nodeId, '', `mode=${JSON.stringify(rawMode)} must clear nodeId in standalone mode`);
       assert.equal(diskSub.conversationId, '', `mode=${JSON.stringify(rawMode)} must clear conversationId`);
-      assert.equal(diskSub.routeMode, 'per-role');
+      assert.equal(diskSub.routeMode, 'ephemeral');
     }
   }
   for (const rawMode of ['ephemeral', ' ephemeral ']) {
@@ -2063,7 +2065,7 @@ test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides s
   assert.equal(standaloneAfterOp.nodeId, '');
   assert.equal(standaloneAfterOp.hostId, 'antigravity');
 
-  // 3. AC-3: per-role unbind clears all 3 fields; ephemeral (after unbind) preserves remote target; pool member unbind/ephemeral preserves remote target
+  // 3. AC-3: non-Control & pool unbind reset to Center ephemeral; pool ephemeral preserves remote target
   process.env.GITHUB_TASK_DISPATCH_DATA_DIR = centerDir;
   closeSharedDb();
   seedRemoteJudge('conv-remote-clear-preserve');
@@ -2072,8 +2074,9 @@ test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides s
     windowMode: 'unbind',
   }, {});
   const afterUiUnbind = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
-  assert.equal(afterUiUnbind.nodeId, '', 'per-role unbind must clear remote nodeId');
-  assert.equal(afterUiUnbind.hostId, '', 'per-role unbind must clear remote hostId');
+  assert.equal(afterUiUnbind.routeMode, 'ephemeral', 'non-Control unbind must switch to ephemeral');
+  assert.equal(afterUiUnbind.nodeId, center.nodeId, 'non-Control unbind must reset nodeId to center');
+  assert.equal(afterUiUnbind.hostId, 'antigravity', 'non-Control unbind must reset hostId to center host');
   assert.equal(afterUiUnbind.conversationId, '');
 
   seedRemoteJudge('conv-remote-op-clear-preserve');
@@ -2084,11 +2087,12 @@ test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides s
     configPath: cfgPath,
   });
   const afterOpUnbind = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:judge');
-  assert.equal(afterOpUnbind.nodeId, '', 'opBindConversation per-role unbind must clear remote nodeId');
-  assert.equal(afterOpUnbind.hostId, '', 'opBindConversation per-role unbind must clear remote hostId');
+  assert.equal(afterOpUnbind.routeMode, 'ephemeral', 'opBindConversation non-Control unbind must switch to ephemeral');
+  assert.equal(afterOpUnbind.nodeId, center.nodeId, 'opBindConversation non-Control unbind must reset nodeId to center');
+  assert.equal(afterOpUnbind.hostId, 'antigravity', 'opBindConversation non-Control unbind must reset hostId to center host');
   assert.equal(afterOpUnbind.conversationId, '');
 
-  // Pool member unbind/ephemeral preserves remote target (nodeA, codex)
+  // Pool member unbind resets to Center ephemeral; pool member ephemeral preserves remote target (nodeA, codex)
   for (const clearMode of ['unbind', 'ephemeral']) {
     await roleHandlers.get('ui_bind_conversation').handler({
       subscriptionId: 'sub:alpha:worker',
@@ -2104,8 +2108,14 @@ test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides s
       windowMode: clearMode,
     }, {});
     const afterPoolClear = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:worker').poolMembers.find((m) => m.memberId === 'w-a');
-    assert.equal(afterPoolClear.nodeId, nodeA.nodeId, `pool ${clearMode} must preserve remote nodeId`);
-    assert.equal(afterPoolClear.hostId, 'codex', `pool ${clearMode} must preserve remote hostId`);
+    if (clearMode === 'unbind') {
+      assert.equal(afterPoolClear.windowMode, 'ephemeral', 'pool unbind must switch member to ephemeral');
+      assert.equal(afterPoolClear.nodeId, center.nodeId, 'pool unbind must reset member nodeId to center');
+      assert.equal(afterPoolClear.hostId, 'antigravity', 'pool unbind must reset member hostId to center host');
+    } else {
+      assert.equal(afterPoolClear.nodeId, nodeA.nodeId, 'pool ephemeral must preserve remote nodeId');
+      assert.equal(afterPoolClear.hostId, 'codex', 'pool ephemeral must preserve remote hostId');
+    }
     assert.equal(afterPoolClear.conversationId, '');
   }
 
@@ -2911,4 +2921,170 @@ test('Issue #332 AC-1 & AC-2: applyPendingRebind rejects bound to revoked node (
     .subscriptions.find((s) => s.id === 'sub:alpha:worker')
     .poolMembers.find((m) => m.memberId === 'w-a');
   assert.equal(waFinal.conversationId, 'conv-wa-orig');
+});
+
+test('Issue #347: legacy revoked-node unbind pending_rebinds apply/promote to Center ephemeral without TARGET_NODE_REVOKED or leak, and busy unbind promotes cleanly', async (t) => {
+  const { cfgPath, db, center, nodeA } = seedFixture(t);
+  const { executeBindWithPendingRebind, applyPendingRebind, promotePendingRebind, getPendingRebind } =
+    await loadPendingRebindsModule();
+  const cfg = readDiskConfig(cfgPath);
+  const judgeSub = cfg.subscriptions.find((s) => s.id === 'sub:alpha:planner');
+  judgeSub.nodeId = nodeA.nodeId;
+  judgeSub.hostId = 'codex';
+  judgeSub.conversationId = 'conv-planner-legacy-revoked';
+  const poolSub = cfg.subscriptions.find((s) => s.id === 'sub:alpha:worker');
+  poolSub.nodeId = nodeA.nodeId;
+  poolSub.hostId = 'codex';
+  poolSub.poolMembers[0].windowMode = 'bound';
+  poolSub.poolMembers[0].nodeId = nodeA.nodeId;
+  poolSub.poolMembers[0].hostId = 'codex';
+  poolSub.poolMembers[0].conversationId = 'conv-wa-legacy-revoked';
+  poolSub.poolMembers[1].conversationId = 'conv-wb-untouched';
+  saveConfig(cfg, cfgPath);
+
+  const now = Date.now();
+  db.setKv(
+    'pending_rebinds',
+    {
+      'sub:alpha:planner:': {
+        subscriptionId: 'sub:alpha:planner',
+        memberId: '',
+        scopeKey: SCOPE_ALPHA,
+        targetNodeId: nodeA.nodeId,
+        targetHostId: 'codex',
+        targetConversationId: '',
+        windowMode: 'unbind',
+        requestedByNodeId: nodeA.nodeId,
+        requestedByHostId: 'codex',
+        requestedAtMs: now,
+        revision: 1,
+        reason: 'target_busy',
+      },
+      'sub:alpha:worker:w-a': {
+        subscriptionId: 'sub:alpha:worker',
+        memberId: 'w-a',
+        scopeKey: SCOPE_ALPHA,
+        targetNodeId: nodeA.nodeId,
+        targetHostId: 'codex',
+        targetConversationId: '',
+        windowMode: 'unbind',
+        requestedByNodeId: nodeA.nodeId,
+        requestedByHostId: 'codex',
+        requestedAtMs: now + 1,
+        revision: 1,
+        reason: 'target_busy',
+      },
+    },
+    now + 1
+  );
+
+  db.revokePeerAndRotateSalt(nodeA.nodeId, { nowMs: now + 10 });
+
+  // applyPendingRebind on legacy revoked-node unbind succeeds & resets to Center ephemeral without leaking nodeA/codex
+  const applied = await applyPendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: 'sub:alpha:planner',
+    expectedRevision: 1,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    emitSignal: false,
+    nowMs: now + 20,
+  });
+  assert.equal(applied.ok, true);
+  assert.equal(applied.windowMode, 'unbind');
+  assert.equal(applied.nodeId, center.nodeId);
+  assert.equal(applied.hostId, 'antigravity');
+  const plannerAfter = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner');
+  assert.equal(plannerAfter.routeMode, 'ephemeral');
+  assert.equal(plannerAfter.conversationId, '');
+  assert.equal(plannerAfter.nodeId, center.nodeId);
+  assert.equal(plannerAfter.hostId, 'antigravity');
+  const plannerEvt = getBindEventRecord(db, { subscriptionId: 'sub:alpha:planner' });
+  assert.equal(plannerEvt?.nodeId, center.nodeId);
+  assert.equal(plannerEvt?.hostId, 'antigravity');
+
+  // promotePendingRebind on pool member legacy revoked-node unbind promotes to Center ephemeral without leaking nodeA/codex
+  const promoted = await promotePendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: 'sub:alpha:worker',
+    memberId: 'w-a',
+    expectedRevision: 1,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    emitSignal: false,
+    nowMs: now + 30,
+  });
+  assert.equal(promoted.promoted, true);
+  assert.equal(promoted.effectiveNodeId, center.nodeId);
+  assert.equal(promoted.effectiveHostId, 'antigravity');
+  const poolAfter = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:worker');
+  assert.equal(poolAfter.routeMode, 'pool');
+  assert.equal(poolAfter.nodeId, nodeA.nodeId);
+  assert.equal(poolAfter.hostId, 'codex');
+  const waAfter = poolAfter.poolMembers.find((m) => m.memberId === 'w-a');
+  const wbAfter = poolAfter.poolMembers.find((m) => m.memberId === 'w-b');
+  assert.equal(waAfter.windowMode, 'ephemeral');
+  assert.equal(waAfter.conversationId, '');
+  assert.equal(waAfter.nodeId, center.nodeId);
+  assert.equal(waAfter.hostId, 'antigravity');
+  assert.equal(wbAfter.conversationId, 'conv-wb-untouched');
+  const waEvt = getBindEventRecord(db, { subscriptionId: 'sub:alpha:worker', memberId: 'w-a' });
+  assert.equal(waEvt?.nodeId, center.nodeId);
+  assert.equal(waEvt?.hostId, 'antigravity');
+
+  // Busy non-Control role receives unbind -> queues pending_rebinds -> idle promotes to Center ephemeral
+  const cfgBusy = readDiskConfig(cfgPath);
+  const busyPlanner = cfgBusy.subscriptions.find((s) => s.id === 'sub:alpha:planner');
+  busyPlanner.routeMode = 'per-role';
+  busyPlanner.nodeId = center.nodeId;
+  busyPlanner.hostId = 'antigravity';
+  busyPlanner.conversationId = 'conv-planner-busy-347';
+  saveConfig(cfgBusy, cfgPath);
+
+  db.acquireOccupancy({
+    memberId: '',
+    subscriptionId: 'sub:alpha:planner',
+    scopeKey: SCOPE_ALPHA,
+    repo: 'acme/alpha',
+    number: 347,
+    slot: 'default',
+    unit: 'Planner',
+    conversationId: 'conv-planner-busy-347',
+    nowMs: now + 40,
+  });
+  const queued = await executeBindWithPendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: 'sub:alpha:planner',
+    windowMode: 'unbind',
+    senderNodeId: center.nodeId,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    emitSignal: false,
+  });
+  assert.equal(queued.pending, true);
+  assert.equal(queued.pendingRebind?.windowMode, 'unbind');
+  assert.equal(queued.pendingRebind?.targetNodeId, center.nodeId);
+  assert.equal(queued.pendingRebind?.targetHostId, 'antigravity');
+
+  db.releaseOccupancy({ scopeKey: SCOPE_ALPHA, subscriptionId: 'sub:alpha:planner' });
+  const promotedBusy = await promotePendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: 'sub:alpha:planner',
+    expectedRevision: queued.pendingRebind.revision,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    emitSignal: false,
+    nowMs: now + 50,
+  });
+  assert.equal(promotedBusy.promoted, true);
+  assert.equal(getPendingRebind(db, { subscriptionId: 'sub:alpha:planner' }), null);
+  const plannerFinal = readDiskConfig(cfgPath).subscriptions.find((s) => s.id === 'sub:alpha:planner');
+  assert.equal(plannerFinal.routeMode, 'ephemeral');
+  assert.equal(plannerFinal.conversationId, '');
+  assert.equal(plannerFinal.nodeId, center.nodeId);
+  assert.equal(plannerFinal.hostId, 'antigravity');
 });
