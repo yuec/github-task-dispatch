@@ -961,7 +961,12 @@ test('issue #338: ConnectRepoView handles multi-account same-slug repos without 
   });
   mounted.changeValue(searchInput, 'acme/bar');
   const manualBarOtherRow = mounted
-    .findAll((el) => el.tag === 'div' && mounted.textOf(el).includes('已接入仓库，关联到当前对话'))
+    .findAll(
+      (el) =>
+        el.tag === 'div' &&
+        mounted.textOf(el).includes('已接入仓库，关联到当前对话') &&
+        mounted.findAll((b) => b.tag === 'button', el).length === 1
+    )
     .at(-1);
   const manualBarOtherBtn = manualBarOtherRow
     ? mounted.findAll(
@@ -992,7 +997,12 @@ test('issue #338: ConnectRepoView handles multi-account same-slug repos without 
     onLinkExistingRepo: (...args) => linkCalls.push(args),
   });
   const manualBarSameRow = mounted
-    .findAll((el) => el.tag === 'div' && mounted.textOf(el).includes('已接入仓库，关联到当前对话'))
+    .findAll(
+      (el) =>
+        el.tag === 'div' &&
+        mounted.textOf(el).includes('已接入仓库，关联到当前对话') &&
+        mounted.findAll((b) => b.tag === 'button', el).length === 1
+    )
     .at(-1);
   const manualBarSameBtn = manualBarSameRow
     ? mounted.findAll(
@@ -1220,7 +1230,7 @@ test('issue #338: App Thin Client E2E covers remote connect, single-fetch gh err
   )[0];
   assert.ok(connectBtn5a);
   mount5a.clickElement(connectBtn5a);
-  const afterConnect5a = await waitForAppText(mount5a, /acme\/new-tc/);
+  const afterConnect5a = await waitForAppText(mount5a, /仓库已接入|正在同步\s+acme\/new-tc/);
   const connectCall5a = toolCalls5a.find((c) => c.name === 'ui_action' && c.args?.action === 'ui_connect_repo');
   assert.ok(connectCall5a);
   assert.equal(Object.hasOwn(connectCall5a.args?.params || {}, 'localPath'), false);

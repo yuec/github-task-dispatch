@@ -24,13 +24,19 @@ export interface GithubRepoSummary {
   description: string;
   isPrivate?: boolean;
   updatedAt: string;
+  scopeKey?: string;
+  gitHost?: string;
+  accountId?: string;
+  githubAccountId?: string;
 }
 
 interface ConnectRepoViewProps {
+  isThinClient?: boolean;
   repos: RepoConfig[];
   workspaceContext: WorkspaceContext | null;
   ghRepos: GithubRepoSummary[];
   ghReposLoading: boolean;
+  ghReposError?: string;
   connectingRepo: string;
   readonly?: boolean;
   errorMsg?: string;
@@ -42,10 +48,12 @@ interface ConnectRepoViewProps {
 }
 
 export function ConnectRepoView({
+  isThinClient = false,
   repos,
   workspaceContext,
   ghRepos,
   ghReposLoading,
+  ghReposError = '',
   connectingRepo,
   readonly = false,
   errorMsg = '',
@@ -65,33 +73,92 @@ export function ConnectRepoView({
 
   const trimmedQuery = query.trim();
   const isManualSlug = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(trimmedQuery);
-  const manualMatched = isManualSlug
-    ? repos.find((r) => r.repo.toLowerCase() === trimmedQuery.toLowerCase()) || null
-    : null;
-  const manualAlready = Boolean(manualMatched);
   const workspaceSlug = workspaceContext?.repo || '';
   const workspaceSlugLower = workspaceSlug.toLowerCase();
-  const manualInList =
-    isManualSlug &&
-    (ghRepos.some((r) => r.nameWithOwner.toLowerCase() === trimmedQuery.toLowerCase()) ||
-      Boolean(workspaceSlugLower && trimmedQuery.toLowerCase() === workspaceSlugLower));
-  const showManualRow = isManualSlug && !manualInList && (!manualAlready || Boolean(onLinkExistingRepo));
+  const manualTargetScopeKey = isManualSlug
+    ? resolveEntryScopeKey({
+        repo: trimmedQuery,
+        ...(workspaceSlugLower &&
+        trimmedQuery.toLowerCase() === workspaceSlugLower &&
+        workspaceContext?.scopeKey
+          ? { scopeKey: workspaceContext.scopeKey }
+          : {}),
+      })
+    : '';
+  const manualMatched = isManualSlug
+    ? repos.find((r) => resolveEntryScopeKey(r) === manualTargetScopeKey) || null
+    : null;
+  const manualMatchedScopeKey = manualMatched ? resolveEntryScopeKey(manualMatched) : '';
+  const manualAlready = Boolean(manualMatched);
+
+  const configuredScopeKeys = React.useMemo(() => {
+    const set = new Set<string>();
+    for (const r of repos) {
+      const sk = resolveEntryScopeKey(r);
+      if (sk) set.add(sk);
+    }
+    return set;
+  }, [repos]);
+
+  const slugCounts = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of repos) {
+      const key = String(r.repo || '').trim().toLowerCase();
+      if (key) counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return counts;
+  }, [repos]);
+
+  const filteredConfigured = React.useMemo(() => {
+    if (!isThinClient) return [];
+    const q = trimmedQuery.toLowerCase();
+    return repos.filter((r) => {
+      if (!q) return true;
+      return `${r.repo} ${r.alias || ''} ${r.githubAccountId || r.accountId || ''} ${resolveEntryScopeKey(r)}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [isThinClient, repos, trimmedQuery]);
+
+  const availableGhRepos = React.useMemo(() => {
+    if (!isThinClient) return ghRepos;
+    return ghRepos.filter((r) => {
+      const candidateScopeKey = resolveEntryScopeKey({
+        repo: r.nameWithOwner,
+        scopeKey: r.scopeKey,
+        gitHost: r.gitHost,
+        accountId: r.accountId,
+        githubAccountId: r.githubAccountId,
+      });
+      return !candidateScopeKey || !configuredScopeKeys.has(candidateScopeKey);
+    });
+  }, [isThinClient, ghRepos, configuredScopeKeys]);
 
   const filtered = React.useMemo(() => {
     const q = trimmedQuery.toLowerCase();
-    return ghRepos.filter((r) => {
+    return availableGhRepos.filter((r) => {
       if (!q) return true;
       return `${r.nameWithOwner} ${r.description}`.toLowerCase().includes(q);
     });
-  }, [ghRepos, trimmedQuery]);
+  }, [availableGhRepos, trimmedQuery]);
 
-  const synthesizedWorkspaceItem: GithubRepoSummary | null = workspaceSlug
-    ? ghRepos.find((r) => r.nameWithOwner.toLowerCase() === workspaceSlugLower) || {
-        nameWithOwner: workspaceSlug,
-        description: workspaceContext?.localPath || '',
-        updatedAt: '',
-      }
-    : null;
+  const workspaceScopeKey = workspaceSlug
+    ? resolveEntryScopeKey({
+        repo: workspaceSlug,
+        ...(workspaceContext?.scopeKey ? { scopeKey: workspaceContext.scopeKey } : {}),
+      })
+    : '';
+  const hideConfiguredWorkspaceInThinClient =
+    isThinClient && Boolean(workspaceScopeKey && configuredScopeKeys.has(workspaceScopeKey));
+
+  const synthesizedWorkspaceItem: GithubRepoSummary | null =
+    workspaceSlug && !hideConfiguredWorkspaceInThinClient
+      ? availableGhRepos.find((r) => r.nameWithOwner.toLowerCase() === workspaceSlugLower) || {
+          nameWithOwner: workspaceSlug,
+          description: isThinClient ? '' : workspaceContext?.localPath || '',
+          updatedAt: '',
+        }
+      : null;
   const workspaceMatchesQuery =
     !trimmedQuery ||
     `${synthesizedWorkspaceItem?.nameWithOwner || ''} ${synthesizedWorkspaceItem?.description || ''}`
@@ -102,25 +169,87 @@ export function ConnectRepoView({
   const otherItems = workspaceSlug
     ? filtered.filter((r) => r.nameWithOwner.toLowerCase() !== workspaceSlugLower)
     : filtered;
+  const manualInList =
+    isManualSlug &&
+    (availableGhRepos.some((r) => r.nameWithOwner.toLowerCase() === trimmedQuery.toLowerCase()) ||
+      Boolean(workspaceSlugLower && trimmedQuery.toLowerCase() === workspaceSlugLower));
+  const showManualRow = isManualSlug && !manualInList && (!manualAlready || Boolean(onLinkExistingRepo));
+
+  const renderConfiguredRow = (repoEntry: RepoConfig) => {
+    const entryScopeKey = resolveEntryScopeKey(repoEntry);
+    const rawAccount = String(repoEntry.githubAccountId || repoEntry.accountId || '').trim();
+    const hasDuplicateSlug = (slugCounts.get(String(repoEntry.repo || '').trim().toLowerCase()) || 0) > 1;
+    const accountLabel =
+      rawAccount && rawAccount !== 'default' ? rawAccount : hasDuplicateSlug ? 'default' : '';
+    const isWorkspaceFactory = Boolean(
+      workspaceContext?.hasFactoryConfig &&
+        repoEntry.repo.toLowerCase() === workspaceSlugLower &&
+        (!workspaceContext.scopeKey || workspaceContext.scopeKey === entryScopeKey)
+    );
+    const isBusyThis = Boolean(
+      (entryScopeKey && connectingRepo === entryScopeKey) ||
+        (!entryScopeKey && connectingRepo.toLowerCase() === repoEntry.repo.toLowerCase())
+    );
+
+    return (
+      <Item key={entryScopeKey || repoEntry.id || repoEntry.repo}>
+        <ItemMedia>
+          <FolderGit2 className="h-3.5 w-3.5 text-muted-foreground" />
+        </ItemMedia>
+        <ItemContent>
+          <ItemTitle>
+            <span className="truncate font-mono">{repoEntry.repo}</span>
+            {accountLabel && <Badge variant="outline">{accountLabel}</Badge>}
+            {isWorkspaceFactory && <Badge variant="info">含 Factory v3</Badge>}
+          </ItemTitle>
+          {repoEntry.alias && <ItemDescription>{repoEntry.alias}</ItemDescription>}
+        </ItemContent>
+        <ItemActions>
+          {onLinkExistingRepo ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={readonly || Boolean(connectingRepo)}
+              onClick={() => onLinkExistingRepo(repoEntry.repo, entryScopeKey || undefined)}
+            >
+              {isBusyThis ? '关联中...' : '关联本对话'}
+            </Button>
+          ) : (
+            <Badge variant="secondary">已接入</Badge>
+          )}
+        </ItemActions>
+      </Item>
+    );
+  };
 
   const renderRepoRow = (r: GithubRepoSummary, isPrimary = false) => {
+    const candidateScopeKey = resolveEntryScopeKey({
+      repo: r.nameWithOwner,
+      scopeKey: r.scopeKey,
+      gitHost: r.gitHost,
+      accountId: r.accountId,
+      githubAccountId: r.githubAccountId,
+    });
     const matchingConfigured = repos.filter(
       (cr) => cr.repo.toLowerCase() === r.nameWithOwner.toLowerCase()
     );
     const localHint =
+      !isThinClient &&
       workspaceContext &&
       String(workspaceContext.repo || '').toLowerCase() === r.nameWithOwner.toLowerCase()
         ? workspaceContext.localPath
         : '';
-    const matchedConfigured =
-      (localHint &&
-        matchingConfigured.find(
-          (cr) => String(cr.localPath || '').trim() === String(localHint).trim()
-        )) ||
-      (workspaceContext?.scopeKey &&
-        matchingConfigured.find((cr) => resolveEntryScopeKey(cr) === workspaceContext.scopeKey)) ||
-      matchingConfigured[0] ||
-      null;
+    const matchedConfigured = isThinClient
+      ? matchingConfigured.find((cr) => resolveEntryScopeKey(cr) === candidateScopeKey) || null
+      : (localHint &&
+          matchingConfigured.find(
+            (cr) => String(cr.localPath || '').trim() === String(localHint).trim()
+          )) ||
+        (workspaceContext?.scopeKey &&
+          matchingConfigured.find((cr) => resolveEntryScopeKey(cr) === workspaceContext.scopeKey)) ||
+        matchingConfigured.find((cr) => resolveEntryScopeKey(cr) === candidateScopeKey) ||
+        matchingConfigured[0] ||
+        null;
     const already = Boolean(matchedConfigured);
     const linkSlug = matchedConfigured?.repo || r.nameWithOwner;
     const linkScopeKey = matchedConfigured ? resolveEntryScopeKey(matchedConfigured) : '';
@@ -128,13 +257,18 @@ export function ConnectRepoView({
       workspaceContext?.hasFactoryConfig &&
         r.nameWithOwner.toLowerCase() === String(workspaceContext.repo || '').toLowerCase()
     );
-    const isBusyThis =
-      (linkScopeKey && connectingRepo === linkScopeKey) ||
-      connectingRepo.toLowerCase() === linkSlug.toLowerCase() ||
-      connectingRepo.toLowerCase() === r.nameWithOwner.toLowerCase();
+    const isBusyThis = already
+      ? Boolean(
+          (linkScopeKey && connectingRepo === linkScopeKey) ||
+            (!linkScopeKey && connectingRepo.toLowerCase() === linkSlug.toLowerCase())
+        )
+      : Boolean(
+          (candidateScopeKey && connectingRepo === candidateScopeKey) ||
+            connectingRepo.toLowerCase() === r.nameWithOwner.toLowerCase()
+        );
 
     return (
-      <Item key={r.nameWithOwner}>
+      <Item key={candidateScopeKey || r.nameWithOwner}>
         <ItemMedia>
           <FolderGit2 className="h-3.5 w-3.5 text-muted-foreground" />
         </ItemMedia>
@@ -167,7 +301,11 @@ export function ConnectRepoView({
               size="sm"
               variant={isPrimary ? 'default' : 'outline'}
               disabled={readonly || Boolean(connectingRepo)}
-              onClick={() => onConnectRepo(r.nameWithOwner, localHint)}
+              onClick={() =>
+                isThinClient
+                  ? onConnectRepo(r.nameWithOwner)
+                  : onConnectRepo(r.nameWithOwner, localHint)
+              }
             >
               {isBusyThis ? '接入中...' : '接入'}
             </Button>
@@ -176,6 +314,16 @@ export function ConnectRepoView({
       </Item>
     );
   };
+
+  const isManualLinking = Boolean(
+    manualMatchedScopeKey
+      ? connectingRepo === manualMatchedScopeKey
+      : connectingRepo.toLowerCase() === (manualMatched?.repo || trimmedQuery).toLowerCase()
+  );
+  const isManualConnecting = Boolean(
+    (manualTargetScopeKey && connectingRepo === manualTargetScopeKey) ||
+      connectingRepo.toLowerCase() === trimmedQuery.toLowerCase()
+  );
 
   return (
     <div
@@ -195,11 +343,17 @@ export function ConnectRepoView({
               : '接入第一个 GitHub 仓库'}
           </h2>
           <p className="text-xs text-muted-foreground">
-            {sessionIsolated
-              ? workspaceSlug
-                ? '已开启会话隔离，确认后当前对话将仅展示此仓库的看板与角色；已有 factory/config.json 将自动导入。'
-                : '当前对话工作区未检测到 GitHub 仓库，可选择已有或新的仓库关联到本对话，或先切换包含 git remote 的项目目录后重新识别。'
-              : '选择要协作的仓库；已有 factory/config.json 将自动导入角色，普通仓库可在下一步选择模式。'}
+            {isThinClient
+              ? sessionIsolated
+                ? workspaceSlug
+                  ? '已开启会话隔离，将基于 Center 的 GitHub 账号与登录态关联当前仓库；确认后当前对话将仅展示此仓库的看板与角色，已有 factory/config.json 将自动导入。'
+                  : '将基于 Center 的 GitHub 账号与登录态拉取或接入仓库，可选择已接入 Center 的仓库关联到本对话，或搜索/输入 owner/name 远程接入。'
+                : '将基于 Center 的 GitHub 账号与登录态选择要协作的仓库；已有 factory/config.json 将自动导入角色，普通仓库可在下一步选择模式。'
+              : sessionIsolated
+                ? workspaceSlug
+                  ? '已开启会话隔离，确认后当前对话将仅展示此仓库的看板与角色；已有 factory/config.json 将自动导入。'
+                  : '当前对话工作区未检测到 GitHub 仓库，可选择已有或新的仓库关联到本对话，或先切换包含 git remote 的项目目录后重新识别。'
+                : '选择要协作的仓库；已有 factory/config.json 将自动导入角色，普通仓库可在下一步选择模式。'}
           </p>
         </div>
       )}
@@ -239,6 +393,30 @@ export function ConnectRepoView({
         </Alert>
       )}
 
+      {ghReposError && (
+        <Alert variant="destructive" className="items-center gap-2">
+          <AlertCircle />
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="text-xs font-medium">
+              {isThinClient ? '拉取 Center 可接入仓库列表失败' : '拉取 GitHub 仓库列表失败'}
+            </div>
+            <AlertDescription className="min-w-0 [overflow-wrap:anywhere]">
+              {ghReposError}
+            </AlertDescription>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={readonly || ghReposLoading}
+            onClick={onRefreshGithubRepos}
+            className="shrink-0"
+          >
+            重试
+          </Button>
+        </Alert>
+      )}
+
       <div className="max-h-[340px] space-y-3 overflow-y-auto pr-0.5">
         {showManualRow && (
           <ItemGroup>
@@ -262,14 +440,11 @@ export function ConnectRepoView({
                     onClick={() =>
                       onLinkExistingRepo(
                         manualMatched?.repo || trimmedQuery,
-                        manualMatched ? resolveEntryScopeKey(manualMatched) || undefined : undefined
+                        manualMatchedScopeKey || undefined
                       )
                     }
                   >
-                    {connectingRepo.toLowerCase() ===
-                    (manualMatched?.repo || trimmedQuery).toLowerCase()
-                      ? '关联中...'
-                      : `关联 ${manualMatched?.repo || trimmedQuery}`}
+                    {isManualLinking ? '关联中...' : `关联 ${manualMatched?.repo || trimmedQuery}`}
                   </Button>
                 ) : (
                   <Button
@@ -277,12 +452,19 @@ export function ConnectRepoView({
                     disabled={readonly || Boolean(connectingRepo)}
                     onClick={() => onConnectRepo(trimmedQuery)}
                   >
-                    {connectingRepo === trimmedQuery ? '接入中...' : `接入 ${trimmedQuery}`}
+                    {isManualConnecting ? '接入中...' : `接入 ${trimmedQuery}`}
                   </Button>
                 )}
               </ItemActions>
             </Item>
           </ItemGroup>
+        )}
+
+        {isThinClient && filteredConfigured.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium text-muted-foreground">已接入 Center</div>
+            <ItemGroup>{filteredConfigured.map((r) => renderConfiguredRow(r))}</ItemGroup>
+          </div>
         )}
 
         {workspaceItem && (
@@ -309,20 +491,27 @@ export function ConnectRepoView({
           <>
             {otherItems.length > 0 ? (
               <div className="space-y-1.5">
-                {workspaceItem && (
-                  <div className="text-xs font-medium text-muted-foreground">全部仓库</div>
+                {(isThinClient || workspaceItem) && (
+                  <div className="text-xs font-medium text-muted-foreground">
+                    {isThinClient ? '可接入仓库' : '全部仓库'}
+                  </div>
                 )}
                 <ItemGroup>{otherItems.map((r) => renderRepoRow(r, false))}</ItemGroup>
               </div>
             ) : (
               !workspaceItem &&
-              !showManualRow && (
+              !showManualRow &&
+              !ghReposError &&
+              !(isThinClient && filteredConfigured.length > 0 && ghRepos.length > 0 && !trimmedQuery) &&
+              !(isThinClient && filteredConfigured.length > 0 && Boolean(trimmedQuery)) && (
                 <EmptyState
                   icon={<FolderGit2 className="h-7 w-7" />}
                   title={ghRepos.length === 0 ? '暂未读取到仓库列表' : '没有匹配的仓库'}
                   description={
                     ghRepos.length === 0
-                      ? '请在上方直接输入 owner/name 后接入，或检查 gh CLI 登录状态。'
+                      ? isThinClient
+                        ? '请在上方直接输入 owner/name 远程接入，或确认 Center 的 GitHub 账号与登录态。'
+                        : '请在上方直接输入 owner/name 后接入，或检查 gh CLI 登录状态。'
                       : '换个关键词试试，或直接输入完整 owner/name。'
                   }
                 />

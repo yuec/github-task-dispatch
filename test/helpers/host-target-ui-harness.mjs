@@ -81,7 +81,9 @@ export const Content = React.forwardRef(({ children, onOpenAutoFocus, onCloseAut
 });
 export const Trigger = React.forwardRef(({ asChild, children, onClick, ...props }, ref) => {
   const ctx = React.useContext(DialogValueCtx);
+  const childOnClick = asChild && React.isValidElement(children) ? children.props?.onClick : undefined;
   const handleClick = (e) => {
+    childOnClick?.(e);
     onClick?.(e);
     ctx?.onOpenChange?.(!ctx.open);
   };

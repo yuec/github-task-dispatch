@@ -690,13 +690,15 @@ export function App() {
             <div className="min-h-0 flex-1 overflow-y-auto">
               <div className="mx-auto w-full max-w-lg p-3">
                 <ConnectRepoView
+                  isThinClient={isThinClient}
                   repos={repos}
                   workspaceContext={state.workspaceContext}
                   ghRepos={repoOps.ghRepos}
                   ghReposLoading={repoOps.ghReposLoading}
+                  ghReposError={repoOps.ghReposError}
                   connectingRepo={repoOps.connectingRepo}
                   readonly={isReadonlyOffline}
-                  errorMsg={repoOps.connectError || repoOps.ghReposError || errorMsg}
+                  errorMsg={repoOps.connectError || errorMsg}
                   onRefreshGithubRepos={repoOps.refreshGithubRepos}
                   onConnectRepo={repoOps.handleConnectRepo}
                   onLinkExistingRepo={(repo, scopeKey) =>

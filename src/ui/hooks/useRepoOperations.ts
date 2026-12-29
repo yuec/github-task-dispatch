@@ -70,6 +70,8 @@ export function useRepoOperations({
   const isThinClientOffline = isThinClientOfflineState(state);
   const showConnectView =
     Boolean(thisWindowConvId) && (!activeRepo || changingRepo) && !isThinClientOffline;
+  const showConnectViewRef = React.useRef(showConnectView);
+  showConnectViewRef.current = showConnectView;
 
   const stateLatestRef = React.useRef(state);
   stateLatestRef.current = state;
@@ -83,20 +85,13 @@ export function useRepoOperations({
   const refreshGithubRepos = React.useCallback(async () => {
     setGhReposStatus('loading');
     setGhReposError('');
+    setConnectError('');
     try {
       const res = await callUiTool('ui_list_github_repos');
-      if (isControlWritePending(res)) {
-        const configured = (stateLatestRef.current?.config?.repos || []).map((r) => ({
-          nameWithOwner: r.repo,
-          description: r.alias ? `${r.alias} | 已接入 Center` : '已接入 Center',
-          updatedAt: '',
-        }));
-        setGhRepos(configured);
-        setGhReposStatus('done');
-        return;
-      }
       if (res?.ok === false) {
-        throw new Error(res?.error || res?.message || '拉取 GitHub 仓库列表失败');
+        throw new Error(
+          res?.error || res?.message || res?.code || res?.errorCode || '拉取 GitHub 仓库列表失败'
+        );
       }
       setGhRepos(Array.isArray(res?.repos) ? res.repos : []);
       setGhReposStatus('done');
@@ -129,9 +124,10 @@ export function useRepoOperations({
       setConnectError('');
       setConnectingRepo(repo);
       try {
+        const isThinClientMode = stateLatestRef.current?.controlMode === 'thin-client';
         const res = await callUiTool('ui_connect_repo', {
           repo,
-          ...(localPath ? { localPath } : {}),
+          ...(!isThinClientMode && localPath ? { localPath } : {}),
         });
         if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
@@ -145,6 +141,7 @@ export function useRepoOperations({
           res?.connectResult?.repo?.scopeKey ||
           resolveEntryScopeKey(res?.connectResult?.repo) ||
           res?.state?.sessionScopeKey ||
+          resolveStateScopeKey(res?.state as AppState | undefined, targetRepo) ||
           resolveStateScopeKey(stateLatestRef.current, targetRepo);
         stateEpochRef.current += 1;
         activeRepoRef.current = targetRepo;
@@ -156,15 +153,36 @@ export function useRepoOperations({
         }
         if (res?.state) {
           applyNextState(res.state as AppState);
+          if (targetScopeKey && activeScopeKeyRef && !activeScopeKeyRef.current) {
+            activeScopeKeyRef.current = targetScopeKey;
+            setActiveScopeKey?.(targetScopeKey);
+          }
+          if (!activeRepoRef.current && targetRepo) {
+            activeRepoRef.current = targetRepo;
+            if (!targetScopeKey) {
+              setActiveRepoRef.current(targetRepo);
+            }
+          }
         } else {
           await refreshState(targetScopeKey ? { scopeKey: targetScopeKey } : undefined);
         }
         setChangingRepo(false);
-        toast({ title: '仓库已接入', description: targetRepo });
+        const factoryProbeError = String(res?.connectResult?.factoryProbeError || '').trim();
+        if (factoryProbeError) {
+          toast({
+            variant: 'destructive',
+            title: `${targetRepo} 已按普通仓库接入`,
+            description: `Factory 配置探测异常：${factoryProbeError}`,
+          });
+        } else {
+          toast({ title: '仓库已接入', description: targetRepo });
+        }
       } catch (err: any) {
         const msg = err?.message || '接入仓库失败';
         setConnectError(msg);
-        toast({ variant: 'destructive', title: '接入失败', description: msg });
+        if (!showConnectViewRef.current) {
+          toast({ variant: 'destructive', title: '接入失败', description: msg });
+        }
       } finally {
         setConnectingRepo('');
       }
