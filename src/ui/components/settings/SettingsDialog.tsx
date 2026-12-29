@@ -273,6 +273,7 @@ export function SettingsDialog({
               controlEpoch={controlEpoch}
               controlClient={globalConfig?.controlClient}
               diagnostics={networkDiagnostics}
+              subscriptions={allSubscriptions.length > 0 ? allSubscriptions : subscriptions}
               readonly={readonly}
               callUiTool={callUiTool}
               onStateUpdated={onStateUpdated}

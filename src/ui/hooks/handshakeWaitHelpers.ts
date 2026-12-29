@@ -250,10 +250,10 @@ export async function executeResolvePendingRebind({
       toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
       return;
     }
+    if (res?.state) applyNextState(res.state as AppState);
     if (res?.ok === false) {
       throw new Error(res?.error || res?.message || '处理待生效切换失败');
     }
-    if (res?.state) applyNextState(res.state as AppState);
     if (action === 'cancel') {
       toast({ title: '已取消待生效切换，恢复原窗口接单' });
       return;

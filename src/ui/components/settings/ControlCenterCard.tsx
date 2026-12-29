@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Check, Copy, KeyRound, Play, RefreshCw, Server, Square, Trash2 } from 'lucide-react';
-import type { AppState, ControlRuntimeSummary, PairedPeerItem } from '@/types';
+import type { AppState, ControlRuntimeSummary, PairedPeerItem, SubscriptionConfig } from '@/types';
 import { copyTextToClipboard } from '@/lib/utils';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
@@ -52,6 +52,7 @@ export interface ControlCenterCardProps {
   toggling: boolean;
   errorMsg: string;
   pairedPeersCount: number;
+  subscriptions?: SubscriptionConfig[];
   inFlightRef: React.MutableRefObject<boolean>;
   mountedRef: React.MutableRefObject<boolean>;
   openRef: React.MutableRefObject<boolean>;
@@ -72,6 +73,64 @@ function formatCountdown(expiresAt: number, nowMs: number): string {
   return `${String(min).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
+export interface AffectedBoundRoleSummary {
+  repo: string;
+  unit: string;
+  role: string;
+  memberId?: string;
+}
+
+function collectAffectedRolesForNode(
+  subscriptions: SubscriptionConfig[] = [],
+  targetNodeId?: string
+): AffectedBoundRoleSummary[] {
+  const cleanNodeId = String(targetNodeId || '').trim();
+  if (!cleanNodeId) return [];
+  const affected: AffectedBoundRoleSummary[] = [];
+  for (const sub of Array.isArray(subscriptions) ? subscriptions : []) {
+    if (!sub || typeof sub !== 'object') continue;
+    const repo = String(sub.repo || '').trim();
+    const role = String(sub.role || '').trim();
+    const subNodeId = String(sub.nodeId || '').trim();
+    if (sub.routeMode === 'pool') {
+      for (const m of Array.isArray(sub.poolMembers) ? sub.poolMembers : []) {
+        if (!m || typeof m !== 'object') continue;
+        const isBound = m.windowBound === true || Boolean(String(m.conversationId || '').trim());
+        const effectiveNodeId = String(m.boundNodeId || m.nodeId || subNodeId).trim();
+        if (m.windowMode !== 'ephemeral' && isBound && effectiveNodeId === cleanNodeId) {
+          affected.push({
+            repo,
+            unit: String(m.unit || sub.unit || '').trim(),
+            role,
+            ...(m.memberId ? { memberId: String(m.memberId).trim() } : {}),
+          });
+        }
+      }
+      continue;
+    }
+    if (sub.routeMode === 'ephemeral') continue;
+    const isBound = sub.windowBound === true || Boolean(String(sub.conversationId || '').trim());
+    const effectiveNodeId = String(sub.boundNodeId || subNodeId).trim();
+    if (isBound && effectiveNodeId === cleanNodeId) {
+      affected.push({
+        repo,
+        unit: String(sub.unit || '').trim(),
+        role,
+      });
+    }
+  }
+  return affected;
+}
+
+function formatAffectedRolesSummary(roles: AffectedBoundRoleSummary[], totalCount = roles.length): string {
+  const labels = roles
+    .slice(0, 4)
+    .map((r) => (r.repo ? `${r.repo} / ${r.unit || r.role}` : r.unit || r.role))
+    .filter(Boolean);
+  if (labels.length === 0) return '';
+  return `${labels.join('、')}${totalCount > 4 ? ` 等共 ${totalCount} 项` : ''}`;
+}
+
 export function ControlCenterCard({
   baseId,
   open,
@@ -86,6 +145,7 @@ export function ControlCenterCard({
   toggling,
   errorMsg,
   pairedPeersCount,
+  subscriptions = [],
   inFlightRef,
   mountedRef,
   openRef,
@@ -118,6 +178,11 @@ export function ControlCenterCard({
   const pairCodeInputRef = React.useRef<HTMLInputElement | null>(null);
   const peersReqSeqRef = React.useRef(0);
   const suppressedPeersCountRef = React.useRef<number | null>(null);
+
+  const previewAffectedRoles = React.useMemo(
+    () => collectAffectedRolesForNode(subscriptions, revokeTarget?.nodeId),
+    [subscriptions, revokeTarget?.nodeId]
+  );
 
   React.useEffect(() => {
     setCopied(false);
@@ -267,15 +332,32 @@ export function ControlCenterCard({
         onSetServerError(formatControlFailureMessage(res, '撤销已配对设备失败'));
         return;
       }
+      const serverAffectedRoles: AffectedBoundRoleSummary[] = Array.isArray(res?.affectedRoles)
+        ? res.affectedRoles
+        : [];
+      const affectedCount =
+        typeof res?.affectedBoundCount === 'number'
+          ? res.affectedBoundCount
+          : serverAffectedRoles.length;
+      const affectedSummary = formatAffectedRolesSummary(serverAffectedRoles, affectedCount);
+      const affectedHint =
+        affectedCount > 0
+          ? `名下仍有 ${affectedCount} 个已绑定角色${affectedSummary ? `（${affectedSummary}）` : ''}，撤销不会自动解绑，请前往工位详情二次确认解绑。`
+          : '';
       if (res?.status === 'already_revoked') {
-        toast({ title: '该设备此前已被撤销', description: '状态已刷新（未再次轮换盐值）' });
+        toast({
+          title: '该设备此前已被撤销',
+          description: affectedHint
+            ? `状态已刷新（未再次轮换盐值）；${affectedHint}`
+            : '状态已刷新（未再次轮换盐值）',
+        });
       } else {
+        const saltPart =
+          res?.saltEpoch !== undefined ? `集群盐值已轮换至 saltEpoch ${res.saltEpoch}` : '';
+        const descParts = [saltPart, affectedHint].filter(Boolean);
         toast({
           title: '已撤销配对设备',
-          description:
-            res?.saltEpoch !== undefined
-              ? `集群盐值已轮换至 saltEpoch ${res.saltEpoch}`
-              : undefined,
+          description: descParts.length > 0 ? descParts.join('；') : undefined,
         });
       }
       inFlightRef.current = false;
@@ -670,6 +752,19 @@ export function ControlCenterCard({
             <AlertDialogDescription>
               撤销「{revokeTarget?.displayName || formatShortFp(revokeTarget?.nodeId)}」后，该设备将立即失去集群访问权限，且集群盐值（saltEpoch）将轮换。撤销后，对方端仍会保留原连接配置并在下次启动时提示 PEER_REVOKED，需在对方端重新配对或断开返回单机。
             </AlertDialogDescription>
+            {previewAffectedRoles.length > 0 && (
+              <Alert variant="warning" className="mt-2 py-2 text-left">
+                <AlertDescription className="space-y-1 text-[11px] [overflow-wrap:anywhere]">
+                  <div className="font-medium">
+                    该设备名下仍有 {previewAffectedRoles.length} 个已绑定角色或池成员：
+                    {formatAffectedRolesSummary(previewAffectedRoles)}
+                  </div>
+                  <div>
+                    撤销不会自动解绑角色；撤销后请前往对应工位详情二次确认解绑，再改绑其他端。
+                  </div>
+                </AlertDescription>
+              </Alert>
+            )}
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>

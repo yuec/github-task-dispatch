@@ -2435,7 +2435,7 @@ test('Issue #316 AC-3/AC-4: isBindingTargetBusy ignores revoked-peer orphans whi
 test('Issue #316 Judge regressions: fail-closed Center liveness on CLI/UI revoke, custom configPath, and skip bound-to-revoked-peer promotion', async (t) => {
   const { centerDir, cfgPath, db, center, nodeA, nodeB, initialCfg } = seedFixture(t);
   useIsolatedDataDir(t, centerDir);
-  const { executeBindWithPendingRebind, promotePendingRebind, promoteReadyPendingRebinds } = await loadPendingRebindsModule();
+  const { executeBindWithPendingRebind, getPendingRebind, promotePendingRebind, promoteReadyPendingRebinds } = await loadPendingRebindsModule();
   const baseMs = Date.now();
 
   const plannerSub = initialCfg.subscriptions.find((s) => s.id === 'sub:alpha:planner');
@@ -2571,7 +2571,9 @@ test('Issue #316 Judge regressions: fail-closed Center liveness on CLI/UI revoke
   });
   assert.equal(singleRejected.promoted, false);
   assert.equal(singleRejected.deferred, false);
+  assert.equal(singleRejected.pruned, true);
   assert.equal(singleRejected.reason, 'target_node_revoked');
+  assert.equal(getPendingRebind(db, { subscriptionId: poolSub.id, memberId: memberA.memberId }), null);
 
   const promoAfterE = await promoteReadyPendingRebinds({
     db,
@@ -2651,4 +2653,262 @@ test('Issue #316 Judge regressions: fail-closed Center liveness on CLI/UI revoke
     ''
   );
   assert.equal(fs.readFileSync(cfgPath, 'utf8'), beforeDefaultCfg, 'default config.json must remain untouched when custom configPath is provided');
+});
+
+test('Issue #332 AC-1 & AC-2: applyPendingRebind rejects bound to revoked node (allows unbind/ephemeral), promotePendingRebind prunes without resurrection', async (t) => {
+  const { applyPendingRebind, getPendingRebind, promotePendingRebind, promoteReadyPendingRebinds } =
+    await loadPendingRebindsModule();
+  const dataDir = makeTmpDir(t, 'gtd-332-rebind-');
+  useIsolatedDataDir(t, dataDir);
+  const cfgPath = path.join(dataDir, 'config.json');
+  const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
+  t.after(() => db.close());
+
+  const center = loadOrCreateNodeIdentity(dataDir);
+  const peerA = loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-332-peera-'));
+  const peerB = loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-332-peerb-'));
+  const now = Date.now();
+  db.initOrGetClusterState({ clusterId: 'cluster-332-test', centerNodeId: center.nodeId, nowMs: now });
+  insertPeer(db.conn, peerA, 'cluster-332-test', 'Peer A', now);
+  insertPeer(db.conn, peerB, 'cluster-332-test', 'Peer B', now);
+
+  const initCfg = normalizeConfig({
+    dispatchEnabled: true,
+    repos: [{ id: 'repo:alpha', scopeKey: SCOPE_ALPHA, repo: 'acme/alpha', enabled: true }],
+    subscriptions: [
+      {
+        id: 'sub:alpha:judge',
+        name: 'Judge',
+        repo: 'acme/alpha',
+        scopeKey: SCOPE_ALPHA,
+        unit: 'Judge',
+        role: 'judge',
+        routeMode: 'per-role',
+        conversationId: 'conv-judge-orig',
+        nodeId: peerA.nodeId,
+        hostId: 'codex',
+        enabled: true,
+      },
+      {
+        id: 'sub:alpha:worker',
+        name: 'Worker',
+        repo: 'acme/alpha',
+        scopeKey: SCOPE_ALPHA,
+        unit: 'Worker',
+        role: 'worker',
+        routeMode: 'pool',
+        enabled: true,
+        poolMembers: [
+          {
+            memberId: 'w-a',
+            unit: 'Worker-A',
+            windowMode: 'bound',
+            conversationId: 'conv-wa-orig',
+            nodeId: peerA.nodeId,
+            hostId: 'codex',
+            enabled: true,
+            maxConcurrent: 1,
+          },
+          {
+            memberId: 'w-b',
+            unit: 'Worker-B',
+            windowMode: 'bound',
+            conversationId: 'conv-wb-orig',
+            nodeId: peerB.nodeId,
+            hostId: 'codex',
+            enabled: true,
+            maxConcurrent: 1,
+          },
+        ],
+      },
+    ],
+  });
+  saveConfig(initCfg, cfgPath);
+
+  db.setKv(
+    'pending_rebinds',
+    {
+      'sub:alpha:worker:w-a': {
+        subscriptionId: 'sub:alpha:worker',
+        memberId: 'w-a',
+        scopeKey: SCOPE_ALPHA,
+        targetNodeId: peerA.nodeId,
+        targetHostId: 'codex',
+        targetConversationId: 'conv-wa-revoked-new',
+        windowMode: 'bound',
+        requestedByNodeId: peerA.nodeId,
+        requestedByHostId: 'codex',
+        requestedAtMs: now,
+        revision: 1,
+        reason: 'target_busy',
+      },
+      'sub:alpha:worker:w-b': {
+        subscriptionId: 'sub:alpha:worker',
+        memberId: 'w-b',
+        scopeKey: SCOPE_ALPHA,
+        targetNodeId: '',
+        targetHostId: '',
+        targetConversationId: '',
+        windowMode: 'ephemeral',
+        requestedByNodeId: center.nodeId,
+        requestedByHostId: 'antigravity',
+        requestedAtMs: now + 1,
+        revision: 1,
+        reason: 'target_busy',
+      },
+      'sub:alpha:judge:': {
+        subscriptionId: 'sub:alpha:judge',
+        memberId: '',
+        scopeKey: SCOPE_ALPHA,
+        targetNodeId: '',
+        targetHostId: '',
+        targetConversationId: '',
+        windowMode: 'unbind',
+        requestedByNodeId: center.nodeId,
+        requestedByHostId: 'antigravity',
+        requestedAtMs: now + 2,
+        revision: 1,
+        reason: 'target_busy',
+      },
+    },
+    now + 2
+  );
+
+  // Revoke peerA
+  db.revokePeerAndRotateSalt(peerA.nodeId, { nowMs: now + 10 });
+
+  // AC-1 negative: applyPendingRebind with windowMode='bound' targeting revoked peerA throws 409 TARGET_NODE_REVOKED,
+  // leaves config unchanged, and prunes the dead pendingRebind entry
+  const emitted = [];
+  const mockEvents = { publish: (evt) => emitted.push(evt) };
+  await assert.rejects(
+    () =>
+      applyPendingRebind({
+        db,
+        configPath: cfgPath,
+        subscriptionId: 'sub:alpha:worker',
+        memberId: 'w-a',
+        expectedRevision: 1,
+        centerNodeId: center.nodeId,
+        centerHostId: 'antigravity',
+        events: mockEvents,
+        emitSignal: false,
+        nowMs: now + 20,
+      }),
+    (err) => err.status === 409 && err.code === 'TARGET_NODE_REVOKED'
+  );
+  assert.equal(getPendingRebind(db, { subscriptionId: 'sub:alpha:worker', memberId: 'w-a' }), null);
+  const waAfterReject = readDiskConfig(cfgPath)
+    .subscriptions.find((s) => s.id === 'sub:alpha:worker')
+    .poolMembers.find((m) => m.memberId === 'w-a');
+  assert.equal(waAfterReject.conversationId, 'conv-wa-orig', 'config must remain untouched on 409 TARGET_NODE_REVOKED');
+  assert.equal(emitted.some((e) => e.data?.applied === true), false);
+  assert.equal(
+    emitted.some(
+      (e) =>
+        e.type === 'binding_updated' &&
+        e.data?.cancelled === true &&
+        e.data?.pruned === true &&
+        e.data?.reason === 'target_node_revoked'
+    ),
+    true
+  );
+
+  // AC-1 positive: unbind & ephemeral pendingRebind still execute normally even after peerA is revoked
+  const appliedEph = await applyPendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: 'sub:alpha:worker',
+    memberId: 'w-b',
+    expectedRevision: 1,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    emitSignal: false,
+    nowMs: now + 30,
+  });
+  assert.equal(appliedEph.ok, true);
+  assert.equal(appliedEph.windowMode, 'ephemeral');
+  assert.equal(appliedEph.conversationId, '');
+
+  const appliedUnbind = await applyPendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: 'sub:alpha:judge',
+    expectedRevision: 1,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    emitSignal: false,
+    nowMs: now + 40,
+  });
+  assert.equal(appliedUnbind.ok, true);
+  assert.equal(appliedUnbind.windowMode, 'unbind');
+  assert.equal(appliedUnbind.conversationId, '');
+
+  // AC-2: promotePendingRebind prunes target_node_revoked & re-pairing peerA must NOT resurrect old pendingRebind
+  db.setKv(
+    'pending_rebinds',
+    {
+      'sub:alpha:worker:w-a': {
+        subscriptionId: 'sub:alpha:worker',
+        memberId: 'w-a',
+        scopeKey: SCOPE_ALPHA,
+        targetNodeId: peerA.nodeId,
+        targetHostId: 'codex',
+        targetConversationId: 'conv-wa-stale-revoked',
+        windowMode: 'bound',
+        requestedByNodeId: peerA.nodeId,
+        requestedByHostId: 'codex',
+        requestedAtMs: now + 50,
+        revision: 2,
+        reason: 'target_busy',
+      },
+    },
+    now + 50
+  );
+  const promoEvents = [];
+  const promoRes = await promotePendingRebind({
+    db,
+    configPath: cfgPath,
+    subscriptionId: 'sub:alpha:worker',
+    memberId: 'w-a',
+    expectedRevision: 2,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    events: { publish: (evt) => promoEvents.push(evt) },
+    emitSignal: false,
+    nowMs: now + 60,
+  });
+  assert.equal(promoRes.promoted, false);
+  assert.equal(promoRes.deferred, false);
+  assert.equal(promoRes.pruned, true);
+  assert.equal(promoRes.reason, 'target_node_revoked');
+  assert.equal(getPendingRebind(db, { subscriptionId: 'sub:alpha:worker', memberId: 'w-a' }), null);
+  assert.equal(
+    promoEvents.some(
+      (e) =>
+        e.type === 'binding_updated' &&
+        e.data?.cancelled === true &&
+        e.data?.pruned === true &&
+        e.data?.reason === 'target_node_revoked'
+    ),
+    true
+  );
+  assert.equal(promoEvents.some((e) => e.data?.promoted === true || e.data?.applied === true), false);
+
+  // Re-pair peerA (revoked_at = NULL) -> old pendingRebind must NOT resurrect
+  db.conn.prepare('UPDATE trusted_peers SET revoked_at = NULL WHERE node_id = ?').run(peerA.nodeId);
+  const promoAfterRepair = await promoteReadyPendingRebinds({
+    db,
+    configPath: cfgPath,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    emitSignal: false,
+    nowMs: now + 70,
+  });
+  assert.equal(promoAfterRepair.promoted.length, 0);
+  assert.equal(getPendingRebind(db, { subscriptionId: 'sub:alpha:worker', memberId: 'w-a' }), null);
+  const waFinal = readDiskConfig(cfgPath)
+    .subscriptions.find((s) => s.id === 'sub:alpha:worker')
+    .poolMembers.find((m) => m.memberId === 'w-a');
+  assert.equal(waFinal.conversationId, 'conv-wa-orig');
 });
