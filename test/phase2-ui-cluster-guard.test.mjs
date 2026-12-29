@@ -1,0 +1,331 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  MIDDLE_DOT,
+  PROJECT_ROOT,
+  bundleUiModule,
+  readSrc,
+  srcExists,
+} from './helpers/host-target-ui-harness.mjs';
+import { findButtonByText, findButtonsByText, loadTabUi, mountTab } from './helpers/control-connection-ui-helpers.mjs';
+
+const CLUSTER_ID = 'cluster:phase2c-ui';
+const REMOTE_SCOPE = 'github.com|acct-center|acme/service';
+const LOCAL_SCOPE_A = 'github.com|acct-worker-a|acme/service';
+const LOCAL_SCOPE_B = 'github.com|acct-worker-b|acme/service';
+const LONG_NODE_ID = 'node:' + 'ab12cd34'.repeat(4);
+
+function countLines(relPath) {
+  const raw = readSrc(relPath);
+  return raw ? raw.replace(/\r?\n$/, '').split(/\r?\n/).length : 0;
+}
+
+test('Phase 2C UI: ClusterGuardAlert exists, handles fenced_standby / split_brain_conflict / center, and confirms takeover via AlertDialog', async (t) => {
+  assert.equal(
+    srcExists('src/ui/components/ClusterGuardAlert.tsx'),
+    true,
+    'Expected src/ui/components/ClusterGuardAlert.tsx to exist'
+  );
+  assert.ok(countLines('src/ui/components/ClusterGuardAlert.tsx') <= 800);
+  const src = readSrc('src/ui/components/ClusterGuardAlert.tsx');
+  assert.equal(src.includes(MIDDLE_DOT), false, 'ClusterGuardAlert.tsx must not contain U+00B7');
+  assert.match(src, /AlertDialog/, 'ClusterGuardAlert must use shadcn/ui AlertDialog for takeover confirmation');
+
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react';
+     export { ControlStatusBanner } from '@/components/ControlStatusBanner';
+     export { ClusterGuardAlert } from '@/components/ClusterGuardAlert';`
+  );
+
+  // 1. Normal center online state renders null (no extra warning or placeholder)
+  const centerMount = ui.__mount(
+    (p) => ui.createElement(ui.ControlStatusBanner, p),
+    {
+      connectionState: 'online',
+      readonlySnapshot: false,
+      clusterRole: 'center',
+      centerNodeId: 'node:1111222233334444',
+      controlEpoch: 5,
+      maxKnownEpoch: 5,
+      fencedReason: '',
+      conflict: null,
+      fencedAt: null,
+      diagnostics: [],
+    }
+  );
+  assert.equal(centerMount.textOf().trim(), '', 'Online center state must render no guard alert or placeholder');
+
+  // 2. fenced_standby renders warning alert, metadata, dispatch control claim guidance, and single takeover button
+  const calls = [];
+  const updatedStates = [];
+  const fencedMount = ui.__mount(
+    (p) => ui.createElement(ui.ControlStatusBanner, p),
+    {
+      connectionState: 'online',
+      readonlySnapshot: false,
+      clusterRole: 'fenced_standby',
+      centerNodeId: LONG_NODE_ID,
+      controlEpoch: 5,
+      maxKnownEpoch: 6,
+      fencedReason: 'HIGHER_EPOCH',
+      conflict: {
+        reason: 'HIGHER_EPOCH',
+        remoteNodeId: LONG_NODE_ID,
+        remoteEpoch: 6,
+        localEpoch: 5,
+      },
+      fencedAt: Date.now() - 5000,
+      callUiTool: async (name, args) => {
+        calls.push({ name, args });
+        return {
+          ok: true,
+          clusterRole: 'center',
+          controlEpoch: 7,
+          state: { clusterRole: 'center', controlEpoch: 7, fencedReason: '', fencedAt: null },
+        };
+      },
+      onStateUpdated: (next) => updatedStates.push(next),
+    }
+  );
+  const fencedText = fencedMount.textOf();
+  assert.match(fencedText, /HIGHER_EPOCH/);
+  assert.match(fencedText, /6/);
+  assert.match(fencedText, /dispatch control claim/);
+  assert.match(fencedText, new RegExp(LONG_NODE_ID.slice(0, 16)));
+  const takeoverButtons = findButtonsByText(fencedMount, /接管为 Control/);
+  assert.equal(takeoverButtons.length, 1, 'Must render exactly one takeover primary button');
+
+  // Clicking primary button opens AlertDialog; must NOT invoke ui_control_claim_epoch immediately
+  fencedMount.clickElement(takeoverButtons[0]);
+  assert.equal(calls.length, 0, 'Opening confirmation AlertDialog must not call ui_control_claim_epoch');
+  const cancelBtn = findButtonByText(fencedMount, /^取消$/);
+  assert.ok(cancelBtn, 'AlertDialog must provide a Cancel button');
+  fencedMount.clickElement(cancelBtn);
+  assert.equal(calls.length, 0, 'Canceling AlertDialog must not call ui_control_claim_epoch');
+
+  // Re-open and confirm -> calls ui_control_claim_epoch once
+  const reopenBtn = findButtonByText(fencedMount, /接管为 Control/);
+  fencedMount.clickElement(reopenBtn);
+  const confirmBtn = findButtonsByText(fencedMount, /确认接管|接管为 Control/).at(-1);
+  assert.ok(confirmBtn, 'AlertDialog must provide a confirm action button');
+  fencedMount.clickElement(confirmBtn);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, 'ui_control_claim_epoch');
+  assert.equal(updatedStates.length, 1);
+
+  // 3. split_brain_conflict renders destructive alert variant and conflict details
+  const splitMount = ui.__mount(
+    (p) => ui.createElement(ui.ControlStatusBanner, p),
+    {
+      connectionState: 'online',
+      readonlySnapshot: false,
+      clusterRole: 'split_brain_conflict',
+      centerNodeId: LONG_NODE_ID,
+      controlEpoch: 5,
+      maxKnownEpoch: 5,
+      fencedReason: 'SPLIT_BRAIN_CONFLICT',
+      conflict: {
+        reason: 'SPLIT_BRAIN_CONFLICT',
+        localBootId: 'boot-local-1',
+        remoteBootId: 'boot-remote-2',
+        localEpoch: 5,
+        remoteEpoch: 5,
+      },
+      fencedAt: Date.now() - 2000,
+    }
+  );
+  const splitAlert = splitMount.findAll((n) => n.props?.role === 'alert')[0];
+  assert.ok(splitAlert, 'split_brain_conflict must render an alert element');
+  assert.match(String(splitAlert.props?.className || ''), /destructive/);
+  assert.match(splitMount.textOf(), /SPLIT_BRAIN_CONFLICT/);
+  assert.match(splitMount.textOf(), /dispatch control claim/);
+});
+
+test('Phase 2C UI: ScopeMappingSection uses localRepos only, shows EmptyState when empty, validates fail-closed, and persists via ui_save_config', async (t) => {
+  assert.equal(
+    srcExists('src/ui/components/settings/ScopeMappingSection.tsx'),
+    true,
+    'Expected src/ui/components/settings/ScopeMappingSection.tsx to exist'
+  );
+  assert.ok(countLines('src/ui/components/settings/ScopeMappingSection.tsx') <= 800);
+  const src = readSrc('src/ui/components/settings/ScopeMappingSection.tsx');
+  assert.equal(src.includes(MIDDLE_DOT), false, 'ScopeMappingSection.tsx must not contain U+00B7');
+  assert.match(src, /EmptyState/, 'ScopeMappingSection must reuse EmptyState when localRepos is empty');
+  assert.match(src, /ui_save_config/, 'ScopeMappingSection must persist via ui_save_config');
+  assert.equal(/接管为 Control/.test(src), false, 'ScopeMappingSection must not duplicate the takeover button');
+
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react';
+     export { ToastProvider } from '@/components/ui/toaster';
+     export { ScopeMappingSection } from '@/components/settings/ScopeMappingSection';`
+  );
+
+  // Boundary: empty localRepos renders EmptyState & CLI guidance (never fakes local repos from Center)
+  const emptyMount = ui.__mount(
+    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ScopeMappingSection, p)),
+    {
+      clusterId: CLUSTER_ID,
+      controlClient: { discoveryMode: 'manual', manualUrl: 'https://127.0.0.1:9443', expectedPubKeyFp: 'a'.repeat(64), scopeMappings: [] },
+      localRepos: [],
+      callUiTool: async () => ({ ok: true }),
+      onStateUpdated: () => {},
+    }
+  );
+  assert.match(emptyMount.textOf(), /尚未配置本地授权仓库|暂无本地仓库|未配置本地/);
+  assert.match(emptyMount.textOf(), /dispatch|repo/i);
+
+  // Positive + Negative: add/reject invalid/edit/delete
+  const saveCalls = [];
+  const localRepos = [
+    { scopeKey: LOCAL_SCOPE_A, gitHost: 'github.com', repo: 'acme/service', accountId: 'acct-worker-a', enabled: true, hasLocalPath: true, hasGithubAccount: true },
+    { scopeKey: LOCAL_SCOPE_B, gitHost: 'github.com', repo: 'acme/service', accountId: 'acct-worker-b', enabled: true, hasLocalPath: true, hasGithubAccount: true },
+  ];
+  const m = ui.__mount(
+    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ScopeMappingSection, p)),
+    {
+      clusterId: CLUSTER_ID,
+      controlClient: {
+        discoveryMode: 'manual',
+        manualUrl: 'https://127.0.0.1:9443',
+        expectedPubKeyFp: 'a'.repeat(64),
+        scopeMappings: [],
+      },
+      localRepos,
+      callUiTool: async (name, args) => {
+        saveCalls.push({ name, args });
+        return { ok: true, state: { config: { controlClient: args.controlClient } } };
+      },
+      onStateUpdated: () => {},
+    }
+  );
+  assert.match(m.textOf(), new RegExp(LOCAL_SCOPE_A.replace(/\|/g, '\\|')));
+  assert.match(m.textOf(), new RegExp(LOCAL_SCOPE_B.replace(/\|/g, '\\|')));
+
+  // Attempt invalid remote scopeKey -> must fail-closed without calling ui_save_config
+  const inputs = m.findAll((n) => n.tag === 'input');
+  const remoteInput = inputs.find((n) => /remoteScopeKey|远端/.test(String(n.props?.placeholder || '') + String(n.props?.id || '') + String(n.props?.['aria-label'] || ''))) || inputs[0];
+  assert.ok(remoteInput, 'ScopeMappingSection must render remoteScopeKey input');
+  m.changeValue(remoteInput, 'invalid-scope-key');
+  const addBtn = findButtonByText(m, /添加|新增|保存映射/);
+  assert.ok(addBtn, 'ScopeMappingSection must provide an Add/Save mapping button');
+  m.clickElement(addBtn);
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(saveCalls.length, 0, 'Invalid remoteScopeKey must be rejected without calling ui_save_config');
+  assert.match(m.textOf(), /无效|格式|Invalid|mismatch|错误/i);
+});
+
+test('Phase 2C UI: ControlConnectionTab mounts ScopeMappingSection without duplicating takeover button and respects < 800 lines', async (t) => {
+  assert.ok(countLines('src/ui/components/settings/ControlConnectionTab.tsx') < 800);
+  const tabSrc = readSrc('src/ui/components/settings/ControlConnectionTab.tsx');
+  assert.match(tabSrc, /ScopeMappingSection/, 'ControlConnectionTab must mount ScopeMappingSection');
+  assert.equal(/ui_control_claim_epoch/.test(tabSrc), false, 'ControlConnectionTab must not duplicate takeover action');
+
+  const ui = await loadTabUi(t);
+  const m = mountTab(ui, {
+    open: true,
+    controlMode: 'control',
+    connectionState: 'online',
+    clusterRole: 'fenced_standby',
+    clusterId: CLUSTER_ID,
+    centerNodeId: LONG_NODE_ID,
+    controlEpoch: 5,
+    maxKnownEpoch: 6,
+    fencedReason: 'HIGHER_EPOCH',
+    localRepos: [],
+    callUiTool: async () => ({ ok: true }),
+    onStateUpdated: () => {},
+  });
+  assert.equal(
+    findButtonsByText(m, /接管为 Control/).length,
+    0,
+    'ControlConnectionTab must NOT duplicate the takeover button (only ClusterGuardAlert has it)'
+  );
+});
+
+test('Phase 2C UI: ActivityView and status.ts render structured badges and guidance for UNCONFIGURED_LOCAL_SCOPE and AMBIGUOUS_LOCAL_SCOPE', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react';
+     export { ActivityView } from '@/components/ActivityView';`
+  );
+  const m = ui.__mount(
+    (p) => ui.createElement(ui.ActivityView, p),
+    {
+      repo: 'acme/service',
+      channelInboxItems: [],
+      occupancies: [],
+      dispatchLogs: [
+        {
+          id: 101,
+          event_key: 'evt:unconf',
+          subscription_id: 'sub:acme__service:worker',
+          repo: 'acme/service',
+          number: 11,
+          unit: 'Worker-A',
+          slot: 'default',
+          route_mode: 'ephemeral',
+          target_conversation_id: '',
+          model_requested: 'inherit',
+          model_used: 'inherit',
+          fallback_attempts: [],
+          rule_reason: 'stage_enter',
+          status: 'failed',
+          detail: 'UNCONFIGURED_LOCAL_SCOPE: No authorized local repository matches remote scope',
+          prompt_preview: '',
+          retry_count: 0,
+          created_at: Date.now() - 10_000,
+          updated_at: Date.now() - 10_000,
+        },
+        {
+          id: 102,
+          event_key: 'evt:ambig',
+          subscription_id: 'sub:acme__service:worker',
+          repo: 'acme/service',
+          number: 12,
+          unit: 'Worker-B',
+          slot: 'default',
+          route_mode: 'ephemeral',
+          target_conversation_id: '',
+          model_requested: 'inherit',
+          model_used: 'inherit',
+          fallback_attempts: [],
+          rule_reason: 'stage_enter',
+          status: 'failed',
+          detail: 'AMBIGUOUS_LOCAL_SCOPE: Multiple authorized local scopes match remote repository',
+          prompt_preview: '',
+          retry_count: 0,
+          created_at: Date.now() - 5_000,
+          updated_at: Date.now() - 5_000,
+        },
+      ],
+      onReleaseSlot: () => {},
+    }
+  );
+  const text = m.textOf();
+  assert.match(text, /UNCONFIGURED_LOCAL_SCOPE|未配置本地仓库|本地未授权/);
+  assert.match(text, /AMBIGUOUS_LOCAL_SCOPE|多账号歧义|映射歧义/);
+  assert.match(text, /作用域映射|显式映射|配置本地|scopeMappings|scope-map/);
+});
+
+test('Phase 2C structural contracts: types-cluster.ts exports Phase 2C types and App.tsx / package.json stay within bounds', () => {
+  const typesSrc = readSrc('src/ui/types-cluster.ts');
+  for (const symbol of ['clusterRole', 'maxKnownEpoch', 'fencedReason', 'conflict', 'fencedAt', 'clusterId', 'localRepos', 'ScopeMappingItem']) {
+    assert.ok(typesSrc.includes(symbol), `Expected src/ui/types-cluster.ts to define "${symbol}"`);
+  }
+  const appLines = countLines('src/ui/App.tsx');
+  assert.ok(appLines <= 1223, `src/ui/App.tsx (${appLines}) exceeds ratchet baseline 1223`);
+  const pkg = JSON.parse(readSrc('package.json'));
+  assert.deepEqual(Object.keys(pkg.dependencies || {}).sort(), [
+    '@modelcontextprotocol/ext-apps',
+    '@modelcontextprotocol/sdk',
+    'zod',
+  ]);
+  const projSrc = readSrc('src/control/state-projection.mjs');
+  assert.ok(path.isAbsolute(PROJECT_ROOT));
+  assert.ok(countLines('src/control/state-projection.mjs') <= 800 && projSrc.length > 0);
+});
