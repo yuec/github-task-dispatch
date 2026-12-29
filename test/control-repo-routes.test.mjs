@@ -215,9 +215,11 @@ async function seedControlFixture(t, { repos = null, subscriptions = null, withU
   return { rootDir, centerDir, decoyDataDir, cfgPath, secretsPath, db, center, nodeA, unpaired, revoked, srv, ghStub };
 }
 
-test('contract: repo-routes exports registerControlRepoRoutes and server stays <= 800 lines', async () => {
+test('contract: repo-routes exports registerControlRepoRoutes and route/server files stay <= 800 lines', async () => {
   const serverLines = fs.readFileSync(SERVER_PATH, 'utf8').replace(/\r?\n$/, '').split(/\r?\n/).length;
   assert.ok(serverLines <= 800, `src/control/server.mjs must stay <= 800 lines, got ${serverLines}`);
+  const repoRoutesLines = fs.readFileSync(REPO_ROUTES_PATH, 'utf8').replace(/\r?\n$/, '').split(/\r?\n/).length;
+  assert.ok(repoRoutesLines <= 800, `src/control/repo-routes.mjs must stay <= 800 lines, got ${repoRoutesLines}`);
 
   const mod = await import(REPO_ROUTES_URL);
   assert.equal(typeof mod.registerControlRepoRoutes, 'function', 'Must export registerControlRepoRoutes');
@@ -358,6 +360,18 @@ test('POST /v1/github/repos error mapping: 401/403/429/ENOENT/502 (never returns
   });
   assertErrorCode(await signedPost(srv, center, nodeA, '/v1/github/repos', {}), 401, 'github_account_auth_failed');
 
+  // Default account 401 via stdout HTTP/1.1 401 (readGhAccountApi drops stdout on default account)
+  ghStub.setScenario({
+    default: { exitCode: 1, stdout: 'HTTP/1.1 401 Unauthorized\n{}', stderr: 'command failed' },
+  });
+  assertErrorCode(await signedPost(srv, center, nodeA, '/v1/github/repos', {}), 401, 'github_account_auth_failed');
+
+  // Default account 403 via stdout HTTP/1.1 403 -> 403 GH_FORBIDDEN
+  ghStub.setScenario({
+    default: { exitCode: 1, stdout: 'HTTP/1.1 403 Forbidden\n{}', stderr: 'command failed' },
+  });
+  assertErrorCode(await signedPost(srv, center, nodeA, '/v1/github/repos', {}), 403, 'GH_FORBIDDEN');
+
   // Multi-account 401 via stdout HTTP/1.1 401
   ghStub.setScenario({
     default: { exitCode: 1, stdout: 'HTTP/1.1 401 Unauthorized\n{}', stderr: 'request failed' },
@@ -463,6 +477,32 @@ test('POST /v1/repos/connect rejects forbidden local fields, invalid accounts, a
     400,
     'GITHUB_ACCOUNT_NOT_FOUND'
   );
+  // Git remote URL targeting non-github.com host without explicit account/scope must NOT fall back to github.com
+  assertErrorCode(
+    await signedPost(srv, center, nodeA, '/v1/repos/connect', { repo: 'https://ghe.example.com/acme/priv.git' }),
+    400,
+    'GITHUB_ACCOUNT_NOT_FOUND'
+  );
+  assertErrorCode(
+    await signedPost(srv, center, nodeA, '/v1/repos/connect', { repo: 'git@ghe.example.com:acme/priv.git' }),
+    400,
+    'GITHUB_ACCOUNT_NOT_FOUND'
+  );
+  // Reverse host mismatch: GHE account cannot bind to github.com scope
+  const curCfg = readJsonFile(cfgPath);
+  writeConfig(cfgPath, {
+    ...curCfg,
+    githubAccounts: [
+      ...curCfg.githubAccounts,
+      { id: 'ghe-acct', label: 'GHE', login: 'octo-ghe', host: 'ghe.example.com', source: 'token', createdAt: 1, updatedAt: 1 },
+    ],
+  });
+  assertErrorCode(
+    await signedPost(srv, center, nodeA, '/v1/repos/connect', { repo: 'acme/x', githubAccountId: 'ghe-acct' }),
+    400,
+    'SCOPE_CONFLICT'
+  );
+  writeConfig(cfgPath, curCfg);
   assertErrorCode(
     await signedPost(srv, center, nodeA, '/v1/repos/connect', { repo: 'acme/x', githubAccountId: 'acct-a', scopeKey: 'github.com|acct-b|acme/x' }),
     400,
@@ -489,9 +529,20 @@ test('POST /v1/repos/connect checks REPO_ACCOUNT_AMBIGUOUS before idempotency', 
     409,
     'REPO_ACCOUNT_AMBIGUOUS'
   );
+  // Git remote URL without accountId/scopeKey must also hit 409 REPO_ACCOUNT_AMBIGUOUS (not bypass into default/idempotent)
+  assertErrorCode(
+    await signedPost(srv, center, nodeA, '/v1/repos/connect', { repo: 'https://github.com/acme/alpha.git' }),
+    409,
+    'REPO_ACCOUNT_AMBIGUOUS'
+  );
   // Single non-default account scope without accountId/scopeKey -> 409 REPO_ACCOUNT_AMBIGUOUS
   assertErrorCode(
     await signedPost(srv, center, nodeA, '/v1/repos/connect', { repo: 'acme/beta' }),
+    409,
+    'REPO_ACCOUNT_AMBIGUOUS'
+  );
+  assertErrorCode(
+    await signedPost(srv, center, nodeA, '/v1/repos/connect', { repo: 'https://github.com/acme/beta.git' }),
     409,
     'REPO_ACCOUNT_AMBIGUOUS'
   );
@@ -723,4 +774,19 @@ test('POST /v1/repos/connect probe 401 fails closed; non-object JSON and 500 deg
   assert.ok(r500.body.connectResult.factoryProbeError.length > 0);
   assert.equal(r500.body.connectResult.factoryProbeError.includes('secretval'), false);
   assert.equal(r500.body.connectResult.factoryProbeError.includes('/Users/alice'), false);
+
+  // 4. Remote probe 12s timeout degrades safely to plain with sanitized factoryProbeError and cleans timer
+  ghStub.setScenario({
+    rules: [{ match: '/contents/factory/config.json', sleepMs: 14_000, exitCode: 0, stdout: '{}' }],
+  });
+  const timeoutCountBefore = process.getActiveResourcesInfo().filter((k) => k === 'Timeout').length;
+  const startTimeoutMs = Date.now();
+  const rTimeout = await signedPost(srv, center, nodeA, '/v1/repos/connect', { repo: 'acme/probe-timeout-repo' });
+  const elapsedTimeoutMs = Date.now() - startTimeoutMs;
+  assert.equal(rTimeout.status, 200);
+  assert.equal(rTimeout.body.connectResult.mode, 'plain');
+  assert.ok(rTimeout.body.connectResult.factoryProbeError.toLowerCase().includes('timed out'));
+  assert.ok(elapsedTimeoutMs >= 11_500 && elapsedTimeoutMs < 13_800, `Expected ~12s probe timeout, got ${elapsedTimeoutMs}ms`);
+  const timeoutCountAfter = process.getActiveResourcesInfo().filter((k) => k === 'Timeout').length;
+  assert.ok(timeoutCountAfter <= timeoutCountBefore, `Leaked timer handles after probe timeout: before=${timeoutCountBefore}, after=${timeoutCountAfter}`);
 });

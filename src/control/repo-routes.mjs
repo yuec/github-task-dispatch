@@ -1,4 +1,6 @@
+import { execFile } from 'node:child_process';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { z } from 'zod';
 import {
   normalizeHumanChannelConfig,
@@ -38,17 +40,12 @@ import {
   sanitizeProjectionText,
 } from './state-projection.mjs';
 
+const defaultExecFn = promisify(execFile);
 const GITHUB_REPOS_TIMEOUT_MS = 18_000;
 const FACTORY_PROBE_TIMEOUT_MS = 12_000;
 
-const FORBIDDEN_CONNECT_FIELDS = [
-  'localPath',
-  'workspacePath',
-  'hostPaths',
-  'factoryConfigPath',
-  'hostProjectId',
-  'projectId',
-];
+const FORBIDDEN_CONNECT_FIELDS = ['localPath', 'workspacePath', 'hostPaths', 'factoryConfigPath', 'hostProjectId', 'projectId'];
+const STRIPPED_UNIT_FIELDS = ['nodeId', 'hostId', 'conversationId', 'playbookPath', 'promptTemplate', 'localPath', 'hostProjectId', 'humanChannel'];
 
 const GithubReposBodySchema = z
   .object({
@@ -85,13 +82,27 @@ function extractGhErrorText(err) {
   return [err?.message, err?.stderr, err?.stdout].filter(Boolean).join('\n');
 }
 
+function isGhRateLimitedError(err) {
+  if (!err) return false;
+  return (
+    err?.code === 'github_rate_limited' ||
+    /^HTTP\/\S+\s+429\b/im.test(String(err?.stdout || '')) ||
+    /上限|\b429\b|rate limit/i.test(extractGhErrorText(err))
+  );
+}
+
 function isGhForbiddenError(err) {
+  if (!err) return false;
   const detail = [err?.message, err?.stderr].filter(Boolean).join('\n');
-  return Number(err?.status) === 403 || /拒绝了请求|\bHTTP 403\b|forbidden/i.test(detail);
+  return (
+    Number(err?.status) === 403 ||
+    /^HTTP\/\S+\s+403\b/im.test(String(err?.stdout || '')) ||
+    /拒绝了请求|\bHTTP 403\b|forbidden/i.test(detail)
+  );
 }
 
 function isGhUnauthorizedError(err) {
-  if (isGhForbiddenError(err)) return false;
+  if (!err || isGhForbiddenError(err)) return false;
   if (err?.code === 'github_account_auth_failed') return true;
   if (/^HTTP\/\S+\s+401\b/im.test(String(err?.stdout || ''))) return true;
   const detail = [err?.message, err?.stderr].filter(Boolean).join('\n');
@@ -104,28 +115,57 @@ function isGhAccountNotFoundError(err) {
   return err?.code === 'GITHUB_ACCOUNT_NOT_FOUND' || err?.originalCode === 'GITHUB_ACCOUNT_NOT_FOUND';
 }
 
-function mapGithubReposError(err) {
+function safeGhErrMessage(err, fallback) {
+  const raw = String(err?.message || '').trim();
+  if (!(err instanceof Error)) return raw || fallback;
+  const cleaned = sanitizeGithubErrorMessage(err);
+  return cleaned && (cleaned !== 'GitHub authentication failed' || /auth|401|login|token|cred/i.test(raw))
+    ? cleaned
+    : fallback;
+}
+
+function mapGithubReposError(err, capturedExecErr = null) {
   if (err?.code === 'GH_TIMEOUT' && Number(err?.status) === 504) return err;
   if (isGhAccountNotFoundError(err)) {
-    return makeHttpError(400, 'GITHUB_ACCOUNT_NOT_FOUND', String(err?.message || 'GitHub account not found'));
+    return makeHttpError(400, 'GITHUB_ACCOUNT_NOT_FOUND', safeGhErrMessage(err, 'GitHub account not found'));
   }
-  const detail = extractGhErrorText(err);
-  if (err?.code === 'github_rate_limited' || /上限|\b429\b|rate limit/i.test(detail)) {
-    return makeHttpError(429, 'GH_RATE_LIMITED', String(err?.message || 'GitHub rate limit exceeded'));
+  const detail = [extractGhErrorText(err), extractGhErrorText(capturedExecErr)].filter(Boolean).join('\n');
+  if (isGhRateLimitedError(err) || isGhRateLimitedError(capturedExecErr)) {
+    return makeHttpError(429, 'GH_RATE_LIMITED', safeGhErrMessage(err, 'GitHub rate limit exceeded'));
   }
-  if (isGhForbiddenError(err)) {
-    return makeHttpError(403, 'GH_FORBIDDEN', String(err?.message || 'GitHub request forbidden'));
+  if (isGhForbiddenError(err) || isGhForbiddenError(capturedExecErr)) {
+    return makeHttpError(403, 'GH_FORBIDDEN', safeGhErrMessage(err, 'GitHub request forbidden'));
   }
-  if (isGhUnauthorizedError(err)) {
-    return makeHttpError(401, 'github_account_auth_failed', String(err?.message || 'GitHub authentication failed'));
+  if (isGhUnauthorizedError(err) || isGhUnauthorizedError(capturedExecErr)) {
+    const msg = isGhUnauthorizedError(err)
+      ? safeGhErrMessage(err, 'GitHub authentication failed')
+      : 'GitHub authentication failed (401)';
+    return makeHttpError(401, 'github_account_auth_failed', msg);
   }
-  if (err?.code === 'ENOENT' || /找不到 GitHub CLI/i.test(detail)) {
-    return makeHttpError(503, 'GH_CLI_NOT_FOUND', String(err?.message || 'GitHub CLI (gh) not found'));
+  if (err?.code === 'ENOENT' || capturedExecErr?.code === 'ENOENT' || /找不到 GitHub CLI/i.test(detail)) {
+    return makeHttpError(503, 'GH_CLI_NOT_FOUND', safeGhErrMessage(err, 'GitHub CLI (gh) not found'));
   }
-  if (/中断|timed out|timeout/i.test(detail)) {
-    return makeHttpError(504, 'GH_TIMEOUT', String(err?.message || 'GitHub request timed out'));
+  if (capturedExecErr?.killed || /中断|timed out|timeout/i.test(detail)) {
+    return makeHttpError(504, 'GH_TIMEOUT', safeGhErrMessage(err, 'GitHub request timed out'));
   }
-  return makeHttpError(502, 'GH_API_FAILED', String(err?.message || 'GitHub API request failed'));
+  return makeHttpError(502, 'GH_API_FAILED', safeGhErrMessage(err, 'GitHub API request failed'));
+}
+
+function resolveExplicitAccount(cfg, rawAccountId) {
+  let cleanAccountId = '';
+  if (rawAccountId !== undefined) {
+    try {
+      cleanAccountId = normalizeGithubAccountId(rawAccountId);
+    } catch (err) {
+      throw makeHttpError(400, 'INVALID_GITHUB_ACCOUNT_ID', String(err?.message || err));
+    }
+  }
+  if (!cleanAccountId) return { cleanAccountId: '', explicitAccountObj: null };
+  const explicitAccountObj = findConfiguredGithubAccount(cfg, cleanAccountId);
+  if (!explicitAccountObj) {
+    throw makeHttpError(400, 'GITHUB_ACCOUNT_NOT_FOUND', `GitHub account "${cleanAccountId}" not found`);
+  }
+  return { cleanAccountId: explicitAccountObj.id, explicitAccountObj };
 }
 
 async function withBudgetTimeout(promise, timeoutMs, onTimeoutError) {
@@ -166,22 +206,7 @@ function resolveGithubReposRequest(cfg, payload) {
   }
 
   const limit = checked.data.limit ?? 30;
-  let cleanAccountId = '';
-  if (checked.data.accountId !== undefined) {
-    try {
-      cleanAccountId = normalizeGithubAccountId(checked.data.accountId);
-    } catch (err) {
-      throw makeHttpError(400, 'INVALID_GITHUB_ACCOUNT_ID', String(err?.message || err));
-    }
-  }
-  let explicitAccountObj = null;
-  if (cleanAccountId) {
-    explicitAccountObj = findConfiguredGithubAccount(cfg, cleanAccountId);
-    if (!explicitAccountObj) {
-      throw makeHttpError(400, 'GITHUB_ACCOUNT_NOT_FOUND', `GitHub account "${cleanAccountId}" not found`);
-    }
-    cleanAccountId = explicitAccountObj.id;
-  }
+  const { cleanAccountId, explicitAccountObj } = resolveExplicitAccount(cfg, checked.data.accountId);
 
   const rawRepo = String(checked.data.repo || '').trim();
   const rawScopeKey = String(checked.data.scopeKey || '').trim();
@@ -287,25 +312,10 @@ function validateConnectPayload(cfg, payload) {
     throw makeHttpError(400, 'INVALID_REPO', 'Invalid repository slug (expected owner/name)');
   }
 
-  let cleanAccountId = '';
-  if (checked.data.githubAccountId !== undefined) {
-    try {
-      cleanAccountId = normalizeGithubAccountId(checked.data.githubAccountId);
-    } catch (err) {
-      throw makeHttpError(400, 'INVALID_GITHUB_ACCOUNT_ID', String(err?.message || err));
-    }
-  }
-
-  let explicitAccountObj = null;
-  if (cleanAccountId) {
-    explicitAccountObj = findConfiguredGithubAccount(cfg, cleanAccountId);
-    if (!explicitAccountObj) {
-      throw makeHttpError(400, 'GITHUB_ACCOUNT_NOT_FOUND', `GitHub account "${cleanAccountId}" not found`);
-    }
-    cleanAccountId = explicitAccountObj.id;
-  }
+  const { cleanAccountId, explicitAccountObj } = resolveExplicitAccount(cfg, checked.data.githubAccountId);
 
   const rawScopeKey = String(checked.data.scopeKey || '').trim();
+  const remoteParsed = parseGitRemoteUrl(checked.data.repo);
   let explicitScopeKey = '';
   try {
     explicitScopeKey = resolveTargetScopeFilter({
@@ -320,7 +330,12 @@ function validateConnectPayload(cfg, payload) {
     throw makeHttpError(400, 'INVALID_CONNECT_PAYLOAD', msg);
   }
 
-  const targetScopeKey = explicitScopeKey || buildScopeKey({ repo: slug });
+  const targetScopeKey =
+    explicitScopeKey ||
+    buildScopeKey({
+      repo: slug,
+      ...(remoteParsed?.gitHost ? { gitHost: remoteParsed.gitHost } : {}),
+    });
   const parsedScope = parseScopeKey(targetScopeKey);
   if (!parsedScope) {
     throw makeHttpError(400, 'INVALID_SCOPE_KEY', `Invalid scopeKey "${targetScopeKey}"`);
@@ -343,11 +358,15 @@ function validateConnectPayload(cfg, payload) {
         `No matching GitHub account found for host "${parsedScope.gitHost}"`
       );
     }
+  } else if (targetAccountObj && normalizeGithubHost(targetAccountObj.host) !== 'github.com') {
+    throw makeHttpError(
+      400,
+      'SCOPE_CONFLICT',
+      `GitHub account "${targetAccountObj.id}" host "${normalizeGithubHost(targetAccountObj.host)}" conflicts with "github.com"`
+    );
   }
 
-  const hasExplicitAccountOrScope = Boolean(
-    cleanAccountId || rawScopeKey || parseGitRemoteUrl(String(checked.data.repo || '').trim())
-  );
+  const hasExplicitAccountOrScope = Boolean(cleanAccountId || rawScopeKey);
 
   return { slug, targetScopeKey, parsedScope, targetAccountId, hasExplicitAccountOrScope };
 }
@@ -376,12 +395,8 @@ function checkConnectAmbiguityAndExisting(cfg, { slug, targetScopeKey, hasExplic
 function stripSensitiveUnitFields(unitObj) {
   if (!isPlainObject(unitObj)) return unitObj;
   const next = { ...unitObj };
-  for (const key of ['nodeId', 'hostId', 'conversationId', 'playbookPath', 'promptTemplate', 'localPath', 'hostProjectId', 'humanChannel']) {
-    delete next[key];
-  }
-  if (Array.isArray(next.poolMembers)) {
-    next.poolMembers = next.poolMembers.map((m) => stripSensitiveUnitFields(m));
-  }
+  for (const key of STRIPPED_UNIT_FIELDS) delete next[key];
+  if (Array.isArray(next.poolMembers)) next.poolMembers = next.poolMembers.map((m) => stripSensitiveUnitFields(m));
   return next;
 }
 
@@ -551,18 +566,8 @@ async function probeRemoteFactoryConfig({
 }
 
 function buildConnectResponse({
-  conn,
-  db,
-  configPath,
-  ctx,
-  targetScopeKey,
-  instanceBootId,
-  centerHostId,
-  getLivenessSnapshot,
-  alreadyConfigured,
-  mode,
-  factoryProbeError,
-  importedIds = [],
+  conn, db, configPath, ctx, targetScopeKey, instanceBootId, centerHostId,
+  getLivenessSnapshot, alreadyConfigured, mode, factoryProbeError, importedIds = [],
 }) {
   const nowMs = Date.now();
   const connOrDb = db || conn;
@@ -620,17 +625,8 @@ function buildConnectResponse({
  */
 export function registerControlRepoRoutes(
   routeTable,
-  {
-    conn,
-    db = null,
-    events,
-    configPath = '',
-    instanceBootId,
-    centerHostId = '',
-    getLivenessSnapshot = null,
-    listAccessibleReposFn = listAccessibleRepos,
-    fetchRemoteFactoryConfigFn = fetchRemoteFactoryConfig,
-  }
+  { conn, db = null, events, configPath = '', instanceBootId, centerHostId = '', getLivenessSnapshot = null,
+    listAccessibleReposFn = listAccessibleRepos, fetchRemoteFactoryConfigFn = fetchRemoteFactoryConfig }
 ) {
   routeTable.set('POST /v1/github/repos', {
     authMode: 'envelope',
@@ -641,6 +637,16 @@ export function registerControlRepoRoutes(
         const { limit, effectiveAccountId } = resolveGithubReposRequest(cfg, ctx.json);
         const { secretsPath } = resolveControlPaths(configPath);
 
+        let capturedExecErr = null;
+        const execFn = async (...args) => {
+          try {
+            return await defaultExecFn(...args);
+          } catch (execErr) {
+            capturedExecErr = execErr;
+            throw execErr;
+          }
+        };
+
         let reposRaw;
         try {
           reposRaw = await withBudgetTimeout(
@@ -648,13 +654,14 @@ export function registerControlRepoRoutes(
               limit,
               configPath,
               secretsPath,
+              execFn,
               ...(effectiveAccountId ? { accountId: effectiveAccountId } : {}),
             }),
             GITHUB_REPOS_TIMEOUT_MS,
             () => makeHttpError(504, 'GH_TIMEOUT', 'GitHub repository listing timed out')
           );
         } catch (err) {
-          throw mapGithubReposError(err);
+          throw mapGithubReposError(err, capturedExecErr);
         }
 
         const extraPrefixes = collectProjectionPathPrefixes(conn, configPath, cfg);
@@ -680,48 +687,28 @@ export function registerControlRepoRoutes(
         const { slug, targetScopeKey, parsedScope, targetAccountId, hasExplicitAccountOrScope } =
           validateConnectPayload(currentCfg, ctx.json);
 
+        const replyConnect = (opts) =>
+          buildConnectResponse({
+            conn, db, configPath, ctx, targetScopeKey, instanceBootId, centerHostId, getLivenessSnapshot, ...opts,
+          });
+
         const existingPreCheck = checkConnectAmbiguityAndExisting(currentCfg, {
-          slug,
-          targetScopeKey,
-          hasExplicitAccountOrScope,
+          slug, targetScopeKey, hasExplicitAccountOrScope,
         });
         if (existingPreCheck) {
-          return buildConnectResponse({
-            conn,
-            db,
-            configPath,
-            ctx,
-            targetScopeKey,
-            instanceBootId,
-            centerHostId,
-            getLivenessSnapshot,
-            alreadyConfigured: true,
-            mode: 'existing',
-            factoryProbeError: '',
-          });
+          return replyConnect({ alreadyConfigured: true, mode: 'existing', factoryProbeError: '' });
         }
 
         const { secretsPath } = resolveControlPaths(configPath);
         const extraPrefixes = collectProjectionPathPrefixes(conn, configPath, currentCfg);
         const probe = await probeRemoteFactoryConfig({
-          slug,
-          targetScopeKey,
-          targetAccountId,
-          configPath,
-          secretsPath,
-          extraPrefixes,
-          fetchRemoteFactoryConfigFn,
+          slug, targetScopeKey, targetAccountId, configPath, secretsPath, extraPrefixes, fetchRemoteFactoryConfigFn,
         });
 
         const lockResult = await withConfigLock(
           () => {
             const latestCfg = loadControlConfigStrict(configPath);
-            const existingInLock = checkConnectAmbiguityAndExisting(latestCfg, {
-              slug,
-              targetScopeKey,
-              hasExplicitAccountOrScope,
-            });
-            if (existingInLock) {
+            if (checkConnectAmbiguityAndExisting(latestCfg, { slug, targetScopeKey, hasExplicitAccountOrScope })) {
               return { alreadyConfigured: true, importedIds: [] };
             }
 
@@ -776,15 +763,7 @@ export function registerControlRepoRoutes(
           events.publish({ type: 'scope_updated', data: { scopeKey: targetScopeKey, connected: true } });
         }
 
-        return buildConnectResponse({
-          conn,
-          db,
-          configPath,
-          ctx,
-          targetScopeKey,
-          instanceBootId,
-          centerHostId,
-          getLivenessSnapshot,
+        return replyConnect({
           alreadyConfigured: lockResult.alreadyConfigured,
           mode: probe.mode,
           factoryProbeError: probe.factoryProbeError,
