@@ -327,7 +327,7 @@ export function buildUnbindConfirmCopy(
 
   let cleanupPolicySummary = '';
   if (policy === 'keep') {
-    cleanupPolicySummary = '保留旧对话';
+    cleanupPolicySummary = '保留（不自动归档或删除）';
   } else if (cleanupCap === 'none') {
     cleanupPolicySummary = `策略：${policyWord}（需手动清理）`;
   } else if (cleanupCap === 'archive-only' && policy === 'delete') {
@@ -335,7 +335,7 @@ export function buildUnbindConfirmCopy(
   } else if (cleanupCap === '') {
     cleanupPolicySummary = `策略：${policyWord}（按宿主支持能力处理）`;
   } else {
-    cleanupPolicySummary = `策略：${policyWord}（解绑后将自动${policyWord}旧对话）`;
+    cleanupPolicySummary = `策略：${policyWord}（后续任务完成后自动${policyWord}）`;
   }
 
   return {

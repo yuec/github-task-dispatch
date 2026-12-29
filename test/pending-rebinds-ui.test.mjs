@@ -1849,7 +1849,10 @@ test('Issue #348 App E2E: non-Control unbind dialog, toast degradation, post-unb
   const dialogText = mounted.textOf(dialog);
   assert.match(dialogText, /codex/);
   assert.match(dialogText, /自动新开窗口/);
+  assert.match(dialogText, /清理策略/);
   assert.match(dialogText, /删除/);
+  assert.equal(dialogText.includes('旧对话清理'), false);
+  assert.equal(dialogText.includes('解绑后将自动'), false);
   assert.ok(dialogText.includes(CLEANUP_ARCHIVE_ONLY_DELETE_WARNING), `Expected archive-only warning in App dialog, got: ${dialogText}`);
   const confirmBtn = findButtonByText(mounted, '确认解绑', dialog);
   assert.ok(confirmBtn, 'Judge unbind dialog must keep 确认解绑');
@@ -1936,6 +1939,10 @@ test('Issue #348 App E2E: non-Control unbind dialog, toast degradation, post-unb
   )[0];
   const tcDialogText = mountedTc.textOf(tcDialog);
   assert.match(tcDialogText, /antigravity/);
+  assert.match(tcDialogText, /清理策略/);
+  assert.match(tcDialogText, /后续任务完成后自动删除/);
+  assert.equal(tcDialogText.includes('旧对话清理'), false);
+  assert.equal(tcDialogText.includes('解绑后将自动'), false);
   assert.equal(tcDialogText.includes(CLEANUP_NONE_WARNING), false, 'Thin Client must not borrow local deepseek-harness none warning');
   mountedTc.unmount();
 });

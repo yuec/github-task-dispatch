@@ -1860,6 +1860,13 @@ test('Issue #348 unit: buildUnbindConfirmCopy differentiates non-Control/pool Ce
     assert.match(text, /antigravity/);
     assert.match(text, /自动新开窗口/);
     assert.match(text, new RegExp(policyWord));
+    if (policy === 'keep') {
+      assert.match(text, /保留（不自动归档或删除）/);
+    } else {
+      assert.match(text, new RegExp(`后续任务完成后自动${policyWord}`));
+    }
+    assert.equal(text.includes('解绑后将自动'), false, `Non-Control unbind copy must not claim 解绑后将自动*: ${text}`);
+    assert.equal(text.includes('旧对话清理'), false);
     assert.equal(text.includes('待绑定'), false, `Non-Control unbind copy must not mention 待绑定: ${text}`);
     assert.equal(text.includes(CLEANUP_NONE_WARNING), false);
     assert.equal(text.includes(CLEANUP_ARCHIVE_ONLY_DELETE_WARNING), false);
@@ -1895,7 +1902,8 @@ test('Issue #348 unit: buildUnbindConfirmCopy differentiates non-Control/pool Ce
   assert.equal(poolCopy.controlWarning, '');
   assert.match(poolText, /antigravity/);
   assert.match(poolText, /自动新开窗口/);
-  assert.match(poolText, /归档/);
+  assert.match(poolText, /后续任务完成后自动归档/);
+  assert.equal(poolText.includes('解绑后将自动'), false, `Pool unbind copy must not claim 解绑后将自动*: ${poolText}`);
   assert.equal(poolText.includes(CLEANUP_ARCHIVE_ONLY_DELETE_WARNING), false);
   assert.equal(poolText.includes('待绑定'), false);
 
@@ -1921,7 +1929,8 @@ test('Issue #348 unit: buildUnbindConfirmCopy differentiates non-Control/pool Ce
       ephemeralSessionCleanup: 'keep',
     })
   );
-  assert.match(noneKeepText, /保留/);
+  assert.match(noneKeepText, /保留（不自动归档或删除）/);
+  assert.equal(noneKeepText.includes('解绑后将自动'), false);
   assert.equal(noneKeepText.includes(CLEANUP_NONE_WARNING), false);
 
   // 5. Center sessionCleanup === 'archive-only' with delete warns honestly

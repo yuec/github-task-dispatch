@@ -56,7 +56,7 @@ export function UnbindConfirmAlertDialog({
         }
       }}
     >
-      <AlertDialogContent>
+      <AlertDialogContent className="sm:max-w-md">
         <AlertDialogHeader>
           <AlertDialogTitle>{copy.title}</AlertDialogTitle>
           <AlertDialogDescription>{copy.description}</AlertDialogDescription>
@@ -91,7 +91,7 @@ export function UnbindConfirmAlertDialog({
               )}
               {copy.cleanupPolicySummary && (
                 <div className="flex items-center justify-between gap-2">
-                  <span className="shrink-0 text-muted-foreground">旧对话清理</span>
+                  <span className="shrink-0 text-muted-foreground">清理策略</span>
                   <span className="min-w-0 break-words text-right text-[11px] text-foreground">
                     {copy.cleanupPolicySummary}
                   </span>
