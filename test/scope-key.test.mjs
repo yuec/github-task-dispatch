@@ -487,8 +487,8 @@ test('AC-4: workspace.mjs parseGitRemoteUrl, detectWorkspaceRepo, and findLocalR
   }
 });
 
-test('AC-5: dispatch.db LATEST_SCHEMA_VERSION advances to 11 for Schema v11', () => {
-  assert.equal(LATEST_SCHEMA_VERSION, 11);
+test('AC-5: dispatch.db LATEST_SCHEMA_VERSION advances to 12 for Schema v12', () => {
+  assert.equal(LATEST_SCHEMA_VERSION, 12);
 });
 
 test('Rework regressions: fail-closed scopeKey filters, resolveSubscriptionScopeKey, remote URL trailing slash & http rejection', () => {
