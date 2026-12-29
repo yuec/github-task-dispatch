@@ -191,6 +191,12 @@ export function ThinClientPairCard({
   const [disconnectOpen, setDisconnectOpen] = React.useState(false);
   const pairingInputRef = React.useRef<HTMLInputElement | null>(null);
   const prevCenterRunningRef = React.useRef(isCenterRunning);
+  const prevIsThinClientRef = React.useRef(isThinClient);
+  const isRevokedOffline = isControlRevokedOfflineReason(offlineReason);
+  const prevRevokedOfflineRef = React.useRef(isRevokedOffline);
+  const showPairForm =
+    !isThinClient || editingPairCode || Boolean(pendingResume) || isRevokedOffline;
+  const actionDisabled = !canEditLocal || pairing || resuming || disconnecting;
 
   React.useEffect(() => {
     if (!open) {
@@ -205,11 +211,36 @@ export function ThinClientPairCard({
   }, [open]);
 
   React.useEffect(() => {
+    const prev = prevIsThinClientRef.current;
+    prevIsThinClientRef.current = isThinClient;
     if (!isThinClient) {
       setDisconnectOpen(false);
       setEditingPairCode(false);
     }
+    if (prev !== isThinClient) {
+      setPairingCode('');
+      setShowPairingCode(false);
+      setErrorMsg('');
+      setPendingResume(null);
+      setMissingReposConfirm(null);
+    }
   }, [isThinClient]);
+
+  React.useEffect(() => {
+    const prev = prevRevokedOfflineRef.current;
+    prevRevokedOfflineRef.current = isRevokedOffline;
+    if (prev && !isRevokedOffline) {
+      setEditingPairCode(false);
+    }
+  }, [isRevokedOffline]);
+
+  React.useEffect(() => {
+    if (!showPairForm) {
+      setPairingCode('');
+      setShowPairingCode(false);
+      setErrorMsg('');
+    }
+  }, [showPairForm]);
 
   React.useEffect(() => {
     if (open && editingPairCode) {
@@ -219,6 +250,9 @@ export function ThinClientPairCard({
 
   React.useEffect(() => {
     if (localCenterStartedSeq > 0) {
+      setPairingCode('');
+      setShowPairingCode(false);
+      setEditingPairCode(false);
       setPendingResume(null);
       setMissingReposConfirm(null);
     }
@@ -226,6 +260,9 @@ export function ThinClientPairCard({
 
   React.useEffect(() => {
     if (isCenterRunning && !prevCenterRunningRef.current) {
+      setPairingCode('');
+      setShowPairingCode(false);
+      setEditingPairCode(false);
       setPendingResume(null);
       setMissingReposConfirm(null);
     }
@@ -252,6 +289,7 @@ export function ThinClientPairCard({
   ) => {
     if (res?.pairingAccepted === true) {
       setPairingCode('');
+      setShowPairingCode(false);
       const nextResume = buildPendingResume(res, resumeFallback);
       if (nextResume) setPendingResume(nextResume);
     }
@@ -417,7 +455,12 @@ export function ThinClientPairCard({
         setErrorMsg(formatControlFailureMessage(res, '断开 Thin Client 失败'));
         return;
       }
+      setDisconnectOpen(false);
+      setEditingPairCode(false);
+      setPairingCode('');
+      setShowPairingCode(false);
       setPendingResume(null);
+      setMissingReposConfirm(null);
       onDisconnectSuccess();
       toast({ title: '已断开 Thin Client，返回单机模式' });
     } catch (err: any) {
@@ -428,11 +471,6 @@ export function ThinClientPairCard({
       if (mountedRef.current) setDisconnecting(false);
     }
   };
-
-  const isRevokedOffline = isControlRevokedOfflineReason(offlineReason);
-  const showPairForm =
-    !isThinClient || editingPairCode || Boolean(pendingResume) || isRevokedOffline;
-  const actionDisabled = !canEditLocal || pairing || resuming || disconnecting;
 
   const handleStartEditPairCode = () => {
     if (actionDisabled) return;
