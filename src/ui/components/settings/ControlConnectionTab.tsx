@@ -651,33 +651,35 @@ export function ControlConnectionTab({
         </div>
       )}
 
-      <ControlCenterCard
-        baseId={baseId}
-        open={open}
-        isOffline={isOffline}
-        isReadonly={isRemoteReadonly}
-        canEditLocalConnection={isLocalConnectionEditable}
-        isThinClient={isThinClient}
-        isCenterRunning={isCenterRunning}
-        controlRuntime={controlRuntime}
-        scope={scope}
-        scopeSyncHint={scopeSyncHint}
-        toggling={toggling}
-        errorMsg={serverErrorMsg}
-        pairedPeersCount={pairedPeersCount}
-        subscriptions={subscriptions}
-        inFlightRef={inFlightRef}
-        mountedRef={mountedRef}
-        openRef={openRef}
-        callUiTool={callUiTool}
-        onStateUpdated={onStateUpdated}
-        onScopeChange={handleScopeChange}
-        onExecuteToggleServer={executeToggleServer}
-        onClearServerError={() => setServerErrorMsg('')}
-        onSetServerError={setServerErrorMsg}
-        formatControlFailureMessage={formatControlFailureMessage}
-        formatShortFp={formatShortFp}
-      />
+      {(!isThinClient || isOffline) && (
+        <ControlCenterCard
+          baseId={baseId}
+          open={open}
+          isOffline={isOffline}
+          isReadonly={isRemoteReadonly}
+          canEditLocalConnection={isLocalConnectionEditable}
+          isThinClient={isThinClient}
+          isCenterRunning={isCenterRunning}
+          controlRuntime={controlRuntime}
+          scope={scope}
+          scopeSyncHint={scopeSyncHint}
+          toggling={toggling}
+          errorMsg={serverErrorMsg}
+          pairedPeersCount={pairedPeersCount}
+          subscriptions={subscriptions}
+          inFlightRef={inFlightRef}
+          mountedRef={mountedRef}
+          openRef={openRef}
+          callUiTool={callUiTool}
+          onStateUpdated={onStateUpdated}
+          onScopeChange={handleScopeChange}
+          onExecuteToggleServer={executeToggleServer}
+          onClearServerError={() => setServerErrorMsg('')}
+          onSetServerError={setServerErrorMsg}
+          formatControlFailureMessage={formatControlFailureMessage}
+          formatShortFp={formatShortFp}
+        />
+      )}
 
       <ThinClientPairCard
         baseId={baseId}
@@ -689,6 +691,8 @@ export function ControlConnectionTab({
         isCenterRunning={isCenterRunning}
         localCenterStartedSeq={localCenterStartedSeq}
         centerNodeId={centerNodeId}
+        expectedPubKeyFp={controlClient?.expectedPubKeyFp}
+        offlineReason={offlineReason}
         inFlightRef={inFlightRef}
         mountedRef={mountedRef}
         callUiTool={callUiTool}

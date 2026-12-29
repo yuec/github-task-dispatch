@@ -36,6 +36,10 @@ function findButtonsByText(m, textRe) {
   return m.findAll((n) => n.tag === 'button' && textRe.test(m.textOf(n)));
 }
 
+function findButtonByAriaLabel(m, label) {
+  return m.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === label)[0];
+}
+
 test('formatShortFp, validateControlConnectionDraft backward-compat & registryUrl, and validateControlServerDraft boundaries', async (t) => {
   const ui = await loadTabUi(t);
 
@@ -158,7 +162,8 @@ test('AC-1 & AC-7: single-host minimal layout, scope->host sync preserving port,
   assert.equal(toggleCall.args.port, 9443);
   assert.equal(updatedStates.length, 1);
 
-  // Switch to Thin Client mode and verify Card A start opens confirmation AlertDialog first
+  // Switch to online Thin Client mode -> ControlCenterCard is hidden (Issue #343 AC-1);
+  // switching to control_offline retains ControlCenterCard as offline escape hatch
   calls.length = 0;
   m.update({
     open: true,
@@ -173,10 +178,24 @@ test('AC-1 & AC-7: single-host minimal layout, scope->host sync preserving port,
     onStateUpdated: () => {},
   });
   assert.match(m.textOf(), /已接入 Thin Client/);
+  assert.equal(findButtonByText(m, /一键启动 Control 中心/), undefined, 'Online Thin Client must hide ControlCenterCard');
+  assert.equal(/作为 Control 中心（本端托管）/.test(m.textOf()), false);
+
+  m.update({
+    open: true,
+    controlMode: 'thin-client',
+    connectionState: 'control_offline',
+    readonlySnapshot: true,
+    controlServer: { enabled: false, host: '127.0.0.1', port: 0, displayName: '' },
+    controlRuntime: null,
+    callUiTool: async (name, args) => {
+      calls.push({ name, args });
+      return { ok: true };
+    },
+    onStateUpdated: () => {},
+  });
+  assert.match(m.textOf(), /作为 Control 中心（本端托管）/);
   m.clickElement(findButtonByText(m, /一键启动 Control 中心/));
-  assert.equal(calls.some((c) => c.name === 'ui_control_server_toggle'), false, 'Must wait for confirmation before disconnecting Thin Client');
-  assert.match(m.textOf(), /确认切换为本机 Control 中心/);
-  m.clickElement(findButtonByText(m, /确认断开并启动/));
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(calls.some((c) => c.name === 'ui_control_server_toggle' && c.args.enabled === true), true);
   m.unmount();
@@ -569,8 +588,8 @@ test('AC-4, AC-5 & AC-6: control_offline lock, Thin Client forbids DB actions, d
   assert.match(offlineMount.textOf(), /control_offline \(只读\)/);
   const recheckBtn = findButtonByText(offlineMount, /重新检测/);
   assert.equal(Boolean(recheckBtn.props.disabled), false, '重新检测 must stay enabled in control_offline');
-  assert.equal(offlineMount.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0].props.disabled, true);
-  assert.equal(findButtonByText(offlineMount, /一键配对并接入/).props.disabled, true);
+  assert.equal(findButtonByAriaLabel(offlineMount, '修改配对码').props.disabled, true);
+  assert.equal(findButtonByAriaLabel(offlineMount, '断开 Thin Client').props.disabled, true);
   assert.equal(offlineMount.findAll((n) => n.tag === 'button' && String(n.props?.id || '').endsWith('-center-scope'))[0].props.disabled, true);
   assert.equal(findButtonByText(offlineMount, /一键启动 Control 中心/).props.disabled, true);
   offlineMount.clickElement(findButtonByText(offlineMount, /高级自定义网络配置/));
@@ -604,7 +623,7 @@ test('AC-4, AC-5 & AC-6: control_offline lock, Thin Client forbids DB actions, d
   assert.equal(calls.length, 0, 'Online Thin Client must never call ui_control_peers_list even if controlRuntime exists');
   assert.equal(findButtonsByText(thinMount, /生成配对码/).length, 0);
 
-  thinMount.clickElement(findButtonByText(thinMount, /断开并返回单机/));
+  thinMount.clickElement(findButtonByAriaLabel(thinMount, '断开 Thin Client'));
   thinMount.clickElement(findButtonByText(thinMount, /确认断开/));
   await new Promise((r) => setTimeout(r, 15));
   const disconnectCall = calls.find((c) => c.name === 'ui_save_config');
@@ -746,7 +765,7 @@ test('AC-4, AC-6 & AC-8: 4s polling dirty-draft protection, double-click mutex, 
   thinClearMount.clickElement(findButtonByText(thinClearMount, /高级自定义网络配置/));
   thinClearMount.changeValue(thinClearMount.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith('-manual-url'))[0], '');
   thinClearMount.changeValue(thinClearMount.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith('-pub-fp'))[0], '');
-  thinClearMount.submitForm(thinClearMount.findAll((n) => n.tag === 'form')[1]);
+  thinClearMount.submitForm(thinClearMount.findAll((n) => n.tag === 'form')[0]);
   assert.equal(clearCalls.length, 0);
   assert.match(thinClearMount.textOf(), /确认清空 Thin Client 连接配置/);
   assert.match(thinClearMount.textOf(), /断开并返回单机/);
@@ -1259,6 +1278,7 @@ test('Issue #327 AC-1..AC-3: SettingsDialog connection badge, ControlCenterCard 
     }
   );
   t.after(() => repairMount.unmount());
+  repairMount.clickElement(findButtonByAriaLabel(repairMount, '修改配对码'));
   repairMount.changeValue(repairMount.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
   repairMount.submitForm(repairMount.findAll((n) => n.tag === 'form')[0]);
   await new Promise((r) => setTimeout(r, 15));
@@ -1339,7 +1359,7 @@ test('Issue #329 (AC-2 & AC-3): clean user-facing copy in connection tab, advanc
   );
   t.after(() => tcMount.unmount());
   assert.match(tcMount.textOf(), /全局宿主配对，一次接入覆盖 Center 全部托管仓库；各仓库数据仍按 scopeKey 严格隔离/);
-  tcMount.clickElement(findButtonByText(tcMount, /断开并返回单机/));
+  tcMount.clickElement(findButtonByAriaLabel(tcMount, '断开 Thin Client'));
   const disconnectDialogText = tcMount.textOf();
   assert.match(disconnectDialogText, /保留局域网自动发现模式与已保存的 Registry 地址/);
   assert.equal(disconnectDialogText.includes('discoveryMode'), false);
@@ -1603,6 +1623,7 @@ test('Issue #331 AC-1..AC-4: ThinClientPairCard pendingResume retry, cancel-afte
   );
   t.after(() => m2.unmount());
 
+  m2.clickElement(findButtonByAriaLabel(m2, '修改配对码'));
   m2.changeValue(m2.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
   m2.submitForm(m2.findAll((n) => n.tag === 'form')[0]);
   await new Promise((r) => setTimeout(r, 15));
@@ -1964,4 +1985,167 @@ test('Issue #332 AC-3: SettingsDialog & ControlCenterCard display sanitized affe
   await new Promise((r) => setTimeout(r, 20));
   dlg.settle();
   assert.match(dlg.textOf(), /saltEpoch 5/);
+});
+
+test('Issue #343 AC-1..AC-3: online Thin Client hides ControlCenterCard, collapses pairing input to sanitized summary with edit/cancel/disconnect icons, and auto-expands on PEER_REVOKED', async (t) => {
+  const ui = await loadTabUi(t);
+  const calls = [];
+  const baseThinClientProps = {
+    open: true,
+    controlMode: 'thin-client',
+    connectionState: 'online',
+    readonlySnapshot: false,
+    centerNodeId: 'node:7c1a9b2e3d4f5061',
+    controlClient: {
+      discoveryMode: 'manual',
+      manualUrl: 'https://192.168.1.10:49889',
+      expectedPubKeyFp: FAKE_FP,
+      registryUrl: '',
+    },
+    callUiTool: async (name, args) => {
+      calls.push({ name, args });
+      if (name === 'ui_control_pair_accept') {
+        return {
+          ok: true,
+          url: 'https://192.168.1.25:49889',
+          pubKeyFp: FAKE_FP,
+          state: {
+            controlMode: 'thin-client',
+            connectionState: 'online',
+            centerNodeId: 'node:8888777766665555',
+            config: {
+              repos: [],
+              subscriptions: [],
+              dispatchEnabled: false,
+              controlClient: {
+                discoveryMode: 'manual',
+                manualUrl: 'https://192.168.1.25:49889',
+                expectedPubKeyFp: FAKE_FP,
+                registryUrl: '',
+              },
+            },
+          },
+        };
+      }
+      return { ok: true };
+    },
+    onStateUpdated: () => {},
+  };
+
+  // AC-1 + AC-2: Online Thin Client hides ControlCenterCard, hides empty pairing input & disabled submit,
+  // and renders sanitized summary row with 修改 / 断开 icon buttons
+  const m = mountTab(ui, baseThinClientProps);
+  t.after(() => m.unmount());
+
+  const onlineText = m.textOf();
+  assert.equal(/作为 Control 中心（本端托管）/.test(onlineText), false, 'Online Thin Client must hide ControlCenterCard');
+  assert.equal(findButtonByText(m, /一键启动 Control 中心/), undefined);
+  assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.type === 'password').length, 0, 'Online paired state must hide pairing input by default');
+  assert.equal(findButtonByText(m, /一键配对并接入/), undefined, 'Online paired state must hide disabled submit button');
+  assert.equal(/gtd-pair:\/\/v1\//.test(onlineText), false, 'Summary must never contain any pairing code secret');
+
+  assert.match(onlineText, /gtd-pair:\/\/已生效/);
+  assert.match(onlineText, /Center: node:7c1\.\.\.4f5061/);
+  assert.match(onlineText, /指纹: a1b2c3d4\.\.\.b2c3d4/);
+  // Order check: summary row precedes advanced configuration section
+  assert.ok(onlineText.indexOf('gtd-pair://已生效') < onlineText.indexOf('高级自定义网络配置'));
+
+  const editBtn = findButtonByAriaLabel(m, '修改配对码');
+  const disconnectIconBtn = findButtonByAriaLabel(m, '断开 Thin Client');
+  assert.ok(editBtn && !editBtn.props.disabled);
+  assert.equal(editBtn.props.title, '修改配对码');
+  assert.ok(disconnectIconBtn && !disconnectIconBtn.props.disabled);
+  assert.equal(disconnectIconBtn.props.title, '断开 Thin Client');
+  assert.equal(findButtonByAriaLabel(m, '取消修改配对码'), undefined);
+
+  // Boundary: empty expectedPubKeyFp omits 指纹: label without crashing
+  m.update({
+    ...baseThinClientProps,
+    controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '', registryUrl: '' },
+  });
+  assert.equal(/指纹:/.test(m.textOf()), false);
+  m.update(baseThinClientProps);
+
+  // AC-3: Clicking 修改 expands pairing input + 取消 icon; typing dirty code + error then clicking 取消
+  // clears input & error and collapses cleanly without calling callUiTool
+  m.clickElement(findButtonByAriaLabel(m, '修改配对码'));
+  assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.type === 'password').length, 1);
+  assert.ok(findButtonByText(m, /一键配对并接入/));
+  const cancelEditBtn = findButtonByAriaLabel(m, '取消修改配对码');
+  assert.ok(cancelEditBtn && !cancelEditBtn.props.disabled);
+  assert.equal(cancelEditBtn.props.title, '取消修改配对码');
+
+  m.changeValue(m.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], 'invalid-code');
+  m.submitForm(m.findAll((n) => n.tag === 'form')[0]);
+  await new Promise((r) => setTimeout(r, 10));
+  m.settle();
+  assert.match(m.textOf(), /必须以 gtd-pair:\/\/v1\/ 开头/);
+
+  m.clickElement(findButtonByAriaLabel(m, '取消修改配对码'));
+  assert.equal(calls.length, 0, 'Canceling edit must not call RPC or disturb active connection');
+  assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.type === 'password').length, 0);
+  assert.equal(/必须以 gtd-pair:\/\/v1\/ 开头/.test(m.textOf()), false);
+  assert.match(m.textOf(), /gtd-pair:\/\/已生效/);
+
+  // Re-opening 修改 starts with empty input and no stale error
+  m.clickElement(findButtonByAriaLabel(m, '修改配对码'));
+  const reopenedInput = m.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0];
+  assert.equal(reopenedInput.props.value, '');
+
+  // AC-3: Re-pairing success resets editingPairCode=false, collapses back to summary, and clears pairingCode
+  m.changeValue(reopenedInput, FAKE_PAIR_CODE);
+  m.submitForm(m.findAll((n) => n.tag === 'form')[0]);
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.equal(calls.some((c) => c.name === 'ui_control_pair_accept' && c.args.pairingCode === FAKE_PAIR_CODE), true);
+  assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.type === 'password').length, 0);
+  assert.match(m.textOf(), /gtd-pair:\/\/已生效/);
+  assert.equal(m.textOf().includes(FAKE_PAIR_CODE), false);
+
+  // AC-3: Clicking 断开 icon opens existing disconnect confirmation AlertDialog
+  m.clickElement(findButtonByAriaLabel(m, '断开 Thin Client'));
+  assert.match(m.textOf(), /确认断开并返回单机模式？/);
+  m.clickElement(findButtonByText(m, /^取消$/));
+  assert.equal(/确认断开并返回单机模式？/.test(m.textOf()), false);
+
+  // Boundary: explicit readonly=true disables 修改 & 断开 icons
+  m.update({ ...baseThinClientProps, readonly: true });
+  assert.equal(findButtonByAriaLabel(m, '修改配对码').props.disabled, true);
+  assert.equal(findButtonByAriaLabel(m, '断开 Thin Client').props.disabled, true);
+
+  // AC-1 & AC-2: PEER_REVOKED offline state retains ControlCenterCard AND auto-expands pairing input
+  for (const revokedCode of ['PEER_REVOKED', 'NODE_NOT_PAIRED', 'FORBIDDEN', 'SALT_EPOCH_MISMATCH']) {
+    m.update({
+      ...baseThinClientProps,
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      offlineReason: revokedCode,
+    });
+    const revokedText = m.textOf();
+    assert.match(revokedText, /作为 Control 中心（本端托管）/, `${revokedCode} must retain ControlCenterCard escape hatch`);
+    assert.equal(Boolean(findButtonByText(m, /一键启动 Control 中心/)?.props?.disabled), false);
+    assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.type === 'password').length, 1, `${revokedCode} must auto-expand pairing input`);
+    assert.ok(findButtonByText(m, /一键配对并接入/));
+    assert.equal(/gtd-pair:\/\/已生效/.test(revokedText), false);
+    assert.equal(findButtonByAriaLabel(m, '取消修改配对码'), undefined);
+    // Order assertion: ControlCenterCard precedes ThinClientPairCard
+    assert.ok(revokedText.indexOf('作为 Control 中心（本端托管）') < revokedText.indexOf('接入其他 Control（Thin Client）'));
+  }
+
+  // AC-1: Standalone mode (!isThinClient) renders ControlCenterCard BEFORE ThinClientPairCard with input directly visible
+  m.update({
+    ...baseThinClientProps,
+    controlMode: 'control',
+    connectionState: 'online',
+    readonlySnapshot: false,
+    offlineReason: '',
+    centerNodeId: '',
+  });
+  const standaloneText = m.textOf();
+  assert.match(standaloneText, /作为 Control 中心（本端托管）/);
+  assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.type === 'password').length, 1);
+  assert.equal(findButtonByAriaLabel(m, '修改配对码'), undefined);
+  assert.equal(findButtonByAriaLabel(m, '断开 Thin Client'), undefined);
+  assert.equal(findButtonByAriaLabel(m, '取消修改配对码'), undefined);
+  assert.ok(standaloneText.indexOf('作为 Control 中心（本端托管）') < standaloneText.indexOf('接入其他 Control（Thin Client）'));
 });
