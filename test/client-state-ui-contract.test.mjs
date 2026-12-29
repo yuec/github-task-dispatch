@@ -7,10 +7,18 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import esbuild from 'esbuild';
 import { buildClientUiState, saveThinClientConfigPatch } from '../src/server/client-state.mjs';
+import {
+  buildClientSnapshotState,
+  buildPublicDirectory,
+  createInitialClientState,
+  createInitialDirectoryState,
+  extractDirectoryPayload,
+} from '../src/client/control-client-state.mjs';
 import { registerControlActions } from '../src/server/actions/control.mjs';
 import { createControlServer } from '../src/control/server.mjs';
 import { loadOrCreateNodeIdentity } from '../src/shared/cluster/identity.mjs';
 import { createPairingVoucher, encodePairingCode } from '../src/shared/cluster/pairing.mjs';
+import { DEFAULT_EPHEMERAL_SESSION_CLEANUP } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 import { getHostAdapter } from '../src/shared/hosts/index.mjs';
 import { createRadixInlineStubPlugin, PROJECT_ROOT } from './helpers/host-target-ui-harness.mjs';
@@ -2122,4 +2130,67 @@ test('Issue #324 App integration: PEER_REVOKED thin_client_offline renders revok
     appMount.findAll((n) => n.tag === 'button' && /前往连接诊断/.test(appMount.textOf(n))).length,
     0
   );
+});
+
+test('Issue #347: control-client-state and buildClientUiState propagate normalized ephemeralSessionCleanup without stale local fallback', () => {
+  const initDir = createInitialDirectoryState();
+  assert.equal(initDir.ephemeralSessionCleanup, DEFAULT_EPHEMERAL_SESSION_CLEANUP);
+
+  const bareDir = extractDirectoryPayload(
+    {
+      directoryHash: 'hash-dir-1',
+      configuredScopeKeys: ['github.com|default|acme/alpha'],
+      repos: [{ id: 'r1', scopeKey: 'github.com|default|acme/alpha', repo: 'acme/alpha', enabled: true }],
+      dispatchEnabled: true,
+      pollIntervalSec: 30,
+      channelPollIntervalSec: 3,
+      ephemeralSessionCleanup: ' DELETE ',
+      channelAccounts: [],
+      githubAccounts: [],
+    },
+    initDir,
+    { isBare: true }
+  );
+  assert.equal(bareDir.ephemeralSessionCleanup, 'delete');
+
+  // Scoped payload with changed hash must preserve previous bare ephemeralSessionCleanup until bare refresh completes
+  const scopedMismatch = extractDirectoryPayload(
+    {
+      directoryHash: 'hash-dir-2',
+      ephemeralSessionCleanup: 'keep',
+      configuredScopeKeys: ['github.com|default|acme/alpha'],
+      repos: [{ id: 'r1', scopeKey: 'github.com|default|acme/alpha', repo: 'acme/alpha', enabled: true }],
+    },
+    bareDir,
+    { isBare: false }
+  );
+  assert.equal(scopedMismatch.ephemeralSessionCleanup, 'delete');
+
+  const pubDir = buildPublicDirectory(bareDir);
+  assert.equal(pubDir.ephemeralSessionCleanup, 'delete');
+
+  const snapshot = buildClientSnapshotState({
+    state: createInitialClientState('node:0123456789abcdef'),
+    directory: bareDir,
+    scope: { scopeKey: 'github.com|default|acme/alpha', subscriptions: [] },
+    activeScopeKey: 'github.com|default|acme/alpha',
+    localNodeId: 'node:fedcba9876543210',
+  });
+  assert.equal(snapshot.directory.ephemeralSessionCleanup, 'delete');
+  assert.equal(snapshot.config.ephemeralSessionCleanup, 'delete');
+
+  const uiState = buildClientUiState({
+    clientState: { ...snapshot, connectionState: 'online' },
+    cfg: { ephemeralSessionCleanup: 'keep', controlClient: { manualUrl: 'https://127.0.0.1:9999' } },
+    hostAdapter: getHostAdapter('codex'),
+  });
+  assert.equal(uiState.config.ephemeralSessionCleanup, 'delete', 'must project authoritative Center policy and ignore stale local cfg');
+
+  // Cold offline state without Center snapshot must default rather than leaking local cfg
+  const coldUi = buildClientUiState({
+    clientState: { connectionState: 'control_offline' },
+    cfg: { ephemeralSessionCleanup: 'delete', controlClient: { manualUrl: 'https://127.0.0.1:9999' } },
+    hostAdapter: getHostAdapter('codex'),
+  });
+  assert.equal(coldUi.config.ephemeralSessionCleanup, DEFAULT_EPHEMERAL_SESSION_CLEANUP);
 });

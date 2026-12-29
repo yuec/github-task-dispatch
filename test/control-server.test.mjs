@@ -378,6 +378,7 @@ test('control-server: health, pairing, signed state, cluster salt, and extensibl
     dispatchEnabled: false,
     pollIntervalSec: 30,
     channelPollIntervalSec: 3,
+    ephemeralSessionCleanup: 'archive',
     channelProviders: listChannelProviders(),
     channelAccounts: [],
     channelAccountAvatars: {},

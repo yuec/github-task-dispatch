@@ -21,6 +21,66 @@ function normalizeConvId(raw) {
 }
 
 /**
+ * Determine whether an unbind targets a `Control` subscription (non-pool),
+ * which reverts to empty `per-role` and keeps the reply-window gate active.
+ */
+export function isControlUnbind(sub, member, windowMode) {
+  return Boolean(!member && sub?.role === 'control' && cleanStr(windowMode) === 'unbind');
+}
+
+/**
+ * Determine whether an unbind targets a pool member or a non-Control `per-role`/`ephemeral`
+ * subscription, resetting it to Center-owned `ephemeral`. Never converts `active-pane`/`notify-only`.
+ */
+export function isResetToCenterEphemeralUnbind(sub, member, windowMode) {
+  return Boolean(
+    cleanStr(windowMode) === 'unbind' &&
+      (Boolean(member) ||
+        (sub && sub.role !== 'control' && (sub.routeMode === 'per-role' || sub.routeMode === 'ephemeral')))
+  );
+}
+
+/**
+ * Resolve the target `(nodeId, hostId)` scope for an ephemeral unbind reset.
+ * Standalone mode (`!centerNodeId`) clears both `nodeId` and `hostId`.
+ */
+export function resolveUnbindResetScope({ centerNodeId = '', centerHostId = '' } = {}) {
+  const cleanCenterNodeId = cleanStr(centerNodeId);
+  const hasCenter = Boolean(cleanCenterNodeId);
+  return {
+    nodeId: hasCenter ? cleanCenterNodeId : '',
+    hostId: hasCenter ? cleanStr(centerHostId) : '',
+  };
+}
+
+/**
+ * Resolve pre-mutation unbind classification (`ctrlUnbind`, `resetEphemeralUnbind`, `resetScope`)
+ * for a subscription or pool member.
+ */
+export function resolveUnbindModeState(sub, member, windowMode, { centerNodeId = '', centerHostId = '' } = {}) {
+  const ctrlUnbind = isControlUnbind(sub, member, windowMode);
+  const resetEphemeralUnbind = isResetToCenterEphemeralUnbind(sub, member, windowMode);
+  const resetScope = resetEphemeralUnbind ? resolveUnbindResetScope({ centerNodeId, centerHostId }) : null;
+  return { ctrlUnbind, resetEphemeralUnbind, resetScope };
+}
+
+/**
+ * Look up the pre-mutation `(sub, member)` in `cfg` and resolve unbind classification.
+ */
+export function resolvePreBindUnbindState(cfg, subscriptionId, memberId, windowMode, centerScope = {}) {
+  const cleanSubArg = cleanStr(subscriptionId);
+  const cleanMemberArg = cleanStr(memberId);
+  const preSub = (cfg?.subscriptions || []).find((s) => s.id === cleanSubArg) || null;
+  const preMember =
+    preSub && (cleanMemberArg || preSub.routeMode === 'pool')
+      ? (preSub.poolMembers || []).find(
+          (m) => m.memberId === cleanMemberArg || m.unit?.toLowerCase() === cleanMemberArg.toLowerCase()
+        ) || null
+      : null;
+  return resolveUnbindModeState(preSub, preMember, windowMode, centerScope);
+}
+
+/**
  * Extract the non-secret allowlist fields attached to a `ROLE_ALREADY_BOUND` error/body.
  */
 export function pickRoleGuardErrorFields(source) {

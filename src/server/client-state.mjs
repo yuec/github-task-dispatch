@@ -1,7 +1,7 @@
 import { getPluginVersion, buildHostInfo } from '../shared/operations.mjs';
 import { getToolchainStatus } from '../shared/paths.mjs';
 import { getDefaultHostRegistry, listHostAdapters } from '../shared/hosts/index.mjs';
-import { applyGlobalConfigPatch, loadConfig, saveConfig, withConfigLock } from '../shared/config.mjs';
+import { applyGlobalConfigPatch, loadConfig, resolveEphemeralSessionCleanup, saveConfig, withConfigLock } from '../shared/config.mjs';
 import { listChannelProviders } from '../shared/channels/index.mjs';
 
 const ALLOWED_THIN_CLIENT_CONFIG_KEYS = new Set(['controlClient', 'controlServer']);
@@ -133,6 +133,11 @@ export function buildClientUiState({
     authConfig.channelPollIntervalSec ??
     cs.channelPollIntervalSec ??
     snapshot.channelPollIntervalSec;
+  const rawEphemeralSessionCleanup =
+    directory.ephemeralSessionCleanup ??
+    authConfig.ephemeralSessionCleanup ??
+    cs.ephemeralSessionCleanup ??
+    snapshot.ephemeralSessionCleanup;
 
   const config = {
     ...authConfig,
@@ -141,6 +146,7 @@ export function buildClientUiState({
     dispatchEnabled: Boolean(rawDispatchEnabled),
     pollIntervalSec: Number(rawPollInterval ?? 60),
     channelPollIntervalSec: Number(rawChannelPollInterval ?? 3),
+    ephemeralSessionCleanup: resolveEphemeralSessionCleanup(rawEphemeralSessionCleanup),
     githubAccounts,
     channelAccounts,
     controlClient: localControlClient,

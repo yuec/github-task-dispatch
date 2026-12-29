@@ -18,7 +18,12 @@ import { emitHandshakeSignal } from './handshake-events.mjs';
 import { getConfigPath } from './paths.mjs';
 import { resolveSubscriptionScopeKey } from './scope-key.mjs';
 import { isBindingTargetBusy, resolveConn } from './pending-rebinds-busy.mjs';
-import { isControlProtectedFromActor, sanitizePendingRebindRecord } from './role-bind-guard.mjs';
+import {
+  isControlProtectedFromActor,
+  resolvePreBindUnbindState,
+  resolveUnbindModeState,
+  sanitizePendingRebindRecord,
+} from './role-bind-guard.mjs';
 import {
   normalizeHostAdapter,
   recordBindEvent,
@@ -368,14 +373,18 @@ export function computeNormalizedBindTarget({
   const rawNodeArg = nodeId !== undefined && nodeId !== null ? String(nodeId).trim() : undefined;
   const rawHostArg = hostId !== undefined && hostId !== null ? String(hostId).trim() : undefined;
 
-  const isPerRoleUnbind = Boolean(
-    !existingMember && existingSub?.routeMode === 'per-role' && effectiveWindowMode === 'unbind'
-  );
+  const { ctrlUnbind, resetScope } = resolveUnbindModeState(existingSub, existingMember, effectiveWindowMode, {
+    centerNodeId: cleanCenterNodeId, centerHostId: cleanCenterHostId,
+  });
   let targetNodeId = '';
   let targetHostId = '';
   let bindScopePatch = {};
-  if (isPerRoleUnbind) {
+  if (ctrlUnbind) {
     bindScopePatch = { nodeId: '', hostId: '' };
+  } else if (resetScope) {
+    targetNodeId = resetScope.nodeId;
+    targetHostId = resetScope.hostId;
+    bindScopePatch = { nodeId: resetScope.nodeId, hostId: resetScope.hostId };
   } else if (effectiveWindowMode === 'bound') {
     const incomingNode = rawNodeArg !== undefined ? rawNodeArg : cleanSenderNodeId;
     targetNodeId = incomingNode || cleanCenterNodeId;
@@ -443,27 +452,23 @@ export function computeNormalizedBindTarget({
     !rawHostArg ||
     targetHostId.toLowerCase() === curNormHostId.toLowerCase();
 
+  const rawCurNodeId = String((existingMember ? existingMember.nodeId : existingSub.nodeId) || '').trim();
+  const rawCurHostId = String((existingMember ? existingMember.hostId : existingSub.hostId) || '').trim();
   let isNoop = false;
-  if (isPerRoleUnbind) {
+  if (ctrlUnbind) {
+    isNoop = !curIsEphemeral && curConvId === '' && !currentScope.nodeId && !currentScope.hostId && modelMatches && fallbackMatches;
+  } else if (resetScope) {
     isNoop =
-      !curIsEphemeral &&
-      curConvId === '' &&
-      !currentScope.nodeId &&
-      !currentScope.hostId &&
-      modelMatches &&
-      fallbackMatches;
+      curIsEphemeral && curConvId === '' && rawCurNodeId === resetScope.nodeId &&
+      rawCurHostId.toLowerCase() === resetScope.hostId.toLowerCase() && modelMatches && fallbackMatches;
   } else if (effectiveWindowMode === 'unbind') {
     isNoop = !curIsEphemeral && curConvId === '' && clearHostMatches && modelMatches && fallbackMatches;
   } else if (effectiveWindowMode === 'ephemeral') {
     isNoop = curIsEphemeral && curConvId === '' && clearHostMatches && modelMatches && fallbackMatches;
   } else {
     isNoop =
-      !curIsEphemeral &&
-      curConvId === cleanConvId &&
-      targetNodeId === curNormNodeId &&
-      targetHostId.toLowerCase() === curNormHostId.toLowerCase() &&
-      modelMatches &&
-      fallbackMatches;
+      !curIsEphemeral && curConvId === cleanConvId && targetNodeId === curNormNodeId &&
+      targetHostId.toLowerCase() === curNormHostId.toLowerCase() && modelMatches && fallbackMatches;
   }
 
   return {
@@ -534,29 +539,27 @@ export function commitBindConfigAndKv({
   displacedBusyChecks = [], beforeCommitInTx = null, cleanNonce = '', nonceOwnerNodeId = '',
   omitWorkspaceFields = true, lockNowMs = Date.now(),
 }) {
+  const { ctrlUnbind, resetScope } = resolvePreBindUnbindState(
+    currentCfg, subscriptionId, memberId, windowMode, { centerNodeId: cleanCenterNodeId, centerHostId: cleanCenterHostId }
+  );
   const nextBound = bindConversation(currentCfg, {
-    subscriptionId,
-    memberId,
-    conversationId,
-    windowMode,
+    subscriptionId, memberId, conversationId, windowMode,
     ...(model !== undefined ? { model } : {}),
     ...(Array.isArray(fallbackModels) ? { fallbackModels } : {}),
     ...(hostProjectId ? { hostProjectId } : {}),
-    ...scopePatch,
-    centerNodeId: cleanCenterNodeId,
-    centerHostId: cleanCenterHostId,
-    callerNodeId,
+    ...scopePatch, centerNodeId: cleanCenterNodeId, centerHostId: cleanCenterHostId, callerNodeId,
   });
   const resolvedMemberId = nextBound.member?.memberId || '';
-  const isPerRoleUnbind = Boolean(
-    !resolvedMemberId && nextBound.subscription.routeMode === 'per-role' && windowMode === 'unbind'
-  );
-  const effectiveHostId = isPerRoleUnbind
+  const effectiveHostId = ctrlUnbind
     ? ''
-    : nextBound.member?.hostId || nextBound.subscription.hostId || fallbackHostId || cleanCenterHostId || '';
-  const effectiveNodeId = isPerRoleUnbind
+    : resetScope
+      ? resetScope.hostId
+      : nextBound.member?.hostId || nextBound.subscription.hostId || fallbackHostId || cleanCenterHostId || '';
+  const effectiveNodeId = ctrlUnbind
     ? ''
-    : nextBound.member?.nodeId || nextBound.subscription.nodeId || fallbackNodeId || cleanCenterNodeId;
+    : resetScope
+      ? resetScope.nodeId
+      : nextBound.member?.nodeId || nextBound.subscription.nodeId || fallbackNodeId || cleanCenterNodeId;
   const effectiveWindowMode =
     windowMode === 'unbind' ? 'unbind' : nextBound.member?.windowMode || nextBound.subscription.routeMode;
   const bucketKey = buildPendingRebindBucketKey(nextBound.subscription.id, resolvedMemberId);
@@ -597,7 +600,7 @@ export function commitBindConfigAndKv({
         txSetKv(PENDING_REBINDS_KV_KEY, nextMap, lockNowMs);
         recordHighWaterRevisionInTx(txGetKv, txSetKv, bucketKey, existing.revision, lockNowMs);
       }
-      const eventNodeId = isPerRoleUnbind ? '' : effectiveNodeId || cleanCenterNodeId;
+      const eventNodeId = ctrlUnbind ? '' : resetScope ? resetScope.nodeId : effectiveNodeId || cleanCenterNodeId;
       const bindEvt = recordBindEvent(
         kvTarget,
         {
@@ -750,10 +753,14 @@ export function emitOutcomeSignalAndEvents({
   });
 }
 
-export function buildScopePatchForPendingRecord(pendingRebind, existingSub, existingMember, cleanCenterNodeId) {
-  if (!existingMember && existingSub?.routeMode === 'per-role' && pendingRebind?.windowMode === 'unbind') {
-    return { nodeId: '', hostId: '' };
-  }
+export function buildScopePatchForPendingRecord(
+  pendingRebind, existingSub, existingMember, cleanCenterNodeId, cleanCenterHostId = ''
+) {
+  const { ctrlUnbind, resetScope } = resolveUnbindModeState(existingSub, existingMember, pendingRebind?.windowMode, {
+    centerNodeId: cleanCenterNodeId, centerHostId: cleanCenterHostId,
+  });
+  if (ctrlUnbind) return { nodeId: '', hostId: '' };
+  if (resetScope) return resetScope;
   const currentScope = resolveTargetScope(existingSub, existingMember);
   const isCurrentCenterOwned =
     !currentScope.nodeId || (Boolean(cleanCenterNodeId) && currentScope.nodeId === cleanCenterNodeId);

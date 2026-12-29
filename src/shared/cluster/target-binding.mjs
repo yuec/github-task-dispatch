@@ -141,7 +141,7 @@ export function resolveTargetScope(sub, member = null) {
   const memHost = typeof member.hostId === 'string' ? member.hostId.trim() : '';
   return {
     nodeId: memNode || subNode,
-    hostId: memHost || subHost,
+    hostId: memHost || (!memNode || memNode === subNode ? subHost : ''),
   };
 }
 

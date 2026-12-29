@@ -1,3 +1,4 @@
+import { resolveTargetScope } from './cluster/target-binding.mjs';
 import { isTrustedPeerRevoked } from './db/cluster-state.mjs';
 import { normalizeLabels } from './factory-protocol.mjs';
 import { getPendingRebind } from './pending-rebinds-store.mjs';
@@ -402,14 +403,15 @@ export function selectDispatchTargets(
     if (nonRevokedMembers.length === 0) {
       const firstRevoked = enabledBound[0];
       const useEph = firstRevoked.windowMode === 'ephemeral' || !firstRevoked.conversationId;
+      const revokedScope = resolveTargetScope(subscription, firstRevoked);
       targets.push(
         buildRevokedTargetResult({
           slot,
           routeMode: useEph ? 'ephemeral' : 'pool',
           unit: firstRevoked.unit || subscription.unit,
           memberId: firstRevoked.memberId,
-          nodeId: String(firstRevoked.nodeId || '').trim() || subNodeId,
-          hostId: String(firstRevoked.hostId || '').trim() || subHostId,
+          nodeId: revokedScope.nodeId,
+          hostId: revokedScope.hostId,
         })
       );
       continue;
@@ -471,6 +473,7 @@ export function selectDispatchTargets(
     }
 
     const useEphemeral = chosen.windowMode === 'ephemeral' || !chosen.conversationId;
+    const chosenScope = resolveTargetScope(subscription, chosen);
     targets.push({
       status: 'ready',
       slot,
@@ -478,8 +481,8 @@ export function selectDispatchTargets(
       unit: chosen.unit,
       memberId: chosen.memberId,
       conversationId: useEphemeral ? '' : chosen.conversationId,
-      nodeId: String(chosen.nodeId || '').trim() || subNodeId,
-      hostId: String(chosen.hostId || '').trim() || subHostId,
+      nodeId: chosenScope.nodeId,
+      hostId: chosenScope.hostId,
       model:
         chosen.model && chosen.model !== 'inherit'
           ? chosen.model
