@@ -15,6 +15,7 @@ import {
   extractRepoSyncSummary,
   resolveControlAuthSubscription,
 } from '@/lib/status';
+import { buildUnbindContextFromState } from '@/lib/per-role-bind-guard';
 import { cn } from '@/lib/utils';
 import { ActivitySheet } from '@/components/ActivitySheet';
 import { AppHeader } from '@/components/AppHeader';
@@ -479,6 +480,7 @@ export function App() {
 
   const isThinClient = state?.controlMode === 'thin-client';
   const centerNodeId = state?.centerNodeId || state?.controlNodeId || '';
+  const unbindContext = buildUnbindContextFromState(state);
   const controlOnline =
     state?.connectionState !== 'control_offline' &&
     !state?.readonlySnapshot &&
@@ -491,6 +493,7 @@ export function App() {
     centerHostId: state?.centerHostId || '',
     controlOnline,
     isThinClient,
+    unbindContext,
     conversationTitles: state?.conversationTitles || {},
     pendingRebinds: activePendingRebinds,
     identifying: Boolean(handshake.identifyWait),
@@ -1031,6 +1034,7 @@ export function App() {
         isThinClient={isThinClient}
         hostRuntimes={state.hostRuntimes || []}
         availableHostAdapters={state.availableHostAdapters || []}
+        unbindContext={unbindContext}
         pendingRebinds={activePendingRebinds}
         readonly={isReadonlyOffline}
         thisWindowConvId={thisWindow.convId}

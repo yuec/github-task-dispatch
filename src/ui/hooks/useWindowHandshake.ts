@@ -15,6 +15,7 @@ import {
 } from '@/lib/status';
 import { resolveEntryScopeKey } from '@/lib/scope';
 import {
+  buildUnbindContextFromState,
   formatRoleAlreadyBoundError,
   getPerRoleBindGuard,
 } from '@/lib/per-role-bind-guard';
@@ -556,6 +557,7 @@ export function useWindowHandshake({
     (target: BindWindowTarget) =>
       executeUnbindWindow({
         target,
+        unbindContext: buildUnbindContextFromState(state),
         callUiTool,
         applyNextState,
         toast,
@@ -563,7 +565,7 @@ export function useWindowHandshake({
         beginBusy,
         endBusy,
       }),
-    [beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [state, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleResolvePendingRebind = React.useCallback(

@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { MoreHorizontal } from 'lucide-react';
 import type { BindWindowTarget, SubscriptionConfig } from '@/types';
-import { getPerRoleBindGuard } from '@/lib/per-role-bind-guard';
+import { getPerRoleBindGuard, type UnbindConfirmContext } from '@/lib/per-role-bind-guard';
 import { UnbindConfirmAlertDialog } from '@/components/UnbindConfirmAlertDialog';
 import {
   AlertDialog,
@@ -204,6 +204,7 @@ export function DeskConfirmDialogs({
   pendingSwitch,
   pendingUnbind,
   conversationTitles,
+  unbindContext,
   onClearSwitch,
   onClearUnbind,
   onConfirmSwitch,
@@ -212,6 +213,7 @@ export function DeskConfirmDialogs({
   pendingSwitch: { from: BindWindowTarget; to: BindWindowTarget } | null;
   pendingUnbind: { target: BindWindowTarget; isThisWindow: boolean } | null;
   conversationTitles?: Record<string, string>;
+  unbindContext?: UnbindConfirmContext;
   onClearSwitch: () => void;
   onClearUnbind: () => void;
   onConfirmSwitch: (pair: { from: BindWindowTarget; to: BindWindowTarget }) => void;
@@ -252,8 +254,8 @@ export function DeskConfirmDialogs({
       <UnbindConfirmAlertDialog
         target={pendingUnbind?.target ?? null}
         conversationTitles={conversationTitles}
+        unbindContext={unbindContext}
         isThisWindow={Boolean(pendingUnbind?.isThisWindow)}
-        confirmLabel={pendingUnbind?.isThisWindow ? '确认解除' : undefined}
         onCancel={onClearUnbind}
         onOpenChange={(open) => !open && onClearUnbind()}
         onConfirm={(target) => onConfirmUnbind(target)}

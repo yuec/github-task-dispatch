@@ -1588,3 +1588,806 @@ export { TeamSheet } from '@/components/TeamSheet';
   assert.equal(closed, 2);
   m.unmount();
 });
+
+const CLEANUP_NONE_WARNING = '当前宿主不支持自动归档或删除旧对话，需手动清理';
+const CLEANUP_ARCHIVE_ONLY_DELETE_WARNING = '当前宿主仅支持归档，不会自动删除旧对话';
+const DEFAULT_HOST_LABEL = '本机默认宿主';
+
+function combinedCopyText(copy) {
+  if (!copy || typeof copy !== 'object') return '';
+  return Object.values(copy)
+    .filter((v) => typeof v === 'string')
+    .join('\n');
+}
+
+function assertNoFalseAutoCleanupClaim(text, warningPhrase = '', pattern = /(?:将|会)?自动(?:归档|删除)/) {
+  const withoutWarning = warningPhrase ? text.split(warningPhrase).join('') : text;
+  assert.doesNotMatch(
+    withoutWarning,
+    pattern,
+    `Must not falsely claim automatic cleanup outside warning phrase; got:\n${text}`
+  );
+}
+
+function assertNoConfirmLabelPropOnUnbindDialog(src, fileName) {
+  const match = src.match(/<UnbindConfirmAlertDialog\b[\s\S]*?\/>/);
+  assert.ok(match, `${fileName} must render <UnbindConfirmAlertDialog ... />`);
+  assert.doesNotMatch(
+    match[0],
+    /\bconfirmLabel\s*=/,
+    `${fileName} must not pass duplicate confirmLabel override to UnbindConfirmAlertDialog`
+  );
+}
+
+function makeCleanupHostInfo(id, sessionCleanup, name = id) {
+  return {
+    id,
+    name,
+    capabilities: {
+      dispatchTransport: id === 'antigravity' ? 'cli-session' : 'pull-only',
+      livenessProbe: id === 'antigravity' ? 'api' : 'none',
+      uiSurface: id === 'antigravity' ? 'mcp-apps-sidebar' : 'native-sidebar',
+      lifecycleHooks: id === 'antigravity' ? 'native-hook' : 'none',
+      sidecarHost: id === 'antigravity' ? 'native-sidecar' : 'managed-child',
+      sidecarControl: id === 'antigravity' ? 'native' : 'panel-managed',
+      receiptProbe: id === 'antigravity' ? 'api' : 'none',
+      replyRelay: id === 'antigravity' ? 'bridge-event' : 'none',
+      ...(sessionCleanup !== undefined ? { sessionCleanup } : {}),
+    },
+  };
+}
+
+test('Issue #348 contract: exports resolveCenterSessionCleanupCapability, centralizes confirmLabel, wires unbindContext, and obeys line ceilings', () => {
+  const ceilings = {
+    'src/ui/lib/per-role-bind-guard.ts': 800,
+    'src/ui/components/UnbindConfirmAlertDialog.tsx': 800,
+    'src/ui/components/RoleDetailSheet.tsx': 800,
+    'src/ui/components/TeamOffice.tsx': 800,
+    'src/ui/components/TeamOfficeMenu.tsx': 800,
+    'src/ui/hooks/useWindowHandshake.ts': 800,
+    'src/ui/hooks/handshakeWaitHelpers.ts': 800,
+    'src/ui/App.tsx': 1223,
+  };
+  for (const [relPath, maxLines] of Object.entries(ceilings)) {
+    const text = readWt(relPath);
+    const lines = countFileLines(text);
+    assert.ok(lines <= maxLines, `${relPath} has ${lines} lines (limit ${maxLines})`);
+    assert.equal(text.includes(MIDDLE_DOT), false, `${relPath} must not contain U+00B7`);
+  }
+
+  const guardSrc = readWt('src/ui/lib/per-role-bind-guard.ts');
+  assert.match(
+    guardSrc,
+    /export\s+(?:function|const)\s+resolveCenterSessionCleanupCapability\b/,
+    'per-role-bind-guard.ts must export resolveCenterSessionCleanupCapability'
+  );
+  assert.doesNotMatch(guardSrc, /from\s+['"]react['"]/, 'per-role-bind-guard.ts must remain pure');
+
+  const dialogSrc = readWt('src/ui/components/UnbindConfirmAlertDialog.tsx');
+  assert.match(dialogSrc, /@\/components\/ui\/alert-dialog/, 'Must reuse AlertDialog');
+  assert.match(dialogSrc, /@\/components\/ui\/alert['"]/, 'Must reuse Alert primitive');
+  assert.match(dialogSrc, /\bunbindContext\b/, 'UnbindConfirmAlertDialog must accept unbindContext');
+
+  assertNoConfirmLabelPropOnUnbindDialog(readWt('src/ui/components/RoleDetailSheet.tsx'), 'RoleDetailSheet.tsx');
+  assertNoConfirmLabelPropOnUnbindDialog(readWt('src/ui/components/TeamOfficeMenu.tsx'), 'TeamOfficeMenu.tsx');
+
+  assert.match(readWt('src/ui/components/RoleDetailSheet.tsx'), /\bunbindContext\b/, 'RoleDetailSheet must pass unbindContext');
+  assert.match(readWt('src/ui/components/TeamOfficeMenu.tsx'), /\bunbindContext\b/, 'TeamOfficeMenu must pass unbindContext');
+  assert.match(readWt('src/ui/components/TeamOffice.tsx'), /\bunbindContext\b/, 'TeamOffice must forward unbindContext');
+  assert.match(readWt('src/ui/App.tsx'), /\bunbindContext\b/, 'App.tsx must construct and pass unbindContext');
+});
+
+test('Issue #348 unit: resolveCenterSessionCleanupCapability follows Center-only precedence and never borrows Thin Client hostInfo', async (t) => {
+  const ui = await bundleWtUiModule(
+    t,
+    `export * as guard from '@/lib/per-role-bind-guard';`
+  );
+  const resolveCap = ui.guard.resolveCenterSessionCleanupCapability;
+  assert.equal(typeof resolveCap, 'function', 'resolveCenterSessionCleanupCapability must be exported');
+
+  // 1. hostRuntimes match by centerNodeId takes highest priority over adapters and hostInfo
+  assert.equal(
+    resolveCap({
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'antigravity',
+      hostRuntimes: [
+        { nodeId: THIN_NODE_ID, hostId: 'deepseek-harness', online: true, capabilities: { sessionCleanup: 'none' } },
+        { nodeId: CENTER_NODE_ID, hostId: 'antigravity', online: true, capabilities: { sessionCleanup: 'archive-only' } },
+      ],
+      availableHostAdapters: [makeCleanupHostInfo('antigravity', 'archive-and-delete')],
+      hostInfo: makeCleanupHostInfo('antigravity', 'archive-and-delete'),
+      isThinClient: true,
+    }),
+    'archive-only'
+  );
+
+  // 1b. hostRuntimes fallback match when r.nodeId is empty and centerHostId matches
+  assert.equal(
+    resolveCap({
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'deepseek-harness',
+      hostRuntimes: [
+        { nodeId: '', hostId: 'deepseek-harness', online: true, capabilities: { sessionCleanup: 'none' } },
+      ],
+      availableHostAdapters: [],
+      hostInfo: makeCleanupHostInfo('antigravity', 'archive-and-delete'),
+      isThinClient: true,
+    }),
+    'none'
+  );
+
+  // 1c. Must NOT match a Thin Client runtime with a different non-empty nodeId even if hostId matches centerHostId
+  assert.equal(
+    resolveCap({
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'antigravity',
+      hostRuntimes: [
+        { nodeId: THIN_NODE_ID, hostId: 'antigravity', online: true, capabilities: { sessionCleanup: 'none' } },
+      ],
+      availableHostAdapters: [],
+      hostInfo: makeCleanupHostInfo('antigravity', 'archive-and-delete'),
+      isThinClient: true,
+    }),
+    ''
+  );
+
+  // 2. availableHostAdapters match by centerHostId when Center runtime entry lacks sessionCleanup
+  assert.equal(
+    resolveCap({
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'codex',
+      hostRuntimes: [
+        { nodeId: CENTER_NODE_ID, hostId: 'codex', online: true, capabilities: {} },
+      ],
+      availableHostAdapters: [makeCleanupHostInfo('codex', 'archive-only')],
+      hostInfo: makeCleanupHostInfo('deepseek-harness', 'none'),
+      isThinClient: true,
+    }),
+    'archive-only'
+  );
+
+  // 3. hostInfo fallback ONLY when !isThinClient && (!centerHostId || hostInfo.id === centerHostId)
+  assert.equal(
+    resolveCap({
+      centerNodeId: '',
+      centerHostId: '',
+      hostRuntimes: [],
+      availableHostAdapters: [],
+      hostInfo: makeCleanupHostInfo('antigravity', 'archive-and-delete'),
+      isThinClient: false,
+    }),
+    'archive-and-delete'
+  );
+  assert.equal(
+    resolveCap({
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'deepseek-harness',
+      hostRuntimes: [],
+      availableHostAdapters: [],
+      hostInfo: makeCleanupHostInfo('deepseek-harness', 'none'),
+      isThinClient: false,
+    }),
+    'none'
+  );
+  assert.equal(
+    resolveCap({
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'deepseek-harness',
+      hostRuntimes: [],
+      availableHostAdapters: [],
+      hostInfo: makeCleanupHostInfo('antigravity', 'archive-and-delete'),
+      isThinClient: false,
+    }),
+    ''
+  );
+
+  // 4. Thin Client must NEVER borrow local hostInfo (even when centerHostId matches or is empty)
+  assert.equal(
+    resolveCap({
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'antigravity',
+      hostRuntimes: [],
+      availableHostAdapters: [],
+      hostInfo: makeCleanupHostInfo('antigravity', 'archive-and-delete'),
+      isThinClient: true,
+    }),
+    ''
+  );
+  assert.equal(
+    resolveCap({
+      centerNodeId: '',
+      centerHostId: '',
+      hostRuntimes: [],
+      availableHostAdapters: [],
+      hostInfo: makeCleanupHostInfo('deepseek-harness', 'none'),
+      isThinClient: true,
+    }),
+    ''
+  );
+});
+
+test('Issue #348 unit: buildUnbindConfirmCopy differentiates non-Control/pool Center ephemeral reset, degradation warnings, Thin Client unknown, and Control warning', async (t) => {
+  const ui = await bundleWtUiModule(
+    t,
+    `export { buildUnbindConfirmCopy, CONTROL_UNBIND_WARNING } from '@/lib/per-role-bind-guard';`
+  );
+
+  const judgeTarget = {
+    role: 'judge',
+    routeMode: 'per-role',
+    label: 'Judge',
+    conversationId: 'conv-judge-12345678',
+    windowBound: true,
+    boundNodeId: THIN_NODE_ID,
+    boundHostId: 'codex',
+  };
+  const poolTarget = {
+    role: 'worker',
+    routeMode: 'pool',
+    memberId: 'worker-a',
+    label: 'Worker-A',
+    conversationId: 'conv-wa-12345678',
+    windowBound: true,
+    boundNodeId: THIN_NODE_ID,
+    boundHostId: 'codex',
+  };
+  const controlTarget = {
+    role: 'control',
+    routeMode: 'per-role',
+    label: 'Control',
+    conversationId: 'conv-ctrl-12345678',
+    windowBound: true,
+    boundNodeId: CENTER_NODE_ID,
+    boundHostId: 'antigravity',
+  };
+
+  // 1. Non-Control per-role on archive-and-delete Center across archive / delete / keep
+  for (const [policy, policyWord] of [
+    ['archive', '归档'],
+    ['delete', '删除'],
+    ['keep', '保留'],
+  ]) {
+    const copy = ui.buildUnbindConfirmCopy(judgeTarget, {
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'antigravity',
+      hostRuntimes: [{ nodeId: CENTER_NODE_ID, hostId: 'antigravity', online: true, capabilities: { sessionCleanup: 'archive-and-delete' } }],
+      ephemeralSessionCleanup: policy,
+    });
+    const text = combinedCopyText(copy);
+    assert.equal(copy.confirmLabel, '确认解绑');
+    assert.equal(copy.cancelLabel, '取消');
+    assert.equal(copy.controlWarning, '');
+    assert.match(text, /antigravity/);
+    assert.match(text, /自动新开窗口/);
+    assert.match(text, new RegExp(policyWord));
+    if (policy === 'keep') {
+      assert.match(text, /保留（不自动归档或删除）/);
+    } else {
+      assert.match(text, new RegExp(`后续任务完成后自动${policyWord}`));
+    }
+    assert.equal(text.includes('解绑后将自动'), false, `Non-Control unbind copy must not claim 解绑后将自动*: ${text}`);
+    assert.equal(text.includes('旧对话清理'), false);
+    assert.equal(text.includes('待绑定'), false, `Non-Control unbind copy must not mention 待绑定: ${text}`);
+    assert.equal(text.includes(CLEANUP_NONE_WARNING), false);
+    assert.equal(text.includes(CLEANUP_ARCHIVE_ONLY_DELETE_WARNING), false);
+    assert.equal(text.includes(MIDDLE_DOT), false);
+  }
+
+  // 2. Fallback host label when centerHostId is empty, and isThisWindow keeps 「确认解除」
+  const fallbackCopy = ui.buildUnbindConfirmCopy(judgeTarget, {
+    isThisWindow: true,
+    centerNodeId: '',
+    centerHostId: '',
+    hostRuntimes: [],
+    availableHostAdapters: [],
+    hostInfo: makeCleanupHostInfo('antigravity', 'archive-and-delete'),
+    isThinClient: false,
+    ephemeralSessionCleanup: 'archive',
+  });
+  const fallbackText = combinedCopyText(fallbackCopy);
+  assert.equal(fallbackCopy.confirmLabel, '确认解除');
+  assert.match(fallbackText, new RegExp(DEFAULT_HOST_LABEL));
+  assert.match(fallbackText, /自动新开窗口/);
+  assert.equal(fallbackText.includes('待绑定'), false);
+
+  // 3. Pool member keeps 「确认解除」 and shows Center ephemeral + cleanup policy
+  const poolCopy = ui.buildUnbindConfirmCopy(poolTarget, {
+    centerNodeId: CENTER_NODE_ID,
+    centerHostId: 'antigravity',
+    hostRuntimes: [{ nodeId: CENTER_NODE_ID, hostId: 'antigravity', online: true, capabilities: { sessionCleanup: 'archive-only' } }],
+    ephemeralSessionCleanup: 'archive',
+  });
+  const poolText = combinedCopyText(poolCopy);
+  assert.equal(poolCopy.confirmLabel, '确认解除');
+  assert.equal(poolCopy.controlWarning, '');
+  assert.match(poolText, /antigravity/);
+  assert.match(poolText, /自动新开窗口/);
+  assert.match(poolText, /后续任务完成后自动归档/);
+  assert.equal(poolText.includes('解绑后将自动'), false, `Pool unbind copy must not claim 解绑后将自动*: ${poolText}`);
+  assert.equal(poolText.includes(CLEANUP_ARCHIVE_ONLY_DELETE_WARNING), false);
+  assert.equal(poolText.includes('待绑定'), false);
+
+  // 4. Center sessionCleanup === 'none' with archive / delete warns honestly; keep does not
+  for (const policy of ['archive', 'delete']) {
+    const noneCopy = ui.buildUnbindConfirmCopy(judgeTarget, {
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'deepseek-harness',
+      hostRuntimes: [{ nodeId: CENTER_NODE_ID, hostId: 'deepseek-harness', online: true, capabilities: { sessionCleanup: 'none' } }],
+      ephemeralSessionCleanup: policy,
+    });
+    const noneText = combinedCopyText(noneCopy);
+    assert.match(noneText, /deepseek-harness/);
+    assert.match(noneText, /自动新开窗口/);
+    assert.ok(noneText.includes(CLEANUP_NONE_WARNING), `Expected none degradation warning for policy=${policy}, got: ${noneText}`);
+    assertNoFalseAutoCleanupClaim(noneText, CLEANUP_NONE_WARNING);
+  }
+  const noneKeepText = combinedCopyText(
+    ui.buildUnbindConfirmCopy(judgeTarget, {
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'deepseek-harness',
+      hostRuntimes: [{ nodeId: CENTER_NODE_ID, hostId: 'deepseek-harness', online: true, capabilities: { sessionCleanup: 'none' } }],
+      ephemeralSessionCleanup: 'keep',
+    })
+  );
+  assert.match(noneKeepText, /保留（不自动归档或删除）/);
+  assert.equal(noneKeepText.includes('解绑后将自动'), false);
+  assert.equal(noneKeepText.includes(CLEANUP_NONE_WARNING), false);
+
+  // 5. Center sessionCleanup === 'archive-only' with delete warns honestly
+  const archiveOnlyDelText = combinedCopyText(
+    ui.buildUnbindConfirmCopy(poolTarget, {
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'codex',
+      hostRuntimes: [{ nodeId: CENTER_NODE_ID, hostId: 'codex', online: true, capabilities: { sessionCleanup: 'archive-only' } }],
+      ephemeralSessionCleanup: 'delete',
+    })
+  );
+  assert.ok(archiveOnlyDelText.includes(CLEANUP_ARCHIVE_ONLY_DELETE_WARNING));
+  assertNoFalseAutoCleanupClaim(archiveOnlyDelText, CLEANUP_ARCHIVE_ONLY_DELETE_WARNING, /(?:将|会)?自动删除/);
+
+  // 6. Thin Client unknown capability uses neutral copy and never borrows local hostInfo
+  const tcUnknownFromNone = combinedCopyText(
+    ui.buildUnbindConfirmCopy(judgeTarget, {
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'antigravity',
+      hostRuntimes: [],
+      availableHostAdapters: [],
+      hostInfo: makeCleanupHostInfo('deepseek-harness', 'none'),
+      isThinClient: true,
+      ephemeralSessionCleanup: 'archive',
+    })
+  );
+  assert.match(tcUnknownFromNone, /antigravity/);
+  assert.match(tcUnknownFromNone, /自动新开窗口/);
+  assert.match(tcUnknownFromNone, /归档/);
+  assert.equal(tcUnknownFromNone.includes(CLEANUP_NONE_WARNING), false, 'Thin Client must not borrow local none capability');
+  assertNoFalseAutoCleanupClaim(tcUnknownFromNone);
+
+  const tcUnknownFromFull = combinedCopyText(
+    ui.buildUnbindConfirmCopy(judgeTarget, {
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'codex',
+      hostRuntimes: [],
+      availableHostAdapters: [],
+      hostInfo: makeCleanupHostInfo('antigravity', 'archive-and-delete'),
+      isThinClient: true,
+      ephemeralSessionCleanup: 'delete',
+    })
+  );
+  assert.match(tcUnknownFromFull, /codex/);
+  assert.match(tcUnknownFromFull, /删除/);
+  assert.equal(tcUnknownFromFull.includes(CLEANUP_NONE_WARNING), false);
+  assert.equal(tcUnknownFromFull.includes(CLEANUP_ARCHIVE_ONLY_DELETE_WARNING), false);
+  assertNoFalseAutoCleanupClaim(tcUnknownFromFull);
+
+  // 7. Control role keeps CONTROL_UNBIND_WARNING + 待绑定 and omits ephemeral/cleanup copy
+  const ctrlCopy = ui.buildUnbindConfirmCopy(controlTarget, {
+    centerNodeId: CENTER_NODE_ID,
+    centerHostId: 'deepseek-harness',
+    hostRuntimes: [{ nodeId: CENTER_NODE_ID, hostId: 'deepseek-harness', online: true, capabilities: { sessionCleanup: 'none' } }],
+    ephemeralSessionCleanup: 'delete',
+  });
+  const ctrlText = combinedCopyText(ctrlCopy);
+  assert.equal(ctrlCopy.confirmLabel, '确认解绑');
+  assert.equal(ctrlCopy.controlWarning, ui.CONTROL_UNBIND_WARNING);
+  assert.match(ctrlText, /待绑定/);
+  assert.match(ctrlText, /老板待办|Control/);
+  assert.equal(ctrlText.includes('自动新开窗口'), false, 'Control unbind must not claim ephemeral reset');
+  assert.equal(ctrlText.includes(CLEANUP_NONE_WARNING), false);
+  assert.equal(ctrlText.includes(CLEANUP_ARCHIVE_ONLY_DELETE_WARNING), false);
+
+  const ctrlThisWinCopy = ui.buildUnbindConfirmCopy(controlTarget, { isThisWindow: true });
+  assert.equal(ctrlThisWinCopy.confirmLabel, '确认解除');
+  assert.equal(ctrlThisWinCopy.controlWarning, ui.CONTROL_UNBIND_WARNING);
+});
+
+test('Issue #348 components: RoleDetailSheet and TeamOffice forward unbindContext into UnbindConfirmAlertDialog', async (t) => {
+  const ui = await bundleWtUiModule(
+    t,
+    `
+export { __mount, createElement } from 'react';
+export { TooltipProvider } from '@/components/ui/tooltip';
+export { RoleDetailSheet } from '@/components/RoleDetailSheet';
+export { TeamOffice } from '@/components/TeamOffice';
+`
+  );
+
+  const judgeSub = makePerRoleSub({
+    id: 'sub:judge',
+    name: 'Judge',
+    unit: 'Judge',
+    role: 'judge',
+    routeMode: 'per-role',
+    conversationId: 'conv-judge-1',
+    windowBound: true,
+    nodeId: THIN_NODE_ID,
+    hostId: 'codex',
+    boundNodeId: THIN_NODE_ID,
+    boundHostId: 'codex',
+  });
+  const poolSub = makePerRoleSub({
+    id: 'sub:pool',
+    name: 'WorkerPool',
+    unit: 'WorkerPool',
+    role: 'worker',
+    routeMode: 'pool',
+    poolMembers: [
+      {
+        memberId: 'worker-a',
+        unit: 'Worker-A',
+        windowMode: 'bound',
+        conversationId: 'conv-wa-1',
+        windowBound: true,
+        nodeId: THIN_NODE_ID,
+        hostId: 'codex',
+        boundNodeId: THIN_NODE_ID,
+        boundHostId: 'codex',
+        model: 'inherit',
+        fallbackModels: [],
+        modelFamily: '',
+        capabilities: [],
+        maxConcurrent: 1,
+        enabled: true,
+      },
+    ],
+  });
+  const ctrlSub = makePerRoleSub({
+    id: 'sub:ctrl',
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    routeMode: 'per-role',
+    conversationId: 'conv-ctrl-1',
+    windowBound: true,
+    nodeId: CENTER_NODE_ID,
+    hostId: 'deepseek-harness',
+    boundNodeId: CENTER_NODE_ID,
+    boundHostId: 'deepseek-harness',
+  });
+
+  const dshCenterCtx = {
+    centerNodeId: CENTER_NODE_ID,
+    centerHostId: 'deepseek-harness',
+    hostRuntimes: [{ nodeId: CENTER_NODE_ID, hostId: 'deepseek-harness', online: true, capabilities: { sessionCleanup: 'none' } }],
+    availableHostAdapters: [],
+    hostInfo: makeCleanupHostInfo('antigravity', 'archive-and-delete'),
+    isThinClient: true,
+    ephemeralSessionCleanup: 'delete',
+  };
+  const archiveOnlyCtx = {
+    centerNodeId: CENTER_NODE_ID,
+    centerHostId: 'codex',
+    hostRuntimes: [{ nodeId: CENTER_NODE_ID, hostId: 'codex', online: true, capabilities: { sessionCleanup: 'archive-only' } }],
+    availableHostAdapters: [],
+    hostInfo: makeCleanupHostInfo('antigravity', 'archive-and-delete'),
+    isThinClient: true,
+    ephemeralSessionCleanup: 'delete',
+  };
+  const thinUnknownCtx = {
+    centerNodeId: CENTER_NODE_ID,
+    centerHostId: '',
+    hostRuntimes: [],
+    availableHostAdapters: [],
+    hostInfo: makeCleanupHostInfo('deepseek-harness', 'none'),
+    isThinClient: true,
+    ephemeralSessionCleanup: 'archive',
+  };
+
+  // RoleDetailSheet: Judge on deepseek-harness (none) + delete
+  const detailProps = {
+    repos: ['acme/alpha'],
+    occupancies: [],
+    conversationTitles: {},
+    bindingWait: null,
+    controlOnline: true,
+    readonly: false,
+    activeTab: 'overview',
+    onTabChange: () => {},
+    onClose: () => {},
+    onOpenBindDialog: () => {},
+    onUnbind: async () => {},
+    onOpenHumanChannel: () => {},
+    onSaveSub: async () => {},
+    onDeleteSub: async () => {},
+  };
+  const md = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleDetailSheet, p)),
+    { ...detailProps, sub: judgeSub, unbindContext: dshCenterCtx }
+  );
+  md.clickElement(findButtonByText(md, /^解除$/)[0]);
+  const judgeDialogText = md.textOf(md.findAll((n) => n.props?.['data-stub-alert-dialog'] === '1')[0]);
+  assert.match(judgeDialogText, /deepseek-harness/);
+  assert.match(judgeDialogText, /自动新开窗口/);
+  assert.ok(judgeDialogText.includes(CLEANUP_NONE_WARNING), `Expected none warning in RoleDetailSheet dialog, got: ${judgeDialogText}`);
+  assert.ok(findButtonByText(md, /^确认解绑$/)[0], 'Non-isThisWindow per-role must keep 确认解绑');
+  md.clickElement(findButtonByText(md, '取消')[0]);
+
+  // RoleDetailSheet: Pool member on archive-only + delete
+  md.update({ ...detailProps, sub: poolSub, unbindContext: archiveOnlyCtx });
+  md.clickElement(findButtonByText(md, /^解除$/)[0]);
+  const poolDialogText = md.textOf(md.findAll((n) => n.props?.['data-stub-alert-dialog'] === '1')[0]);
+  assert.ok(poolDialogText.includes(CLEANUP_ARCHIVE_ONLY_DELETE_WARNING));
+  assert.ok(findButtonByText(md, /^确认解除$/)[0], 'Pool member must keep 确认解除');
+  md.clickElement(findButtonByText(md, '取消')[0]);
+
+  // RoleDetailSheet: Thin Client unknown must NOT borrow local deepseek-harness none warning
+  md.update({ ...detailProps, sub: judgeSub, unbindContext: thinUnknownCtx });
+  md.clickElement(findButtonByText(md, /^解除$/)[0]);
+  const unknownDialogText = md.textOf(md.findAll((n) => n.props?.['data-stub-alert-dialog'] === '1')[0]);
+  assert.match(unknownDialogText, new RegExp(DEFAULT_HOST_LABEL));
+  assert.equal(unknownDialogText.includes(CLEANUP_NONE_WARNING), false);
+  md.clickElement(findButtonByText(md, '取消')[0]);
+
+  // RoleDetailSheet: Control keeps CONTROL_PAUSE_WARNING and no ephemeral/degradation copy
+  md.update({ ...detailProps, sub: ctrlSub, unbindContext: dshCenterCtx });
+  md.clickElement(findButtonByText(md, /^解除$/)[0]);
+  const ctrlDialogText = md.textOf(md.findAll((n) => n.props?.['data-stub-alert-dialog'] === '1')[0]);
+  assert.ok(ctrlDialogText.includes(CONTROL_PAUSE_WARNING));
+  assert.equal(ctrlDialogText.includes('自动新开窗口'), false);
+  assert.equal(ctrlDialogText.includes(CLEANUP_NONE_WARNING), false);
+  md.unmount();
+
+  // TeamOffice: !isThisWindow non-Control forwards unbindContext; isThisWindow keeps 确认解除 + ephemeral copy
+  const office = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamOffice, p)),
+    {
+      agents: [makeAgentForSub(judgeSub, 'idle')],
+      blocked: new Set(),
+      subscriptions: new Map([[judgeSub.id, judgeSub]]),
+      channelAccountAvatars: {},
+      thisWindow: { convId: 'conv-other', source: 'host', identifiedAt: Date.now() },
+      localNodeId: THIN_NODE_ID,
+      localHostId: 'codex',
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'deepseek-harness',
+      controlOnline: true,
+      isThinClient: true,
+      conversationTitles: {},
+      unbindContext: dshCenterCtx,
+      onInspect: () => {},
+      onQueue: () => {},
+      onOpenRoleDetail: () => {},
+      onOpenBindDialog: () => {},
+      onUnbind: async () => {},
+    }
+  );
+  office.clickElement(findButtonByText(office, /^解除绑定$/)[0]);
+  const officeDialogText = office.textOf(office.findAll((n) => n.props?.['data-stub-alert-dialog'] === '1')[0]);
+  assert.match(officeDialogText, /deepseek-harness/);
+  assert.match(officeDialogText, /自动新开窗口/);
+  assert.ok(officeDialogText.includes(CLEANUP_NONE_WARNING));
+  assert.ok(findButtonByText(office, /^确认解绑$/)[0]);
+  office.clickElement(findButtonByText(office, '取消')[0]);
+
+  office.update({
+    agents: [makeAgentForSub(judgeSub, 'idle')],
+    blocked: new Set(),
+    subscriptions: new Map([[judgeSub.id, judgeSub]]),
+    channelAccountAvatars: {},
+    thisWindow: { convId: 'conv-judge-1', source: 'host', identifiedAt: Date.now() },
+    localNodeId: THIN_NODE_ID,
+    localHostId: 'codex',
+    centerNodeId: CENTER_NODE_ID,
+    centerHostId: 'deepseek-harness',
+    controlOnline: true,
+    isThinClient: true,
+    conversationTitles: {},
+    unbindContext: dshCenterCtx,
+    onInspect: () => {},
+    onQueue: () => {},
+    onOpenRoleDetail: () => {},
+    onOpenBindDialog: () => {},
+    onUnbind: async () => {},
+  });
+  office.clickElement(findButtonByText(office, /^解除本窗口绑定$/)[0]);
+  const thisWinDialogText = office.textOf(office.findAll((n) => n.props?.['data-stub-alert-dialog'] === '1')[0]);
+  assert.match(thisWinDialogText, /自动新开窗口/);
+  assert.equal(thisWinDialogText.includes('待绑定'), false);
+  assert.ok(findButtonByText(office, /^确认解除$/)[0], 'isThisWindow must keep 确认解除');
+  office.unmount();
+});
+
+test('Issue #348 hook: useWindowHandshake.handleUnbind forwards unbindContext without relying on res.state and enriches non-Control toast', async (t) => {
+  const ui = await bundleWtUiModule(
+    t,
+    `
+export { __mount, createElement } from 'react';
+export { useWindowHandshake } from '@/hooks/useWindowHandshake';
+`
+  );
+
+  const readToastText = (entry) =>
+    typeof entry === 'string' ? entry : `${entry?.title || ''} | ${entry?.description || ''}`;
+
+  async function runScenario({ stateOverride, target, toolRes }) {
+    const toasts = [];
+    let latestApi = null;
+    function Harness() {
+      latestApi = ui.useWindowHandshake({
+        state: stateOverride,
+        activeScopeKey: SCOPE_ALPHA,
+        activeRepo: 'acme/alpha',
+        thisWindow: { convId: 'conv-1', source: 'host', identifiedAt: Date.now() },
+        appRef: { current: null },
+        paneNonceRef: { current: 'nonce-348' },
+        paneIdentifiedConvRef: { current: null },
+        verifiedConvIdRef: { current: 'conv-1' },
+        setPaneIdentifiedConv: () => {},
+        setErrorMsg: () => {},
+        setChangingRepo: () => {},
+        onOpenRoleDetailById: () => {},
+        onCloseActivitySheet: () => {},
+        beginBusy: () => 1,
+        endBusy: () => {},
+        callUiTool: async () => toolRes,
+        applyNextState: () => {},
+        toast: (opts) => toasts.push(opts),
+      });
+      return null;
+    }
+    const m = ui.__mount(Harness, {});
+    await latestApi.handleUnbind(target);
+    m.settle();
+    m.unmount();
+    return readToastText(toasts.at(-1));
+  }
+
+  const judgeTarget = {
+    subscriptionId: 'sub:judge',
+    memberId: '',
+    label: 'Judge',
+    role: 'judge',
+    routeMode: 'per-role',
+    currentMode: 'bound',
+    currentConvId: 'conv-judge-1',
+    windowBound: true,
+  };
+  const controlTarget = {
+    subscriptionId: 'sub:ctrl',
+    memberId: '',
+    label: 'Control',
+    role: 'control',
+    routeMode: 'per-role',
+    currentMode: 'bound',
+    currentConvId: 'conv-ctrl-1',
+    windowBound: true,
+  };
+
+  // 1. Non-Control immediate success without res.state on healthy Center
+  const okText = await runScenario({
+    stateOverride: {
+      config: { version: 1, subscriptions: [], ephemeralSessionCleanup: 'archive' },
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'antigravity',
+      hostRuntimes: [{ nodeId: CENTER_NODE_ID, hostId: 'antigravity', online: true, capabilities: { sessionCleanup: 'archive-and-delete' } }],
+      controlMode: 'center',
+      hostInfo: makeCleanupHostInfo('antigravity', 'archive-and-delete'),
+    },
+    target: judgeTarget,
+    toolRes: { ok: true },
+  });
+  assert.match(okText, /已解除/);
+  assert.match(okText, /antigravity/);
+  assert.match(okText, /自动新开窗口/);
+  assert.equal(okText.includes(CLEANUP_NONE_WARNING), false);
+  assert.equal(okText.includes(CLEANUP_ARCHIVE_ONLY_DELETE_WARNING), false);
+
+  // 2. Non-Control on deepseek-harness (none) + archive/delete includes degradation notice
+  const noneText = await runScenario({
+    stateOverride: {
+      config: { version: 1, subscriptions: [], ephemeralSessionCleanup: 'archive' },
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'deepseek-harness',
+      hostRuntimes: [{ nodeId: CENTER_NODE_ID, hostId: 'deepseek-harness', online: true, capabilities: { sessionCleanup: 'none' } }],
+      controlMode: 'thin-client',
+      hostInfo: makeCleanupHostInfo('antigravity', 'archive-and-delete'),
+    },
+    target: judgeTarget,
+    toolRes: { ok: true },
+  });
+  assert.match(noneText, /已解除/);
+  assert.match(noneText, /deepseek-harness/);
+  assert.match(noneText, /自动新开窗口/);
+  assert.ok(noneText.includes(CLEANUP_NONE_WARNING), `Expected none warning in toast, got: ${noneText}`);
+
+  // 3. Non-Control on archive-only + delete includes archive-only notice
+  const aoDelText = await runScenario({
+    stateOverride: {
+      config: { version: 1, subscriptions: [], ephemeralSessionCleanup: 'delete' },
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'codex',
+      hostRuntimes: [{ nodeId: CENTER_NODE_ID, hostId: 'codex', online: true, capabilities: { sessionCleanup: 'archive-only' } }],
+      controlMode: 'thin-client',
+      hostInfo: makeCleanupHostInfo('antigravity', 'archive-and-delete'),
+    },
+    target: judgeTarget,
+    toolRes: { ok: true },
+  });
+  assert.match(aoDelText, /已解除/);
+  assert.ok(aoDelText.includes(CLEANUP_ARCHIVE_ONLY_DELETE_WARNING), `Expected archive-only warning in toast, got: ${aoDelText}`);
+
+  // 4. Thin Client unknown must NOT borrow local deepseek-harness none capability
+  const tcUnknownText = await runScenario({
+    stateOverride: {
+      config: { version: 1, subscriptions: [], ephemeralSessionCleanup: 'archive' },
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: '',
+      hostRuntimes: [],
+      availableHostAdapters: [],
+      controlMode: 'thin-client',
+      hostInfo: makeCleanupHostInfo('deepseek-harness', 'none'),
+    },
+    target: judgeTarget,
+    toolRes: { ok: true },
+  });
+  assert.match(tcUnknownText, /已解除/);
+  assert.match(tcUnknownText, new RegExp(DEFAULT_HOST_LABEL));
+  assert.match(tcUnknownText, /自动新开窗口/);
+  assert.equal(tcUnknownText.includes(CLEANUP_NONE_WARNING), false);
+
+  // 5. Control keeps existing toast copy and pending/noop contracts stay intact
+  const ctrlText = await runScenario({
+    stateOverride: {
+      config: { version: 1, subscriptions: [], ephemeralSessionCleanup: 'delete' },
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'deepseek-harness',
+      hostRuntimes: [{ nodeId: CENTER_NODE_ID, hostId: 'deepseek-harness', online: true, capabilities: { sessionCleanup: 'none' } }],
+      controlMode: 'center',
+      hostInfo: makeCleanupHostInfo('deepseek-harness', 'none'),
+    },
+    target: controlTarget,
+    toolRes: { ok: true },
+  });
+  assert.match(ctrlText, /已解除 Control 的窗口绑定/);
+  assert.equal(ctrlText.includes('自动新开窗口'), false);
+  assert.equal(ctrlText.includes(CLEANUP_NONE_WARNING), false);
+
+  const pendingText = await runScenario({
+    stateOverride: {
+      config: { version: 1, subscriptions: [], ephemeralSessionCleanup: 'delete' },
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'deepseek-harness',
+      hostRuntimes: [{ nodeId: CENTER_NODE_ID, hostId: 'deepseek-harness', online: true, capabilities: { sessionCleanup: 'none' } }],
+      controlMode: 'center',
+    },
+    target: judgeTarget,
+    toolRes: { ok: true, pending: true },
+  });
+  assert.match(pendingText, /已加入待解绑队列/);
+  assert.equal(pendingText.includes('已解除'), false);
+  assert.equal(pendingText.includes(CLEANUP_NONE_WARNING), false);
+
+  const noopText = await runScenario({
+    stateOverride: {
+      config: { version: 1, subscriptions: [], ephemeralSessionCleanup: 'delete' },
+      centerNodeId: CENTER_NODE_ID,
+      centerHostId: 'deepseek-harness',
+      hostRuntimes: [{ nodeId: CENTER_NODE_ID, hostId: 'deepseek-harness', online: true, capabilities: { sessionCleanup: 'none' } }],
+      controlMode: 'center',
+    },
+    target: judgeTarget,
+    toolRes: { ok: true, pending: false, noop: true },
+  });
+  assert.match(noopText, /目标绑定未变化，已清除待生效切换/);
+  assert.equal(noopText.includes('已解除'), false);
+});

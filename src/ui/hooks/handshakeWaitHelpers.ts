@@ -1,6 +1,12 @@
 import type { AppState, BindWindowTarget, BindingWaitState, PendingRebindRecord } from '@/types';
 import { formatPendingRebindLabel } from '@/lib/pending-rebinds';
-import { createStructuredBindError, PENDING_UNBIND_TOAST_DESC } from '@/lib/per-role-bind-guard';
+import {
+  buildUnbindContextFromState,
+  buildUnbindSuccessToast,
+  createStructuredBindError,
+  PENDING_UNBIND_TOAST_DESC,
+  type UnbindConfirmContext,
+} from '@/lib/per-role-bind-guard';
 import { isControlWritePending, WAVE2_READONLY_HINT } from '@/lib/utils';
 
 export const HANDSHAKE_WAIT_WINDOW_MS = 20_000;
@@ -335,6 +341,7 @@ export async function executeSwitchWindowMode({
 
 export async function executeUnbindWindow({
   target,
+  unbindContext,
   callUiTool,
   applyNextState,
   toast,
@@ -343,6 +350,7 @@ export async function executeUnbindWindow({
   endBusy,
 }: {
   target: BindWindowTarget;
+  unbindContext?: UnbindConfirmContext | null;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   applyNextState: (next: AppState) => void;
   toast: (opts: any) => void;
@@ -375,7 +383,12 @@ export async function executeUnbindWindow({
       return;
     }
     if (notifyPendingOrNoopBind(res, toast)) return;
-    toast(`已解除 ${target.label} 的窗口绑定`);
+    toast(
+      buildUnbindSuccessToast(
+        target,
+        unbindContext ?? (res?.state ? buildUnbindContextFromState(res.state as AppState) : null)
+      )
+    );
   } catch (err: any) {
     const msg = err?.message || '解除窗口绑定失败';
     setErrorMsg(msg);

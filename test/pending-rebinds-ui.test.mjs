@@ -91,7 +91,7 @@ function makeAgent(sub, overrides = {}) {
     boundNodeId: sub.boundNodeId || '',
     boundHostId: sub.boundHostId || '',
     maxConcurrent: sub.maxConcurrent || 1,
-    status: sub.enabled === false ? 'disabled' : isPool ? 'idle' : sub.windowBound ? 'idle' : 'unbound',
+    status: sub.enabled === false ? 'disabled' : isPool || sub.routeMode !== 'per-role' || sub.windowBound ? 'idle' : 'unbound',
     busyCount: 0,
     idleCount: 1,
     readyCount: 1,
@@ -1685,4 +1685,264 @@ test('AC-3 regression: resolveOldHostLivenessProbe & RoleDetailSheet isolate req
     'RoleDetailSheet must show none-probe hint for unpinned ephemeral on Center(none) requested by antigravity'
   );
   mounted2.unmount();
+});
+
+test('Issue #348 App E2E: non-Control unbind dialog, toast degradation, post-unbind ephemeral workstation states, and Thin Client isolation', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-issue-348-app-e2e-' });
+  const ui = await harness.loadBundle({
+    entryCode: `
+      export { TooltipProvider } from '@/components/ui/tooltip';
+      export { ToastProvider } from '@/components/ui/toaster';
+      export { App } from '@/App';
+    `,
+  });
+
+  const CLEANUP_NONE_WARNING = '当前宿主不支持自动归档或删除旧对话，需手动清理';
+  const CLEANUP_ARCHIVE_ONLY_DELETE_WARNING = '当前宿主仅支持归档，不会自动删除旧对话';
+
+  const makePoolBound = () =>
+    makeSub({
+      id: 'sub:a:worker',
+      name: 'Worker',
+      unit: 'Worker',
+      role: 'worker',
+      routeMode: 'pool',
+      conversationId: '',
+      windowBound: false,
+      nodeId: '',
+      hostId: '',
+      boundNodeId: '',
+      boundHostId: '',
+      poolMembers: [
+        {
+          memberId: 'w-1',
+          unit: 'Worker-A',
+          windowMode: 'bound',
+          conversationId: 'conv-w1',
+          windowBound: true,
+          boundNodeId: NODE_PEER_A,
+          boundHostId: 'codex',
+          nodeId: NODE_PEER_A,
+          hostId: 'codex',
+          model: 'inherit',
+          fallbackModels: [],
+          modelFamily: '',
+          capabilities: [],
+          maxConcurrent: 1,
+          enabled: true,
+        },
+      ],
+    });
+
+  // Scenario 1: archive-only Center with delete policy -> TeamOffice menu unbind -> dialog -> toast -> post-unbind ephemeral state
+  const ctrlSub = makeSub({
+    id: 'sub:a:control',
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    conversationId: 'conv-ctrl-a',
+  });
+  const judgeBound = makeSub({
+    id: 'sub:a:judge',
+    name: 'Judge',
+    unit: 'Judge',
+    role: 'judge',
+    routeMode: 'per-role',
+    conversationId: '',
+    windowBound: true,
+    boundNodeId: NODE_PEER_A,
+    boundHostId: 'codex',
+    nodeId: NODE_PEER_A,
+    hostId: 'codex',
+  });
+  const judgeReset = makeSub({
+    ...judgeBound,
+    routeMode: 'ephemeral',
+    conversationId: '',
+    windowBound: false,
+    boundNodeId: '',
+    boundHostId: '',
+    nodeId: NODE_CENTER,
+    hostId: 'codex',
+  });
+  const workerBound = makePoolBound();
+  const workerReset = {
+    ...workerBound,
+    poolMembers: [
+      {
+        ...workerBound.poolMembers[0],
+        windowMode: 'ephemeral',
+        conversationId: '',
+        windowBound: false,
+        boundNodeId: '',
+        boundHostId: '',
+        nodeId: NODE_CENTER,
+        hostId: 'codex',
+      },
+    ],
+  };
+
+  const baseArchiveOnly = makeBaseAppState({
+    repos: [{ id: 'r-a', scopeKey: SCOPE_A, gitHost: 'github.com', accountId: 'acct-a', repo: 'acme/app', enabled: true }],
+    subscriptions: [ctrlSub, judgeBound, workerBound],
+    agentStates: { [SCOPE_A]: [makeAgent(ctrlSub), makeAgent(judgeBound), makeAgent(workerBound)] },
+    hostInfo: {
+      id: 'antigravity',
+      name: 'Antigravity',
+      capabilities: {
+        dispatchTransport: 'cli-session',
+        livenessProbe: 'api',
+        uiSurface: 'mcp-apps-sidebar',
+        lifecycleHooks: 'native-hook',
+        sidecarHost: 'native-sidecar',
+        sidecarControl: 'native',
+        receiptProbe: 'api',
+        replyRelay: 'bridge-event',
+        sessionCleanup: 'archive-and-delete',
+      },
+    },
+    hostRuntimes: [
+      { nodeId: NODE_CENTER, hostId: 'codex', online: true, status: 'online', capabilities: { sessionCleanup: 'archive-only', livenessProbe: 'none' } },
+      { nodeId: NODE_PEER_A, hostId: 'antigravity', online: true, status: 'online', capabilities: { sessionCleanup: 'archive-and-delete', livenessProbe: 'api' } },
+    ],
+  });
+  const stateArchiveOnly = {
+    ...baseArchiveOnly,
+    controlMode: 'thin-client',
+    localNodeId: NODE_PEER_A,
+    centerHostId: 'codex',
+    config: { ...baseArchiveOnly.config, ephemeralSessionCleanup: 'delete' },
+  };
+  const stateAfterJudgeUnbind = {
+    ...stateArchiveOnly,
+    config: { ...stateArchiveOnly.config, subscriptions: [ctrlSub, judgeReset, workerReset] },
+    agentStates: { [SCOPE_A]: [makeAgent(ctrlSub), makeAgent(judgeReset), makeAgent(workerReset)] },
+  };
+
+  ui.__mockAppControl.hostContext = { conversationId: 'conv-ctrl-a', theme: 'dark' };
+  ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+    if (name === 'ui_get_state') return { content: [{ type: 'text', text: JSON.stringify(stateArchiveOnly) }] };
+    if (name === 'ui_action' && args?.action === 'ui_bind_conversation' && args?.params?.windowMode === 'unbind') {
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, state: stateAfterJudgeUnbind }) }] };
+    }
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+
+  const mounted = await harness.mount(() => wrapProviders(ui, ui.createElement(ui.App, null)), {}, { ui });
+  await flushUi(mounted);
+
+  const judgeDeskBtn = mounted.findAll((n) => n.props?.['data-desk'] === 'sub:a:judge')[0];
+  assert.ok(judgeDeskBtn, 'Judge desk must exist');
+  const judgeStation = judgeDeskBtn.parent?.parent || judgeDeskBtn;
+  const unbindItem = findButtonByText(mounted, '解除绑定', judgeStation);
+  assert.ok(unbindItem, 'Judge desk menu must expose 解除绑定');
+  mounted.clickElement(unbindItem);
+  await flushUi(mounted);
+
+  const dialog = mounted.findAll(
+    (n) =>
+      n.props?.['data-stub-content'] === '1' &&
+      /目标角色/.test(mounted.textOf(n)) &&
+      /解除.*绑定？/.test(mounted.textOf(n))
+  )[0];
+  assert.ok(dialog, 'Clicking 解除绑定 must open AlertDialog');
+  const dialogText = mounted.textOf(dialog);
+  assert.match(dialogText, /codex/);
+  assert.match(dialogText, /自动新开窗口/);
+  assert.match(dialogText, /清理策略/);
+  assert.match(dialogText, /删除/);
+  assert.equal(dialogText.includes('旧对话清理'), false);
+  assert.equal(dialogText.includes('解绑后将自动'), false);
+  assert.ok(dialogText.includes(CLEANUP_ARCHIVE_ONLY_DELETE_WARNING), `Expected archive-only warning in App dialog, got: ${dialogText}`);
+  const confirmBtn = findButtonByText(mounted, '确认解绑', dialog);
+  assert.ok(confirmBtn, 'Judge unbind dialog must keep 确认解绑');
+  mounted.clickElement(confirmBtn);
+  await flushUi(mounted);
+
+  // Toast shows 已解除 + 自动新开窗口 + degradation warning
+  const afterText = mounted.textOf();
+  assert.match(afterText, /已解除/);
+  assert.match(afterText, /自动新开窗口/);
+  assert.ok(afterText.includes(CLEANUP_ARCHIVE_ONLY_DELETE_WARNING), 'Expected archive-only warning in completion toast');
+  assert.equal(afterText.includes('还差 '), false, 'Post-unbind ephemeral non-Control & pool must not show setup yellow banner');
+  assert.equal(afterText.includes(MIDDLE_DOT), false);
+
+  // TeamOffice shows 空闲 + Center host codex, not 待绑定
+  const postJudgeBtn = mounted.findAll((n) => n.props?.['data-desk'] === 'sub:a:judge')[0];
+  const postJudgeStation = postJudgeBtn.parent?.parent || postJudgeBtn;
+  assert.equal(postJudgeBtn.props?.['data-status'], 'idle');
+  assert.ok(mounted.textOf(postJudgeStation).includes('空闲'));
+  assert.ok(mounted.textOf(postJudgeStation).includes('codex'));
+  assert.equal(mounted.textOf(postJudgeStation).includes('待绑定'), false);
+
+  // RoleDetailSheet shows 自动新开窗口（免绑定） and keeps 更换 button enabled
+  mounted.clickElement(postJudgeBtn);
+  await flushUi(mounted);
+  const detailText = mounted.textOf();
+  assert.ok(detailText.includes('自动新开窗口（免绑定）'));
+  const replaceBtn = findButtonByText(mounted, '更换');
+  assert.ok(replaceBtn && !replaceBtn.props?.disabled, 'Post-unbind ephemeral role must retain enabled 更换 entry');
+
+  // TeamSheet shows 自动新开窗口 without 待绑定
+  mounted.clickElement(findButtonIncludingText(mounted, '管理团队'));
+  await flushUi(mounted);
+  assert.ok(mounted.textOf().includes('自动新开窗口'));
+  assert.equal(mounted.textOf().includes('待绑定'), false);
+  mounted.unmount();
+
+  // Scenario 2: Thin Client (deepseek-harness, none) viewing healthy antigravity Center (archive-and-delete) must NOT show none warning
+  const baseHealthyCenter = makeBaseAppState({
+    repos: [{ id: 'r-a', scopeKey: SCOPE_A, gitHost: 'github.com', accountId: 'acct-a', repo: 'acme/app', enabled: true }],
+    subscriptions: [ctrlSub, judgeBound],
+    agentStates: { [SCOPE_A]: [makeAgent(ctrlSub), makeAgent(judgeBound)] },
+    hostInfo: {
+      id: 'deepseek-harness',
+      name: 'DeepSeek Harness',
+      capabilities: {
+        dispatchTransport: 'pull-only',
+        livenessProbe: 'none',
+        uiSurface: 'native-sidebar',
+        lifecycleHooks: 'none',
+        sidecarHost: 'managed-child',
+        sidecarControl: 'panel-managed',
+        receiptProbe: 'none',
+        replyRelay: 'none',
+        sessionCleanup: 'none',
+      },
+    },
+    hostRuntimes: [
+      { nodeId: NODE_CENTER, hostId: 'antigravity', online: true, status: 'online', capabilities: { sessionCleanup: 'archive-and-delete', livenessProbe: 'api' } },
+      { nodeId: NODE_PEER_B, hostId: 'deepseek-harness', online: true, status: 'online', capabilities: { sessionCleanup: 'none', livenessProbe: 'none' } },
+    ],
+  });
+  const tcState = {
+    ...baseHealthyCenter,
+    controlMode: 'thin-client',
+    localNodeId: NODE_PEER_B,
+    centerHostId: 'antigravity',
+    config: { ...baseHealthyCenter.config, ephemeralSessionCleanup: 'delete' },
+  };
+  ui.__mockAppControl.toolHandler = async ({ name }) => {
+    if (name === 'ui_get_state') return { content: [{ type: 'text', text: JSON.stringify(tcState) }] };
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+  const mountedTc = await harness.mount(() => wrapProviders(ui, ui.createElement(ui.App, null)), {}, { ui });
+  await flushUi(mountedTc);
+  const tcJudgeBtn = mountedTc.findAll((n) => n.props?.['data-desk'] === 'sub:a:judge')[0];
+  mountedTc.clickElement(findButtonByText(mountedTc, '解除绑定', tcJudgeBtn.parent?.parent || tcJudgeBtn));
+  await flushUi(mountedTc);
+  const tcDialog = mountedTc.findAll(
+    (n) =>
+      n.props?.['data-stub-content'] === '1' &&
+      /目标角色/.test(mountedTc.textOf(n)) &&
+      /解除.*绑定？/.test(mountedTc.textOf(n))
+  )[0];
+  const tcDialogText = mountedTc.textOf(tcDialog);
+  assert.match(tcDialogText, /antigravity/);
+  assert.match(tcDialogText, /清理策略/);
+  assert.match(tcDialogText, /后续任务完成后自动删除/);
+  assert.equal(tcDialogText.includes('旧对话清理'), false);
+  assert.equal(tcDialogText.includes('解绑后将自动'), false);
+  assert.equal(tcDialogText.includes(CLEANUP_NONE_WARNING), false, 'Thin Client must not borrow local deepseek-harness none warning');
+  mountedTc.unmount();
 });
