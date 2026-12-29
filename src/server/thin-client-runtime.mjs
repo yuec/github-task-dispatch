@@ -10,6 +10,7 @@ import {
 } from '../client/control-client-state.mjs';
 import { deriveNodeId, loadOrCreateNodeIdentity } from '../shared/cluster/identity.mjs';
 import { createLanDiscovery } from '../shared/cluster/lan-discovery.mjs';
+import { loadConfig } from '../shared/config.mjs';
 import { resolveActiveHostAdapter } from '../shared/hosts/index.mjs';
 import { getDataDir } from '../shared/paths.mjs';
 import { parseScopeKey, resolveScopeComponents } from '../shared/scope-key.mjs';
@@ -200,7 +201,8 @@ function buildOfflineCachedScopeState(baseState, targetScopeKey, errCode = '') {
 
 async function ensureActiveThinClient(cfg, hostAdapter = null) {
   const cc = cfg.controlClient || {};
-  const nextKey = JSON.stringify(cc);
+  const { scopeMappings: _ignoredScopeMappings, ...ccKeyBase } = cc;
+  const nextKey = JSON.stringify(ccKeyBase);
   if (activeThinClientConfigKey === nextKey) {
     if (activeThinClientStartPromise) {
       await activeThinClientStartPromise;
@@ -307,12 +309,29 @@ async function ensureActiveThinClient(cfg, hostAdapter = null) {
       effectiveAdapter?.capabilities?.dispatchTransport === 'cli-session' &&
       cc.remoteDispatchEnabled !== false &&
       process.env.GTD_DISABLE_REMOTE_DISPATCH !== '1';
+    const readLatestCfgSafe = () => {
+      try {
+        return loadConfig();
+      } catch {
+        return null;
+      }
+    };
     const remoteWorker = shouldStartRemoteWorker
       ? createRemoteDispatchWorker({
           client,
           hostAdapter: effectiveAdapter,
           identity,
           env: process.env,
+          getScopeMappings: () => {
+            const latest = readLatestCfgSafe();
+            return Array.isArray(latest?.controlClient?.scopeMappings)
+              ? latest.controlClient.scopeMappings
+              : [];
+          },
+          getLocalRepos: () => {
+            const latest = readLatestCfgSafe();
+            return Array.isArray(latest?.repos) ? latest.repos : [];
+          },
         })
       : null;
     if (myGen !== thinClientGeneration) {

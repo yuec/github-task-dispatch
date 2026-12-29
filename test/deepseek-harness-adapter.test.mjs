@@ -1397,7 +1397,7 @@ test('README documents DeepSeek Harness pull-only boundary and static gates stay
     '@modelcontextprotocol/sdk',
     'zod',
   ]);
-  assert.equal(CLI_COMMANDS.length, 50);
+  assert.equal(CLI_COMMANDS.length, 54);
   assert.equal(CLI_COMMANDS.includes('control init'), true);
 
   // Zero U+00B7 and zero real token fixtures across Phase 3 files

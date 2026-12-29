@@ -1,6 +1,7 @@
 import { getPluginVersion, buildHostInfo } from '../shared/operations.mjs';
 import { getToolchainStatus } from '../shared/paths.mjs';
 import { getDefaultHostRegistry, listHostAdapters } from '../shared/hosts/index.mjs';
+import { normalizeScopeMappingEntry } from '../shared/cluster/discovery-config.mjs';
 import { applyGlobalConfigPatch, loadConfig, resolveEphemeralSessionCleanup, saveConfig, withConfigLock } from '../shared/config.mjs';
 import { listChannelProviders } from '../shared/channels/index.mjs';
 
@@ -24,6 +25,28 @@ function pickArray(...candidates) {
   return null;
 }
 
+function sanitizeLocalScopeMappings(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < raw.length; i += 1) {
+    let norm;
+    try {
+      norm = normalizeScopeMappingEntry(raw[i], i);
+    } catch (err) {
+      if (process.env.GTD_DEBUG === '1') {
+        console.warn('[client-state] dropped invalid scopeMapping entry:', err?.message || err);
+      }
+      continue;
+    }
+    const dedupKey = `${norm.clusterId}\0${norm.remoteScopeKey}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    out.push(norm);
+  }
+  return out;
+}
+
 function sanitizeLocalControlClient(raw) {
   if (!isPlainObject(raw)) {
     return {
@@ -32,6 +55,7 @@ function sanitizeLocalControlClient(raw) {
       expectedPubKeyFp: '',
       registryUrl: '',
       remoteDispatchEnabled: true,
+      scopeMappings: [],
     };
   }
   return {
@@ -40,6 +64,7 @@ function sanitizeLocalControlClient(raw) {
     expectedPubKeyFp: String(raw.expectedPubKeyFp || '').trim(),
     registryUrl: String(raw.registryUrl || '').trim(),
     remoteDispatchEnabled: raw.remoteDispatchEnabled !== false,
+    scopeMappings: sanitizeLocalScopeMappings(raw.scopeMappings),
   };
 }
 
@@ -267,6 +292,7 @@ export function buildClientUiState({
     lastSyncedAt,
     offlineReason,
     localNodeId: String(cs.localNodeId || snapshot.localNodeId || ''),
+    clusterId: String(cs.clusterId || snapshot.clusterId || ''),
     centerNodeId: String(cs.centerNodeId || snapshot.centerNodeId || ''),
     centerHostId: cs.centerHostId !== undefined ? String(cs.centerHostId || '') : String(snapshot.centerHostId || ''),
     controlNodeId: String(cs.centerNodeId || snapshot.centerNodeId || ''),

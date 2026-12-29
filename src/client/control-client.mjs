@@ -4,7 +4,7 @@ import { getDefaultHostRegistry, getHostAdapter } from '../shared/hosts/index.mj
 import { DEFAULT_WRITE_TIMEOUT_MS, createControlClientMutations } from './control-client-mutations.mjs';
 import { applyBareDirectoryMutation } from './control-client-directory.mjs';
 import {
-  abortStreamResources, buildClientEventsPath, buildClientHeartbeatPayload, buildClientSnapshotState,
+  abortStreamResources, applyValidatedStateHeader, buildClientEventsPath, buildClientHeartbeatPayload, buildClientSnapshotState,
   computeJitteredBackoffMs, consumeSseStream, createBoundedScopeCache, createInitialClientState,
   createInitialDirectoryState, executeCliDispatchOnce, extractDirectoryPayload, extractScopePayload,
   failWithCode, fetchAndValidateHealth, mergeHostRuntimeEntry, normalizeFp, normalizeScopeKeyInput,
@@ -187,12 +187,7 @@ export function createControlClient({
     validateStateHeaderPayload(body, { cleanCenterNodeId, currentControlEpoch: state.controlEpoch });
 
   function commitStateHeader(validated) {
-    activeEpoch = validated.srvEpoch;
-    state.controlEpoch = validated.srvEpoch;
-    if (validated.centerHostId !== undefined) state.centerHostId = validated.centerHostId;
-    if (validated.saltEpoch !== undefined) state.saltEpoch = validated.saltEpoch;
-    if (validated.instanceBootId !== undefined) state.instanceBootId = validated.instanceBootId;
-    if (validated.hostRuntimes) state.hostRuntimes = validated.hostRuntimes;
+    activeEpoch = applyValidatedStateHeader(state, validated);
   }
 
   const isOnlineMarkAllowed = (markOnline) =>

@@ -44,3 +44,7 @@ Use `window_handshake` (cross-host MCP tool) for interactive `gtd: handshake` (`
 - `control pair accept` (`$GTD control pair accept [--data-dir <dir>] --url <https://...> --voucher-id <id> --token <tok> --pub-key-fp <hex> [--display-name <name>]`) - Redeem a pairing voucher from an isolated Thin Client using TLS public-key fingerprint pinning (`pinnedHttpsRequest`).
 - `control peers list` (`$GTD control peers list [--data-dir <dir>] [--include-revoked]`) - List paired Control Plane peers stored in `trusted_peers`.
 - `control peers revoke` (`$GTD control peers revoke [--data-dir <dir>] --node-id <nodeId>`) - Atomically revoke a peer and increment `saltEpoch` + rotate `clusterSalt`.
+- `control scope-map list` (`$GTD control scope-map list [--data-dir <dir>] [--cluster-id <id>]`) - List local private `(clusterId, remoteScopeKey) -> localScopeKey` scope mappings.
+- `control scope-map set` (`$GTD control scope-map set [--data-dir <dir>] --cluster-id <id> --remote-scope-key <sk> --local-scope-key <sk>`) - Add or update a same-repo explicit scope mapping in local `controlClient.scopeMappings`.
+- `control scope-map remove` (`$GTD control scope-map remove [--data-dir <dir>] --cluster-id <id> --remote-scope-key <sk>`) - Remove an explicit scope mapping by `(clusterId, remoteScopeKey)`.
+- `control scope-map check` (`$GTD control scope-map check [--data-dir <dir>] [--cluster-id <id>]`) - Validate all local scope mappings against enabled `repos` and physical directories (`UNCONFIGURED_LOCAL_SCOPE`).

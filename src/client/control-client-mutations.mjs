@@ -95,6 +95,9 @@ export function validateMutationHeader(body, { cleanCenterNodeId = '', currentCo
   }
   return {
     srvEpoch,
+    ...(typeof body?.clusterId === 'string' && body.clusterId.trim()
+      ? { clusterId: body.clusterId.trim() }
+      : {}),
     ...(body?.saltEpoch !== undefined && body?.saltEpoch !== null ? { saltEpoch: Number(body.saltEpoch || 0) } : {}),
     ...(typeof body?.instanceBootId === 'string' && body.instanceBootId.trim()
       ? { instanceBootId: body.instanceBootId.trim() }

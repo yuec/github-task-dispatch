@@ -1,4 +1,8 @@
 import { z } from 'zod';
+import {
+  findRemoteScopeKeysForLocalScope,
+  prepareRemoteDispatchExecution,
+} from '../../shared/cluster/scope-mapping.mjs';
 import { loadConfig } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
 import { openInSystemBrowser } from '../../shared/hosts/index.mjs';
@@ -175,19 +179,101 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
           return jsonToolResponse({ ok: false, reason: 'control_offline', dispatches: [] });
         }
         const paneId = `conversation:${pane.convId}`;
-        const claimed = await client.claimPendingDispatch({
-          scopeKey: pane.effectiveScopeKey,
-          hostId: hostAdapter.id,
-          conversationId: pane.convId,
-          paneId,
-          ...(sidebarRouteModes ? { routeModes: sidebarRouteModes } : {}),
+        const clientState = client.getState?.() || {};
+        const centerNodeId = String(clientState.centerNodeId || '').trim();
+        const localNodeId = String(clientState.localNodeId || '').trim();
+        const isControlLocal = Boolean(centerNodeId && localNodeId && centerNodeId === localNodeId);
+        const scopeMappings = Array.isArray(cfg?.controlClient?.scopeMappings)
+          ? cfg.controlClient.scopeMappings
+          : [];
+        const remoteScopeKeys = isControlLocal
+          ? [pane.effectiveScopeKey]
+          : findRemoteScopeKeysForLocalScope({
+              clusterId: String(clientState.clusterId || '').trim(),
+              localScopeKey: pane.effectiveScopeKey,
+              scopeMappings,
+              remoteRepos: clientState?.directory?.repos || [],
+            });
+        let rawList = [];
+        for (const remoteSk of remoteScopeKeys) {
+          const claimed = await client.claimPendingDispatch({
+            scopeKey: remoteSk,
+            hostId: hostAdapter.id,
+            conversationId: pane.convId,
+            paneId,
+            ...(sidebarRouteModes ? { routeModes: sidebarRouteModes } : {}),
+          });
+          const list = Array.isArray(claimed?.dispatches)
+            ? claimed.dispatches
+            : claimed?.dispatch
+              ? [claimed.dispatch]
+              : [];
+          if (list.length > 0) {
+            rawList = list;
+            break;
+          }
+        }
+        if (rawList.length === 0) {
+          return jsonToolResponse({
+            ok: true,
+            repo: pane.repo,
+            conversationId: pane.convId,
+            dispatches: [],
+            pendingPaneCount: 0,
+          });
+        }
+        const localRepos = (Array.isArray(cfg?.repos) ? cfg.repos : []).map((r) => {
+          if (!r || typeof r !== 'object') return r;
+          const hasLocalPath = typeof r.localPath === 'string' && r.localPath.trim().length > 0;
+          if (!hasLocalPath && pane.workspaceContext?.localPath) {
+            const rScope = r.scopeKey || '';
+            if (rScope === pane.effectiveScopeKey || (!rScope && r.repo === pane.repo)) {
+              return { ...r, localPath: pane.workspaceContext.localPath };
+            }
+          }
+          return r;
         });
-        const rawList = Array.isArray(claimed?.dispatches)
-          ? claimed.dispatches
-          : claimed?.dispatch
-            ? [claimed.dispatch]
-            : [];
-        const dispatches = rawList.map((d) => ({ ...d, prompt: safeChannelText(d.prompt || '') }));
+        const dispatches = [];
+        let mappingFailure = null;
+        for (const d of rawList) {
+          const prep = prepareRemoteDispatchExecution({
+            dispatch: d,
+            clientState,
+            localNodeId,
+            scopeMappings,
+            localRepos,
+          });
+          if (!prep.ok) {
+            mappingFailure = prep;
+            try {
+              await client.ackPendingDispatch({
+                eventKey: d.eventKey,
+                deliveryId: d.deliveryId,
+                conversationId: pane.convId,
+                hostId: hostAdapter.id,
+                status: 'failed',
+                success: false,
+                detail: prep.detail,
+              });
+            } catch (ackErr) {
+              console.warn('[pane] auto-ack failed on scope mapping error:', ackErr?.message || ackErr);
+            }
+            continue;
+          }
+          dispatches.push({ ...d, prompt: safeChannelText(prep.prompt || '') });
+        }
+        if (dispatches.length === 0 && mappingFailure) {
+          return jsonToolResponse({
+            ok: false,
+            code: mappingFailure.code,
+            reason: mappingFailure.code,
+            error: mappingFailure.detail,
+            repo: pane.repo,
+            conversationId: pane.convId,
+            dispatches: [],
+            pendingPaneCount: 0,
+          });
+        }
         return jsonToolResponse({
           ok: true,
           repo: pane.repo,

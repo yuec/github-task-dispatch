@@ -216,7 +216,20 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
           controlServer: args.enabled
             ? { enabled: true, host: targetHost, port: targetPort, displayName: targetDisplayName }
             : { enabled: false, ...(explicitHost !== undefined ? { host: explicitHost } : {}), ...(explicitPort !== undefined ? { port: explicitPort } : {}), ...(explicitDisplayName !== undefined ? { displayName: explicitDisplayName } : {}) },
-          ...(wasThinClient ? { controlClient: { discoveryMode: cfg.controlClient?.discoveryMode || 'lan', manualUrl: '', expectedPubKeyFp: '', registryUrl: cfg.controlClient?.registryUrl || '' } } : {}),
+          ...(wasThinClient
+            ? {
+                controlClient: {
+                  discoveryMode: cfg.controlClient?.discoveryMode || 'lan',
+                  manualUrl: '',
+                  expectedPubKeyFp: '',
+                  registryUrl: cfg.controlClient?.registryUrl || '',
+                  remoteDispatchEnabled: cfg.controlClient?.remoteDispatchEnabled !== false,
+                  scopeMappings: Array.isArray(cfg.controlClient?.scopeMappings)
+                    ? cfg.controlClient.scopeMappings
+                    : [],
+                },
+              }
+            : {}),
         };
         return saveConfig(applyGlobalConfigPatch(cfg, patch, { nowMs: toggleStartedAt }));
       });
@@ -387,6 +400,7 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
         jsonToolResponse({ ok: false, code: String(code), error: sanitizeSecretText(err, secretList), ...extraFields });
 
       let controlEpoch = Number(args.controlEpoch || 1);
+      let clusterId = '';
       if (resumeAfterPair && !confirmMissing && !fs.existsSync(path.join(dataDir, 'identity', 'node.key'))) {
         return failOut('NODE_NOT_PAIRED', 'Local node identity is missing; pair again with a new pairing code.', {
           pairingAccepted: false, centerNodeId, controlEpoch, centerDisplayName, url, pubKeyFp: centerPubKeyFp,
@@ -410,6 +424,7 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
           return failOut(pairRes.body?.code || 'PAIRING_FAILED', pairRes.body?.error || `Pairing rejected (HTTP ${pairRes.status})`, { pairingAccepted: false });
         }
         controlEpoch = Number(pairRes.body.controlEpoch || 1);
+        clusterId = String(pairRes.body.clusterId || '').trim();
       }
 
       let scopeCheckRes;
@@ -437,7 +452,15 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
       const saved = await withConfigLock(async () => {
         const latest = loadConfig();
         const patch = {
-          controlClient: { discoveryMode: latest.controlClient?.discoveryMode || 'lan', manualUrl: url, expectedPubKeyFp: centerPubKeyFp },
+          controlClient: {
+            discoveryMode: latest.controlClient?.discoveryMode || 'lan',
+            manualUrl: url,
+            expectedPubKeyFp: centerPubKeyFp,
+            remoteDispatchEnabled: latest.controlClient?.remoteDispatchEnabled !== false,
+            scopeMappings: Array.isArray(latest.controlClient?.scopeMappings)
+              ? latest.controlClient.scopeMappings
+              : [],
+          },
           ...(latest.controlServer?.enabled === true ? { controlServer: { ...latest.controlServer, enabled: false } } : {}),
         };
         return saveConfig(applyGlobalConfigPatch(latest, patch, { nowMs: Date.now() }));
@@ -447,7 +470,14 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
       const lockMeta = readSidecarLockMetadata(path.join(dataDir, 'sidecar.lock'));
       const standaloneControlActive = Boolean(lockMeta?.mode === 'standalone-control' && isProcessAlive(lockMeta.pid));
       const state = await stateRuntime.buildStateForCall(null, saved, extra, {
-        clientState: { connectionState: 'online', readonlySnapshot: false, centerNodeId, controlEpoch, lastSyncedAt: Date.now() },
+        clientState: {
+          connectionState: 'online',
+          readonlySnapshot: false,
+          centerNodeId,
+          controlEpoch,
+          ...(clusterId ? { clusterId } : {}),
+          lastSyncedAt: Date.now(),
+        },
       });
       return jsonToolResponse({
         ok: true, pairingAccepted: !confirmMissing, confirmedMissingRepos: confirmMissing,

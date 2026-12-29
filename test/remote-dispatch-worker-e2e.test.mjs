@@ -834,12 +834,16 @@ test('AC-5: offline pauses timers & keeps pendingAck (flush before claim on reco
   // 2. Runtime gating (pull-only, remoteDispatchEnabled: false, GTD_DISABLE_REMOTE_DISPATCH=1, legacy undefined->true) + zero SQLite + race cleanup
   const { db, dir, center, peerA, server, makeMockCliAdapter } = await setupCluster(t);
   const isolatedDataDir = makeTmpDir(t, 'gtd-rdw-datadir-');
+  const isolatedRepoDir = makeTmpDir(t, 'gtd-rdw-repo-');
   const idDir = path.join(isolatedDataDir, 'identity');
   fs.mkdirSync(idDir, { recursive: true, mode: 0o700 });
   fs.chmodSync(idDir, 0o700);
   fs.writeFileSync(path.join(idDir, 'node.key'), peerA.privKeyPem, { encoding: 'utf8', mode: 0o600 });
   fs.chmodSync(path.join(idDir, 'node.key'), 0o600);
   fs.writeFileSync(path.join(idDir, 'node.pub'), peerA.pubKeyPem, { encoding: 'utf8', mode: 0o644 });
+  const isolatedCfg = createDefaultConfig();
+  isolatedCfg.repos = [{ scopeKey: SCOPE_A, repo: 'acme/app', localPath: isolatedRepoDir, enabled: true }];
+  saveConfig(isolatedCfg, path.join(isolatedDataDir, 'config.json'));
 
   const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
   const prevDisableEnv = process.env.GTD_DISABLE_REMOTE_DISPATCH;
