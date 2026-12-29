@@ -429,15 +429,41 @@ export function recordClusterFence(
     if (!row) {
       throw new Error('cluster_state is not initialized');
     }
-    const nextMax = Math.max(
+    const curMax = Math.max(
       normalizePositiveEpoch(row.max_known_epoch, 1),
-      normalizePositiveEpoch(row.control_epoch, 1),
-      normalizePositiveEpoch(maxKnownEpoch, 1)
+      normalizePositiveEpoch(row.control_epoch, 1)
     );
-    const nextRole =
-      row.cluster_role === CLUSTER_ROLES.SPLIT_BRAIN_CONFLICT
-        ? CLUSTER_ROLES.SPLIT_BRAIN_CONFLICT
-        : CLUSTER_ROLES.FENCED_STANDBY;
+    const nextMax = Math.max(curMax, normalizePositiveEpoch(maxKnownEpoch, 1));
+    const curRole = String(row.cluster_role || CLUSTER_ROLES.CENTER);
+    const curReason = String(row.fenced_reason || '');
+
+    if (curRole === CLUSTER_ROLES.SPLIT_BRAIN_CONFLICT) {
+      if (nextMax > curMax) {
+        conn
+          .prepare('UPDATE cluster_state SET max_known_epoch = ?, updated_at = ? WHERE id = 1')
+          .run(nextMax, ts);
+        return formatClusterStateRow(conn.prepare('SELECT * FROM cluster_state WHERE id = 1').get());
+      }
+      return formatClusterStateRow(row);
+    }
+
+    const preserveHigherOverSame =
+      curRole === CLUSTER_ROLES.FENCED_STANDBY &&
+      curReason === FENCED_REASONS.HIGHER_EPOCH &&
+      cleanReason === FENCED_REASONS.SAME_EPOCH_CENTER_CONFLICT;
+    if (
+      preserveHigherOverSame ||
+      (curRole === CLUSTER_ROLES.FENCED_STANDBY && curReason === cleanReason && nextMax <= curMax)
+    ) {
+      if (nextMax > curMax) {
+        conn
+          .prepare('UPDATE cluster_state SET max_known_epoch = ?, updated_at = ? WHERE id = 1')
+          .run(nextMax, ts);
+        return formatClusterStateRow(conn.prepare('SELECT * FROM cluster_state WHERE id = 1').get());
+      }
+      return formatClusterStateRow(row);
+    }
+
     conn
       .prepare(
         `UPDATE cluster_state
@@ -449,7 +475,7 @@ export function recordClusterFence(
                 updated_at = ?
           WHERE id = 1`
       )
-      .run(nextRole, cleanReason, nextMax, safeConflictJson, ts, ts);
+      .run(CLUSTER_ROLES.FENCED_STANDBY, cleanReason, nextMax, safeConflictJson, ts, ts);
     return formatClusterStateRow(conn.prepare('SELECT * FROM cluster_state WHERE id = 1').get());
   });
 }

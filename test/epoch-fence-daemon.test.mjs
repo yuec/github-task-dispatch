@@ -523,3 +523,169 @@ test('standalone-control daemon (src/control/daemon.mjs): enforces epoch-fence o
   const recovered = await waitFor(() => chCount > chAtFence && ghCount > ghAtFence, 2000, 30);
   assert.equal(recovered, true, 'standalone-control must auto-recover after control claim');
 });
+
+test('Regression: handleBeacon short-circuits repeated epoch=6 beacons when already fenced (including split_brain_conflict) while epoch=7 still probes and raises maxKnownEpoch', async (t) => {
+  const dirA = makeTmpDir(t, 'gtd-ef-dedup-a-');
+  const dirB = makeTmpDir(t, 'gtd-ef-dedup-b-');
+  const nodeA = loadOrCreateNodeIdentity(dirA);
+  const nodeB = loadOrCreateNodeIdentity(dirB);
+  const db = new DispatchDb(path.join(dirA, 'dispatch.db'));
+  t.after(() => db.close());
+  db.initOrGetClusterState({ clusterId: CLUSTER_ID, centerNodeId: nodeA.nodeId });
+  db.conn.prepare('UPDATE cluster_state SET control_epoch = 5, max_known_epoch = 5 WHERE id = 1').run();
+  pairNode(db, CLUSTER_ID, nodeA, nodeB, 'Node B');
+
+  const { createEpochFence } = await import('../src/sidecar/epoch-fence.mjs');
+
+  let probeCount = 0;
+  let fenceNotifyCount = 0;
+  let fakeNow = 5000;
+  let remoteHealthEpoch = 6;
+  let remoteHealthCenter = nodeB.nodeId;
+  let remoteHealthBoot = 'boot-b';
+
+  const fence = createEpochFence({
+    getDbFn: () => db,
+    getIdentityFn: () => nodeA,
+    instanceBootId: 'boot-a',
+    nowFn: () => {
+      fakeNow += 1000;
+      return fakeNow;
+    },
+    onFenceChanged: () => {
+      fenceNotifyCount += 1;
+    },
+    pinnedRequestFn: async () => {
+      probeCount += 1;
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          proto: 1,
+          status: 'ok',
+          instanceBootId: remoteHealthBoot,
+          centerNodeId: remoteHealthCenter,
+          controlEpoch: remoteHealthEpoch,
+          clusterRole: 'center',
+          fencedReason: '',
+        },
+      };
+    },
+  });
+
+  const beaconB = {
+    proto: 1,
+    nodeId: nodeB.nodeId,
+    pubKeyFp: nodeB.pubKeyFp,
+    centerNodeId: nodeB.nodeId,
+    controlEpoch: 6,
+    instanceBootId: 'boot-b',
+    httpsPort: 49100,
+    address: '127.0.0.1',
+  };
+
+  // First epoch=6 beacon probes once and fences.
+  const firstRes = await fence.handleBeacon(beaconB);
+  assert.equal(firstRes.action, 'HIGHER_EPOCH');
+  assert.equal(probeCount, 1);
+  assert.equal(fenceNotifyCount, 1);
+  const fencedAt1 = getClusterState(db.conn).fencedAt;
+
+  // Repeated epoch=6 beacon must short-circuit without probing, rewriting fencedAt, or firing onFenceChanged.
+  const secondRes = await fence.handleBeacon(beaconB);
+  assert.equal(secondRes.action, 'already_fenced');
+  assert.equal(probeCount, 1);
+  assert.equal(fenceNotifyCount, 1);
+  assert.equal(getClusterState(db.conn).fencedAt, fencedAt1);
+
+  // Even if state is split_brain_conflict (maxKnownEpoch=6), epoch=6 beacon must short-circuit and preserve clone diagnostics.
+  db.recordSplitBrainConflict({
+    reason: 'SPLIT_BRAIN_CONFLICT',
+    maxKnownEpoch: 6,
+    conflict: { remoteNodeId: nodeA.nodeId, remoteBootId: 'boot-clone', source: 'lan_beacon_probe' },
+    nowMs: 9000,
+  });
+  const cloneSelfBeacon = {
+    proto: 1,
+    nodeId: nodeA.nodeId,
+    pubKeyFp: nodeA.pubKeyFp,
+    centerNodeId: nodeA.nodeId,
+    controlEpoch: 6,
+    instanceBootId: 'boot-clone',
+    httpsPort: 49101,
+    address: '127.0.0.1',
+  };
+  const repeatCloneRes = await fence.handleBeacon(cloneSelfBeacon);
+  assert.equal(repeatCloneRes.action, 'already_fenced');
+  assert.equal(probeCount, 1);
+
+  const thirdRes = await fence.handleBeacon(beaconB);
+  assert.equal(thirdRes.action, 'already_fenced');
+  assert.equal(probeCount, 1);
+  assert.equal(fenceNotifyCount, 1);
+  assert.equal(getClusterState(db.conn).fencedReason, 'SPLIT_BRAIN_CONFLICT');
+  assert.equal(JSON.parse(getClusterState(db.conn).conflictJson).remoteBootId, 'boot-clone');
+
+  // Higher epoch=7 beacon must still probe and monotonically raise maxKnownEpoch to 7 while preserving split_brain_conflict.
+  remoteHealthEpoch = 7;
+  const fourthRes = await fence.handleBeacon({ ...beaconB, controlEpoch: 7 });
+  assert.equal(probeCount, 2);
+  assert.equal(fenceNotifyCount, 2);
+  assert.equal(fourthRes.state.maxKnownEpoch, 7);
+  assert.equal(getClusterState(db.conn).clusterRole, 'split_brain_conflict');
+  assert.equal(getClusterState(db.conn).fencedReason, 'SPLIT_BRAIN_CONFLICT');
+  assert.equal(getClusterState(db.conn).fencedAt, 9000);
+  assert.equal(JSON.parse(getClusterState(db.conn).conflictJson).remoteBootId, 'boot-clone');
+});
+
+test('Regression: host-managed sidecar/daemon.mjs dispatchQueuedListener does NOT publish dispatch_queued while fenced', async (t) => {
+  const dir = makeTmpDir(t, 'gtd-ef-dq-');
+  const cfgPath = path.join(dir, 'config.json');
+  const cfg = makeControlConfigWithSlack(cfgPath);
+  fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`, 'utf8');
+
+  const nodeA = loadOrCreateNodeIdentity(dir);
+  const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+  t.after(() => db.close());
+  db.initOrGetClusterState({ clusterId: CLUSTER_ID, centerNodeId: nodeA.nodeId });
+
+  const publishedEvents = [];
+  const fakeControlHost = {
+    setOnRebindSettled: () => {},
+    syncWithConfig: async () => ({ started: false }),
+    publishEvent: (evt) => publishedEvents.push(evt),
+  };
+
+  const runner = createSidecarRunner({
+    loadConfigFn: () => cfg,
+    getDbFn: () => db,
+    closeDbFn: () => {},
+    configPath: cfgPath,
+    configWatchIntervalMs: 0,
+    sleepWatchIntervalMs: 0,
+    unrefTimers: true,
+    controlHost: fakeControlHost,
+    runTickFn: async () => {},
+    pollChannelsFn: async () => [],
+    socketManagerFactory: () => ({
+      stop: () => {},
+      forceReconnectAll: () => {},
+      reconcile: () => {},
+      needsCatchUp: () => false,
+      isSubscriptionSocketActive: () => false,
+    }),
+  });
+  t.after(() => runner.stop());
+
+  runner.start();
+
+  // While center, dispatchQueuedListener publishes dispatch_queued.
+  db.notifyDispatchQueued({ scopeKey: SCOPE_A, eventKey: 'evt:center:1', routeMode: 'pool' });
+  assert.equal(publishedEvents.length, 1);
+  assert.equal(publishedEvents[0].type, 'dispatch_queued');
+
+  // Transition into fenced_standby -> dispatchQueuedListener must drop dispatch_queued.
+  db.recordClusterFence({ reason: 'HIGHER_EPOCH', maxKnownEpoch: 2, nowMs: Date.now() });
+  db.notifyDispatchQueued({ scopeKey: SCOPE_A, eventKey: 'evt:fenced:2', routeMode: 'pool' });
+  assert.equal(publishedEvents.length, 1, 'host-managed dispatchQueuedListener must NOT publish while fenced');
+});

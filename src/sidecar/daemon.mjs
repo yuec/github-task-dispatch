@@ -795,6 +795,7 @@ export function createSidecarRunner({
     running = true;
     if (controlHost) {
       getDbFn()?.setDispatchQueuedListener?.((evt) => {
+        if (epochFence.isFenced()) return;
         const centerNodeId = getDbFn()?.getClusterState?.()?.centerNodeId || '';
         publishDispatchQueued({ publish: (e) => controlHost.publishEvent?.(e) }, evt, centerNodeId);
       });

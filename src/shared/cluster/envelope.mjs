@@ -247,7 +247,7 @@ export function verifyEpochObservationEnvelope(
   }
   if (
     typeof envelope.controlEpoch !== 'number' ||
-    !Number.isInteger(envelope.controlEpoch) ||
+    !Number.isSafeInteger(envelope.controlEpoch) ||
     envelope.controlEpoch < 1
   ) {
     return { ok: false, code: 'INVALID_CONTROL_EPOCH' };

@@ -349,7 +349,13 @@ export async function handleControlEventsRequest(
   const checkPollPeer = () => {
     const active = checkPeerStillActive(conn, senderNodeId, expectedEpoch);
     if (!active.ok) {
-      sendError(res, 403, active.code, active.error);
+      const status =
+        active.code === 'STALE_CONTROL_EPOCH' ||
+        active.code === 'CONTROL_FENCED' ||
+        active.code === 'SPLIT_BRAIN_CONFLICT'
+          ? 409
+          : 403;
+      sendError(res, status, active.code, active.error);
       return null;
     }
     if (active.saltEpoch !== baselineSaltEpoch) {
@@ -438,8 +444,15 @@ export async function handleControlEventsRequest(
       const onPeerClosed = (code) => {
         if (!cleanup()) return;
         if (code === 'SERVER_CLOSING') sendError(res, 503, 'SERVER_CLOSING', 'Control server closing');
-        else if (code === 'STALE_CONTROL_EPOCH') sendError(res, 409, 'STALE_CONTROL_EPOCH', 'Control epoch changed');
-        else sendError(res, 403, code || 'PEER_REVOKED', 'Peer session closed');
+        else if (
+          code === 'STALE_CONTROL_EPOCH' ||
+          code === 'CONTROL_FENCED' ||
+          code === 'SPLIT_BRAIN_CONFLICT'
+        ) {
+          sendError(res, 409, code, code === 'STALE_CONTROL_EPOCH' ? 'Control epoch changed' : 'Control node is fenced');
+        } else {
+          sendError(res, 403, code || 'PEER_REVOKED', 'Peer session closed');
+        }
         resolve();
       };
 

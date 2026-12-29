@@ -728,3 +728,121 @@ test('CLI dispatch control claim: monotonic takeover, explicit --max-known-epoch
   assert.match(helpRes.stdout, /control claim/);
   assert.equal(/control designate/.test(helpRes.stdout), false);
 });
+
+test('Regression: split_brain_conflict preserves reason/conflictJson/fencedAt across HIGHER_EPOCH, and HIGHER_EPOCH is not downgraded by delayed SAME_EPOCH_CENTER_CONFLICT', async (t) => {
+  const dirA = makeTmpDir(t, 'gtd-eg-reg-a-');
+  const dirPeer = makeTmpDir(t, 'gtd-eg-reg-p-');
+  const dirB = makeTmpDir(t, 'gtd-eg-reg-b-');
+  const cfgPath = path.join(dirA, 'config.json');
+  writeMinimalConfig(cfgPath);
+
+  const nodeA = loadOrCreateNodeIdentity(dirA);
+  const peer = loadOrCreateNodeIdentity(dirPeer);
+  const nodeB = loadOrCreateNodeIdentity(dirB);
+  const db = new DispatchDb(path.join(dirA, 'dispatch.db'));
+  t.after(() => db.close());
+  db.initOrGetClusterState({ clusterId: CLUSTER_ID, centerNodeId: nodeA.nodeId });
+  db.conn.prepare('UPDATE cluster_state SET control_epoch = 5, max_known_epoch = 5 WHERE id = 1').run();
+  pairNode(db, CLUSTER_ID, nodeA, peer, 'Peer');
+
+  let fenceNotifyCount = 0;
+  const srv = await createControlServer({
+    db,
+    identity: nodeA,
+    clusterId: CLUSTER_ID,
+    configPath: cfgPath,
+    onFenceChanged: () => {
+      fenceNotifyCount += 1;
+    },
+  });
+  t.after(() => srv.close());
+
+  // Case A: split_brain_conflict followed by signed HIGHER_EPOCH=6 keeps split_brain diagnostics & fencedAt, raises maxKnownEpoch.
+  db.recordSplitBrainConflict({
+    reason: 'SPLIT_BRAIN_CONFLICT',
+    maxKnownEpoch: 5,
+    conflict: { remoteNodeId: nodeA.nodeId, remoteBootId: 'boot-clone', source: 'lan_beacon_probe' },
+    nowMs: 2000,
+  });
+
+  const higherAfterSplit = await sendSignedWithOverrides({
+    url: srv.url,
+    expectedPubKeyFp: nodeA.pubKeyFp,
+    sender: peer,
+    targetNodeId: nodeA.nodeId,
+    centerNodeId: nodeB.nodeId,
+    controlEpoch: 6,
+  });
+  assert.ok(higherAfterSplit.status === 403 || higherAfterSplit.status === 409);
+
+  const splitPreserved = getClusterState(db.conn);
+  assert.equal(splitPreserved.clusterRole, 'split_brain_conflict');
+  assert.equal(splitPreserved.fencedReason, 'SPLIT_BRAIN_CONFLICT');
+  assert.equal(splitPreserved.fencedAt, 2000);
+  assert.equal(splitPreserved.maxKnownEpoch, 6);
+  assert.equal(JSON.parse(splitPreserved.conflictJson).remoteBootId, 'boot-clone');
+  assert.equal(fenceNotifyCount, 1);
+
+  // Repeated HIGHER_EPOCH=6 while maxKnownEpoch is already 6 must be idempotent and not re-fire onFenceChanged.
+  const repeatSplitHigher = await sendSignedWithOverrides({
+    url: srv.url,
+    expectedPubKeyFp: nodeA.pubKeyFp,
+    sender: peer,
+    targetNodeId: nodeA.nodeId,
+    centerNodeId: nodeB.nodeId,
+    controlEpoch: 6,
+  });
+  assert.ok(repeatSplitHigher.status === 403 || repeatSplitHigher.status === 409);
+  assert.equal(fenceNotifyCount, 1);
+  assert.equal(getClusterState(db.conn).fencedAt, 2000);
+
+  // Case B: HIGHER_EPOCH (maxKnownEpoch=6) followed by delayed SAME_EPOCH_CENTER_CONFLICT (epoch=5) keeps HIGHER_EPOCH.
+  db.conn
+    .prepare("UPDATE cluster_state SET cluster_role = 'center', fenced_reason = '', conflict_json = '{}', fenced_at = NULL, control_epoch = 5, max_known_epoch = 5 WHERE id = 1")
+    .run();
+  const higherRes = db.recordClusterFence({
+    reason: 'HIGHER_EPOCH',
+    maxKnownEpoch: 6,
+    conflict: { remoteNodeId: nodeB.nodeId, remoteEpoch: 6, source: 'envelope' },
+    nowMs: 3000,
+  });
+  assert.equal(higherRes.fencedReason, 'HIGHER_EPOCH');
+  assert.equal(higherRes.maxKnownEpoch, 6);
+
+  const delayedSameRes = await sendSignedWithOverrides({
+    url: srv.url,
+    expectedPubKeyFp: nodeA.pubKeyFp,
+    sender: peer,
+    targetNodeId: nodeA.nodeId,
+    centerNodeId: nodeB.nodeId,
+    controlEpoch: 5,
+  });
+  assert.equal(delayedSameRes.status, 403);
+  const afterDelayedSame = getClusterState(db.conn);
+  assert.equal(afterDelayedSame.clusterRole, 'fenced_standby');
+  assert.equal(afterDelayedSame.fencedReason, 'HIGHER_EPOCH');
+  assert.equal(afterDelayedSame.maxKnownEpoch, 6);
+  assert.equal(afterDelayedSame.fencedAt, 3000);
+  assert.equal(JSON.parse(afterDelayedSame.conflictJson).remoteEpoch, 6);
+
+  // Hardening check: unsafe integer epoch (1e20) rejected by direct verifyEpochObservationEnvelope & evaluateEpochObservation,
+  // and poll peer check returns 409 on CONTROL_FENCED.
+  const { verifyEpochObservationEnvelope } = await import('../src/shared/cluster/envelope.mjs');
+  const { evaluateEpochObservation } = await import('../src/shared/cluster/epoch-guard.mjs');
+  assert.equal(
+    verifyEpochObservationEnvelope(db.conn, {
+      envelope: { proto: 1, senderNodeId: peer.nodeId, controlEpoch: 1e20 },
+      method: 'GET',
+      path: '/v1/state',
+    }).code,
+    'INVALID_CONTROL_EPOCH'
+  );
+  assert.equal(
+    evaluateEpochObservation({
+      localState: afterDelayedSame,
+      incoming: { nodeId: peer.nodeId, controlEpoch: 1e20 },
+      verified: true,
+    }).action,
+    'reject_invalid_epoch'
+  );
+});

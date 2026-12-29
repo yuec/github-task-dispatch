@@ -170,6 +170,15 @@ export function createEpochFence({
     const remoteFp = String(beacon.pubKeyFp || '').trim().toLowerCase();
     const remoteBootId = String(beacon.instanceBootId || '').trim();
     const localFp = String(localIdentity.pubKeyFp || '').trim().toLowerCase();
+    const beaconEpoch = Number(beacon.controlEpoch);
+
+    const readConflictRemoteBootId = (state) => {
+      try {
+        return String(JSON.parse(state?.conflictJson || '{}')?.remoteBootId || '');
+      } catch {
+        return '';
+      }
+    };
 
     if (remoteNodeId === localIdentity.nodeId) {
       if (instanceBootId && remoteBootId === instanceBootId) {
@@ -183,15 +192,33 @@ export function createEpochFence({
         });
         return { action: 'diagnostic_spoofed_self_fp' };
       }
+      if (
+        localState.clusterRole === CLUSTER_ROLES.SPLIT_BRAIN_CONFLICT &&
+        localState.fencedReason === FENCED_REASONS.SPLIT_BRAIN_CONFLICT &&
+        remoteBootId &&
+        remoteBootId === readConflictRemoteBootId(localState) &&
+        (!Number.isSafeInteger(beaconEpoch) || beaconEpoch <= localState.maxKnownEpoch)
+      ) {
+        return { action: 'already_fenced' };
+      }
       const health = await probePinnedHealth(beacon.address, Number(beacon.httpsPort), localIdentity.pubKeyFp);
       if (!health || !health.instanceBootId || health.instanceBootId === instanceBootId) {
         return { action: 'ignored_dead_self_beacon' };
       }
       const fresh = getClusterState(conn) || localState;
+      const healthEpoch = Number(health.controlEpoch) || 1;
+      if (
+        fresh.clusterRole === CLUSTER_ROLES.SPLIT_BRAIN_CONFLICT &&
+        fresh.fencedReason === FENCED_REASONS.SPLIT_BRAIN_CONFLICT &&
+        String(health.instanceBootId) === readConflictRemoteBootId(fresh) &&
+        healthEpoch <= fresh.maxKnownEpoch
+      ) {
+        return { action: 'already_fenced' };
+      }
       const nowMs = nowFn();
       const updated = recordSplitBrainConflict(conn, {
         reason: FENCED_REASONS.SPLIT_BRAIN_CONFLICT,
-        maxKnownEpoch: Math.max(fresh.maxKnownEpoch, Number(health.controlEpoch) || 1),
+        maxKnownEpoch: Math.max(fresh.maxKnownEpoch, healthEpoch),
         conflict: {
           reason: FENCED_REASONS.SPLIT_BRAIN_CONFLICT,
           source: 'lan_beacon_probe',
@@ -200,7 +227,7 @@ export function createEpochFence({
           localCenterNodeId: fresh.centerNodeId,
           remoteCenterNodeId: String(health.centerNodeId || ''),
           localEpoch: fresh.controlEpoch,
-          remoteEpoch: Number(health.controlEpoch) || 1,
+          remoteEpoch: healthEpoch,
           localBootId: instanceBootId,
           remoteBootId: String(health.instanceBootId || ''),
           localPubKeyFp: localIdentity.pubKeyFp,
@@ -233,8 +260,7 @@ export function createEpochFence({
       return { action: 'ignored_fp_mismatch' };
     }
 
-    const beaconEpoch = Number(beacon.controlEpoch);
-    if (!Number.isInteger(beaconEpoch) || beaconEpoch < 1) {
+    if (!Number.isSafeInteger(beaconEpoch) || beaconEpoch < 1) {
       return { action: 'ignored_invalid_epoch' };
     }
     if (beaconEpoch < localState.controlEpoch) {
@@ -242,6 +268,18 @@ export function createEpochFence({
     }
     if (beaconEpoch === localState.controlEpoch && String(beacon.centerNodeId || '').trim() === localState.centerNodeId) {
       return { action: 'ok' };
+    }
+    if (localState.clusterRole !== CLUSTER_ROLES.CENTER && beaconEpoch <= localState.maxKnownEpoch) {
+      const alreadyCovered =
+        localState.clusterRole === CLUSTER_ROLES.SPLIT_BRAIN_CONFLICT ||
+        localState.fencedReason === FENCED_REASONS.HIGHER_EPOCH ||
+        localState.fencedReason === FENCED_REASONS.SPLIT_BRAIN_CONFLICT ||
+        localState.fencedReason === FENCED_REASONS.CLUSTER_IDENTITY_MISMATCH ||
+        (localState.fencedReason === FENCED_REASONS.SAME_EPOCH_CENTER_CONFLICT &&
+          beaconEpoch === localState.controlEpoch);
+      if (alreadyCovered) {
+        return { action: 'already_fenced' };
+      }
     }
 
     const health = await probePinnedHealth(beacon.address, Number(beacon.httpsPort), peer.pubKeyFp);
@@ -284,8 +322,18 @@ export function createEpochFence({
       nowMs,
     });
     sync();
-    onFenceChanged?.({ reason: decision.fencedReason, state: updated });
-    return { action: decision.fencedReason, state: updated };
+    const stateChanged =
+      updated.clusterRole !== freshState.clusterRole ||
+      updated.fencedReason !== freshState.fencedReason ||
+      updated.maxKnownEpoch !== freshState.maxKnownEpoch ||
+      updated.fencedAt !== freshState.fencedAt;
+    if (stateChanged) {
+      onFenceChanged?.({ reason: updated.fencedReason || decision.fencedReason, state: updated });
+    }
+    return {
+      action: stateChanged ? (updated.fencedReason || decision.fencedReason) : 'already_fenced',
+      state: updated,
+    };
   }
 
   function handleBeacon(beacon) {

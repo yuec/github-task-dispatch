@@ -78,7 +78,7 @@ export function sanitizeConflictSummary(conflict = {}, nowMs = Date.now()) {
   }
   for (const key of CONFLICT_INT_FIELDS) {
     const val = Number(conflict[key]);
-    if (Number.isInteger(val) && val >= 0) {
+    if (Number.isSafeInteger(val) && val >= 0) {
       summary[key] = val;
     }
   }
@@ -160,7 +160,7 @@ export function evaluateEpochObservation({
     return { action: 'reject_unverified', fence: false, splitBrain: false };
   }
   const incomingEpoch = Number(incoming?.controlEpoch);
-  if (!Number.isInteger(incomingEpoch) || incomingEpoch < 1) {
+  if (!Number.isSafeInteger(incomingEpoch) || incomingEpoch < 1) {
     return { action: 'reject_invalid_epoch', fence: false, splitBrain: false };
   }
 

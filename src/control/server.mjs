@@ -575,11 +575,18 @@ export async function createControlServer({
                 verified: true, source: 'envelope',
               });
               if (decision.fence) {
-                recordClusterFence(conn, {
+                const updated = recordClusterFence(conn, {
                   reason: decision.fencedReason, maxKnownEpoch: decision.maxKnownEpoch, conflict: decision.conflict,
                 });
-                events.closeAllSessions(decision.splitBrain ? 'SPLIT_BRAIN_CONFLICT' : 'CONTROL_FENCED');
-                onFenceChanged?.(decision);
+                const stateChanged =
+                  updated.clusterRole !== liveClusterState.clusterRole ||
+                  updated.fencedReason !== liveClusterState.fencedReason ||
+                  updated.maxKnownEpoch !== liveClusterState.maxKnownEpoch ||
+                  updated.fencedAt !== liveClusterState.fencedAt;
+                if (stateChanged) {
+                  events.closeAllSessions(updated.clusterRole === CLUSTER_ROLES.SPLIT_BRAIN_CONFLICT ? 'SPLIT_BRAIN_CONFLICT' : 'CONTROL_FENCED');
+                  onFenceChanged?.(decision);
+                }
               }
             }
             return void sendError(
