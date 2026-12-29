@@ -175,7 +175,16 @@ export function createRemoteDispatchWorker({
 
   async function invokeHostAdapter(dispatch, routeMode, targetConvId) {
     const recovering = Number(dispatch?.retryCount || 0) > 0;
-    const common = { prompt: dispatch.prompt, model: dispatch.modelRequested, eventKey: dispatch.eventKey, recovering, env, execFn };
+    const repoPath = String(dispatch?.repoPath || '').trim();
+    const common = {
+      prompt: dispatch.prompt,
+      model: dispatch.modelRequested,
+      eventKey: dispatch.eventKey,
+      recovering,
+      ...(repoPath ? { repoPath } : {}),
+      env,
+      execFn,
+    };
     if (routeMode === 'ephemeral') return await hostAdapter.createSession({ ...common, title: buildEphemeralTitle(dispatch) });
     return await hostAdapter.sendMessage({ ...common, conversationId: targetConvId });
   }
@@ -202,7 +211,11 @@ export function createRemoteDispatchWorker({
         await sendOrEnqueueAck({ ...baseAck, ...(targetConvId ? { conversationId: targetConvId } : {}), status: 'failed', success: false, detail: prep.detail });
         return true;
       }
-      effectiveDispatch = { ...dispatch, prompt: prep.prompt };
+      effectiveDispatch = {
+        ...dispatch,
+        prompt: prep.prompt,
+        ...(prep.localPath ? { repoPath: prep.localPath } : {}),
+      };
     }
     let res;
     try { res = await invokeHostAdapter(effectiveDispatch, routeMode, targetConvId); } catch (err) {

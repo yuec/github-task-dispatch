@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { parseScopeKey, resolveScopeComponents } from '../scope-key.mjs';
 import { normalizeScopeMappingEntry, normalizeScopeMappings } from './discovery-config.mjs';
-import { stripTopFrontmatterGhAccount } from './remote-task-envelope.mjs';
+import { parseTopFrontmatter, stripTopFrontmatterGhAccount } from './remote-task-envelope.mjs';
 
 export { normalizeScopeMappingEntry, normalizeScopeMappings };
 
@@ -212,14 +212,16 @@ export function findRemoteScopeKeysForLocalScope({
   const cleanClusterId = String(clusterId || '').trim();
   const explicit = [];
   const seen = new Set();
-  for (const m of Array.isArray(scopeMappings) ? scopeMappings : []) {
-    if (!isPlainObject(m)) continue;
-    if (cleanClusterId && String(m.clusterId || '').trim() !== cleanClusterId) continue;
-    if (String(m.localScopeKey || '').trim() !== canonicalLocal) continue;
-    const remoteSk = String(m.remoteScopeKey || '').trim();
-    if (remoteSk && !seen.has(remoteSk)) {
-      seen.add(remoteSk);
-      explicit.push(remoteSk);
+  if (cleanClusterId) {
+    for (const m of Array.isArray(scopeMappings) ? scopeMappings : []) {
+      if (!isPlainObject(m)) continue;
+      if (String(m.clusterId || '').trim() !== cleanClusterId) continue;
+      if (String(m.localScopeKey || '').trim() !== canonicalLocal) continue;
+      const remoteSk = String(m.remoteScopeKey || '').trim();
+      if (remoteSk && !seen.has(remoteSk)) {
+        seen.add(remoteSk);
+        explicit.push(remoteSk);
+      }
     }
   }
   if (explicit.length > 0) {
@@ -256,12 +258,11 @@ export function rewritePromptForLocalScope(rawPrompt = '', resolvedScope = null)
   if (!ghAcct || ghAcct.toLowerCase() === 'default') {
     return stripped;
   }
-  const match = stripped.match(/^---\r?\n([\s\S]*?)\r?\n---(\r?\n[\s\S]*)?$/);
-  if (!match) return stripped;
-  const fmLines = match[1].split(/\r?\n/).filter((line) => line !== '');
+  const fm = parseTopFrontmatter(stripped);
+  if (!fm) return stripped;
+  const fmLines = fm.lines.filter((line) => line !== '');
   fmLines.push(`gh_account: ${ghAcct}`);
-  const tail = match[2] ?? '';
-  return `---\n${fmLines.join('\n')}\n---${tail}`;
+  return `---\n${fmLines.join('\n')}\n---${fm.tail}`;
 }
 
 /**

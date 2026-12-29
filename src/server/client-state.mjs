@@ -1,7 +1,7 @@
 import { getPluginVersion, buildHostInfo } from '../shared/operations.mjs';
 import { getToolchainStatus } from '../shared/paths.mjs';
 import { getDefaultHostRegistry, listHostAdapters } from '../shared/hosts/index.mjs';
-import { normalizeScopeMappings } from '../shared/cluster/discovery-config.mjs';
+import { normalizeScopeMappingEntry } from '../shared/cluster/discovery-config.mjs';
 import { applyGlobalConfigPatch, loadConfig, resolveEphemeralSessionCleanup, saveConfig, withConfigLock } from '../shared/config.mjs';
 import { listChannelProviders } from '../shared/channels/index.mjs';
 
@@ -27,17 +27,24 @@ function pickArray(...candidates) {
 
 function sanitizeLocalScopeMappings(raw) {
   if (!Array.isArray(raw)) return [];
-  try {
-    return normalizeScopeMappings(raw);
-  } catch {
-    return raw
-      .filter((m) => isPlainObject(m) && m.clusterId && m.remoteScopeKey && m.localScopeKey)
-      .map((m) => ({
-        clusterId: String(m.clusterId).trim(),
-        remoteScopeKey: String(m.remoteScopeKey).trim(),
-        localScopeKey: String(m.localScopeKey).trim(),
-      }));
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < raw.length; i += 1) {
+    let norm;
+    try {
+      norm = normalizeScopeMappingEntry(raw[i], i);
+    } catch (err) {
+      if (process.env.GTD_DEBUG === '1') {
+        console.warn('[client-state] dropped invalid scopeMapping entry:', err?.message || err);
+      }
+      continue;
+    }
+    const dedupKey = `${norm.clusterId}\0${norm.remoteScopeKey}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    out.push(norm);
   }
+  return out;
 }
 
 function sanitizeLocalControlClient(raw) {

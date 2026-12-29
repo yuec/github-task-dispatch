@@ -1,5 +1,9 @@
 import { ROUTE_MODES, normalizeConversationId } from '../shared/config.mjs';
 import {
+  collectEnvelopePathPrefixes,
+  validateRemoteTaskEnvelope,
+} from '../shared/cluster/remote-task-envelope.mjs';
+import {
   claimPendingPaneDispatch,
   reclaimStalePaneDispatchClaimsWithRows,
   settlePendingPaneDispatch,
@@ -20,7 +24,14 @@ const ALLOWED_ACK_STATUSES = new Set(['sent', 'queued', 'started', 'unconfirmed'
  */
 export function registerControlClaimRoutes(
   routeTable,
-  { conn, events, configPath = '', autoPromoter = null } = {}
+  {
+    conn,
+    events,
+    configPath = '',
+    autoPromoter = null,
+    formatClaimedDispatch = formatSanitizedClaimedDispatch,
+    validateEnvelope = validateRemoteTaskEnvelope,
+  } = {}
 ) {
   routeTable.set('POST /v1/dispatches/claim', {
     authMode: 'envelope',
@@ -156,7 +167,8 @@ export function registerControlClaimRoutes(
       if (!claimedRow) {
         return { status: 200, body: { ok: true, proto: 1, dispatch: null, dispatches: [] } };
       }
-      const dispatch = formatSanitizedClaimedDispatch(claimedRow, conn, configPath, {
+      const extraPrefixes = isControlLocal ? [] : collectEnvelopePathPrefixes(conn, configPath);
+      const dispatch = formatClaimedDispatch(claimedRow, conn, configPath, {
         includeTargetConversationId: isWorkerClaim,
         isControlLocal,
         clusterState: ctx.clusterState,
@@ -164,6 +176,44 @@ export function registerControlClaimRoutes(
           ? { targetConversationId: verifiedConvId }
           : {}),
       });
+      const envValidation = validateEnvelope(dispatch?.envelope, {
+        requireSanitized: !isControlLocal,
+        extraPrefixes,
+      });
+      if (!envValidation.ok) {
+        const safeError = String(envValidation.error || 'Invalid RemoteTaskEnvelope');
+        const failedRow = settlePendingPaneDispatch(conn, {
+          eventKey: claimedRow.event_key,
+          deliveryId: claimedRow.delivery_id,
+          requireDeliveryId: true,
+          conversationId: verifiedConvId || claimedRow.target_conversation_id,
+          nodeId: ctx.senderNodeId,
+          hostId,
+          status: 'failed',
+          detail: `INVALID_REMOTE_ENVELOPE: ${safeError}`,
+          nowMs,
+        });
+        if (failedRow) {
+          events.publish({
+            type: 'dispatch_acked',
+            data: {
+              eventKey: failedRow.event_key,
+              scopeKey: failedRow.scope_key,
+              status: failedRow.status,
+              nodeId: ctx.senderNodeId,
+              hostId,
+            },
+          });
+        }
+        return {
+          status: 500,
+          body: {
+            ok: false,
+            code: 'INVALID_REMOTE_ENVELOPE',
+            error: safeError,
+          },
+        };
+      }
       events.publish({
         type: 'dispatch_claimed',
         data: {
