@@ -28,6 +28,7 @@ import {
   parseExplicitControlPort,
 } from '../sidecar/control-host.mjs';
 import { getNumFlag, getStrFlag } from './commands.mjs';
+import { SCOPE_MAP_ALLOWED_FLAGS, SCOPE_MAP_HANDLERS } from './control-scope-map.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -555,6 +556,7 @@ const CONTROL_HANDLERS = {
   'control daemon start': handleDaemonStart,
   'control daemon status': handleDaemonStatus,
   'control daemon stop': handleDaemonStop,
+  ...SCOPE_MAP_HANDLERS,
 };
 
 const CONTROL_ALLOWED_FLAGS = {
@@ -579,6 +581,7 @@ const CONTROL_ALLOWED_FLAGS = {
   'control daemon start': new Set(['data-dir', 'host', 'port', 'config', 'help']),
   'control daemon status': new Set(['data-dir', 'help']),
   'control daemon stop': new Set(['data-dir', 'help']),
+  ...SCOPE_MAP_ALLOWED_FLAGS,
 };
 
 const CONTROL_MAX_POSITIONALS = {
@@ -586,7 +589,7 @@ const CONTROL_MAX_POSITIONALS = {
 };
 
 /**
- * Execute `dispatch control <init|pair|peers|daemon>` CLI subcommands using an isolated `dataDir`.
+ * Execute `dispatch control <init|pair|peers|daemon|scope-map>` CLI subcommands using an isolated `dataDir`.
  */
 export async function runControlCliCommand(
   commandKey,
@@ -606,11 +609,14 @@ export async function runControlCliCommand(
   if (Array.isArray(extraPos) && extraPos.length > maxPos) {
     throw new Error(`Unexpected positional arguments for ${commandKey}: ${extraPos.slice(maxPos).join(' ')}`);
   }
+  const isScopeMap = commandKey.startsWith('control scope-map ');
+  const dataDir = isScopeMap ? resolveControlDataDir(flags, env, { ensureDir: false }) : '';
   return handler({
     flags,
     extraPos,
     env,
     configPath,
+    ...(isScopeMap ? { dataDir } : {}),
     ...(_spawnFn ? { _spawnFn } : {}),
     ...(_readyTimeoutMs !== undefined ? { _readyTimeoutMs } : {}),
     ...(_listInterfacesFn ? { _listInterfacesFn } : {}),

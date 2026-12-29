@@ -49,13 +49,17 @@ export const CLI_COMMANDS = Object.freeze([
   'control daemon start',
   'control daemon stop',
   'control daemon status',
+  'control scope-map list',
+  'control scope-map set',
+  'control scope-map remove',
+  'control scope-map check',
 ]);
 
 export const SINGLE_LEVEL_COMMANDS = new Set(['status', 'sync']);
 
 export const THREE_LEVEL_GROUPS = Object.freeze({
   github: new Set(['account']),
-  control: new Set(['pair', 'peers', 'daemon']),
+  control: new Set(['pair', 'peers', 'daemon', 'scope-map']),
 });
 
 export const BOOLEAN_FLAGS = new Set([

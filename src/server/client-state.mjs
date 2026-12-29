@@ -1,6 +1,7 @@
 import { getPluginVersion, buildHostInfo } from '../shared/operations.mjs';
 import { getToolchainStatus } from '../shared/paths.mjs';
 import { getDefaultHostRegistry, listHostAdapters } from '../shared/hosts/index.mjs';
+import { normalizeScopeMappings } from '../shared/cluster/discovery-config.mjs';
 import { applyGlobalConfigPatch, loadConfig, resolveEphemeralSessionCleanup, saveConfig, withConfigLock } from '../shared/config.mjs';
 import { listChannelProviders } from '../shared/channels/index.mjs';
 
@@ -24,6 +25,21 @@ function pickArray(...candidates) {
   return null;
 }
 
+function sanitizeLocalScopeMappings(raw) {
+  if (!Array.isArray(raw)) return [];
+  try {
+    return normalizeScopeMappings(raw);
+  } catch {
+    return raw
+      .filter((m) => isPlainObject(m) && m.clusterId && m.remoteScopeKey && m.localScopeKey)
+      .map((m) => ({
+        clusterId: String(m.clusterId).trim(),
+        remoteScopeKey: String(m.remoteScopeKey).trim(),
+        localScopeKey: String(m.localScopeKey).trim(),
+      }));
+  }
+}
+
 function sanitizeLocalControlClient(raw) {
   if (!isPlainObject(raw)) {
     return {
@@ -32,6 +48,7 @@ function sanitizeLocalControlClient(raw) {
       expectedPubKeyFp: '',
       registryUrl: '',
       remoteDispatchEnabled: true,
+      scopeMappings: [],
     };
   }
   return {
@@ -40,6 +57,7 @@ function sanitizeLocalControlClient(raw) {
     expectedPubKeyFp: String(raw.expectedPubKeyFp || '').trim(),
     registryUrl: String(raw.registryUrl || '').trim(),
     remoteDispatchEnabled: raw.remoteDispatchEnabled !== false,
+    scopeMappings: sanitizeLocalScopeMappings(raw.scopeMappings),
   };
 }
 
@@ -267,6 +285,7 @@ export function buildClientUiState({
     lastSyncedAt,
     offlineReason,
     localNodeId: String(cs.localNodeId || snapshot.localNodeId || ''),
+    clusterId: String(cs.clusterId || snapshot.clusterId || ''),
     centerNodeId: String(cs.centerNodeId || snapshot.centerNodeId || ''),
     centerHostId: cs.centerHostId !== undefined ? String(cs.centerHostId || '') : String(snapshot.centerHostId || ''),
     controlNodeId: String(cs.centerNodeId || snapshot.centerNodeId || ''),

@@ -148,6 +148,7 @@ export function buildDispatchPrompt({
   summary = '',
   cfg = null,
   githubAccountId = '',
+  forRemote = false,
 }) {
   const effectiveUnit = unit || subscription?.unit || 'Agent';
   const role = subscription?.role || 'custom';
@@ -160,13 +161,15 @@ export function buildDispatchPrompt({
   const playbookPath = String(subscription?.playbookPath || '').trim();
   const humanOverrideBlock = formatHumanOverrideBlock(signals.humanOverrides);
   const cleanSummary = isBoilerplateTriggerSummary(summary, triggerReason) ? '' : String(summary || '').trim();
-  const ghAccountId = resolvePromptGithubAccountId({
-    cfg,
-    subscription,
-    item,
-    unit: effectiveUnit,
-    githubAccountId,
-  });
+  const ghAccountId = forRemote
+    ? ''
+    : resolvePromptGithubAccountId({
+        cfg,
+        subscription,
+        item,
+        unit: effectiveUnit,
+        githubAccountId,
+      });
 
   const headerLines = buildTaskFrontmatter({
     effectiveUnit,

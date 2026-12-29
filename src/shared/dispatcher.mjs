@@ -188,13 +188,6 @@ export async function executeDispatchTarget(
     }
   }
 
-  const prompt = promptOverride
-    ? String(promptOverride)
-    : buildDispatchPrompt({
-        subscription, item, signals, slot, unit, triggerReason, eventKey: effectiveEventKey, summary, cfg,
-        githubAccountId: scopedAccount?.id || '',
-      });
-
   const modelChain = buildModelTryChain(target.model ?? subscription.model, target.fallbackModels ?? subscription.fallbackModels, cfg);
   const effectiveControlNodeId =
     controlNodeId !== undefined
@@ -210,6 +203,16 @@ export async function executeDispatchTarget(
     hostRegistry,
   });
   const { targetNodeId, targetHostId } = routeDecision;
+  const isRemoteNodeTarget = Boolean(
+    targetNodeId && effectiveControlNodeId && targetNodeId !== effectiveControlNodeId
+  );
+  const prompt = promptOverride
+    ? String(promptOverride)
+    : buildDispatchPrompt({
+        subscription, item, signals, slot, unit, triggerReason, eventKey: effectiveEventKey, summary, cfg,
+        githubAccountId: isRemoteNodeTarget ? '' : scopedAccount?.id || '',
+        forRemote: isRemoteNodeTarget,
+      });
   const isCliRoute = routeMode !== 'active-pane' && routeMode !== 'notify-only';
   const isRevokedTarget = Boolean(routeDecision.revoked || target.status === 'failed');
   const revokedDetail = routeDecision.revoked

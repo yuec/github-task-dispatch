@@ -40,7 +40,7 @@ export const COMMAND_HELP = {
     '  github exec --account <id> -- <gh|git> ...   Execute gh or git under an isolated GitHub identity',
     '  flow init|validate|diff|render|history       Manage Business Flow Map v1 specs, receipts, and history',
     '  db prune-orphans [--data-dir <dir>] [flags]  Inspect (--dry-run) or prune orphan DB rows safely',
-    '  control init|pair|peers|daemon [flags]       Manage Control Plane identity, pairing, peers, and daemon',
+    '  control init|pair|peers|daemon|scope-map   Manage Control Plane identity, pairing, peers, daemon, and scope mappings',
     '',
     'Run "dispatch <command> --help" for command details.',
   ].join('\n'),
@@ -127,5 +127,9 @@ export const COMMAND_HELP = {
     '  control daemon start [--data-dir <dir>] [--host <ip>] [--port <port>] [--config <path>]',
     '  control daemon stop [--data-dir <dir>]',
     '  control daemon status [--data-dir <dir>]',
+    '  control scope-map list [--data-dir <dir>] [--cluster-id <id>]',
+    '  control scope-map set [--data-dir <dir>] --cluster-id <id> --remote-scope-key <sk> --local-scope-key <sk>',
+    '  control scope-map remove [--data-dir <dir>] --cluster-id <id> --remote-scope-key <sk>',
+    '  control scope-map check [--data-dir <dir>] [--cluster-id <id>]',
   ].join('\n'),
 };

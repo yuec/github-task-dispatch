@@ -1,11 +1,12 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+import {
+  buildRemoteTaskEnvelope,
+  collectEnvelopePathPrefixes,
+  sanitizeRemoteDispatchText,
+} from './cluster/remote-task-envelope.mjs';
 import { HOST_ID_RE, resolveTargetScope } from './cluster/target-binding.mjs';
 import { loadConfig, normalizeConversationId } from './config.mjs';
 import { isTrustedPeerRevoked } from './db/cluster-state.mjs';
 import { MAX_HOST_RUNTIME_TTL_MS } from './db/host-runtimes.mjs';
-import { redactSensitiveText } from './github-projects-helpers.mjs';
 import { getDefaultHostRegistry } from './hosts/index.mjs';
 import { parseScopeKey } from './scope-key.mjs';
 
@@ -60,10 +61,23 @@ export function formatSanitizedClaimedDispatch(
   row,
   conn,
   configPath = '',
-  { includeTargetConversationId = false, targetConversationId = undefined } = {}
+  {
+    includeTargetConversationId = false,
+    targetConversationId = undefined,
+    isControlLocal = false,
+    clusterState = null,
+  } = {}
 ) {
   if (!row) return null;
   const extraPrefixes = collectControlPathPrefixes(conn, configPath);
+  const envelope = buildRemoteTaskEnvelope({
+    row,
+    conn,
+    configPath,
+    clusterState,
+    isControlLocal,
+    extraPrefixes,
+  });
   const resolvedTargetConvId =
     targetConversationId !== undefined
       ? String(targetConversationId || '')
@@ -72,15 +86,15 @@ export function formatSanitizedClaimedDispatch(
     eventKey: String(row.event_key || ''),
     deliveryId: String(row.delivery_id || ''),
     subscriptionId: String(row.subscription_id || ''),
-    scopeKey: String(row.scope_key || ''),
-    repo: String(row.repo || ''),
-    number: Number(row.number || 0),
-    unit: String(row.unit || ''),
-    slot: String(row.slot || 'default'),
+    scopeKey: envelope.scopeKey,
+    repo: envelope.repo,
+    number: envelope.number,
+    unit: envelope.unit,
+    slot: envelope.slot,
     routeMode: String(row.route_mode || ''),
     modelRequested: String(row.model_requested || 'inherit'),
     targetNodeId: String(row.target_node_id || ''),
-    targetHostId: String(row.target_host_id || ''),
+    targetHostId: envelope.targetHostId,
     claimedNodeId: String(row.claimed_node_id || ''),
     claimedHostId: String(row.claimed_host_id || ''),
     ...(includeTargetConversationId
@@ -89,7 +103,8 @@ export function formatSanitizedClaimedDispatch(
           retryCount: Number(row.retry_count || 0),
         }
       : {}),
-    prompt: sanitizeControlDispatchText(row.prompt_preview || '', { extraPrefixes }),
+    ...envelope,
+    envelope,
     createdAt: Number(row.created_at || 0),
   };
 }
@@ -177,59 +192,22 @@ export function resolveVerifiedWorkerConversationId(
   return { ok: true, conversationId: '' };
 }
 
-function escapeRegExp(str) {
-  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 /**
  * Strip tokens, private download URLs, and Control-local absolute path prefixes
  * from dispatch payloads before sending them over the Control API.
  */
-export function sanitizeControlDispatchText(rawText = '', { extraPrefixes = [] } = {}) {
-  let out = redactSensitiveText(rawText)
-    .replace(/((?:api_?key|private_?key|csrf|credential|auth_?key)\s*[:=]\s*)[^\s"',;]+/gi, '$1[REDACTED_TOKEN]')
-    .replace(/((?:download_?url|url_private(?:_download)?|private_?url|permalink_public)\s*[:=]\s*["']?)https?:\/\/[^\s"',;>]+(["']?)/gi, '$1[REDACTED_URL]$2')
-    .replace(/https?:\/\/(?:files|downloads)\.[^\s"',;>|]+/gi, '[REDACTED_URL]');
-
-  const prefixes = new Set(
-    [os.homedir(), os.tmpdir(), ...extraPrefixes]
-      .map((p) => String(p || '').trim())
-      .filter((p) => p.length >= 3)
-  );
-  for (const p of [...prefixes]) {
-    if (!fs.existsSync(p)) continue;
-    try {
-      prefixes.add(fs.realpathSync(p));
-    } catch {
-      prefixes.add(path.resolve(p));
-    }
-  }
-  const sortedPrefixes = [...prefixes].sort((a, b) => b.length - a.length);
-  for (const prefix of sortedPrefixes) {
-    out = out.replace(new RegExp(escapeRegExp(prefix), 'g'), '[REDACTED_PATH]');
-  }
-  return out.replace(
-    /(^|[\s"'=(])(\/(?:Users|home|private\/var\/folders|var\/folders|tmp)\/[^\s"':;,)>]+)/g,
-    '$1[REDACTED_PATH]'
-  );
+export function sanitizeControlDispatchText(
+  rawText = '',
+  { extraPrefixes = [], stripGhAccount = false } = {}
+) {
+  return sanitizeRemoteDispatchText(rawText, { extraPrefixes, stripGhAccount });
 }
 
 /**
  * Resolve runtime Control-local path prefixes (DB dir, config dir) for redaction.
  */
 export function collectControlPathPrefixes(conn, configPath = '') {
-  const prefixes = [];
-  if (configPath) prefixes.push(path.dirname(path.resolve(configPath)));
-  if (!conn || typeof conn.prepare !== 'function') return prefixes;
-  try {
-    const dbRows = conn.prepare('PRAGMA database_list').all() || [];
-    for (const r of dbRows) {
-      if (r?.file) prefixes.push(path.dirname(r.file));
-    }
-  } catch {
-    return prefixes;
-  }
-  return prefixes;
+  return collectEnvelopePathPrefixes(conn, configPath);
 }
 
 function resolveLocalActiveAdapter(hostRegistry, env) {

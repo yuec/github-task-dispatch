@@ -1,7 +1,5 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { redactSensitiveText } from '../shared/github-projects-helpers.mjs';
+import { sanitizeRemoteDispatchText } from '../shared/cluster/remote-task-envelope.mjs';
+import { prepareRemoteDispatchExecution } from '../shared/cluster/scope-mapping.mjs';
 import { normalizeScopeKeyInput } from './control-client-state.mjs';
 
 export const DEFAULT_FALLBACK_SCAN_MS = 30_000;
@@ -24,27 +22,14 @@ function normalizeCompletionOutcome(value) {
   return { status: 'unconfirmed', detail: '' };
 }
 
-const escapeRegExp = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
 /**
  * Redact tokens, private URLs, and local absolute paths before sending ack details to Control.
  */
 export function sanitizeWorkerDetail(rawText = '') {
-  let out = redactSensitiveText(String(rawText ?? ''))
-    .replace(/((?:api_?key|private_?key|csrf|credential|auth_?key)\s*[:=]\s*)[^\s"',;]+/gi, '$1[REDACTED_TOKEN]')
-    .replace(/((?:download_?url|url_private(?:_download)?|private_?url|permalink_public)\s*[:=]\s*["']?)https?:\/\/[^\s"',;>]+(["']?)/gi, '$1[REDACTED_URL]$2')
-    .replace(/https?:\/\/(?:files|downloads)\.[^\s"',;>|]+/gi, '[REDACTED_URL]');
-
-  const prefixes = new Set([os.homedir(), os.tmpdir(), process.cwd()].map((p) => String(p || '').trim()).filter((p) => p.length >= 3));
-  for (const p of [...prefixes]) {
-    if (!fs.existsSync(p)) continue;
-    try { prefixes.add(fs.realpathSync(p)); } catch { prefixes.add(path.resolve(p)); }
-  }
-  for (const prefix of [...prefixes].sort((a, b) => b.length - a.length)) {
-    out = out.replace(new RegExp(escapeRegExp(prefix), 'g'), '[REDACTED_PATH]');
-  }
-  return out
-    .replace(/(^|[\s"'=(])(\/(?:Users|home|private\/var\/folders|var\/folders|tmp)\/[^\s"':;,)>]+)/g, '$1[REDACTED_PATH]')
+  return sanitizeRemoteDispatchText(String(rawText ?? ''), {
+    extraPrefixes: [process.cwd()],
+    stripGhAccount: false,
+  })
     .trim()
     .slice(0, 500);
 }
@@ -92,6 +77,7 @@ function normalizeBackoffSteps(steps) {
  */
 export function createRemoteDispatchWorker({
   client, hostAdapter, identity = null, env = process.env, execFn = null,
+  getScopeMappings = null, getLocalRepos = null,
   fallbackScanIntervalMs = DEFAULT_FALLBACK_SCAN_MS, backoffStepsMs = DEFAULT_BACKOFF_STEPS_MS,
   scheduleFn = setTimeout, clearScheduleFn = clearTimeout,
 } = {}) {
@@ -209,11 +195,17 @@ export function createRemoteDispatchWorker({
       await sendOrEnqueueAck({ ...baseAck, status: 'failed', success: false, detail: `Unsupported remote dispatch routeMode: ${routeMode || 'empty'}` });
       return true;
     }
-
+    let effectiveDispatch = dispatch;
+    if (typeof getScopeMappings === 'function' || typeof getLocalRepos === 'function') {
+      const prep = prepareRemoteDispatchExecution({ dispatch, clientState: client?.getState?.(), localNodeId: resolveLocalNodeId(), getScopeMappings, getLocalRepos });
+      if (!prep.ok) {
+        await sendOrEnqueueAck({ ...baseAck, ...(targetConvId ? { conversationId: targetConvId } : {}), status: 'failed', success: false, detail: prep.detail });
+        return true;
+      }
+      effectiveDispatch = { ...dispatch, prompt: prep.prompt };
+    }
     let res;
-    try {
-      res = await invokeHostAdapter(dispatch, routeMode, targetConvId);
-    } catch (err) {
+    try { res = await invokeHostAdapter(effectiveDispatch, routeMode, targetConvId); } catch (err) {
       const detail = sanitizeWorkerDetail(err?.message || err) || 'Host adapter execution failed';
       await sendOrEnqueueAck({ ...baseAck, ...(targetConvId ? { conversationId: targetConvId } : {}), status: 'failed', success: false, detail });
       return false;

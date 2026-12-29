@@ -364,6 +364,7 @@ test('control-server: health, pairing, signed state, cluster salt, and extensibl
   assert.deepEqual(stateRes.body, {
     ok: true,
     proto: 1,
+    clusterId: 'cluster-ctrl-01',
     centerNodeId: center.nodeId,
     centerHostId: '',
     controlEpoch: 1,
