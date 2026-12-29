@@ -8,6 +8,7 @@ import {
   getSafeSlackUserAuthSummary,
   normalizeQuickReplies,
 } from '../shared/channels/index.mjs';
+import { CLUSTER_ROLES, sanitizeConflictSummary } from '../shared/cluster/epoch-guard.mjs';
 import { normalizeConversationId } from '../shared/config.mjs';
 import { parseScopeKey, resolveScopeComponents } from '../shared/scope-key.mjs';
 import { attachDependencyStateToTasks } from '../shared/dag.mjs';
@@ -42,6 +43,17 @@ import {
 
 const SESSIONS_SNAPSHOT_CACHE_TTL_MS = 2_500;
 const TITLE_CACHE_TTL_MS = 20_000;
+
+function parseClusterConflict(rawJson) {
+  if (typeof rawJson !== 'string' || !rawJson.trim() || rawJson.trim() === '{}') return null;
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.keys(parsed).length === 0) return null;
+    return sanitizeConflictSummary(parsed, Number.isFinite(Number(parsed.detectedAt)) ? Number(parsed.detectedAt) : NaN);
+  } catch {
+    return null;
+  }
+}
 
 function resolveScopeKeyForConfiguredRepo(r) {
   return r?.scopeKey || resolveScopeComponents(r)?.scopeKey || '';
@@ -407,6 +419,7 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
     } : null;
     const cs = cfg?.controlServer || {};
     const controlServer = { enabled: Boolean(cs.enabled), host: String(cs.host || '127.0.0.1'), port: Number(cs.port ?? 0), displayName: String(cs.displayName || '') };
+    const clusterState = typeof db?.getClusterState === 'function' ? db.getClusterState() : null;
     const pairedPeersCount = typeof db?.listTrustedPeers === 'function' ? db.listTrustedPeers().length : 0;
     const extraPrefixes = collectProjectionPathPrefixes(db?.conn || db, '', cfg);
     const pendingRebinds = projectSanitizedPendingRebinds(db, {
@@ -461,6 +474,13 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       dispatchLogs,
       pendingPaneCount,
       controlNodeId,
+      clusterId: String(clusterState?.clusterId || ''),
+      controlEpoch: clusterState ? Number(clusterState.controlEpoch || 1) : 0,
+      clusterRole: String(clusterState?.clusterRole || CLUSTER_ROLES.CENTER),
+      maxKnownEpoch: clusterState ? Number(clusterState.maxKnownEpoch ?? clusterState.controlEpoch ?? 1) : 0,
+      fencedReason: String(clusterState?.fencedReason || ''),
+      conflict: parseClusterConflict(clusterState?.conflictJson),
+      fencedAt: clusterState?.fencedAt ?? null,
       controlServer,
       controlRuntime,
       pairedPeersCount,

@@ -114,6 +114,40 @@ export function getDispatchStatusMeta(status: string): { label: string; variant:
   return DISPATCH_STATUS_META[status] || { label: status || '未知', variant: 'secondary' };
 }
 
+export interface DispatchFailureReceiptMeta {
+  code: 'UNCONFIGURED_LOCAL_SCOPE' | 'AMBIGUOUS_LOCAL_SCOPE';
+  badgeLabel: string;
+  badgeVariant: BadgeVariant;
+  guidance: string;
+}
+
+export function parseDispatchFailureReceipt(
+  status: string,
+  detail = ''
+): DispatchFailureReceiptMeta | null {
+  const cleanDetail = String(detail || '').trim();
+  if (String(status || '').trim() !== 'failed' && !cleanDetail) return null;
+  if (/UNCONFIGURED_LOCAL_SCOPE/i.test(cleanDetail)) {
+    return {
+      code: 'UNCONFIGURED_LOCAL_SCOPE',
+      badgeLabel: '未配置本地仓库',
+      badgeVariant: 'warning',
+      guidance:
+        '本机未配置或未启用匹配的本地授权仓库（UNCONFIGURED_LOCAL_SCOPE）。请在「设置中心 -> 连接与诊断 -> 作用域映射」或执行 dispatch repo add 配置本地路径。',
+    };
+  }
+  if (/AMBIGUOUS_LOCAL_SCOPE/i.test(cleanDetail)) {
+    return {
+      code: 'AMBIGUOUS_LOCAL_SCOPE',
+      badgeLabel: '多账号映射歧义',
+      badgeVariant: 'warning',
+      guidance:
+        '本机存在多个匹配同一仓库的本地作用域（AMBIGUOUS_LOCAL_SCOPE）。请在「设置中心 -> 连接与诊断 -> 作用域映射」或使用 dispatch control scope-map add 添加显式映射。',
+    };
+  }
+  return null;
+}
+
 export function getChannelRuntimeBadge(
   account?: ChannelAccountConfig,
   runtime?: ChannelRuntimeStatus,

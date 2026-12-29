@@ -54,6 +54,13 @@ export function SettingsDialog({
   offlineReason = '',
   centerNodeId = '',
   controlEpoch = 0,
+  clusterId = '',
+  clusterRole = 'center',
+  maxKnownEpoch = 0,
+  fencedReason = '',
+  conflict = null,
+  fencedAt = null,
+  localRepos = [],
   networkDiagnostics = [],
   readonly = false,
   callUiTool,
@@ -271,6 +278,13 @@ export function SettingsDialog({
               offlineReason={offlineReason}
               centerNodeId={centerNodeId}
               controlEpoch={controlEpoch}
+              clusterId={clusterId}
+              clusterRole={clusterRole}
+              maxKnownEpoch={maxKnownEpoch}
+              fencedReason={fencedReason}
+              conflict={conflict}
+              fencedAt={fencedAt}
+              localRepos={localRepos}
               controlClient={globalConfig?.controlClient}
               diagnostics={networkDiagnostics}
               subscriptions={allSubscriptions.length > 0 ? allSubscriptions : subscriptions}

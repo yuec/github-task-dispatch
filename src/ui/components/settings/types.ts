@@ -5,7 +5,9 @@ import type {
   ChannelCursorInfo,
   ChannelProviderMeta,
   ChannelRuntimeStatus,
+  ClusterConflictSummary,
   ClusterDiagnosticItem,
+  ClusterRole,
   ControlConnectionState,
   ControlRuntimeSummary,
   ControlServerConfig,
@@ -15,6 +17,7 @@ import type {
   GithubAccountConfig,
   HostAdapterInfo,
   IdentityMismatchEntry,
+  LocalRepoProjection,
   RepoConfig,
   SlackAppFactorySummary,
   SlackOAuthStatus,
@@ -71,6 +74,13 @@ export interface SettingsDialogProps {
   offlineReason?: string;
   centerNodeId?: string;
   controlEpoch?: number;
+  clusterId?: string;
+  clusterRole?: ClusterRole;
+  maxKnownEpoch?: number;
+  fencedReason?: string;
+  conflict?: ClusterConflictSummary | null;
+  fencedAt?: number | null;
+  localRepos?: LocalRepoProjection[];
   networkDiagnostics?: ClusterDiagnosticItem[];
   readonly?: boolean;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;

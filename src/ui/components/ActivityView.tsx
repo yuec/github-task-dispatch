@@ -5,7 +5,7 @@ import type {
   DispatchLogItem,
   OccupancyItem,
 } from '@/types';
-import { getDispatchStatusMeta } from '@/lib/status';
+import { getDispatchStatusMeta, parseDispatchFailureReceipt } from '@/lib/status';
 import { formatTimeAgo } from '@/lib/utils';
 import { Alert, AlertTitle } from '@/components/ui/alert';
 import {
@@ -292,16 +292,27 @@ export function ActivityView({
           <ItemGroup>
             {shownLogs.map((log) => {
               const st = getDispatchStatusMeta(log.status);
+              const receiptMeta = parseDispatchFailureReceipt(log.status, log.detail);
               const isOpen = expandedLogId === log.id;
               const targetRef = log.number > 0 ? `#${log.number}` : '渠道消息';
               const hasDetail = Boolean(log.detail || log.prompt_preview);
 
               const rowHeader = (
                 <>
-                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                     <Badge variant={st.variant} className="shrink-0">
                       {st.label}
                     </Badge>
+                    {receiptMeta && (
+                      <>
+                        <Badge variant={receiptMeta.badgeVariant} className="shrink-0 font-mono">
+                          {receiptMeta.code}
+                        </Badge>
+                        <Badge variant={receiptMeta.badgeVariant} className="shrink-0">
+                          {receiptMeta.badgeLabel}
+                        </Badge>
+                      </>
+                    )}
                     <span className="truncate font-medium">
                       {log.unit || log.subscription_id} {'->'} {targetRef}
                     </span>
@@ -318,13 +329,19 @@ export function ActivityView({
                 </>
               );
 
+              const receiptGuidanceBar = receiptMeta ? (
+                <div className="border-t border-amber-500/20 bg-amber-500/5 px-3 py-1.5 text-[11px] leading-snug text-amber-800 dark:text-amber-300 [overflow-wrap:anywhere]">
+                  {receiptMeta.guidance}
+                </div>
+              ) : null;
+
               if (!hasDetail) {
                 return (
-                  <div
-                    key={log.id}
-                    className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs"
-                  >
-                    {rowHeader}
+                  <div key={log.id} className="w-full text-left text-xs">
+                    <div className="flex w-full items-center justify-between gap-2 px-3 py-2.5">
+                      {rowHeader}
+                    </div>
+                    {receiptGuidanceBar}
                   </div>
                 );
               }
@@ -343,9 +360,10 @@ export function ActivityView({
                       {rowHeader}
                     </button>
                   </CollapsibleTrigger>
+                  {receiptGuidanceBar}
                   <CollapsibleContent className="space-y-1.5 border-t border-border bg-muted/30 px-3 py-2.5 text-[11px]">
                     {log.detail && (
-                      <div className="text-muted-foreground">{log.detail}</div>
+                      <div className="text-muted-foreground [overflow-wrap:anywhere]">{log.detail}</div>
                     )}
                     {log.prompt_preview && (
                       <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded border border-border bg-card p-2 font-mono">

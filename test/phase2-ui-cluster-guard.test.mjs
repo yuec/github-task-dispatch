@@ -143,6 +143,22 @@ test('Phase 2C UI: ClusterGuardAlert exists, handles fenced_standby / split_brai
   assert.match(String(splitAlert.props?.className || ''), /destructive/);
   assert.match(splitMount.textOf(), /SPLIT_BRAIN_CONFLICT/);
   assert.match(splitMount.textOf(), /dispatch control claim/);
+
+  // 4. Thin Client must NOT render local takeover button
+  const thinMount = ui.__mount(
+    (p) => ui.createElement(ui.ControlStatusBanner, p),
+    {
+      controlMode: 'thin-client',
+      connectionState: 'online',
+      readonlySnapshot: false,
+      clusterRole: 'fenced_standby',
+      centerNodeId: LONG_NODE_ID,
+      controlEpoch: 5,
+      maxKnownEpoch: 6,
+      fencedReason: 'HIGHER_EPOCH',
+    }
+  );
+  assert.equal(findButtonsByText(thinMount, /接管为 Control/).length, 0, 'Thin Client must not render local takeover button');
 });
 
 test('Phase 2C UI: ScopeMappingSection uses localRepos only, shows EmptyState when empty, validates fail-closed, and persists via ui_save_config', async (t) => {
@@ -217,6 +233,53 @@ test('Phase 2C UI: ScopeMappingSection uses localRepos only, shows EmptyState wh
   await new Promise((resolve) => setTimeout(resolve, 15));
   assert.equal(saveCalls.length, 0, 'Invalid remoteScopeKey must be rejected without calling ui_save_config');
   assert.match(m.textOf(), /无效|格式|Invalid|mismatch|错误/i);
+
+  // Attempt cross-repo mapping -> fail-closed
+  m.changeValue(remoteInput, 'github.com|acct-center|acme/other');
+  m.clickElement(findButtonByText(m, /添加|新增|保存映射/));
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(saveCalls.length, 0, 'Cross-repo mapping must be rejected without calling ui_save_config');
+  assert.match(m.textOf(), /mismatch|无效|格式/i);
+
+  // Valid add -> calls ui_save_config once
+  m.changeValue(remoteInput, REMOTE_SCOPE);
+  m.clickElement(findButtonByText(m, /添加|新增|保存映射/));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(saveCalls.length, 1);
+  assert.deepEqual(saveCalls[0], {
+    name: 'ui_save_config',
+    args: {
+      controlClient: {
+        scopeMappings: [{ clusterId: CLUSTER_ID, remoteScopeKey: REMOTE_SCOPE, localScopeKey: LOCAL_SCOPE_A }],
+      },
+    },
+  });
+
+  // Duplicate conflict on existing mapping -> fail-closed
+  const mDup = ui.__mount(
+    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ScopeMappingSection, p)),
+    {
+      clusterId: CLUSTER_ID,
+      controlClient: {
+        discoveryMode: 'manual',
+        manualUrl: 'https://127.0.0.1:9443',
+        expectedPubKeyFp: 'a'.repeat(64),
+        scopeMappings: [{ clusterId: CLUSTER_ID, remoteScopeKey: REMOTE_SCOPE, localScopeKey: LOCAL_SCOPE_A }],
+      },
+      localRepos,
+      callUiTool: async (name, args) => {
+        saveCalls.push({ name, args });
+        return { ok: true, state: { config: { controlClient: args.controlClient } } };
+      },
+      onStateUpdated: () => {},
+    }
+  );
+  const dupInput = mDup.findAll((n) => n.tag === 'input')[1] || mDup.findAll((n) => n.tag === 'input')[0];
+  mDup.changeValue(dupInput, REMOTE_SCOPE);
+  mDup.clickElement(findButtonByText(mDup, /添加|新增|保存映射/));
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(saveCalls.length, 1, 'Duplicate (clusterId, remoteScopeKey) must be rejected without calling ui_save_config');
+  assert.match(mDup.textOf(), /Duplicate|冲突|无效/i);
 });
 
 test('Phase 2C UI: ControlConnectionTab mounts ScopeMappingSection without duplicating takeover button and respects < 800 lines', async (t) => {

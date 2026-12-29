@@ -1,19 +1,31 @@
 import { AlertTriangle, RefreshCw, Settings2, WifiOff } from 'lucide-react';
-import type { ClusterDiagnosticItem, ControlConnectionState } from '@/types';
+import type { AppState, ClusterConflictSummary, ClusterDiagnosticItem, ClusterRole, ControlConnectionState } from '@/types';
 import { formatTimeAgo } from '@/lib/utils';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { ClusterGuardAlert } from '@/components/ClusterGuardAlert';
 
 export interface ControlStatusBannerProps {
+  controlMode?: string;
   connectionState?: ControlConnectionState | string;
   readonlySnapshot?: boolean;
   lastSyncedAt?: number;
   offlineReason?: string;
+  clusterRole?: ClusterRole;
+  centerNodeId?: string;
+  controlEpoch?: number;
+  maxKnownEpoch?: number;
+  fencedReason?: string;
+  conflict?: ClusterConflictSummary | null;
+  fencedAt?: number | null;
   diagnostics?: ClusterDiagnosticItem[];
   retrying?: boolean;
+  readonly?: boolean;
   onRetryHealth?: () => void;
   onOpenSettings?: () => void;
+  callUiTool?: (name: string, args?: Record<string, any>) => Promise<any>;
+  onStateUpdated?: (next: AppState) => void;
 }
 
 const DIAGNOSTIC_HINTS: Record<string, string> = {
@@ -35,14 +47,25 @@ export function isControlRevokedOfflineReason(offlineReason?: string): boolean {
 }
 
 export function ControlStatusBanner({
+  controlMode = 'control',
   connectionState = 'online',
   readonlySnapshot = false,
   lastSyncedAt = 0,
   offlineReason = '',
+  clusterRole = 'center',
+  centerNodeId = '',
+  controlEpoch = 0,
+  maxKnownEpoch = 0,
+  fencedReason = '',
+  conflict = null,
+  fencedAt = null,
   diagnostics = [],
   retrying = false,
+  readonly = false,
   onRetryHealth,
   onOpenSettings,
+  callUiTool,
+  onStateUpdated,
 }: ControlStatusBannerProps) {
   const isOffline = connectionState === 'control_offline' || Boolean(readonlySnapshot);
   const diagList = Array.isArray(diagnostics) ? diagnostics : [];
@@ -109,43 +132,61 @@ export function ControlStatusBanner({
     );
   }
 
-  if (!primaryDiag) return null;
+  const hasGuardAlert = clusterRole === 'fenced_standby' || clusterRole === 'split_brain_conflict';
+  if (!hasGuardAlert && !primaryDiag) return null;
 
-  const code = String(primaryDiag.code || 'LAN_DIAG');
-  const ifaceSuffix = primaryDiag.iface ? ` (${primaryDiag.iface})` : '';
-  const hint = DIAGNOSTIC_HINTS[code] || primaryDiag.guidance || primaryDiag.message || code;
+  const code = String(primaryDiag?.code || 'LAN_DIAG');
+  const ifaceSuffix = primaryDiag?.iface ? ` (${primaryDiag.iface})` : '';
+  const hint = primaryDiag ? DIAGNOSTIC_HINTS[code] || primaryDiag.guidance || primaryDiag.message || code : '';
 
   return (
-    <Alert
-      variant="warning"
-      role="status"
-      className="shrink-0 flex-wrap items-center justify-between gap-2 rounded-none border-x-0 border-t-0 py-1.5"
-    >
-      <div className="flex min-w-0 flex-1 items-center gap-1.5">
-        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-        <span
-          className="min-w-0 flex-1 text-[11px] leading-snug [overflow-wrap:anywhere]"
-          title={primaryDiag.guidance || primaryDiag.message || code}
+    <>
+      <ClusterGuardAlert
+        controlMode={controlMode}
+        clusterRole={clusterRole}
+        centerNodeId={centerNodeId}
+        controlEpoch={controlEpoch}
+        maxKnownEpoch={maxKnownEpoch}
+        fencedReason={fencedReason}
+        conflict={conflict}
+        fencedAt={fencedAt}
+        readonly={readonly}
+        callUiTool={callUiTool}
+        onStateUpdated={onStateUpdated}
+      />
+      {primaryDiag && (
+        <Alert
+          variant="warning"
+          role="status"
+          className="shrink-0 flex-wrap items-center justify-between gap-2 rounded-none border-x-0 border-t-0 py-1.5"
         >
-          <span className="font-mono font-semibold">
-            {code}
-            {ifaceSuffix}
-          </span>
-          <span> | {hint}</span>
-        </span>
-      </div>
-      {onOpenSettings && (
-        <Button
-          type="button"
-          variant="outline"
-          size="xs"
-          onClick={onOpenSettings}
-          className="shrink-0"
-        >
-          <Settings2 className="h-3 w-3" />
-          <span>排查详情</span>
-        </Button>
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span
+              className="min-w-0 flex-1 text-[11px] leading-snug [overflow-wrap:anywhere]"
+              title={primaryDiag.guidance || primaryDiag.message || code}
+            >
+              <span className="font-mono font-semibold">
+                {code}
+                {ifaceSuffix}
+              </span>
+              <span> | {hint}</span>
+            </span>
+          </div>
+          {onOpenSettings && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={onOpenSettings}
+              className="shrink-0"
+            >
+              <Settings2 className="h-3 w-3" />
+              <span>排查详情</span>
+            </Button>
+          )}
+        </Alert>
       )}
-    </Alert>
+    </>
   );
 }

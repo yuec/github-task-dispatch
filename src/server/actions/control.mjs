@@ -559,4 +559,48 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
       });
     }
   );
+
+  registerUiAction(
+    'ui_control_claim_epoch',
+    {
+      title: 'UI Claim Control Epoch',
+      description: 'Promote this local/fenced Control instance to active center at maxKnownEpoch + 1.',
+      inputSchema: { maxKnownEpoch: z.number().int().nonnegative().optional(), reason: z.string().max(256).optional() },
+      _meta: APP_ONLY_META,
+    },
+    async (args, extra) => {
+      const cfg = loadConfig();
+      if (isThinClientConfig(cfg)) {
+        return jsonToolResponse({
+          ok: false, code: 'CONTROL_WRITE_PENDING', errorCode: 'CONTROL_WRITE_PENDING',
+          error: 'Thin Client cannot claim Control epoch; run recovery on the Control node.',
+        });
+      }
+      const db = getSharedDb();
+      if (!db.getClusterState()) {
+        return jsonToolResponse({
+          ok: false, code: 'CLUSTER_UNINITIALIZED', errorCode: 'CLUSTER_UNINITIALIZED',
+          error: 'cluster_state is not initialized on this Control node.',
+        });
+      }
+      const identity = loadOrCreateNodeIdentity(getDataDir());
+      const claimed = db.claimControlEpoch({
+        centerNodeId: identity.nodeId,
+        ...(args.maxKnownEpoch !== undefined ? { explicitMaxKnownEpoch: args.maxKnownEpoch } : {}),
+        reason: String(args.reason || '').trim(),
+        nowMs: Date.now(),
+      });
+      return jsonToolResponse({
+        ok: true,
+        clusterId: claimed.clusterId,
+        centerNodeId: claimed.centerNodeId,
+        clusterRole: claimed.clusterRole,
+        controlEpoch: claimed.controlEpoch,
+        maxKnownEpoch: claimed.maxKnownEpoch,
+        fencedReason: claimed.fencedReason,
+        fencedAt: claimed.fencedAt,
+        state: await stateRuntime.buildStateForCall(db, cfg, extra),
+      });
+    }
+  );
 }

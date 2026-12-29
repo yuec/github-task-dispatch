@@ -118,6 +118,9 @@ function createFakeRepoDir(t, prefix) {
 }
 
 function parseMcpJson(res) {
+  if (res?.structuredContent && typeof res.structuredContent === 'object') {
+    return res.structuredContent;
+  }
   const text = res?.content?.find((c) => c.type === 'text')?.text || '{}';
   return JSON.parse(text);
 }
@@ -680,18 +683,20 @@ test('Phase 2C: ui_control_claim_epoch recovers fenced local Control, rejects Th
   };
   saveConfig(thinCfg, path.join(thinDir, 'config.json'));
 
-  const mcpClient = await startMcpStdioClient(t, { dataDir: thinDir });
-  const toolsList = await mcpClient.request('tools/list', {});
-  const names = (toolsList.tools || []).map((tool) => tool.name).sort();
+  const mcpClient = startMcpStdioClient(t, { dataDir: thinDir });
+  await mcpClient.init();
+  const toolsListRes = await mcpClient.rpc('tools/list', {});
+  const names = (toolsListRes?.result?.tools || []).map((tool) => tool.name).sort();
   assert.deepEqual(names, EXPECTED_MCP_TOOLS);
   for (const name of names) {
     assert.ok(name.length <= 30, `MCP tool "${name}" exceeds 30 chars`);
   }
 
-  const blocked = parseMcpJson(await mcpClient.request('tools/call', {
+  const blockedRes = await mcpClient.rpc('tools/call', {
     name: 'ui_action',
     arguments: { action: 'ui_control_claim_epoch', params: { reason: 'should fail on thin client' } },
-  }));
+  });
+  const blocked = parseMcpJson(blockedRes?.result);
   assert.equal(blocked.ok, false);
   assert.match(String(blocked.code || ''), /^(CONTROL_WRITE_PENDING|CONTROL_OFFLINE)$/);
   assert.equal(fs.existsSync(path.join(thinDir, 'dispatch.db')), false, 'Thin Client must not create/mutate local DB');

@@ -4,7 +4,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { z } from 'zod';
 import { buildCanonicalPath, verifyEnvelope, verifyEpochObservationEnvelope } from '../shared/cluster/envelope.mjs';
-import { CLUSTER_ROLES, FENCED_REASONS, evaluateEpochObservation } from '../shared/cluster/epoch-guard.mjs';
+import { CLUSTER_ROLES, FENCED_REASONS, evaluateEpochObservation, sanitizeConflictSummary } from '../shared/cluster/epoch-guard.mjs';
 import { createSelfSignedTlsCert } from '../shared/cluster/identity.mjs';
 import { parseStrictJson, redeemPairingVoucher } from '../shared/cluster/pairing.mjs';
 import { normalizeCenterHostId } from '../shared/cluster/target-binding.mjs';
@@ -51,6 +51,17 @@ const EnvelopeSchema = z.object({
   tsMs: z.number().finite(), nonce: z.string().trim().min(1),
   bodySha256: z.string().regex(/^[0-9a-f]{64}$/i), signature: z.string().min(1),
 });
+
+function parseProjectedConflict(rawJson) {
+  if (typeof rawJson !== 'string' || !rawJson.trim() || rawJson.trim() === '{}') return null;
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.keys(parsed).length === 0) return null;
+    return sanitizeConflictSummary(parsed, Number.isFinite(Number(parsed.detectedAt)) ? Number(parsed.detectedAt) : NaN);
+  } catch {
+    return null;
+  }
+}
 
 function sendJson(res, status, payload, extraHeaders = {}) {
   if (res.writableEnded || res.destroyed) return;
@@ -355,6 +366,11 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
             centerHostId,
             controlEpoch: ctx.clusterState.controlEpoch,
             saltEpoch: ctx.clusterState.saltEpoch,
+            clusterRole: ctx.clusterState.clusterRole || CLUSTER_ROLES.CENTER,
+            maxKnownEpoch: Number(ctx.clusterState.maxKnownEpoch ?? ctx.clusterState.controlEpoch ?? 1),
+            fencedReason: String(ctx.clusterState.fencedReason || ''),
+            conflict: parseProjectedConflict(ctx.clusterState.conflictJson),
+            fencedAt: ctx.clusterState.fencedAt ?? null,
             instanceBootId,
             controlOnline: true,
             serverTimeMs: nowMs,

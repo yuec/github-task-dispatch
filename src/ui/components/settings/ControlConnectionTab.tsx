@@ -1,13 +1,9 @@
 import * as React from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, RefreshCw, Terminal, WifiOff, X } from 'lucide-react';
 import type {
-  AppState,
-  ClusterDiagnosticItem,
-  ControlClientConfig,
-  ControlConnectionState,
-  ControlRuntimeSummary,
-  ControlServerConfig,
-  SubscriptionConfig,
+  AppState, ClusterConflictSummary, ClusterDiagnosticItem, ClusterRole,
+  ControlClientConfig, ControlConnectionState, ControlRuntimeSummary,
+  ControlServerConfig, LocalRepoProjection, SubscriptionConfig,
 } from '@/types';
 import { formatTimeAgo } from '@/lib/utils';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -22,6 +18,7 @@ import {
 } from '../../../shared/cluster/discovery-config.mjs';
 import { ControlAdvancedSection } from './ControlAdvancedSection';
 import { ControlCenterCard } from './ControlCenterCard';
+import { ScopeMappingSection } from './ScopeMappingSection';
 import { ThinClientPairCard } from './ThinClientPairCard';
 import { isControlRevokedOfflineReason } from '../ControlStatusBanner';
 
@@ -37,6 +34,13 @@ export interface ControlConnectionTabProps {
   offlineReason?: string;
   centerNodeId?: string;
   controlEpoch?: number;
+  clusterId?: string;
+  clusterRole?: ClusterRole;
+  maxKnownEpoch?: number;
+  fencedReason?: string;
+  conflict?: ClusterConflictSummary | null;
+  fencedAt?: number | null;
+  localRepos?: LocalRepoProjection[];
   controlClient?: ControlClientConfig;
   diagnostics?: ClusterDiagnosticItem[];
   subscriptions?: SubscriptionConfig[];
@@ -238,6 +242,11 @@ export function ControlConnectionTab({
   offlineReason = '',
   centerNodeId = '',
   controlEpoch = 0,
+  clusterId = '',
+  clusterRole = 'center',
+  maxKnownEpoch = 0,
+  fencedReason = '',
+  localRepos = [],
   controlClient,
   diagnostics = [],
   subscriptions = [],
@@ -527,6 +536,11 @@ export function ControlConnectionTab({
                   epoch {controlEpoch}
                 </Badge>
               )}
+              {(clusterRole === 'fenced_standby' || clusterRole === 'split_brain_conflict') && (
+                <Badge variant={clusterRole === 'split_brain_conflict' ? 'destructive' : 'warning'} className="font-mono text-[10px]">
+                  {clusterRole}
+                </Badge>
+              )}
             </div>
             <div className="text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
               <span>最后同步: {lastSyncedAt > 0 ? formatTimeAgo(lastSyncedAt) : '尚未同步'}</span>
@@ -578,6 +592,13 @@ export function ControlConnectionTab({
             <AlertTriangle />
             <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
               当前处于只读离线快照状态，远端业务写操作已锁定；仍可在下方一键启动本机 Control 中心、重新配对或断开当前接入。
+            </AlertDescription>
+          </Alert>
+        ) : (clusterRole === 'fenced_standby' || clusterRole === 'split_brain_conflict') ? (
+          <Alert variant={clusterRole === 'split_brain_conflict' ? 'destructive' : 'warning'} className="py-2">
+            <AlertTriangle />
+            <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
+              护栏保护态（{fencedReason || clusterRole} | maxKnownEpoch={Math.max(controlEpoch, maxKnownEpoch)}），写接口已拦截；请通过顶部告警或终端 <code className="font-mono">dispatch control claim</code> 恢复。
             </AlertDescription>
           </Alert>
         ) : null}
@@ -703,6 +724,8 @@ export function ControlConnectionTab({
         sanitizeMessageSecret={sanitizeMessageSecret}
         formatShortFp={formatShortFp}
       />
+
+      <ScopeMappingSection clusterId={clusterId} controlClient={controlClient} localRepos={localRepos} readonly={readonly} callUiTool={callUiTool} onStateUpdated={onStateUpdated} />
 
       <Separator />
 
