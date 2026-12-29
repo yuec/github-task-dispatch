@@ -2,6 +2,7 @@ import { getPluginVersion, buildHostInfo } from '../shared/operations.mjs';
 import { getToolchainStatus } from '../shared/paths.mjs';
 import { getDefaultHostRegistry, listHostAdapters } from '../shared/hosts/index.mjs';
 import { normalizeScopeMappingEntry } from '../shared/cluster/discovery-config.mjs';
+import { parseScopeKey, resolveScopeComponents } from '../shared/scope-key.mjs';
 import { applyGlobalConfigPatch, loadConfig, resolveEphemeralSessionCleanup, saveConfig, withConfigLock } from '../shared/config.mjs';
 import { listChannelProviders } from '../shared/channels/index.mjs';
 
@@ -78,6 +79,40 @@ function sanitizeLocalControlServer(raw) {
     port: Number(raw.port ?? 0),
     displayName: String(raw.displayName || ''),
   };
+}
+
+function projectSanitizedLocalRepos(rawRepos) {
+  if (!Array.isArray(rawRepos)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const r of rawRepos) {
+    if (!isPlainObject(r)) continue;
+    let scope = null;
+    try {
+      scope = resolveScopeComponents(r);
+    } catch {
+      scope = null;
+    }
+    const rawSk = String(r.scopeKey || '').trim();
+    const parsedSk = rawSk ? parseScopeKey(rawSk) : null;
+    const scopeKey = parsedSk?.scopeKey || scope?.scopeKey || '';
+    if (!scopeKey || seen.has(scopeKey)) continue;
+    seen.add(scopeKey);
+    const gitHost = parsedSk?.gitHost || scope?.gitHost || String(r.gitHost || '').trim().toLowerCase();
+    const repo = parsedSk?.repo || scope?.repo || String(r.repo || '').trim().toLowerCase();
+    const accountId = parsedSk?.accountId || scope?.accountId || String(r.accountId || 'default').trim().toLowerCase();
+    const rawGhAcct = String(r.githubAccountId || '').trim();
+    out.push({
+      scopeKey,
+      gitHost,
+      repo,
+      accountId,
+      enabled: r.enabled !== false,
+      hasLocalPath: Boolean(String(r.localPath || '').trim()),
+      hasGithubAccount: Boolean(rawGhAcct && rawGhAcct.toLowerCase() !== 'default'),
+    });
+  }
+  return out;
 }
 
 /**
@@ -320,6 +355,7 @@ export function buildClientUiState({
       pickPlainObject(cs.conversationTitles, snapshot.conversationTitles) || {},
     lastBindEvent: cs.lastBindEvent ?? snapshot.lastBindEvent ?? null,
     config,
+    localRepos: projectSanitizedLocalRepos(cfg?.repos),
     configuredScopeKeys,
     channelProviders:
       pickArray(directory.channelProviders, cs.channelProviders, snapshot.channelProviders) ||

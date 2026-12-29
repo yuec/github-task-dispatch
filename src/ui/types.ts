@@ -1,10 +1,10 @@
 export type RouteMode = 'pool' | 'per-role' | 'ephemeral' | 'active-pane' | 'notify-only';
 export type RoleKind = 'control' | 'planner' | 'sensor' | 'worker' | 'judge' | 'custom';
 export type EphemeralSessionCleanupMode = 'archive' | 'keep' | 'delete';
-import type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostAdapterCapabilities, HostAdapterInfo, HostRuntimeItem, HostRuntimeStatus, PendingRebindRecord } from './types-cluster';
+import type { ClusterConflictSummary, ClusterDiagnosticItem, ClusterRole, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostAdapterCapabilities, HostAdapterInfo, HostRuntimeItem, HostRuntimeStatus, LocalRepoProjection, PendingRebindRecord, ScopeMappingItem } from './types-cluster';
 import type { PendingQuickReplyThread } from '@/lib/boss-todos';
 export type { PendingQuickReplyThread };
-export type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostAdapterCapabilities, HostAdapterInfo, HostRuntimeItem, HostRuntimeStatus, HostTargetOption, PairedPeerItem, PendingRebindRecord } from './types-cluster';
+export type { ClusterConflictSummary, ClusterDiagnosticItem, ClusterGuardState, ClusterRole, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostAdapterCapabilities, HostAdapterInfo, HostRuntimeItem, HostRuntimeStatus, HostTargetOption, LocalRepoProjection, PairedPeerItem, PendingRebindRecord, ScopeMappingItem } from './types-cluster';
 
 export interface PoolMemberConfig {
   memberId: string;
@@ -882,6 +882,7 @@ export interface AppState {
   controlMode?: string; connectionState?: ControlConnectionState; readonlySnapshot?: boolean; controlOnline?: boolean;
   controlServer?: ControlServerConfig; controlRuntime?: ControlRuntimeSummary | null; pairedPeersCount?: number;
   lastSyncedAt?: number; offlineReason?: string; localNodeId?: string; centerNodeId?: string; centerHostId?: string; controlNodeId?: string; controlEpoch?: number;
+  clusterId?: string; clusterRole?: ClusterRole; maxKnownEpoch?: number; fencedReason?: string; conflict?: ClusterConflictSummary | null; fencedAt?: number | null; localRepos?: LocalRepoProjection[];
   activeScopeKey?: string; scopeKey?: string; scope?: { scopeKey?: string } | null; directoryHash?: string;
   hostRuntimes?: HostRuntimeItem[]; availableHostAdapters?: HostAdapterInfo[];
   networkDiagnostics?: ClusterDiagnosticItem[]; discoveryDiagnostics?: ClusterDiagnosticItem[];

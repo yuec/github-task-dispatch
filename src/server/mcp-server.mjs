@@ -685,6 +685,9 @@ server.registerTool(
           getActiveThinClient,
         });
       }
+      if (action === 'ui_control_claim_epoch') {
+        return buildControlWritePendingResponse(action, 'Thin Client cannot claim Control epoch; run recovery on the Control node.');
+      }
       if (!CONTROL_ONLINE_ALLOWED_ACTIONS.has(action)) {
         return buildControlWritePendingResponse(action);
       }

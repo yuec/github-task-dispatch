@@ -48,11 +48,61 @@ export interface HostTargetOption {
   isLocalFallback?: boolean;
 }
 
+export type ClusterRole = 'center' | 'fenced_standby' | 'split_brain_conflict' | string;
+
+export interface ClusterConflictSummary {
+  reason?: string;
+  source?: string;
+  localNodeId?: string;
+  remoteNodeId?: string;
+  localCenterNodeId?: string;
+  remoteCenterNodeId?: string;
+  localClusterId?: string;
+  remoteClusterId?: string;
+  localBootId?: string;
+  remoteBootId?: string;
+  localEpoch?: number;
+  remoteEpoch?: number;
+  maxKnownEpoch?: number;
+  detectedAt?: number;
+  httpsPort?: number;
+  localPubKeyFpPrefix?: string;
+  remotePubKeyFpPrefix?: string;
+}
+
+export interface ScopeMappingItem {
+  clusterId: string;
+  remoteScopeKey: string;
+  localScopeKey: string;
+}
+
+export interface LocalRepoProjection {
+  scopeKey: string;
+  gitHost: string;
+  repo: string;
+  accountId: string;
+  enabled: boolean;
+  hasLocalPath: boolean;
+  hasGithubAccount: boolean;
+}
+
+export interface ClusterGuardState {
+  clusterId?: string;
+  clusterRole?: ClusterRole;
+  maxKnownEpoch?: number;
+  fencedReason?: string;
+  conflict?: ClusterConflictSummary | null;
+  fencedAt?: number | null;
+  localRepos?: LocalRepoProjection[];
+}
+
 export interface ControlClientConfig {
   discoveryMode?: 'lan' | 'manual' | 'disabled' | string;
   manualUrl?: string;
   expectedPubKeyFp?: string;
   registryUrl?: string;
+  remoteDispatchEnabled?: boolean;
+  scopeMappings?: ScopeMappingItem[];
 }
 
 export interface ControlServerConfig {

@@ -593,6 +593,8 @@ export function App() {
       />
 
       <ControlStatusBanner
+        controlMode={state.controlMode} clusterRole={state.clusterRole} centerNodeId={centerNodeId} controlEpoch={state.controlEpoch}
+        maxKnownEpoch={state.maxKnownEpoch} fencedReason={state.fencedReason} conflict={state.conflict} fencedAt={state.fencedAt} callUiTool={callUiTool} onStateUpdated={applyNextState}
         connectionState={state.connectionState}
         readonlySnapshot={state.readonlySnapshot}
         lastSyncedAt={state.lastSyncedAt}
@@ -904,6 +906,8 @@ export function App() {
         offlineReason={state.offlineReason}
         centerNodeId={state.centerNodeId || state.controlNodeId}
         controlEpoch={state.controlEpoch}
+        clusterId={state.clusterId} clusterRole={state.clusterRole} maxKnownEpoch={state.maxKnownEpoch}
+        fencedReason={state.fencedReason} conflict={state.conflict} fencedAt={state.fencedAt} localRepos={state.localRepos}
         networkDiagnostics={clusterDiagnostics}
         callUiTool={callUiTool}
         onStateUpdated={applyNextState}
