@@ -3,6 +3,7 @@ import { Check, Copy } from 'lucide-react';
 import { copyTextToClipboard } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import { Button } from '@/components/ui/button';
+import { useOptionalToast } from '@/components/ui/toaster';
 
 export interface BotIdentityCardProps {
   botName: string;
@@ -23,8 +24,15 @@ export function BotIdentityCard({
   appId = '',
   badge = null,
 }: BotIdentityCardProps) {
+  const toastCtx = useOptionalToast();
   const [copiedBotId, setCopiedBotId] = React.useState(false);
+  const [copyError, setCopyError] = React.useState('');
   const copyTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  React.useEffect(() => {
+    setCopyError('');
+    setCopiedBotId(false);
+  }, [botId]);
 
   React.useEffect(() => {
     return () => {
@@ -37,6 +45,7 @@ export function BotIdentityCard({
 
   const handleCopyBotId = async () => {
     if (!botId) return;
+    setCopyError('');
     try {
       await copyTextToClipboard(botId);
       setCopiedBotId(true);
@@ -45,8 +54,23 @@ export function BotIdentityCard({
         setCopiedBotId(false);
         copyTimerRef.current = null;
       }, 1600);
-    } catch {
-      // ignore clipboard errors; copiedBotId stays false
+    } catch (err: unknown) {
+      setCopiedBotId(false);
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      const rawMsg = err instanceof Error && err.message ? err.message.trim() : '';
+      const description =
+        rawMsg && rawMsg !== '复制失败'
+          ? rawMsg
+          : '自动复制失败，请手动选中上方 Bot ID 复制';
+      setCopyError(description);
+      toastCtx?.toast({
+        variant: 'destructive',
+        title: '复制 Bot ID 失败',
+        description,
+      });
     }
   };
 
@@ -84,6 +108,11 @@ export function BotIdentityCard({
               </Button>
             )}
           </div>
+        )}
+        {copyError && (
+          <p role="alert" className="text-[11px] text-destructive [overflow-wrap:anywhere]">
+            {copyError}
+          </p>
         )}
       </div>
     </div>

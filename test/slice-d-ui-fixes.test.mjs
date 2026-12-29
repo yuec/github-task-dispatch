@@ -997,7 +997,7 @@ test('P1-5: Slack copy sites reuse copyTextToClipboard without false-positive co
     const copyBotBtn = botCard.findAll((el) => el.props?.['aria-label'] === '复制 Bot ID')[0];
     assert.ok(copyBotBtn);
 
-    // Failing execCommand -> must NOT mark copied
+    // Failing execCommand -> must NOT mark copied and must show explicit failure alert (never swallow silently)
     mockEnv.setExecCommandResult(false);
     botCard.clickElement(copyBotBtn);
     await botCard.flushAsync();
@@ -1006,18 +1006,58 @@ test('P1-5: Slack copy sites reuse copyTextToClipboard without false-positive co
       0,
       'BotIdentityCard must not flip to Check icon when copy fails'
     );
+    const botAlertsOnFail = botCard.findAll((el) => el.props?.role === 'alert');
+    assert.equal(botAlertsOnFail.length, 1, 'BotIdentityCard must render inline error alert on copy failure');
+    assert.match(botCard.textOf(botAlertsOnFail[0]), /复制失败/);
 
-    // Working execCommand fallback -> succeeds and flips to Check icon
+    // Working execCommand fallback -> succeeds, clears alert, and flips to Check icon
     mockEnv.setExecCommandResult(true);
     botCard.clickElement(copyBotBtn);
     await botCard.flushAsync();
     assert.equal(mockEnv.execCalls.at(-1).activeValues[0], 'B_COPY_99');
     assert.equal(
-      botCard.findAll((el) => String(el.props?.className || '').includes('text-emerald-600')).length,
+      botCard.findAll((el) => el.props?.className && String(el.props.className).includes('text-emerald-600')).length,
       1,
       'BotIdentityCard should flip to Check icon via execCommand fallback'
     );
+    assert.equal(
+      botCard.findAll((el) => el.props?.role === 'alert').length,
+      0,
+      'BotIdentityCard inline copy error must clear after a successful copy'
+    );
     botCard.unmount();
+
+    // 1b. BotIdentityCard inside ToastProvider -> surfaces destructive toast + inline alert on copy failure
+    const botSeenToasts = [];
+    function BotCardWithToastProbe(props) {
+      const { toasts } = ui.useToast();
+      botSeenToasts.length = 0;
+      botSeenToasts.push(...toasts);
+      return ui.createElement(ui.BotIdentityCard, props);
+    }
+    mockEnv.setExecCommandResult(false);
+    const botCardWithToast = ui.__mount(
+      (props) => ui.createElement(ui.ToastProvider, null, ui.createElement(BotCardWithToastProbe, props)),
+      {
+        botName: 'ControlBot',
+        workspaceName: 'AcmeWS',
+        botId: 'B_COPY_TOAST',
+        appId: 'A_123',
+      }
+    );
+    const toastCopyBtn = botCardWithToast.findAll((el) => el.props?.['aria-label'] === '复制 Bot ID')[0];
+    botCardWithToast.clickElement(toastCopyBtn);
+    await botCardWithToast.flushAsync();
+    assert.equal(
+      botCardWithToast.findAll((el) => String(el.props?.className || '').includes('text-emerald-600')).length,
+      0
+    );
+    assert.equal(botCardWithToast.findAll((el) => el.props?.role === 'alert').length, 1);
+    assert.equal(botSeenToasts.length, 1);
+    assert.equal(botSeenToasts[0].variant, 'destructive');
+    assert.equal(botSeenToasts[0].title, '复制 Bot ID 失败');
+    assert.match(String(botSeenToasts[0].description || ''), /复制失败/);
+    botCardWithToast.unmount();
 
     // 2. ChannelMessageRow attachment copy path: checks toast error on failure & execCommand fallback on missing clipboard
     const seenToasts = [];

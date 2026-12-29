@@ -368,7 +368,7 @@ export function ControlAdvancedSection({
             </div>
 
             <p className="text-[10px] text-muted-foreground [overflow-wrap:anywhere]">
-              注：通过配对码接入会保留既有 discoveryMode 而非强制改为 manual；配对接口采用严格校验（normalizeEndpointUrlStrict 禁止非根路径与通配主机），手动保存采用 normalizeHttpsEndpointUrl 校验合法 https:// 地址。
+              注：通过配对码接入会保留既有发现模式而非强制切换为手动直连；配对接口仅接受根路径合法 HTTPS 非通配地址，手动保存需填写合法的 https:// 地址。
             </p>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">

@@ -333,7 +333,7 @@ export function ThinClientPairCard({
             )}
           </div>
           <CardDescription className="text-[11px]">
-            粘贴 Center 生成的单串配对码即可完成证书指纹固定与接入；无需手动填写地址或指纹。
+            全局宿主配对，一次接入覆盖 Center 全部托管仓库；各仓库数据仍按 scopeKey 严格隔离。粘贴 Center 生成的单串配对码即可完成证书指纹固定与接入；无需手动填写地址或指纹。
           </CardDescription>
         </CardHeader>
 
@@ -501,7 +501,7 @@ export function ThinClientPairCard({
           <AlertDialogHeader>
             <AlertDialogTitle>确认断开并返回单机模式？</AlertDialogTitle>
             <AlertDialogDescription>
-              将清空当前 Center URL 与公钥指纹并切回单机模式（保留 discoveryMode 为 lan 与已保存的 registryUrl）。
+              将清空当前 Center URL 与公钥指纹并切回单机模式（保留局域网自动发现模式与已保存的 Registry 地址）。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

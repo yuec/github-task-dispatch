@@ -646,7 +646,7 @@ export function ControlCenterCard({
           <AlertDialogHeader>
             <AlertDialogTitle>确认切换为本机 Control 中心？</AlertDialogTitle>
             <AlertDialogDescription>
-              启动本机 Control 中心将断开当前已接入的远程 Center，并清空本地 controlClient 目标地址（保留 discoveryMode 与 registryUrl）。
+              启动本机 Control 中心将断开当前已接入的远程 Center，并清空本地远程连接目标地址（保留当前发现模式与 Registry 地址）。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -668,7 +668,7 @@ export function ControlCenterCard({
           <AlertDialogHeader>
             <AlertDialogTitle>确认撤销已配对设备？</AlertDialogTitle>
             <AlertDialogDescription>
-              撤销「{revokeTarget?.displayName || formatShortFp(revokeTarget?.nodeId)}」后，该设备将立即失去集群访问权限，且集群盐值（saltEpoch）将轮换。
+              撤销「{revokeTarget?.displayName || formatShortFp(revokeTarget?.nodeId)}」后，该设备将立即失去集群访问权限，且集群盐值（saltEpoch）将轮换。撤销后，对方端仍会保留原连接配置并在下次启动时提示 PEER_REVOKED，需在对方端重新配对或断开返回单机。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
