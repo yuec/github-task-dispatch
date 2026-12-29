@@ -501,3 +501,95 @@ test('Defect 5: buildClientUiState drops cross-repo, cross-host, U+00B7, and dup
   });
   assert.deepEqual(uiState.config.controlClient.scopeMappings, [valid]);
 });
+
+test('Rework Round 2: quoted credential KVs, JSON/quoted Bearer, wrapped absolute paths, URL userinfo, and playbook ?/# rejection', () => {
+  // 1. Quoted credential KVs & JSON/quoted Bearer
+  const kvCases = [
+    { raw: 'api_key: "sk-live-secret123"', secret: 'sk-live-secret123', expected: 'api_key: "[REDACTED_TOKEN]"' },
+    { raw: 'token="mysecretvalue"', secret: 'mysecretvalue', expected: 'token="[REDACTED_TOKEN]"' },
+    { raw: "password: 'hunter2secret'", secret: 'hunter2secret', expected: "password: '[REDACTED_TOKEN]'" },
+    { raw: 'secret="topsecret999"', secret: 'topsecret999', expected: 'secret="[REDACTED_TOKEN]"' },
+    {
+      raw: '{"api_key": "sk-live-secret123", "Authorization": "Bearer supersecrettok"}',
+      secret: 'supersecrettok',
+      expected: '{"api_key": "[REDACTED_TOKEN]", "Authorization": "Bearer [REDACTED_TOKEN]"}',
+    },
+    {
+      raw: 'Authorization: Bearer "supersecrettok"',
+      secret: 'supersecrettok',
+      expected: 'Authorization: Bearer "[REDACTED_TOKEN]"',
+    },
+    {
+      raw: "Authorization: Bearer 'supersecrettok'",
+      secret: 'supersecrettok',
+      expected: "Authorization: Bearer '[REDACTED_TOKEN]'",
+    },
+  ];
+  for (const { raw, secret, expected } of kvCases) {
+    assert.equal(
+      validateRemoteTaskEnvelope(makeValidEnvelope({ prompt: raw })).ok,
+      false,
+      `raw credential must fail validation: ${raw}`
+    );
+    const cleaned = sanitizeRemoteDispatchText(raw);
+    assert.equal(cleaned, expected);
+    assert.equal(cleaned.includes(secret), false);
+    assert.deepEqual(validateRemoteTaskEnvelope(makeValidEnvelope({ prompt: cleaned })), { ok: true });
+  }
+
+  // 2. Markdown / delimiter-wrapped absolute paths (POSIX / Windows / UNC)
+  const wrappedPathCases = [
+    { raw: 'check `/Users/bob/.ssh/id_rsa` please', secret: '/Users/bob/.ssh/id_rsa', expected: 'check `[REDACTED_PATH]` please' },
+    { raw: 'read `/etc/shadow` please', secret: '/etc/shadow', expected: 'read `[REDACTED_PATH]` please' },
+    { raw: 'open `C:\\Users\\bob\\id_rsa`', secret: 'C:\\Users\\bob\\id_rsa', expected: 'open `[REDACTED_PATH]`' },
+    { raw: 'open `\\\\fileserver\\share\\repo`', secret: '\\\\fileserver\\share\\repo', expected: 'open `[REDACTED_PATH]`' },
+    { raw: '[/Users/bob/.ssh/id_rsa]', secret: '/Users/bob/.ssh/id_rsa', expected: '[[REDACTED_PATH]]' },
+    { raw: '</Users/bob/.ssh/id_rsa>', secret: '/Users/bob/.ssh/id_rsa', expected: '<[REDACTED_PATH]>' },
+    { raw: '{/Users/bob/.ssh/id_rsa}', secret: '/Users/bob/.ssh/id_rsa', expected: '{[REDACTED_PATH]}' },
+    { raw: 'a,/Users/bob/.ssh/id_rsa', secret: '/Users/bob/.ssh/id_rsa', expected: 'a,[REDACTED_PATH]' },
+    { raw: 'a|/Users/bob/.ssh/id_rsa', secret: '/Users/bob/.ssh/id_rsa', expected: 'a|[REDACTED_PATH]' },
+    {
+      raw: '(https://github.com/acme/app)/Users/bob/.ssh/id_rsa',
+      secret: '/Users/bob/.ssh/id_rsa',
+      expected: '(https://github.com/acme/app)[REDACTED_PATH]',
+    },
+  ];
+  for (const { raw, secret, expected } of wrappedPathCases) {
+    assert.equal(
+      validateRemoteTaskEnvelope(makeValidEnvelope({ prompt: raw })).ok,
+      false,
+      `wrapped path must fail validation: ${raw}`
+    );
+    const cleaned = sanitizeRemoteDispatchText(raw);
+    assert.equal(cleaned, expected);
+    assert.equal(cleaned.includes(secret), false);
+    assert.deepEqual(validateRemoteTaskEnvelope(makeValidEnvelope({ prompt: cleaned })), { ok: true });
+  }
+
+  // 3. URL userinfo credentials vs clean GitHub HTTPS URLs
+  const userinfoRaw = 'clone https://alice:supersecret@github.com/acme/app.git and http://tokenval@example.com/r.git';
+  assert.equal(validateRemoteTaskEnvelope(makeValidEnvelope({ prompt: userinfoRaw })).ok, false);
+  const userinfoCleaned = sanitizeRemoteDispatchText(userinfoRaw);
+  assert.equal(userinfoCleaned.includes('alice:supersecret'), false);
+  assert.equal(userinfoCleaned.includes('tokenval@'), false);
+  assert.equal(
+    userinfoCleaned,
+    'clone https://[REDACTED_TOKEN]@github.com/acme/app.git and http://[REDACTED_TOKEN]@example.com/r.git'
+  );
+  assert.deepEqual(validateRemoteTaskEnvelope(makeValidEnvelope({ prompt: userinfoCleaned })), { ok: true });
+
+  const benignUrls = 'See https://github.com/acme/app/issues/42 and https://medium.com/@alice/post';
+  assert.equal(sanitizeRemoteDispatchText(benignUrls), benignUrls);
+  assert.deepEqual(validateRemoteTaskEnvelope(makeValidEnvelope({ prompt: benignUrls })), { ok: true });
+
+  // 4. Non-blocking: sanitizePlaybookPath rejects ? and # (raw & encoded)
+  for (const badPb of [
+    'factory/playbooks/worker.md?x=1',
+    'factory/playbooks/worker.md#top',
+    'factory/playbooks/worker.md%3fx=1',
+    'factory/playbooks/worker.md%23top',
+    'factory/playbooks/worker.md%253fx=1',
+  ]) {
+    assert.equal(sanitizePlaybookPath(badPb), '', `expected empty playbookPath for ${badPb}`);
+  }
+});

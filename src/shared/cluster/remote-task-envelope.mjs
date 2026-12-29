@@ -29,46 +29,75 @@ export const REMOTE_TASK_ENVELOPE_REQUIRED_FIELDS = Object.freeze([
 const MIDDLE_DOT = '\u00b7';
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const WHITESPACE_RE = /\s/;
-const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c|00|3a)/i;
+const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c|00|3a|3f|23)/i;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
 const SAFE_SLOT_RE = /^[A-Za-z0-9._-]+$/;
-const HTTP_URL_RE = /https?:\/\/[^\s"',;>)]+/gi;
+const HTTP_URL_RE = /https?:\/\/[^\s"',;>)\`\]}]+/gi;
 const PEM_PRIVATE_KEY_REPLACE_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?:\s+BLOCK)?-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?:\s+BLOCK)?-----|[\s\S]*)/gi;
 const PEM_PRIVATE_KEY_DETECT_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY/i;
 const EXTRA_SECRET_KV_NAMES =
   '(?:api_?key|private_?key|csrf|credential|auth_?key|botToken|appToken|clientSecret|userToken|refreshToken|clusterSalt|privKeyPem|pubKeyPem|pairingToken)';
-const EXTRA_SECRET_KV_REPLACE_RE = new RegExp(
-  `(${EXTRA_SECRET_KV_NAMES}\\s*[:=]\\s*)[^\\s"',;]+`,
-  'gi'
-);
+const ALL_SECRET_KV_NAMES = `(?:token|password|secret|${EXTRA_SECRET_KV_NAMES})`;
 const EXTRA_SECRET_KV_DETECT_RE = new RegExp(
-  `${EXTRA_SECRET_KV_NAMES}\\s*[:=]\\s*([^\\s"',;]+)`,
+  `${EXTRA_SECRET_KV_NAMES}["']?\\s*[:=]\\s*(?:"([^"\\r\\n]+)"|'([^'\\r\\n]+)'|(\\[REDACTED_TOKEN\\]|[^\\s"',;}\\]]+))`,
   'i'
 );
 const TOKEN_LITERAL_DETECT_RE =
   /\b(?:gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[a-zA-Z]-[A-Za-z0-9-]{6,}|xapp-[A-Za-z0-9-]{6,})\b/;
-const BEARER_DETECT_RE = /Authorization:\s*Bearer\s+([^\s"']+)/gi;
+const URL_USERINFO_REPLACE_RE = /(https?:\/\/)([^\s/@?#"'<>]+)@/gi;
+const URL_USERINFO_DETECT_RE = /https?:\/\/([^\s/@?#"'<>]+)@/gi;
+const BEARER_QUOTED_REPLACE_RE =
+  /(Authorization["']?\s*[:=]\s*["']?Bearer\s+)(?:"([^"\r\n]+)"|'([^'\r\n]+)')/gi;
+const BEARER_UNQUOTED_REPLACE_RE =
+  /(Authorization["']?\s*[:=]\s*["']?Bearer\s+["']?)(\[REDACTED_TOKEN\]|[^\s"',;}\]]+)/gi;
+const BEARER_DETECT_RE =
+  /Authorization["']?\s*[:=]\s*["']?Bearer\s+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|(\[REDACTED_TOKEN\]|[^\s"',;}\]]+))/gi;
+const ALL_SECRET_KV_QUOTED_REPLACE_RE = new RegExp(
+  `(${ALL_SECRET_KV_NAMES}["']?\\s*[:=]\\s*)(?:"([^"\\r\\n]+)"|'([^'\\r\\n]+)')`,
+  'gi'
+);
+const ALL_SECRET_KV_UNQUOTED_REPLACE_RE = new RegExp(
+  `(${ALL_SECRET_KV_NAMES}["']?\\s*[:=]\\s*)(\\[REDACTED_TOKEN\\]|[^\\s"',;}\\]]+)`,
+  'gi'
+);
 const ALL_SECRET_KV_DETECT_RE = new RegExp(
-  `(?:token|password|secret|${EXTRA_SECRET_KV_NAMES})\\s*[:=]\\s*([^\\s"',;]+)`,
+  `${ALL_SECRET_KV_NAMES}["']?\\s*[:=]\\s*(?:"([^"\\r\\n]+)"|'([^'\\r\\n]+)'|(\\[REDACTED_TOKEN\\]|[^\\s"',;}\\]]+))`,
   'gi'
 );
 const PRIVATE_DOWNLOAD_KV_REPLACE_RE =
-  /((?:download_?url|url_private(?:_download)?|private_?url|permalink_public)\s*[:=]\s*["']?)https?:\/\/[^\s"',;>]+(["']?)/gi;
+  /((?:download_?url|url_private(?:_download)?|private_?url|permalink_public)["']?\s*[:=]\s*["']?)https?:\/\/[^\s"',;>}\]]+(["']?)/gi;
 const PRIVATE_DOWNLOAD_KV_DETECT_RE =
-  /(?:download_?url|url_private(?:_download)?|private_?url|permalink_public)\s*[:=]\s*["']?https?:\/\/[^\s"',;>]+/i;
-const PRIVATE_FILES_URL_REPLACE_RE = /https?:\/\/(?:files|downloads)\.[^\s"',;>|]+/gi;
-const PRIVATE_FILES_URL_DETECT_RE = /https?:\/\/(?:files|downloads)\.[^\s"',;>|]+/i;
-const FILE_URI_REPLACE_RE = /file:\/\/[^\s"',;)>]+/gi;
-const FILE_URI_DETECT_RE = /file:\/\/[^\s"',;)>]+/i;
-const UNC_PATH_REPLACE_RE = /(^|[\s"'=(:])(\\\\[A-Za-z0-9._-]+\\[^\s"',;)>]+)/g;
-const UNC_PATH_DETECT_RE = /(?:^|[\s"'=(:])(\\\\[A-Za-z0-9._-]+\\[^\s"',;)>]+)/;
-const WIN_PATH_REPLACE_RE = /(^|[\s"'=(:])([A-Za-z]:[\\/][^\s"',;)>]+)/g;
-const WIN_PATH_DETECT_RE = /(?:^|[\s"'=(:])([A-Za-z]:[\\/][^\s"',;)>]+)/;
-const POSIX_SENSITIVE_PATH_REPLACE_RE =
-  /(^|[\s"'=(:])(\/(?:Users|home|private|var|tmp|opt|Volumes|etc|root)\/[^\s"':;,)>]+)/g;
-const POSIX_SENSITIVE_PATH_DETECT_RE =
-  /(?:^|[\s"'=(:])(\/(?:Users|home|private|var|tmp|opt|Volumes|etc|root)\/[^\s"':;,)>]+)/;
+  /(?:download_?url|url_private(?:_download)?|private_?url|permalink_public)["']?\s*[:=]\s*["']?https?:\/\/[^\s"',;>}\]]+/i;
+const PRIVATE_FILES_URL_REPLACE_RE = /https?:\/\/(?:files|downloads)\.[^\s"',;>|`\]}]+/gi;
+const PRIVATE_FILES_URL_DETECT_RE = /https?:\/\/(?:files|downloads)\.[^\s"',;>|`\]}]+/i;
+const FILE_URI_REPLACE_RE = /file:\/\/[^\s"',;)>`\]}|]+/gi;
+const FILE_URI_DETECT_RE = /file:\/\/[^\s"',;)>`\]}|]+/i;
+const PATH_LEADING_DELIM = '(^|[\\s"\'=(:`\\[{<,|)\\]}])';
+const PATH_LEADING_DELIM_NC = '(?:^|[\\s"\'=(:`\\[{<,|)\\]}])';
+const PATH_TRAILING_STOP = '[^\\s"\',;)>`\\]}|]+';
+const POSIX_PATH_TRAILING_STOP = '[^\\s"\':;,)>`\\]}|]+';
+const UNC_PATH_REPLACE_RE = new RegExp(
+  `${PATH_LEADING_DELIM}(\\\\\\\\[A-Za-z0-9._-]+\\\\${PATH_TRAILING_STOP})`,
+  'g'
+);
+const UNC_PATH_DETECT_RE = new RegExp(
+  `${PATH_LEADING_DELIM_NC}(\\\\\\\\[A-Za-z0-9._-]+\\\\${PATH_TRAILING_STOP})`
+);
+const WIN_PATH_REPLACE_RE = new RegExp(
+  `${PATH_LEADING_DELIM}([A-Za-z]:[\\\\/]${PATH_TRAILING_STOP})`,
+  'g'
+);
+const WIN_PATH_DETECT_RE = new RegExp(
+  `${PATH_LEADING_DELIM_NC}([A-Za-z]:[\\\\/]${PATH_TRAILING_STOP})`
+);
+const POSIX_SENSITIVE_PATH_REPLACE_RE = new RegExp(
+  `${PATH_LEADING_DELIM}(\\/(?:Users|home|private|var|tmp|opt|Volumes|etc|root)\\/${POSIX_PATH_TRAILING_STOP})`,
+  'g'
+);
+const POSIX_SENSITIVE_PATH_DETECT_RE = new RegExp(
+  `${PATH_LEADING_DELIM_NC}(\\/(?:Users|home|private|var|tmp|opt|Volumes|etc|root)\\/${POSIX_PATH_TRAILING_STOP})`
+);
 
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -177,6 +206,8 @@ export function sanitizePlaybookPath(rawPath) {
       CONTROL_CHAR_RE.test(decoded) ||
       WHITESPACE_RE.test(decoded) ||
       decoded.includes(':') ||
+      decoded.includes('?') ||
+      decoded.includes('#') ||
       decoded.startsWith('/') ||
       decoded.includes('\\') ||
       WINDOWS_DRIVE_RE.test(decoded) ||
@@ -199,6 +230,8 @@ export function sanitizePlaybookPath(rawPath) {
     CONTROL_CHAR_RE.test(decoded) ||
     WHITESPACE_RE.test(decoded) ||
     decoded.includes(':') ||
+    decoded.includes('?') ||
+    decoded.includes('#') ||
     decoded.startsWith('/') ||
     decoded.includes('\\') ||
     WINDOWS_DRIVE_RE.test(decoded) ||
@@ -337,9 +370,18 @@ export function sanitizeRemoteDispatchText(
   if (stripGhAccount) {
     out = stripTopFrontmatterGhAccount(out).replace(/\{\{ghAccount\}\}/g, '');
   }
-  out = out.replace(PEM_PRIVATE_KEY_REPLACE_RE, '[REDACTED_KEY]');
+  out = out
+    .replace(PEM_PRIVATE_KEY_REPLACE_RE, '[REDACTED_KEY]')
+    .replace(URL_USERINFO_REPLACE_RE, '$1[REDACTED_TOKEN]@')
+    .replace(BEARER_QUOTED_REPLACE_RE, (_m, prefix, dq) =>
+      dq !== undefined ? `${prefix}"[REDACTED_TOKEN]"` : `${prefix}'[REDACTED_TOKEN]'`
+    )
+    .replace(BEARER_UNQUOTED_REPLACE_RE, '$1[REDACTED_TOKEN]');
   out = redactSensitiveText(out)
-    .replace(EXTRA_SECRET_KV_REPLACE_RE, '$1[REDACTED_TOKEN]')
+    .replace(ALL_SECRET_KV_QUOTED_REPLACE_RE, (_m, prefix, dq) =>
+      dq !== undefined ? `${prefix}"[REDACTED_TOKEN]"` : `${prefix}'[REDACTED_TOKEN]'`
+    )
+    .replace(ALL_SECRET_KV_UNQUOTED_REPLACE_RE, '$1[REDACTED_TOKEN]')
     .replace(PRIVATE_DOWNLOAD_KV_REPLACE_RE, '$1[REDACTED_URL]$2')
     .replace(PRIVATE_FILES_URL_REPLACE_RE, '[REDACTED_URL]')
     .replace(FILE_URI_REPLACE_RE, '[REDACTED_PATH]');
@@ -459,11 +501,18 @@ function detectUnsanitizedText(rawText = '', { extraPrefixes = [] } = {}) {
   }
   if (PEM_PRIVATE_KEY_DETECT_RE.test(text)) return 'unredacted PEM private key';
   if (TOKEN_LITERAL_DETECT_RE.test(text)) return 'unredacted token literal';
+  for (const m of text.matchAll(URL_USERINFO_DETECT_RE)) {
+    if (m[1] !== '[REDACTED_TOKEN]' && m[1] !== '[REDACTED_CREDENTIALS]') {
+      return 'unredacted URL userinfo credentials';
+    }
+  }
   for (const m of text.matchAll(BEARER_DETECT_RE)) {
-    if (m[1] !== '[REDACTED_TOKEN]') return 'unredacted bearer token';
+    const val = m[1] ?? m[2] ?? m[3] ?? '';
+    if (val !== '[REDACTED_TOKEN]') return 'unredacted bearer token';
   }
   for (const m of text.matchAll(ALL_SECRET_KV_DETECT_RE)) {
-    if (m[1] !== '[REDACTED_TOKEN]') return 'unredacted credential key-value';
+    const val = m[1] ?? m[2] ?? m[3] ?? '';
+    if (val !== '[REDACTED_TOKEN]') return 'unredacted credential key-value';
   }
   if (PRIVATE_DOWNLOAD_KV_DETECT_RE.test(text)) return 'unredacted private download URL';
   if (PRIVATE_FILES_URL_DETECT_RE.test(text)) return 'unredacted private files URL';
