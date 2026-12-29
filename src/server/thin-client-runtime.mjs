@@ -64,7 +64,7 @@ export function invalidateScopeSnapshotCache(scopeKey = '') {
 
 export function commitThinClientScopeSnapshot(scopeKey, snapshot) {
   const clean = String(scopeKey || '').trim();
-  if (!clean || !snapshot || typeof snapshot !== 'object') return;
+  if (!clean || !snapshot || typeof snapshot !== 'object' || snapshot.scope == null) return;
   invalidateScopeSnapshotCache(clean);
   const nextSeq = (scopeRequestSeq.get(clean) || 0) + 1;
   scopeRequestSeq.set(clean, nextSeq);

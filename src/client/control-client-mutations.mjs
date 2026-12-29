@@ -7,6 +7,7 @@ import {
 } from './control-client-state.mjs';
 
 export const DEFAULT_WRITE_TIMEOUT_MS = 10_000;
+export const DEFAULT_REMOTE_GH_TIMEOUT_MS = 22_000;
 
 export const STRIPPED_THIN_CLIENT_LOCAL_FIELDS = Object.freeze([
   'workspacePath',
@@ -138,13 +139,24 @@ export function createControlClientMutations({
     const nextScope =
       targetScopeKey && isPlainObject(resBody?.scope) ? extractScopePayload(resBody, targetScopeKey) : null;
     const directoryHash = typeof resBody?.directoryHash === 'string' ? resBody.directoryHash.trim() : '';
-    commitMutationState({ targetScopeKey, nextScope, hasScopeField, directoryHash, validatedHeader });
+    const nextDirectory = isPlainObject(resBody?.directory)
+      ? typeof resBody.directory.directoryHash === 'string' && resBody.directory.directoryHash.trim()
+        ? resBody.directory
+        : directoryHash
+          ? { ...resBody.directory, directoryHash }
+          : resBody.directory
+      : null;
+    commitMutationState({ targetScopeKey, nextScope, hasScopeField, directoryHash, nextDirectory, validatedHeader });
   }
-  async function sendSignedMutation(method, reqPath, bodyObj, fallbackErrCode) {
+  async function sendSignedMutation(method, reqPath, bodyObj, fallbackErrCode, { timeoutMs } = {}) {
     if (isStopped() || getConnectionState() !== 'online') {
       throw buildErrorWithCode('CONTROL_OFFLINE', 'Control plane is offline; write actions are disabled');
     }
     const targetUrl = requireControlTarget();
+    const effectiveTimeoutMs =
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : writeTimeoutMs;
     let res;
     try {
       res = await sendSignedClientRequest({
@@ -156,7 +168,7 @@ export function createControlClientMutations({
         cleanCenterNodeId,
         cleanExpectedFp,
         envelopeEpoch: getEnvelopeEpoch(),
-        timeoutMs: writeTimeoutMs,
+        timeoutMs: effectiveTimeoutMs,
       });
     } catch (err) {
       if (err?.code === 'NODE_NOT_PAIRED') {
@@ -352,6 +364,43 @@ export function createControlClientMutations({
     return resBody;
   }
 
+  async function listGithubRepos(payload = {}, { timeoutMs = DEFAULT_REMOTE_GH_TIMEOUT_MS } = {}) {
+    const clean = stripThinClientLocalFields(payload);
+    const body = {
+      ...(clean.accountId !== undefined ? { accountId: clean.accountId } : {}),
+      ...(clean.repo !== undefined ? { repo: clean.repo } : {}),
+      ...(clean.scopeKey !== undefined ? { scopeKey: clean.scopeKey } : {}),
+      ...(clean.limit !== undefined ? { limit: clean.limit } : {}),
+    };
+    return await sendSignedMutation(
+      'POST',
+      '/v1/github/repos',
+      body,
+      'LIST_GITHUB_REPOS_FAILED',
+      { timeoutMs }
+    );
+  }
+
+  async function connectRepo(payload = {}, { timeoutMs = DEFAULT_REMOTE_GH_TIMEOUT_MS } = {}) {
+    const clean = stripThinClientLocalFields(payload);
+    const body = {
+      ...(clean.repo !== undefined ? { repo: clean.repo } : {}),
+      ...(clean.githubAccountId !== undefined ? { githubAccountId: clean.githubAccountId } : {}),
+      ...(clean.scopeKey !== undefined ? { scopeKey: clean.scopeKey } : {}),
+    };
+    const fallbackScope = normalizeScopeKeyInput(clean.scopeKey || '');
+    const startEpoch = typeof getLifecycleEpoch === 'function' ? getLifecycleEpoch() : null;
+    const resBody = await sendSignedMutation(
+      'POST',
+      '/v1/repos/connect',
+      body,
+      'CONNECT_REPO_FAILED',
+      { timeoutMs }
+    );
+    commitMutationResponse(resBody, fallbackScope, startEpoch);
+    return resBody;
+  }
+
   return {
     identifyHandshake,
     bindHandshake,
@@ -364,5 +413,7 @@ export function createControlClientMutations({
     listChannelMessages,
     sendControlChannelMessage,
     resolvePendingRebind,
+    listGithubRepos,
+    connectRepo,
   };
 }
