@@ -29,6 +29,7 @@ import { ChannelMessagesView } from '@/components/ChannelMessagesView';
 import { ConnectRepoFooter, ConnectRepoView } from '@/components/ConnectRepoView';
 import { ControlStatusBanner } from '@/components/ControlStatusBanner';
 import { FactoryInitDialog } from '@/components/FactoryInitDialog';
+import { HostIdentityGuideCard } from '@/components/HostIdentityGuideCard';
 import type { SlackDialogFocus } from '@/components/slack/types';
 import { NextStepCard } from '@/components/NextStepCard';
 import { SettingsDialog } from '@/components/settings/SettingsDialog';
@@ -83,6 +84,7 @@ export function App() {
     focusEpoch: 0,
   });
   const [factoryInitRepo, setFactoryInitRepo] = React.useState<string>('');
+  const [identityGuideDismissed, setIdentityGuideDismissed] = React.useState<boolean>(false);
   const [historyOpen, setHistoryOpen] = React.useState(false);
   const [bossInboxOpen, setBossInboxOpen] = React.useState(false);
   const [activeBossTodoId, setActiveBossTodoId] = React.useState<string | null>(null);
@@ -551,6 +553,12 @@ export function App() {
   }
 
   const isReadonlyOffline = Boolean(state.readonlySnapshot || state.connectionState === 'control_offline');
+  const showHostIdentityGuide =
+    !hasRepos &&
+    !isThinClient &&
+    state.controlRuntime?.listening !== true &&
+    !isReadonlyOffline &&
+    !identityGuideDismissed;
   const hasMatchingScope = hasMatchingWorkspaceScope(state, effectiveScopeKey, activeRepo);
   const hideBannerActions = shouldHideOfflineBannerActions({
     isThinClient, isReadonlyOffline, hasScope: hasMatchingScope, activeSubsCount: activeSubs.length,
@@ -689,6 +697,13 @@ export function App() {
           <>
             <div className="min-h-0 flex-1 overflow-y-auto">
               <div className="mx-auto w-full max-w-lg p-3">
+                {showHostIdentityGuide && (
+                  <HostIdentityGuideCard
+                    onChooseControlCenter={() => openSettings({ tab: 'connection' })}
+                    onChooseThinClient={() => openSettings({ tab: 'connection' })}
+                    onDismiss={() => setIdentityGuideDismissed(true)}
+                  />
+                )}
                 <ConnectRepoView
                   isThinClient={isThinClient}
                   repos={repos}
