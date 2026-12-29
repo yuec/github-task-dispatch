@@ -33,6 +33,7 @@ import { useToast } from '@/components/ui/toaster';
 import { normalizeScopeMappings } from '../../../shared/cluster/discovery-config.mjs';
 
 export interface ScopeMappingSectionProps {
+  open?: boolean;
   clusterId?: string;
   controlClient?: ControlClientConfig;
   localRepos?: LocalRepoProjection[];
@@ -42,6 +43,7 @@ export interface ScopeMappingSectionProps {
 }
 
 export function ScopeMappingSection({
+  open = true,
   clusterId = '',
   controlClient,
   localRepos = [],
@@ -72,12 +74,23 @@ export function ScopeMappingSection({
   const [saving, setSaving] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState('');
   const [deleteTargetIndex, setDeleteTargetIndex] = React.useState<number | null>(null);
+  const clusterDirtyRef = React.useRef(false);
 
   React.useEffect(() => {
-    if (editingIndex === null && clusterId && !clusterDraft) {
+    if (!open) {
+      clusterDirtyRef.current = false;
+      setEditingIndex(null);
+      setClusterDraft(clusterId || '');
+      setRemoteDraft('');
+      setLocalDraft(defaultLocalScope);
+      setErrorMsg('');
+      setDeleteTargetIndex(null);
+      return;
+    }
+    if (editingIndex === null && clusterId && !clusterDirtyRef.current) {
       setClusterDraft(clusterId);
     }
-  }, [clusterId, editingIndex, clusterDraft]);
+  }, [open, clusterId, editingIndex, defaultLocalScope]);
 
   React.useEffect(() => {
     if (editingIndex === null && defaultLocalScope && !safeLocalRepos.some((r) => r.scopeKey === localDraft)) {
@@ -119,6 +132,7 @@ export function ScopeMappingSection({
   };
 
   const resetForm = () => {
+    clusterDirtyRef.current = false;
     setEditingIndex(null);
     setClusterDraft(clusterId || '');
     setRemoteDraft('');
@@ -130,7 +144,7 @@ export function ScopeMappingSection({
     if (readonly || saving) return;
 
     const candidate: ScopeMappingItem = {
-      clusterId: String(clusterDraft || clusterId || '').trim(),
+      clusterId: String(clusterDraft || '').trim(),
       remoteScopeKey: String(remoteDraft || '').trim(),
       localScopeKey: String(localDraft || '').trim(),
     };
@@ -216,7 +230,7 @@ export function ScopeMappingSection({
           </div>
 
           <form onSubmit={(e) => void handleSaveMapping(e)} className="space-y-2 rounded-md border border-border/80 bg-muted/20 p-2.5">
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div className="space-y-2">
               <div className="space-y-1">
                 <Label htmlFor={`${baseId}-cluster-id`} className="text-[11px]">
                   clusterId
@@ -225,6 +239,7 @@ export function ScopeMappingSection({
                   id={`${baseId}-cluster-id`}
                   value={clusterDraft}
                   onChange={(e) => {
+                    clusterDirtyRef.current = true;
                     setErrorMsg('');
                     setClusterDraft(e.target.value);
                   }}
@@ -338,6 +353,7 @@ export function ScopeMappingSection({
                   aria-label="编辑映射"
                   disabled={readonly || saving || safeLocalRepos.length === 0}
                   onClick={() => {
+                    clusterDirtyRef.current = true;
                     setErrorMsg('');
                     setEditingIndex(idx);
                     setClusterDraft(item.clusterId);
@@ -368,7 +384,9 @@ export function ScopeMappingSection({
 
       <AlertDialog
         open={deleteTargetIndex !== null}
-        onOpenChange={(open) => !open && setDeleteTargetIndex(null)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && !saving) setDeleteTargetIndex(null);
+        }}
       >
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -377,16 +395,33 @@ export function ScopeMappingSection({
               删除后，来自远端集群的该仓库派发将回退为唯一同仓自动匹配或触发 fail-closed 拦截。
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {errorMsg && (
+            <Alert variant="destructive" className="py-2">
+              <AlertCircle />
+              <AlertDescription className="text-[11px] opacity-100 text-red-900 dark:text-red-200 [overflow-wrap:anywhere]">
+                {errorMsg}
+              </AlertDescription>
+            </Alert>
+          )}
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={saving} onClick={() => setDeleteTargetIndex(null)}>
+            <AlertDialogCancel
+              disabled={saving}
+              onClick={() => {
+                setErrorMsg('');
+                setDeleteTargetIndex(null);
+              }}
+            >
               取消
             </AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
               disabled={saving}
-              onClick={() => void handleConfirmDelete()}
+              onClick={(e) => {
+                e?.preventDefault?.();
+                void handleConfirmDelete();
+              }}
             >
-              确认删除
+              {saving ? '删除中...' : '确认删除'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

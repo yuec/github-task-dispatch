@@ -106,18 +106,61 @@ test('Phase 2C UI: ClusterGuardAlert exists, handles fenced_standby / split_brai
   fencedMount.clickElement(cancelBtn);
   assert.equal(calls.length, 0, 'Canceling AlertDialog must not call ui_control_claim_epoch');
 
-  // Re-open and confirm -> calls ui_control_claim_epoch once
-  const reopenBtn = findButtonByText(fencedMount, /接管为 Control/);
-  fencedMount.clickElement(reopenBtn);
-  const confirmBtn = findButtonsByText(fencedMount, /确认接管|接管为 Control/).at(-1);
-  assert.ok(confirmBtn, 'AlertDialog must provide a confirm action button');
+  // Re-open and test preventDefault + pending loading state + failure keeps dialog open
+  const reopenErrBtn = findButtonByText(fencedMount, /接管为 Control/);
+  fencedMount.clickElement(reopenErrBtn);
+  let resolveSlowClaim = null;
+  fencedMount.update({
+    connectionState: 'online',
+    readonlySnapshot: false,
+    clusterRole: 'fenced_standby',
+    centerNodeId: LONG_NODE_ID,
+    controlEpoch: 5,
+    maxKnownEpoch: 6,
+    fencedReason: 'HIGHER_EPOCH',
+    conflict: { reason: 'HIGHER_EPOCH', remoteNodeId: LONG_NODE_ID, remoteEpoch: 6, localEpoch: 5 },
+    fencedAt: Date.now() - 5000,
+    callUiTool: async (name, args) => {
+      calls.push({ name, args });
+      if (calls.length === 1) {
+        return new Promise((resolve) => { resolveSlowClaim = resolve; });
+      }
+      return {
+        ok: true,
+        clusterRole: 'center',
+        controlEpoch: 7,
+        state: { clusterRole: 'center', controlEpoch: 7, fencedReason: '', fencedAt: null },
+      };
+    },
+    onStateUpdated: (next) => updatedStates.push(next),
+  });
+  const confirmFailBtn = findButtonsByText(fencedMount, /确认接管|接管为 Control/).at(-1);
+  assert.ok(confirmFailBtn, 'AlertDialog must provide a confirm action button');
+  let prevented = false;
+  confirmFailBtn.props.onClick({ preventDefault() { prevented = true; } });
+  fencedMount.settle();
+  assert.equal(prevented, true, 'AlertDialogAction must call e.preventDefault() so async loading/error states stay visible');
+  assert.match(fencedMount.textOf(), /接管中\.\.\./, 'Pending takeover must show loading label inside open AlertDialog');
+  resolveSlowClaim({ ok: false, code: 'EPOCH_STALE', error: 'EPOCH_STALE: remote epoch advanced' });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  fencedMount.settle();
+  assert.match(fencedMount.textOf(), /确认接管为活跃 Control 中心/, 'Failed takeover must keep AlertDialog open');
+  assert.match(fencedMount.textOf(), /EPOCH_STALE/, 'Failed takeover error must be visible inside AlertDialog');
+
+  // Re-confirm after error -> calls ui_control_claim_epoch and closes on success
+  const confirmBtn = findButtonsByText(fencedMount, /确认接管/).at(-1);
+  assert.ok(confirmBtn, 'AlertDialog must still show confirm action button after failure');
   fencedMount.clickElement(confirmBtn);
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].name, 'ui_control_claim_epoch');
+  fencedMount.settle();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].name, 'ui_control_claim_epoch');
   assert.equal(updatedStates.length, 1);
 
-  // 3. split_brain_conflict renders destructive alert variant and conflict details
+  // 3. split_brain_conflict renders destructive alert variant, conflict details, and high-contrast dark classes
+  assert.equal(src.includes('text-current/90'), false, 'ClusterGuardAlert must not dim text with text-current/90');
+  assert.equal(src.includes('opacity-85'), false, 'ClusterGuardAlert must not dim text with opacity-85');
+  assert.match(src, /dark:text-red-100|dark:text-red-200/, 'split_brain_conflict must provide high-contrast dark text');
   const splitMount = ui.__mount(
     (p) => ui.createElement(ui.ControlStatusBanner, p),
     {
@@ -173,6 +216,7 @@ test('Phase 2C UI: ScopeMappingSection uses localRepos only, shows EmptyState wh
   assert.match(src, /EmptyState/, 'ScopeMappingSection must reuse EmptyState when localRepos is empty');
   assert.match(src, /ui_save_config/, 'ScopeMappingSection must persist via ui_save_config');
   assert.equal(/接管为 Control/.test(src), false, 'ScopeMappingSection must not duplicate the takeover button');
+  assert.equal(src.includes('sm:grid-cols-2'), false, 'ScopeMappingSection must use single-column full-width inputs without sm:grid-cols-2 truncation');
 
   const ui = await bundleUiModule(
     t,
@@ -241,6 +285,21 @@ test('Phase 2C UI: ScopeMappingSection uses localRepos only, shows EmptyState wh
   assert.equal(saveCalls.length, 0, 'Cross-repo mapping must be rejected without calling ui_save_config');
   assert.match(m.textOf(), /mismatch|无效|格式/i);
 
+  // Clear clusterId input -> must NOT immediately snap back to prop clusterId; rejects empty clusterId, accepts custom clusterId
+  const clusterInput = inputs.find((n) => String(n.props?.id || '').endsWith('-cluster-id')) || inputs[0];
+  assert.ok(clusterInput, 'ScopeMappingSection must render clusterId input');
+  m.changeValue(clusterInput, '');
+  const clearedClusterInput = m.findAll((n) => n.tag === 'input').find((n) => String(n.props?.id || '').endsWith('-cluster-id'));
+  assert.equal(clearedClusterInput.props.value, '', 'Clearing clusterId input must stay empty instead of snapping back');
+  m.changeValue(remoteInput, REMOTE_SCOPE);
+  m.clickElement(findButtonByText(m, /添加|新增|保存映射/));
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(saveCalls.length, 0, 'Empty clusterId after manual clear must be rejected fail-closed');
+  m.changeValue(clearedClusterInput, 'cluster:custom-override');
+  const customClusterInput = m.findAll((n) => n.tag === 'input').find((n) => String(n.props?.id || '').endsWith('-cluster-id'));
+  assert.equal(customClusterInput.props.value, 'cluster:custom-override');
+  m.changeValue(customClusterInput, CLUSTER_ID);
+
   // Valid add -> calls ui_save_config once
   m.changeValue(remoteInput, REMOTE_SCOPE);
   m.clickElement(findButtonByText(m, /添加|新增|保存映射/));
@@ -280,6 +339,39 @@ test('Phase 2C UI: ScopeMappingSection uses localRepos only, shows EmptyState wh
   await new Promise((resolve) => setTimeout(resolve, 15));
   assert.equal(saveCalls.length, 1, 'Duplicate (clusterId, remoteScopeKey) must be rejected without calling ui_save_config');
   assert.match(mDup.textOf(), /Duplicate|冲突|无效/i);
+
+  // Delete AlertDialogAction must preventDefault, show loading text, and keep dialog open on failure
+  let resolveSlowDelete = null;
+  const mDel = ui.__mount(
+    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ScopeMappingSection, p)),
+    {
+      clusterId: CLUSTER_ID,
+      controlClient: {
+        discoveryMode: 'manual',
+        manualUrl: 'https://127.0.0.1:9443',
+        expectedPubKeyFp: 'a'.repeat(64),
+        scopeMappings: [{ clusterId: CLUSTER_ID, remoteScopeKey: REMOTE_SCOPE, localScopeKey: LOCAL_SCOPE_A }],
+      },
+      localRepos,
+      callUiTool: async () => new Promise((resolve) => { resolveSlowDelete = resolve; }),
+      onStateUpdated: () => {},
+    }
+  );
+  const delIconBtn = mDel.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '删除映射')[0];
+  assert.ok(delIconBtn);
+  mDel.clickElement(delIconBtn);
+  const confirmDelBtn = findButtonByText(mDel, /^确认删除$/);
+  assert.ok(confirmDelBtn);
+  let delPrevented = false;
+  confirmDelBtn.props.onClick({ preventDefault() { delPrevented = true; } });
+  mDel.settle();
+  assert.equal(delPrevented, true, 'Delete AlertDialogAction must call e.preventDefault()');
+  assert.match(mDel.textOf(), /删除中\.\.\./);
+  resolveSlowDelete({ ok: false, error: 'SAVE_FAILED_TEST' });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  mDel.settle();
+  assert.match(mDel.textOf(), /确认删除作用域映射/, 'Failed delete must keep AlertDialog open');
+  assert.match(mDel.textOf(), /SAVE_FAILED_TEST/, 'Failed delete error must be visible inside AlertDialog');
 });
 
 test('Phase 2C UI: ControlConnectionTab mounts ScopeMappingSection without duplicating takeover button and respects < 800 lines', async (t) => {
@@ -308,14 +400,69 @@ test('Phase 2C UI: ControlConnectionTab mounts ScopeMappingSection without dupli
     0,
     'ControlConnectionTab must NOT duplicate the takeover button (only ClusterGuardAlert has it)'
   );
+  assert.equal(
+    /尚未配置本地授权仓库/.test(m.textOf()),
+    false,
+    'Control/standalone mode with empty scopeMappings must NOT falsely render ScopeMappingSection empty-repo warning'
+  );
+
+  // Thin Client mode renders ScopeMappingSection even when localRepos is empty
+  const thinTab = mountTab(ui, {
+    open: true,
+    controlMode: 'thin-client',
+    connectionState: 'online',
+    clusterId: CLUSTER_ID,
+    controlClient: { discoveryMode: 'manual', manualUrl: 'https://127.0.0.1:9443', expectedPubKeyFp: 'a'.repeat(64), scopeMappings: [] },
+    localRepos: [],
+    callUiTool: async () => ({ ok: true }),
+    onStateUpdated: () => {},
+  });
+  assert.match(thinTab.textOf(), /远端显式作用域映射/);
+  assert.match(thinTab.textOf(), /尚未配置本地授权仓库/);
+
+  // Control mode with non-empty scopeMappings still renders ScopeMappingSection for visibility/cleanup
+  const ctrlWithMaps = mountTab(ui, {
+    open: true,
+    controlMode: 'control',
+    connectionState: 'online',
+    clusterId: CLUSTER_ID,
+    controlClient: {
+      discoveryMode: 'lan',
+      scopeMappings: [{ clusterId: CLUSTER_ID, remoteScopeKey: REMOTE_SCOPE, localScopeKey: LOCAL_SCOPE_A }],
+    },
+    localRepos: [],
+    callUiTool: async () => ({ ok: true }),
+    onStateUpdated: () => {},
+  });
+  assert.match(ctrlWithMaps.textOf(), /远端显式作用域映射/);
 });
 
 test('Phase 2C UI: ActivityView and status.ts render structured badges and guidance for UNCONFIGURED_LOCAL_SCOPE and AMBIGUOUS_LOCAL_SCOPE', async (t) => {
   const ui = await bundleUiModule(
     t,
     `export { __mount, createElement } from 'react';
-     export { ActivityView } from '@/components/ActivityView';`
+     export { ActivityView } from '@/components/ActivityView';
+     export { parseDispatchFailureReceipt } from '@/lib/status';`
   );
+  // Negative check: non-failed statuses must NEVER emit failure receipt even when detail contains error codes
+  for (const nonFailedStatus of ['sent', 'pending_pane', 'pane_claimed', 'skipped']) {
+    assert.equal(
+      ui.parseDispatchFailureReceipt(nonFailedStatus, 'UNCONFIGURED_LOCAL_SCOPE: stale note'),
+      null,
+      `Non-failed status "${nonFailedStatus}" must not trigger UNCONFIGURED_LOCAL_SCOPE receipt`
+    );
+    assert.equal(
+      ui.parseDispatchFailureReceipt(nonFailedStatus, 'AMBIGUOUS_LOCAL_SCOPE: stale note'),
+      null,
+      `Non-failed status "${nonFailedStatus}" must not trigger AMBIGUOUS_LOCAL_SCOPE receipt`
+    );
+  }
+  const ambigReceipt = ui.parseDispatchFailureReceipt('failed', 'AMBIGUOUS_LOCAL_SCOPE: multiple');
+  assert.ok(ambigReceipt);
+  assert.match(ambigReceipt.guidance, /dispatch control scope-map set/);
+  assert.equal(ambigReceipt.guidance.includes('scope-map add'), false, 'Guidance must not reference non-existent scope-map add');
+  assert.equal(ambigReceipt.guidance.includes('->'), false, 'Receipt guidance must avoid split-prone -> arrows');
+
   const m = ui.__mount(
     (p) => ui.createElement(ui.ActivityView, p),
     {
@@ -323,6 +470,27 @@ test('Phase 2C UI: ActivityView and status.ts render structured badges and guida
       channelInboxItems: [],
       occupancies: [],
       dispatchLogs: [
+        {
+          id: 100,
+          event_key: 'evt:sent-with-code',
+          subscription_id: 'sub:acme__service:worker',
+          repo: 'acme/service',
+          number: 10,
+          unit: 'Worker-C',
+          slot: 'default',
+          route_mode: 'ephemeral',
+          target_conversation_id: '',
+          model_requested: 'inherit',
+          model_used: 'inherit',
+          fallback_attempts: [],
+          rule_reason: 'stage_enter',
+          status: 'sent',
+          detail: 'note mentioning UNCONFIGURED_LOCAL_SCOPE should not trigger warning badge when sent',
+          prompt_preview: '',
+          retry_count: 0,
+          created_at: Date.now() - 20_000,
+          updated_at: Date.now() - 20_000,
+        },
         {
           id: 101,
           event_key: 'evt:unconf',
@@ -372,7 +540,10 @@ test('Phase 2C UI: ActivityView and status.ts render structured badges and guida
   const text = m.textOf();
   assert.match(text, /UNCONFIGURED_LOCAL_SCOPE|未配置本地仓库|本地未授权/);
   assert.match(text, /AMBIGUOUS_LOCAL_SCOPE|多账号歧义|映射歧义/);
-  assert.match(text, /作用域映射|显式映射|配置本地|scopeMappings|scope-map/);
+  assert.match(text, /dispatch control scope-map set/);
+  assert.equal(text.includes('scope-map add'), false);
+  const receiptBadges = m.findAll((n) => n.tag === 'span' && /UNCONFIGURED_LOCAL_SCOPE|AMBIGUOUS_LOCAL_SCOPE/.test(String(n.children?.[0] || '')));
+  assert.equal(receiptBadges.length, 2, 'Only the 2 failed dispatch logs (not the sent log) may render failure receipt badges');
 });
 
 test('Phase 2C structural contracts: types-cluster.ts exports Phase 2C types and App.tsx / package.json stay within bounds', () => {

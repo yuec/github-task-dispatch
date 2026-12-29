@@ -75,7 +75,7 @@ export function ClusterGuardAlert({
 
   const handleConfirmTakeover = async () => {
     if (claiming || isThinClient || readonly || !callUiTool) {
-      setConfirmOpen(false);
+      if (!claiming) setConfirmOpen(false);
       return;
     }
     setClaiming(true);
@@ -128,7 +128,11 @@ export function ClusterGuardAlert({
                 : '检测到更高代际 Control 中心，当前节点已自动退让并锁定写入'}
             </AlertTitle>
           </div>
-          <AlertDescription className="space-y-0.5 text-[11px] text-current/90 [overflow-wrap:anywhere]">
+          <AlertDescription
+            className={`space-y-0.5 text-[11px] opacity-100 [overflow-wrap:anywhere] ${
+              isSplitBrain ? 'text-red-900 dark:text-red-100' : 'text-amber-900 dark:text-amber-100'
+            }`}
+          >
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
               {observedNodeId && (
                 <span>
@@ -143,19 +147,19 @@ export function ClusterGuardAlert({
               {fencedTimeText && <span>触发于 {fencedTimeText}</span>}
             </div>
             {isSplitBrain && (conflict?.localBootId || conflict?.remoteBootId) && (
-              <div className="font-mono text-[10px] opacity-85">
+              <div className="font-mono text-[10px] text-red-900 dark:text-red-200">
                 boot: local={conflict.localBootId || '-'} | remote={conflict.remoteBootId || '-'}
               </div>
             )}
-            <div className="flex flex-wrap items-center gap-1 text-[10px] opacity-90">
+            <div className="flex flex-wrap items-center gap-1 text-[10px]">
               <Terminal className="h-3 w-3 shrink-0" />
               <span>终端恢复:</span>
-              <code className="break-all rounded bg-background/60 px-1 py-0.5 font-mono">
+              <code className="break-all rounded bg-background/80 px-1 py-0.5 font-mono text-foreground">
                 dispatch control claim
               </code>
             </div>
             {claimError && (
-              <div className="font-medium text-destructive">{claimError}</div>
+              <div className="font-medium text-red-800 dark:text-red-200">{claimError}</div>
             )}
           </AlertDescription>
         </div>
@@ -176,7 +180,12 @@ export function ClusterGuardAlert({
           >
             接管为 Control (epoch+1)
           </Button>
-          <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+          <AlertDialog
+            open={confirmOpen}
+            onOpenChange={(nextOpen) => {
+              if (!claiming) setConfirmOpen(nextOpen);
+            }}
+          >
             <AlertDialogContent>
               <AlertDialogHeader>
                 <AlertDialogTitle>确认接管为活跃 Control 中心？</AlertDialogTitle>
@@ -186,6 +195,14 @@ export function ClusterGuardAlert({
                   实例已停止，避免再次触发双主冲突。
                 </AlertDialogDescription>
               </AlertDialogHeader>
+              {claimError && (
+                <Alert variant="destructive" className="py-2">
+                  <ShieldAlert />
+                  <AlertDescription className="text-[11px] opacity-100 text-red-900 dark:text-red-200 [overflow-wrap:anywhere]">
+                    {claimError}
+                  </AlertDescription>
+                </Alert>
+              )}
               <AlertDialogFooter>
                 <AlertDialogCancel
                   disabled={claiming}
@@ -196,7 +213,10 @@ export function ClusterGuardAlert({
                 <AlertDialogAction
                   variant={isSplitBrain ? 'destructive' : 'default'}
                   disabled={claiming}
-                  onClick={() => void handleConfirmTakeover()}
+                  onClick={(e) => {
+                    e?.preventDefault?.();
+                    void handleConfirmTakeover();
+                  }}
                 >
                   {claiming ? '接管中...' : '确认接管'}
                 </AlertDialogAction>

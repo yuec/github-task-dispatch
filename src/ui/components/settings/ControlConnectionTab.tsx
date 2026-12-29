@@ -725,7 +725,9 @@ export function ControlConnectionTab({
         formatShortFp={formatShortFp}
       />
 
-      <ScopeMappingSection clusterId={clusterId} controlClient={controlClient} localRepos={localRepos} readonly={readonly} callUiTool={callUiTool} onStateUpdated={onStateUpdated} />
+      {(isThinClient || (controlClient?.scopeMappings?.length || 0) > 0) && (
+        <ScopeMappingSection open={open} clusterId={clusterId} controlClient={controlClient} localRepos={localRepos} readonly={readonly} callUiTool={callUiTool} onStateUpdated={onStateUpdated} />
+      )}
 
       <Separator />
 
