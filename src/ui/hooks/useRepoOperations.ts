@@ -134,7 +134,7 @@ export function useRepoOperations({
           return;
         }
         if (res?.ok === false) {
-          throw new Error(res?.error || res?.message || '接入仓库失败');
+          throw new Error(res?.error || res?.message || res?.code || res?.errorCode || '接入仓库失败');
         }
         const targetRepo = res?.connectResult?.repo?.repo || res?.state?.sessionRepo || repo;
         const targetScopeKey =

@@ -47,6 +47,16 @@ interface ConnectRepoViewProps {
   isFirstRun?: boolean;
 }
 
+function resolveGithubRepoScopeKey(repo: GithubRepoSummary): string {
+  return resolveEntryScopeKey({
+    repo: repo.nameWithOwner,
+    scopeKey: repo.scopeKey,
+    gitHost: repo.gitHost,
+    accountId: repo.accountId,
+    githubAccountId: repo.githubAccountId,
+  });
+}
+
 export function ConnectRepoView({
   isThinClient = false,
   repos,
@@ -123,13 +133,7 @@ export function ConnectRepoView({
   const availableGhRepos = React.useMemo(() => {
     if (!isThinClient) return ghRepos;
     return ghRepos.filter((r) => {
-      const candidateScopeKey = resolveEntryScopeKey({
-        repo: r.nameWithOwner,
-        scopeKey: r.scopeKey,
-        gitHost: r.gitHost,
-        accountId: r.accountId,
-        githubAccountId: r.githubAccountId,
-      });
+      const candidateScopeKey = resolveGithubRepoScopeKey(r);
       return !candidateScopeKey || !configuredScopeKeys.has(candidateScopeKey);
     });
   }, [isThinClient, ghRepos, configuredScopeKeys]);
@@ -151,10 +155,19 @@ export function ConnectRepoView({
   const hideConfiguredWorkspaceInThinClient =
     isThinClient && Boolean(workspaceScopeKey && configuredScopeKeys.has(workspaceScopeKey));
 
+  const matchedWorkspaceGhRepo = workspaceSlug
+    ? (workspaceScopeKey
+        ? availableGhRepos.find((r) => resolveGithubRepoScopeKey(r) === workspaceScopeKey)
+        : undefined) ||
+      (!isThinClient || !workspaceContext?.scopeKey
+        ? availableGhRepos.find((r) => r.nameWithOwner.toLowerCase() === workspaceSlugLower)
+        : undefined)
+    : undefined;
   const synthesizedWorkspaceItem: GithubRepoSummary | null =
     workspaceSlug && !hideConfiguredWorkspaceInThinClient
-      ? availableGhRepos.find((r) => r.nameWithOwner.toLowerCase() === workspaceSlugLower) || {
+      ? matchedWorkspaceGhRepo || {
           nameWithOwner: workspaceSlug,
+          ...(workspaceContext?.scopeKey ? { scopeKey: workspaceContext.scopeKey } : {}),
           description: isThinClient ? '' : workspaceContext?.localPath || '',
           updatedAt: '',
         }
@@ -166,8 +179,13 @@ export function ConnectRepoView({
       .includes(trimmedQuery.toLowerCase());
   const workspaceItem =
     synthesizedWorkspaceItem && workspaceMatchesQuery ? synthesizedWorkspaceItem : null;
-  const otherItems = workspaceSlug
-    ? filtered.filter((r) => r.nameWithOwner.toLowerCase() !== workspaceSlugLower)
+  const workspaceItemScopeKey = workspaceItem ? resolveGithubRepoScopeKey(workspaceItem) : '';
+  const otherItems = workspaceItem
+    ? filtered.filter((r) =>
+        isThinClient || workspaceItemScopeKey
+          ? resolveGithubRepoScopeKey(r) !== workspaceItemScopeKey
+          : r.nameWithOwner.toLowerCase() !== workspaceSlugLower
+      )
     : filtered;
   const manualInList =
     isManualSlug &&
@@ -223,13 +241,7 @@ export function ConnectRepoView({
   };
 
   const renderRepoRow = (r: GithubRepoSummary, isPrimary = false) => {
-    const candidateScopeKey = resolveEntryScopeKey({
-      repo: r.nameWithOwner,
-      scopeKey: r.scopeKey,
-      gitHost: r.gitHost,
-      accountId: r.accountId,
-      githubAccountId: r.githubAccountId,
-    });
+    const candidateScopeKey = resolveGithubRepoScopeKey(r);
     const matchingConfigured = repos.filter(
       (cr) => cr.repo.toLowerCase() === r.nameWithOwner.toLowerCase()
     );
@@ -255,7 +267,8 @@ export function ConnectRepoView({
     const linkScopeKey = matchedConfigured ? resolveEntryScopeKey(matchedConfigured) : '';
     const isWorkspaceFactory = Boolean(
       workspaceContext?.hasFactoryConfig &&
-        r.nameWithOwner.toLowerCase() === String(workspaceContext.repo || '').toLowerCase()
+        r.nameWithOwner.toLowerCase() === String(workspaceContext.repo || '').toLowerCase() &&
+        (!workspaceContext.scopeKey || workspaceContext.scopeKey === candidateScopeKey)
     );
     const isBusyThis = already
       ? Boolean(
@@ -417,7 +430,7 @@ export function ConnectRepoView({
         </Alert>
       )}
 
-      <div className="max-h-[340px] space-y-3 overflow-y-auto pr-0.5">
+      <div className="space-y-3">
         {showManualRow && (
           <ItemGroup>
             <Item>

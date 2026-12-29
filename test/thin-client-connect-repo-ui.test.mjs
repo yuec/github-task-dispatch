@@ -1414,3 +1414,125 @@ test('issue #338: App Thin Client E2E covers remote connect, single-fetch gh err
   assert.equal(listCalls5d, 0, 'Offline Thin Client must NOT trigger ui_list_github_repos');
   mount5d.unmount();
 });
+
+test('issue #338 rework: ConnectRepoView keeps bare default same-slug repo visible when acct-a workspace is configured or unconfigured, and avoids nested max-h-[340px] scroll clip', async (t) => {
+  const ui = await bundleConnectRepoUiHarness(t);
+
+  const fooAcctA = makeRepoEntry('acme/foo', { accountId: 'acct-a', githubAccountId: 'acct-a' });
+  const connectCalls = [];
+
+  // 1. acct-a is BOTH configured AND active workspaceContext, while ghRepos returns bare acme/foo (default scope)
+  const mounted = ui.__mount(
+    (props) =>
+      ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.ConnectRepoView, props)),
+    {
+      isThinClient: true,
+      repos: [fooAcctA],
+      workspaceContext: {
+        repo: 'acme/foo',
+        scopeKey: fooAcctA.scopeKey,
+        hasFactoryConfig: true,
+        factoryConfigPath: 'factory/config.json',
+      },
+      ghRepos: [
+        { nameWithOwner: 'acme/foo', description: 'Default foo from Center', isPrivate: false, updatedAt: '' },
+      ],
+      ghReposLoading: false,
+      ghReposError: '',
+      errorMsg: '',
+      connectingRepo: '',
+      readonly: false,
+      sessionIsolated: true,
+      onRefreshGithubRepos: () => {},
+      onConnectRepo: (...args) => connectCalls.push(args),
+      onLinkExistingRepo: () => {},
+    }
+  );
+  t.after(() => mounted.unmount());
+
+  const txt1 = mounted.textOf();
+  assert.match(txt1, /已接入 Center/);
+  assert.match(txt1, /acct-a/);
+  assert.equal(txt1.includes('当前对话工作区'), false, 'Configured workspace in Thin Client must stay in 已接入 Center only');
+  assert.match(txt1, /可接入仓库/, 'Bare default acme/foo must NOT be hidden by workspaceSlugLower filter');
+  assert.match(txt1, /Default foo from Center/);
+
+  // Negative check: inner list wrapper must NOT re-introduce nested max-h-[340px] overflow-y-auto clipping
+  const clippedWrappers = mounted.findAll(
+    (el) =>
+      el.tag === 'div' &&
+      typeof el.props?.className === 'string' &&
+      (el.props.className.includes('max-h-[340px]') || el.props.className.includes('overflow-y-auto'))
+  );
+  assert.equal(clippedWrappers.length, 0, 'ConnectRepoView must NOT wrap sections in nested max-h-[340px] overflow-y-auto container');
+
+  // Default acme/foo in 可接入仓库 must remain connectable without Factory badge leakage
+  const availableSection = mounted
+    .findAll(
+      (el) =>
+        el.tag === 'div' &&
+        mounted.textOf(el).startsWith('可接入仓库') &&
+        mounted.textOf(el).includes('Default foo from Center')
+    )
+    .at(-1);
+  assert.ok(availableSection);
+  assert.equal(
+    mounted.textOf(availableSection).includes('含 Factory v3'),
+    false,
+    'Default acme/foo must NOT inherit acct-a workspace 含 Factory v3 badge'
+  );
+  const connectDefaultBtn = mounted.findAll(
+    (el) => el.tag === 'button' && mounted.textOf(el).trim() === '接入',
+    availableSection
+  )[0];
+  assert.ok(connectDefaultBtn, 'Bare default acme/foo must render 接入 button');
+  mounted.clickElement(connectDefaultBtn);
+  assert.deepEqual(connectCalls, [['acme/foo']]);
+
+  // 2. acct-a is active workspaceContext (not yet configured), while ghRepos returns bare acme/foo (default scope)
+  mounted.update({
+    isThinClient: true,
+    repos: [],
+    workspaceContext: {
+      repo: 'acme/foo',
+      scopeKey: fooAcctA.scopeKey,
+      hasFactoryConfig: true,
+      factoryConfigPath: 'factory/config.json',
+    },
+    ghRepos: [
+      { nameWithOwner: 'acme/foo', description: 'Default foo from Center', isPrivate: false, updatedAt: '' },
+    ],
+    ghReposLoading: false,
+    ghReposError: '',
+    errorMsg: '',
+    connectingRepo: '',
+    readonly: false,
+    sessionIsolated: true,
+    onRefreshGithubRepos: () => {},
+    onConnectRepo: (...args) => connectCalls.push(args),
+    onLinkExistingRepo: () => {},
+  });
+  const txt2 = mounted.textOf();
+  assert.match(txt2, /当前对话工作区/);
+  assert.match(txt2, /可接入仓库/);
+  assert.match(txt2, /Default foo from Center/, 'Bare default acme/foo must remain visible alongside unconfigured acct-a workspace');
+  const wsSection = mounted
+    .findAll(
+      (el) =>
+        el.tag === 'div' &&
+        mounted.textOf(el).startsWith('当前对话工作区') &&
+        mounted.textOf(el).includes('acme/foo')
+    )
+    .at(-1);
+  const availSection2 = mounted
+    .findAll(
+      (el) =>
+        el.tag === 'div' &&
+        mounted.textOf(el).startsWith('可接入仓库') &&
+        mounted.textOf(el).includes('Default foo from Center')
+    )
+    .at(-1);
+  assert.ok(wsSection && availSection2);
+  assert.equal(mounted.textOf(wsSection).includes('含 Factory v3'), true);
+  assert.equal(mounted.textOf(availSection2).includes('含 Factory v3'), false);
+});
