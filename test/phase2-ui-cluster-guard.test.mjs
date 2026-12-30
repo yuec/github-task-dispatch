@@ -563,3 +563,480 @@ test('Phase 2C structural contracts: types-cluster.ts exports Phase 2C types and
   assert.ok(path.isAbsolute(PROJECT_ROOT));
   assert.ok(countLines('src/control/state-projection.mjs') <= 800 && projSrc.length > 0);
 });
+
+test('Slice B (#377): scope.ts exports isRemoteCenterFenced and isUiWriteLocked with strict gating', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export * as scope from '@/lib/scope';`
+  );
+  const { isRemoteCenterFenced, isUiWriteLocked } = ui.scope;
+  assert.equal(typeof isRemoteCenterFenced, 'function', 'scope.ts must export isRemoteCenterFenced');
+  assert.equal(typeof isUiWriteLocked, 'function', 'scope.ts must export isUiWriteLocked');
+
+  // Positive cases: online thin-client with fenced_standby / split_brain_conflict
+  for (const clusterRole of ['fenced_standby', 'split_brain_conflict']) {
+    const fencedOnline = {
+      controlMode: 'thin-client',
+      connectionState: 'online',
+      readonlySnapshot: false,
+      clusterRole,
+    };
+    assert.equal(isRemoteCenterFenced(fencedOnline), true, `Expected fenced=true for online thin-client ${clusterRole}`);
+    assert.equal(isUiWriteLocked(fencedOnline), true, `Expected writeLocked=true for online thin-client ${clusterRole}`);
+  }
+
+  // Negative & boundary cases for isRemoteCenterFenced
+  assert.equal(isRemoteCenterFenced(null), false);
+  assert.equal(isRemoteCenterFenced(undefined), false);
+  assert.equal(isRemoteCenterFenced({ controlMode: 'control', connectionState: 'online', readonlySnapshot: false, clusterRole: 'fenced_standby' }), false);
+  assert.equal(isRemoteCenterFenced({ controlMode: 'control', connectionState: 'online', readonlySnapshot: false, clusterRole: 'split_brain_conflict' }), false);
+  assert.equal(isRemoteCenterFenced({ controlMode: 'thin-client', connectionState: 'online', readonlySnapshot: false, clusterRole: 'center' }), false);
+  assert.equal(isRemoteCenterFenced({ controlMode: 'thin-client', connectionState: 'control_offline', readonlySnapshot: false, clusterRole: 'fenced_standby' }), false);
+  assert.equal(isRemoteCenterFenced({ controlMode: 'thin-client', connectionState: 'online', readonlySnapshot: true, clusterRole: 'split_brain_conflict' }), false);
+
+  // Write lock covers readonlySnapshot, control_offline, and online remote fenced; unlocks healthy center & healthy thin-client
+  assert.equal(isUiWriteLocked(null), false);
+  assert.equal(isUiWriteLocked(undefined), false);
+  assert.equal(isUiWriteLocked({ controlMode: 'control', connectionState: 'online', readonlySnapshot: false, clusterRole: 'center' }), false);
+  assert.equal(isUiWriteLocked({ controlMode: 'thin-client', connectionState: 'online', readonlySnapshot: false, clusterRole: 'center' }), false);
+  assert.equal(isUiWriteLocked({ controlMode: 'thin-client', connectionState: 'control_offline', readonlySnapshot: false, clusterRole: 'center' }), true);
+  assert.equal(isUiWriteLocked({ controlMode: 'thin-client', connectionState: 'online', readonlySnapshot: true, clusterRole: 'center' }), true);
+  assert.equal(isUiWriteLocked({ controlMode: 'control', connectionState: 'online', readonlySnapshot: true, clusterRole: 'center' }), true);
+});
+
+test('Slice B (#377): Thin Client ClusterGuardAlert distinguishes remote Center semantics, offline single-banner hint, and preserves local Center copy', async (t) => {
+  assert.equal(readSrc('src/ui/components/ClusterGuardAlert.tsx').includes(MIDDLE_DOT), false);
+  assert.equal(readSrc('src/ui/components/ControlStatusBanner.tsx').includes(MIDDLE_DOT), false);
+
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react';
+     export { ControlStatusBanner } from '@/components/ControlStatusBanner';
+     export { ClusterGuardAlert } from '@/components/ClusterGuardAlert';`
+  );
+
+  // 1. Online Thin Client + fenced_standby
+  const fencedThin = ui.__mount(
+    (p) => ui.createElement(ui.ControlStatusBanner, p),
+    {
+      controlMode: 'thin-client',
+      connectionState: 'online',
+      readonlySnapshot: false,
+      clusterRole: 'fenced_standby',
+      centerNodeId: LONG_NODE_ID,
+      controlEpoch: 5,
+      maxKnownEpoch: 8,
+      fencedReason: 'HIGHER_EPOCH',
+      conflict: {
+        reason: 'HIGHER_EPOCH',
+        remoteNodeId: LONG_NODE_ID,
+        localEpoch: 5,
+        remoteEpoch: 8,
+      },
+      fencedAt: Date.now() - 5000,
+    }
+  );
+  const fencedThinText = fencedThin.textOf();
+  assert.match(fencedThinText, /远端 Center 已退让只读/, 'Thin Client fenced_standby badge/title must label 远端 Center 已退让只读');
+  assert.equal(fencedThinText.includes('当前节点'), false, 'Thin Client fenced_standby must not refer to 当前节点');
+  assert.match(fencedThinText, /epoch:\s*远端\s*5\s*\|\s*观测最大\s*8/, 'Thin Client fenced_standby epoch summary must label 远端 instead of 本地');
+  assert.equal(fencedThinText.includes('epoch: 本地'), false);
+  assert.match(fencedThinText, /请在远端 Center 主机执行[:：]?\s*dispatch control claim/, 'Thin Client recovery command must point to remote Center host');
+  assert.equal(findButtonsByText(fencedThin, /接管为 Control/).length, 0, 'Thin Client must not render local takeover button');
+
+  // 2. Online Thin Client + split_brain_conflict + primaryDiag
+  const splitThin = ui.__mount(
+    (p) => ui.createElement(ui.ControlStatusBanner, p),
+    {
+      controlMode: 'thin-client',
+      connectionState: 'online',
+      readonlySnapshot: false,
+      clusterRole: 'split_brain_conflict',
+      centerNodeId: LONG_NODE_ID,
+      controlEpoch: 5,
+      maxKnownEpoch: 5,
+      fencedReason: 'SPLIT_BRAIN_CONFLICT',
+      conflict: {
+        reason: 'SPLIT_BRAIN_CONFLICT',
+        localBootId: 'boot-local-1',
+        remoteBootId: 'boot-remote-2',
+        localEpoch: 5,
+        remoteEpoch: 5,
+      },
+      diagnostics: [{ code: 'ONE_WAY_UNREACHABLE', message: 'diag test' }],
+      fencedAt: Date.now() - 2000,
+    }
+  );
+  const splitThinAlert = splitThin.findAll((n) => n.props?.role === 'alert')[0];
+  assert.ok(splitThinAlert, 'split_brain_conflict must render alert');
+  assert.match(String(splitThinAlert.props?.className || ''), /destructive/);
+  const splitThinText = splitThin.textOf();
+  assert.match(splitThinText, /远端 Center 双主脑裂冲突/, 'Thin Client split_brain_conflict badge/title must label 远端 Center 双主脑裂冲突');
+  assert.equal(splitThinText.includes('当前节点'), false);
+  assert.equal(splitThinText.includes('当前 Control 写接口已熔断'), false);
+  assert.match(splitThinText, /epoch:\s*远端\s*5\s*\|\s*观测最大\s*5/);
+  assert.equal(splitThinText.includes('epoch: 本地'), false);
+  assert.match(splitThinText, /请在远端 Center 主机执行[:：]?\s*dispatch control claim/);
+  assert.equal(findButtonsByText(splitThin, /接管为 Control/).length, 0);
+  const diagStatus = splitThin.findAll((n) => n.props?.role === 'status')[0];
+  assert.ok(diagStatus, 'Online fenced Thin Client should still display primaryDiag status strip');
+  assert.match(splitThin.textOf(diagStatus), /ONE_WAY_UNREACHABLE/);
+
+  // 3. Local Center regression guard: keeps local copy and takeover button
+  const localFenced = ui.__mount(
+    (p) => ui.createElement(ui.ControlStatusBanner, p),
+    {
+      controlMode: 'control',
+      connectionState: 'online',
+      readonlySnapshot: false,
+      clusterRole: 'fenced_standby',
+      centerNodeId: LONG_NODE_ID,
+      controlEpoch: 5,
+      maxKnownEpoch: 6,
+      fencedReason: 'HIGHER_EPOCH',
+    }
+  );
+  const localFencedText = localFenced.textOf();
+  assert.match(localFencedText, /当前节点/);
+  assert.match(localFencedText, /epoch:\s*本地\s*5\s*\|\s*观测最大\s*6/);
+  assert.equal(findButtonsByText(localFenced, /接管为 Control/).length, 1);
+
+  // 4. Offline + last-known fenced state: single offline Alert with one-line 离线前远端护栏态 hint (no stacked double Alerts)
+  const offlineFenced = ui.__mount(
+    (p) => ui.createElement(ui.ControlStatusBanner, p),
+    {
+      controlMode: 'thin-client',
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      lastSyncedAt: Date.now() - 8000,
+      offlineReason: 'CONTROL_UNREACHABLE',
+      clusterRole: 'fenced_standby',
+      centerNodeId: LONG_NODE_ID,
+      controlEpoch: 5,
+      maxKnownEpoch: 8,
+      fencedReason: 'HIGHER_EPOCH',
+    }
+  );
+  const offlineAlerts = offlineFenced.findAll((n) => n.props?.role === 'alert' || n.props?.role === 'status');
+  assert.equal(offlineAlerts.length, 1, 'Offline + last-known fenced must render strictly ONE banner Alert, not stacked double Alerts');
+  const offlineFencedText = offlineFenced.textOf();
+  assert.match(offlineFencedText, /只读快照/);
+  assert.match(offlineFencedText, /Control 离线/);
+  assert.match(offlineFencedText, /离线前远端护栏态[:：]\s*HIGHER_EPOCH/);
+  assert.equal(findButtonsByText(offlineFenced, /接管为 Control/).length, 0);
+
+  // Fallback to clusterRole when fencedReason is empty while offline
+  const offlineSplitNoReason = ui.__mount(
+    (p) => ui.createElement(ui.ControlStatusBanner, p),
+    {
+      controlMode: 'thin-client',
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      lastSyncedAt: Date.now() - 8000,
+      offlineReason: 'CONTROL_UNREACHABLE',
+      clusterRole: 'split_brain_conflict',
+      fencedReason: '',
+    }
+  );
+  assert.match(offlineSplitNoReason.textOf(), /离线前远端护栏态[:：]\s*split_brain_conflict/);
+
+  // 5. Cold offline (clusterRole='center', lastSyncedAt=0): no guard alert or pre-offline hint
+  const coldOffline = ui.__mount(
+    (p) => ui.createElement(ui.ControlStatusBanner, p),
+    {
+      controlMode: 'thin-client',
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      lastSyncedAt: 0,
+      offlineReason: 'CONTROL_UNREACHABLE',
+      clusterRole: 'center',
+      fencedReason: '',
+    }
+  );
+  const coldText = coldOffline.textOf();
+  assert.match(coldText, /Control 离线/);
+  assert.equal(coldText.includes('离线前远端护栏态'), false);
+  assert.equal(coldText.includes('fenced_standby'), false);
+  assert.equal(coldText.includes('split_brain_conflict'), false);
+  assert.equal(coldText.includes('dispatch control claim'), false);
+});
+
+test('Slice B (#377): ControlConnectionTab marks remote fenced/pre-offline badges and rejects healthy toast on fenced health check', async (t) => {
+  assert.ok(countLines('src/ui/components/settings/ControlConnectionTab.tsx') < 800);
+  assert.equal(readSrc('src/ui/components/settings/ControlConnectionTab.tsx').includes(MIDDLE_DOT), false);
+
+  const ui = await loadTabUi(t);
+
+  for (const tc of [
+    { clusterRole: 'fenced_standby', fencedReason: 'HIGHER_EPOCH', maxKnownEpoch: 8 },
+    { clusterRole: 'split_brain_conflict', fencedReason: 'SPLIT_BRAIN_CONFLICT', maxKnownEpoch: 5 },
+  ]) {
+    const m = mountTab(ui, {
+      open: true,
+      controlMode: 'thin-client',
+      connectionState: 'online',
+      readonlySnapshot: false,
+      clusterRole: tc.clusterRole,
+      clusterId: CLUSTER_ID,
+      centerNodeId: LONG_NODE_ID,
+      controlEpoch: 5,
+      maxKnownEpoch: tc.maxKnownEpoch,
+      fencedReason: tc.fencedReason,
+      localRepos: [],
+      callUiTool: async (name) => {
+        if (name === 'ui_check_health') {
+          return {
+            ok: true,
+            controlMode: 'thin-client',
+            connectionState: 'online',
+            readonlySnapshot: false,
+            clusterRole: tc.clusterRole,
+            fencedReason: tc.fencedReason,
+            state: {
+              controlMode: 'thin-client',
+              connectionState: 'online',
+              readonlySnapshot: false,
+              clusterRole: tc.clusterRole,
+              fencedReason: tc.fencedReason,
+              controlEpoch: 5,
+              maxKnownEpoch: tc.maxKnownEpoch,
+            },
+          };
+        }
+        return { ok: true };
+      },
+      onStateUpdated: () => {},
+    });
+
+    const text = m.textOf();
+    assert.equal(text.includes('已接入 Thin Client'), false, `Online fenced ${tc.clusterRole} must not show healthy badge 已接入 Thin Client`);
+    assert.match(text, /远端 Center/, `Online fenced ${tc.clusterRole} Alert must attribute guard state to remote Center`);
+    assert.match(text, /请前往远端 Center 主机排查并执行\s*dispatch control claim\s*恢复/);
+    assert.equal(findButtonsByText(m, /接管为 Control/).length, 0);
+
+    const checkBtn = findButtonByText(m, /重新检测/);
+    assert.ok(checkBtn, 'ControlConnectionTab must provide 重新检测 button');
+    m.clickElement(checkBtn);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    m.settle();
+    const afterCheckText = m.textOf();
+    assert.equal(afterCheckText.includes('连接状态正常'), false, `Health check on fenced ${tc.clusterRole} must NOT toast 连接状态正常`);
+    assert.match(afterCheckText, /远端 Center 处于护栏保护态/, `Health check on fenced ${tc.clusterRole} must warn 远端 Center 处于护栏保护态`);
+    m.unmount();
+  }
+
+  // Offline with last-known fenced state marks badge with 离线前
+  const offlineFencedTab = mountTab(ui, {
+    open: true,
+    controlMode: 'thin-client',
+    connectionState: 'control_offline',
+    readonlySnapshot: true,
+    lastSyncedAt: Date.now() - 10_000,
+    offlineReason: 'CONTROL_UNREACHABLE',
+    clusterRole: 'fenced_standby',
+    clusterId: CLUSTER_ID,
+    centerNodeId: LONG_NODE_ID,
+    controlEpoch: 5,
+    maxKnownEpoch: 8,
+    fencedReason: 'HIGHER_EPOCH',
+    localRepos: [],
+    callUiTool: async () => ({ ok: true }),
+    onStateUpdated: () => {},
+  });
+  const offlineTabText = offlineFencedTab.textOf();
+  assert.match(offlineTabText, /离线前.*fenced_standby/, 'Offline tab badge with last-known fenced state must label 离线前');
+  offlineFencedTab.unmount();
+
+  // Cold offline shows no pre-offline fenced badge
+  const coldOfflineTab = mountTab(ui, {
+    open: true,
+    controlMode: 'thin-client',
+    connectionState: 'control_offline',
+    readonlySnapshot: true,
+    lastSyncedAt: 0,
+    offlineReason: 'CONTROL_UNREACHABLE',
+    clusterRole: 'center',
+    clusterId: CLUSTER_ID,
+    localRepos: [],
+    callUiTool: async () => ({ ok: true }),
+    onStateUpdated: () => {},
+  });
+  const coldTabText = coldOfflineTab.textOf();
+  assert.equal(coldTabText.includes('离线前'), false);
+  assert.equal(coldTabText.includes('fenced_standby'), false);
+  assert.equal(coldTabText.includes('split_brain_conflict'), false);
+  coldOfflineTab.unmount();
+});
+
+test('Slice B (#377): useRepoOperations skips auto github repo fetch and suppresses healthy toast on online+fenced Thin Client', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react'; export { useRepoOperations } from '@/hooks/useRepoOperations';`
+  );
+
+  for (const tc of [
+    { clusterRole: 'fenced_standby', fencedReason: 'HIGHER_EPOCH' },
+    { clusterRole: 'split_brain_conflict', fencedReason: 'SPLIT_BRAIN_CONFLICT' },
+  ]) {
+    const calls = [];
+    const toasts = [];
+    let hookResult = null;
+    const fencedState = {
+      controlMode: 'thin-client',
+      connectionState: 'online',
+      readonlySnapshot: false,
+      offlineReason: '',
+      clusterRole: tc.clusterRole,
+      fencedReason: tc.fencedReason,
+      controlEpoch: 5,
+      maxKnownEpoch: 8,
+      auth: { ok: true, login: 'octocat', error: '' },
+      config: { repos: [{ repo: 'acme/app', scopeKey: 'github.com|default|acme/app' }], subscriptions: [], dispatchEnabled: false },
+    };
+    const m = ui.__mount(
+      (props) => {
+        hookResult = ui.useRepoOperations(props);
+        return null;
+      },
+      {
+        state: fencedState,
+        activeScopeKey: 'github.com|default|acme/app',
+        activeRepo: '',
+        activeRepoRef: { current: '' },
+        stateEpochRef: { current: 0 },
+        dispatchTogglingRef: { current: false },
+        thisWindowConvId: 'conv-1',
+        setActiveRepo: () => {},
+        setErrorMsg: () => {},
+        onResetTransientOnRepoSwitch: () => {},
+        beginBusy: () => 1,
+        endBusy: () => {},
+        callUiTool: async (name) => {
+          calls.push(name);
+          if (name === 'ui_check_health') {
+            return {
+              ok: true,
+              controlMode: 'thin-client',
+              connectionState: 'online',
+              readonlySnapshot: false,
+              clusterRole: tc.clusterRole,
+              fencedReason: tc.fencedReason,
+              state: fencedState,
+            };
+          }
+          return { ok: true, repos: [] };
+        },
+        applyNextState: () => {},
+        refreshState: async () => fencedState,
+        toast: (arg) => toasts.push(arg),
+      }
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    m.settle();
+    assert.equal(
+      calls.includes('ui_list_github_repos'),
+      false,
+      `useRepoOperations must skip auto refreshGithubRepos when online Thin Client is ${tc.clusterRole}`
+    );
+
+    await hookResult.handleCheckHealth();
+    const lastToast = toasts.at(-1);
+    const toastText = typeof lastToast === 'string' ? lastToast : `${lastToast?.title || ''} ${lastToast?.description || ''}`;
+    assert.equal(toastText.includes('连接状态正常'), false, `handleCheckHealth on ${tc.clusterRole} must NOT toast 连接状态正常`);
+    assert.match(toastText, /远端 Center 处于护栏保护态/, `handleCheckHealth on ${tc.clusterRole} must warn 远端 Center 处于护栏保护态`);
+    assert.equal(lastToast?.variant, 'destructive');
+    m.unmount();
+  }
+
+  // Control check: healthy online Thin Client auto-fetches repos and toasts 连接状态正常
+  const healthyCalls = [];
+  const healthyToasts = [];
+  let healthyHook = null;
+  const healthyState = {
+    controlMode: 'thin-client',
+    connectionState: 'online',
+    readonlySnapshot: false,
+    offlineReason: '',
+    clusterRole: 'center',
+    fencedReason: '',
+    auth: { ok: true, login: 'octocat', error: '' },
+    config: { repos: [], subscriptions: [], dispatchEnabled: false },
+  };
+  const mHealthy = ui.__mount(
+    (props) => {
+      healthyHook = ui.useRepoOperations(props);
+      return null;
+    },
+    {
+      state: healthyState,
+      activeScopeKey: '',
+      activeRepo: '',
+      activeRepoRef: { current: '' },
+      stateEpochRef: { current: 0 },
+      dispatchTogglingRef: { current: false },
+      thisWindowConvId: 'conv-1',
+      setActiveRepo: () => {},
+      setErrorMsg: () => {},
+      onResetTransientOnRepoSwitch: () => {},
+      beginBusy: () => 1,
+      endBusy: () => {},
+      callUiTool: async (name) => {
+        healthyCalls.push(name);
+        if (name === 'ui_check_health') {
+          return { ok: true, controlMode: 'thin-client', connectionState: 'online', readonlySnapshot: false, clusterRole: 'center', state: healthyState };
+        }
+        return { ok: true, repos: [] };
+      },
+      applyNextState: () => {},
+      refreshState: async () => healthyState,
+      toast: (arg) => healthyToasts.push(arg),
+    }
+  );
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(healthyCalls.includes('ui_list_github_repos'), true);
+  await healthyHook.handleCheckHealth();
+  assert.equal(healthyToasts.at(-1)?.title, '连接状态正常');
+  mHealthy.unmount();
+});
+
+test('Slice B (#377): App.tsx locks every remote write surface with isUiReadonly while preserving isReadonlyOffline connectivity semantics', () => {
+  const appSrc = readSrc('src/ui/App.tsx');
+  assert.match(
+    appSrc,
+    /const isUiReadonly\s*=\s*(?:isReadonlyOffline\s*\|\|\s*isRemoteCenterFenced\(state\)|isUiWriteLocked\(state\))/
+  );
+  assert.match(appSrc, /!isReadonlyOffline &&[\s\S]*?!identityGuideDismissed/);
+  assert.match(appSrc, /shouldHideOfflineBannerActions\(\{[\s\S]*?\bisReadonlyOffline\b/);
+  assert.match(appSrc, /<ThinClientScopePlaceholder[\s\S]*?isReadonlyOffline=\{isReadonlyOffline\}[\s\S]*?busy=\{Boolean\(busyMsg\) \|\| isUiReadonly\}/);
+  assert.match(appSrc, /const controlOnline\s*=\s*state\?\.connectionState !== 'control_offline' &&\s*!state\?\.readonlySnapshot &&\s*state\?\.controlOnline !== false/);
+  for (const tag of [
+    'AppHeader',
+    'SessionGateView',
+    'ConnectRepoView',
+    'ConnectRepoFooter',
+    'TasksView',
+    'ChannelMessagesView',
+    'WindowBindDialog',
+    'FactoryInitDialog',
+    'ActivitySheet',
+    'BusinessFlowSheet',
+    'TeamSheet',
+    'RoleDetailSheet',
+    'ChannelThreadSheet',
+  ]) {
+    const block = appSrc.match(new RegExp(`<${tag}\\b[\\s\\S]*?\\/>`))?.[0] || '';
+    assert.ok(block.length > 0, `Expected <${tag} ... /> in App.tsx`);
+    assert.match(block, /\breadonly=\{isUiReadonly\}/, `<${tag}> must receive readonly={isUiReadonly}`);
+  }
+  const appHeaderBlock = appSrc.match(/<AppHeader\b[\s\S]*?\/>/)?.[0] || '';
+  assert.match(appHeaderBlock, /dispatchToggling=\{repoOps\.dispatchToggling \|\| isUiReadonly\}/);
+  assert.match(appHeaderBlock, /onChangeRepo=\{thisWindow\.convId && !isUiReadonly/);
+  assert.match(appSrc, /disabled=\{isUiReadonly \|\| Boolean\(handshake\.identifyWait\)\}/);
+  assert.match(appSrc, /disabled=\{isUiReadonly \|\| roleMgr\.syncingFactoryDrift\}/);
+  const nextStepBlock = appSrc.match(/<NextStepCard\b[\s\S]*?\/>/)?.[0] || '';
+  assert.match(nextStepBlock, /busy=\{Boolean\(busyMsg\) \|\| isUiReadonly\}/);
+  const taskSheetBlock = appSrc.match(/<TaskSheet\b[\s\S]*?\/>/)?.[0] || '';
+  assert.match(taskSheetBlock, /busy=\{Boolean\(busyMsg\) \|\| isUiReadonly\}/);
+  const settingsDialogBlock = appSrc.match(/<SettingsDialog\b[\s\S]*?<WindowBindDialog\b/)?.[0] || '';
+  assert.equal(/\breadonly\s*=/.test(settingsDialogBlock), false, 'App.tsx must not pass readonly to SettingsDialog');
+});

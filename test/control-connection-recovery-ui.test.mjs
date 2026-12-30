@@ -268,15 +268,144 @@ test('Issue #308 AC-1..AC-3: control_offline / PEER_REVOKED keeps recovery actio
   assert.equal(Boolean(findButtonByText(dlgOffline, /断开并返回单机/).props.disabled), true, 'Explicit readonly=true must disable 断开并返回单机');
   dlgOffline.unmount();
 
-  // 4. App.tsx must not forward isReadonlyOffline as explicit readonly to SettingsDialog
+  // 4. App.tsx must not forward isReadonlyOffline or isUiReadonly as explicit readonly to SettingsDialog
   const appSrc = readSrc('src/ui/App.tsx');
   const settingsDialogBlock = appSrc.match(/<SettingsDialog\b[\s\S]*?<WindowBindDialog\b/)?.[0] || '';
   assert.ok(settingsDialogBlock.length > 0, 'Expected <SettingsDialog ... /> block in App.tsx');
   assert.equal(
-    /\breadonly=\{isReadonlyOffline\}/.test(settingsDialogBlock),
+    /\breadonly\s*=/.test(settingsDialogBlock),
     false,
-    'App.tsx must not pass isReadonlyOffline as explicit readonly to SettingsDialog (which would lock ControlConnectionTab)'
+    'App.tsx must not pass readonly (isReadonlyOffline or isUiReadonly) to SettingsDialog (which would lock ControlConnectionTab)'
   );
+});
+
+test('Issue #377 Slice B: SettingsDialog locks 3 business fieldsets on online+fenced Thin Client while keeping ControlConnectionTab recovery actions enabled', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `${DISCONNECT_TEST_EXPORTS}
+     export { SettingsDialog } from '@/components/settings/SettingsDialog';`
+  );
+
+  const baseProps = {
+    open: true,
+    activeTab: 'connection',
+    controlMode: 'thin-client',
+    connectionState: 'online',
+    readonlySnapshot: false,
+    clusterId: 'cluster:slice-b',
+    repoConfig: { id: 'repo:acme/app', repo: 'acme/app', alias: 'app', localPath: '/tmp/app', enabled: true, factoryConfigPath: 'factory/config.json', allowSelfWakeMarkers: true, githubAccountId: '' },
+    subscriptions: [],
+    localRepos: [{ scopeKey: 'github.com|default|acme/app', gitHost: 'github.com', repo: 'acme/app', accountId: 'default', enabled: true, hasLocalPath: true, hasGithubAccount: true }],
+    globalConfig: { repos: [], subscriptions: [], dispatchEnabled: false, controlClient: { discoveryMode: 'manual', manualUrl: 'https://192.168.1.5:49889', expectedPubKeyFp: FAKE_FP, registryUrl: '', scopeMappings: [] } },
+    callUiTool: async () => ({ ok: true }),
+    onStateUpdated: () => {},
+    onClose: () => {},
+    onOpenFactoryInit: () => {},
+    onDeleteRepo: async () => {},
+  };
+
+  // Control check: healthy online thin-client keeps all 3 business fieldsets enabled
+  const dlgHealthy = mountSettingsDialog(ui, { ...baseProps, clusterRole: 'center', fencedReason: '' });
+  const healthyFieldsets = dlgHealthy.findAll((n) => n.tag === 'fieldset');
+  assert.equal(healthyFieldsets.length >= 3, true);
+  assert.equal(healthyFieldsets.every((fs) => !fs.props?.disabled), true, 'Healthy online thin-client must keep business fieldsets editable');
+  dlgHealthy.unmount();
+
+  // Online + fenced_standby / split_brain_conflict locks all 3 business fieldsets while keeping recovery actions & ScopeMappingSection clickable
+  for (const tc of [
+    { clusterRole: 'fenced_standby', fencedReason: 'HIGHER_EPOCH' },
+    { clusterRole: 'split_brain_conflict', fencedReason: 'SPLIT_BRAIN_CONFLICT' },
+  ]) {
+    const dlg = mountSettingsDialog(ui, {
+      ...baseProps,
+      clusterRole: tc.clusterRole,
+      fencedReason: tc.fencedReason,
+      controlEpoch: 5,
+      maxKnownEpoch: 8,
+    });
+    const fieldsets = dlg.findAll((n) => n.tag === 'fieldset');
+    assert.equal(fieldsets.length >= 3, true);
+    assert.equal(
+      fieldsets.every((fs) => Boolean(fs.props?.disabled)),
+      true,
+      `All 3 business fieldsets (repo/accounts/session) must be disabled for online ${tc.clusterRole}`
+    );
+
+    const editPairBtn = dlg.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '修改配对码')[0];
+    const disconnectIconBtn = dlg.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '断开 Thin Client')[0];
+    const addMapBtn = findButtonByText(dlg, /添加映射|保存映射/);
+    assert.ok(editPairBtn && !editPairBtn.props?.disabled, 'Re-pair button must stay enabled during remote fence');
+    assert.ok(disconnectIconBtn && !disconnectIconBtn.props?.disabled, 'Disconnect button must stay enabled during remote fence');
+    assert.ok(addMapBtn && !addMapBtn.props?.disabled, 'ScopeMappingSection must stay editable during remote fence');
+    dlg.unmount();
+  }
+
+  // Offline + fenced keeps ControlCenterCard start button and disconnect enabled too
+  const dlgOfflineFenced = mountSettingsDialog(ui, {
+    ...baseProps,
+    connectionState: 'control_offline',
+    readonlySnapshot: true,
+    clusterRole: 'fenced_standby',
+    fencedReason: 'HIGHER_EPOCH',
+    offlineReason: 'CONTROL_UNREACHABLE',
+  });
+  assert.equal(Boolean(findButtonByText(dlgOfflineFenced, /一键启动 Control 中心/).props.disabled), false);
+  assert.equal(Boolean(findButtonByText(dlgOfflineFenced, /断开并返回单机/).props.disabled), false);
+  dlgOfflineFenced.unmount();
+});
+
+test('Issue #377 Slice B: ThinClientScopePlaceholder never renders offline copy when online+fenced and keeps settings button clickable', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react';
+     export { ThinClientScopePlaceholder } from '@/components/ThinClientScopePlaceholder';`
+  );
+
+  let diagClicks = 0;
+  // Online + fenced with no cached scope: must NOT say Control 离线
+  const loadingFenced = ui.__mount(
+    (p) => ui.createElement(ui.ThinClientScopePlaceholder, p),
+    {
+      isThinClient: true,
+      isReadonlyOffline: false,
+      hasScope: false,
+      activeRepo: 'acme/app',
+      offlineReason: '',
+      busy: true,
+      checkingHealth: false,
+      onRetryHealth: () => {},
+      onOpenConnectionSettings: () => { diagClicks += 1; },
+      onApplySimple: () => {},
+      onOpenFactoryInit: () => {},
+      onOpenCreateCustom: () => {},
+    }
+  );
+  assert.equal(loadingFenced.textOf().includes('Control 离线'), false, 'online+fenced without cache must NOT misrender Control 离线');
+  loadingFenced.unmount();
+
+  // Offline + busy=true: onOpenConnectionSettings must remain clickable
+  const offlineBusy = ui.__mount(
+    (p) => ui.createElement(ui.ThinClientScopePlaceholder, p),
+    {
+      isThinClient: true,
+      isReadonlyOffline: true,
+      hasScope: false,
+      activeRepo: 'acme/app',
+      offlineReason: 'CONTROL_UNREACHABLE',
+      busy: true,
+      checkingHealth: false,
+      onRetryHealth: () => {},
+      onOpenConnectionSettings: () => { diagClicks += 1; },
+      onApplySimple: () => {},
+      onOpenFactoryInit: () => {},
+      onOpenCreateCustom: () => {},
+    }
+  );
+  const diagBtn = findButtonByText(offlineBusy, /连接诊断/);
+  assert.ok(diagBtn && !diagBtn.props?.disabled, 'onOpenConnectionSettings button must remain clickable when busy');
+  offlineBusy.clickElement(diagBtn);
+  assert.equal(diagClicks, 1);
+  offlineBusy.unmount();
 });
 
 test('Issue #324 AC-1..AC-3: ThinClientScopePlaceholder renders revoked state without retry button, preserves ordinary offline, loading, and ModeSetupView', async (t) => {

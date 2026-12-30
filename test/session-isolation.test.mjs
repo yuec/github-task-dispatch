@@ -1637,6 +1637,46 @@ test('Session isolation 6: UI fixes cover change-repo action, bindingWait conv s
     assert.equal(cancelCalls, 1);
     gateMounted.unmount();
 
+    // 2b. Slice B (#377): SessionGateView readonly disables 识别当前对话 button (default remains enabled)
+    for (const canRecheck of [false, true]) {
+      const gateReadonly = track(ui.__mount(
+        () =>
+          ui.createElement(ui.SessionGateView, {
+            mode: 'needs_identify',
+            canRecheck,
+            readonly: true,
+            onIdentify: () => {},
+          }),
+        {}
+      ));
+      gateReadonly.settle();
+      const identifyBtnRo = gateReadonly.findAll(
+        (el) => el.tag === 'button' && gateReadonly.textOf(el).includes('识别当前对话')
+      )[0];
+      assert.ok(identifyBtnRo, `SessionGateView must render 识别当前对话 button (canRecheck=${canRecheck})`);
+      assert.equal(
+        Boolean(identifyBtnRo.props?.disabled),
+        true,
+        `SessionGateView must disable 识别当前对话 when readonly=true (canRecheck=${canRecheck})`
+      );
+      gateReadonly.unmount();
+    }
+    const gateDefault = track(ui.__mount(
+      () =>
+        ui.createElement(ui.SessionGateView, {
+          mode: 'needs_identify',
+          onIdentify: () => {},
+        }),
+      {}
+    ));
+    gateDefault.settle();
+    const identifyBtnDefault = gateDefault.findAll(
+      (el) => el.tag === 'button' && gateDefault.textOf(el).includes('识别当前对话')
+    )[0];
+    assert.ok(identifyBtnDefault);
+    assert.equal(Boolean(identifyBtnDefault.props?.disabled), false, 'SessionGateView must keep 识别当前对话 enabled when readonly is omitted');
+    gateDefault.unmount();
+
     // 3. P2-2: App on ConnectRepoView shows single inline error Alert without duplicate top banner when ghRepos fails
     ui.__mockAppControl.hostCapabilities = { message: {} };
     ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
