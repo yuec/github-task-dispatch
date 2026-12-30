@@ -21,6 +21,10 @@ import { getConfigPath, getDataDir } from '../../shared/paths.mjs';
 import { parseScopeKey, resolveScopeComponents } from '../../shared/scope-key.mjs';
 import { collectLanCandidateUrls, parseExplicitControlHost, parseExplicitControlPort, resolveDefaultControlDisplayName } from '../../sidecar/control-host.mjs';
 import { isThinClientConfig } from '../client-state.mjs';
+import {
+  capturePreThinClientSidecarSnapshot,
+  stopPreThinClientSidecarSafely,
+} from '../thin-client-sidecar-stop.mjs';
 import { APP_ONLY_META, jsonToolResponse } from '../mcp-utils.mjs';
 
 const TOGGLE_WAIT_BUDGET_MS = 10_000;
@@ -138,7 +142,7 @@ async function runChunkedScopesCheck({ url, centerPubKeyFp, centerNodeId, identi
   return { ok: true, missingScopeKeys };
 }
 
-export function registerControlActions(registerUiAction, { hostAdapter, startManagedSidecar, stateRuntime, detachThinClient, listInterfacesFn }) {
+export function registerControlActions(registerUiAction, { hostAdapter, startManagedSidecar, stateRuntime, detachThinClient, ensureStandaloneLifecycleActive, listInterfacesFn }) {
   registerUiAction(
     'ui_control_server_toggle',
     { title: 'UI Toggle Control Server', description: 'Enable or disable the local proto: 1 Control HTTPS server.', inputSchema: { enabled: z.boolean(), scope: z.enum(['local', 'lan']).optional(), host: z.string().optional(), port: z.union([z.number(), z.string()]).optional(), displayName: z.string().optional() }, _meta: APP_ONLY_META },
@@ -197,7 +201,10 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
         return saveConfig(applyGlobalConfigPatch(cfg, patch, { nowMs: toggleStartedAt }));
       });
 
-      if (wasThinClient) await detachThinClient?.();
+      if (wasThinClient) {
+        await detachThinClient?.();
+        ensureStandaloneLifecycleActive?.();
+      }
       const reply = async (payload) => jsonToolResponse({ ...payload, configSaved: true, state: await stateRuntime.buildStateForCall(db, saved, extra) });
 
       const lockMeta = readSidecarLockMetadata(path.join(dataDir, 'sidecar.lock'));
@@ -412,13 +419,19 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
         });
       }
 
+      let localDispatchDisabled = false;
+      let prePairSnapshot = null;
       const saved = await withConfigLock(async () => {
         const latest = loadConfig();
+        prePairSnapshot = capturePreThinClientSidecarSnapshot(dataDir);
+        localDispatchDisabled = latest.dispatchEnabled === true;
         const patch = {
+          dispatchEnabled: false,
           controlClient: {
             discoveryMode: latest.controlClient?.discoveryMode || 'lan',
             manualUrl: url,
             expectedPubKeyFp: centerPubKeyFp,
+            registryUrl: latest.controlClient?.registryUrl || '',
             remoteDispatchEnabled: latest.controlClient?.remoteDispatchEnabled !== false,
             scopeMappings: Array.isArray(latest.controlClient?.scopeMappings)
               ? latest.controlClient.scopeMappings
@@ -430,6 +443,23 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
       });
 
       await detachThinClient?.();
+      let stopRes = null;
+      try {
+        stopRes = await stopPreThinClientSidecarSafely({
+          dataDir,
+          expectedPairing: saved.controlClient,
+          preSnapshot: prePairSnapshot,
+        });
+      } catch (err) {
+        console.warn('[control] failed stopping local host-managed Sidecar after pairing:', err?.message || err);
+        stopRes = { attempted: true, stopped: false, reason: String(err?.code || 'stop_failed') };
+      }
+      const localSidecarStop = {
+        attempted: Boolean(stopRes?.attempted),
+        stopped: Boolean(stopRes?.stopped),
+        reason: String(stopRes?.reason || 'unknown'),
+        ...(stopRes?.pid ? { pid: stopRes.pid } : {}),
+      };
       const lockMeta = readSidecarLockMetadata(path.join(dataDir, 'sidecar.lock'));
       const standaloneControlActive = Boolean(lockMeta?.mode === 'standalone-control' && isProcessAlive(lockMeta.pid));
       const state = await stateRuntime.buildStateForCall(null, saved, extra, {
@@ -446,6 +476,8 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
         ok: true, pairingAccepted: !confirmMissing, confirmedMissingRepos: confirmMissing,
         nodeId: identity.nodeId, centerNodeId, controlEpoch, centerDisplayName, url, pubKeyFp: centerPubKeyFp,
         missingScopeKeys: scopeCheckRes.missingScopeKeys, missingCount: scopeCheckRes.missingScopeKeys.length,
+        localDispatchDisabled,
+        localSidecarStop,
         ...(standaloneControlActive ? { standaloneControlActive: true, hint: 'Standalone control daemon is still running; stop it with "dispatch control daemon stop" if needed.' } : {}),
         state,
       });

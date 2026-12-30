@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import {
-  applyGlobalConfigPatch,
+  hasControlClientPairing,
+  isThinClientConfig,
+} from '../../shared/cluster/discovery-config.mjs';
+import {
   EPHEMERAL_SESSION_CLEANUP_MODES,
   loadConfig,
-  saveConfig,
-  withConfigLock,
 } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
 import { checkGhAuth } from '../../shared/github-sync.mjs';
@@ -18,11 +19,15 @@ import {
   readSidecarPauseState,
   readUnconfirmedDeliveries,
 } from '../../shared/operations.mjs';
+import {
+  saveValidatedGlobalConfigPatch,
+  stopManagedSidecarOnThinClientTransition,
+} from '../client-state.mjs';
 import { APP_ONLY_META, jsonToolResponse } from '../mcp-utils.mjs';
 
 export function registerSidecarActions(
   registerUiAction,
-  { hostAdapter, sidecarWatch, startManagedSidecar, stateRuntime }
+  { hostAdapter, sidecarWatch, startManagedSidecar, stateRuntime, ensureStandaloneLifecycleActive }
 ) {
   const handleSaveGlobalConfig = async (
     args,
@@ -31,18 +36,39 @@ export function registerSidecarActions(
   ) => {
     const db = getSharedDb();
     const nowMs = savedAtMs || Date.now();
-    const saved =
-      preSavedConfig ||
-      (await withConfigLock(async () => {
-        const cfg = loadConfig();
-        return saveConfig(applyGlobalConfigPatch(cfg, args, { nowMs }));
-      }));
+    let transitionedToThinClient = false;
+    let preSnapshot = null;
+    let saved = preSavedConfig;
+    if (saved) {
+      if (saved.controlServer?.enabled === true && hasControlClientPairing(saved)) {
+        throw new Error(
+          'Cannot save controlClient pairing while controlServer.enabled is true; use ui_control_pair_accept or disable controlServer first.'
+        );
+      }
+      if (isThinClientConfig(saved) && args?.dispatchEnabled === true) {
+        throw new Error(
+          'Cannot enable local dispatchEnabled while configured as a Thin Client; disconnect from Control Center first.'
+        );
+      }
+    } else {
+      ({ saved, transitionedToThinClient, preSnapshot } = await saveValidatedGlobalConfigPatch(args, { nowMs }));
+    }
     syncEphemeralDeleteBaseline(db, saved, {
       nowMs,
       cutoffMs: saved.ephemeralSessionCleanupUpdatedAt,
       includeCutoffEquality: true,
     });
-    if (args.dispatchEnabled === true) void sidecarWatch.check();
+    if (transitionedToThinClient) {
+      await stopManagedSidecarOnThinClientTransition({
+        expectedPairing: saved.controlClient,
+        preSnapshot,
+      });
+    } else if (!isThinClientConfig(saved)) {
+      ensureStandaloneLifecycleActive?.();
+      if (saved.dispatchEnabled === true) {
+        void sidecarWatch.check();
+      }
+    }
     return jsonToolResponse({ state: await stateRuntime.buildStateForCall(db, saved, extra) });
   };
 
@@ -113,7 +139,12 @@ export function registerSidecarActions(
     },
     async ({ startSidecar }, extra) => {
       const db = getSharedDb();
-      if (startSidecar) await startManagedSidecar(db, true);
+      if (startSidecar) {
+        if (isThinClientConfig(loadConfig())) {
+          throw new Error('当前处于 Thin Client 模式，禁止启动本地 Sidecar。');
+        }
+        await startManagedSidecar(db, true);
+      }
       const nowMs = Date.now();
       const auth = await checkGhAuth({ db, nowMs, force: true });
       const latestCfg = loadConfig();

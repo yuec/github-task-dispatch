@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isThinClientConfig } from '../shared/cluster/discovery-config.mjs';
 import { loadConfig } from '../shared/config.mjs';
 import { getSharedDb } from '../shared/db.mjs';
 import { getDataDir } from '../shared/paths.mjs';
@@ -18,6 +19,10 @@ function getSidecarPauseReason(dataDir) {
   if (sidecarPaused(dataDir)) return 'manual';
   if (sidecarLifecyclePaused(dataDir)) return 'lifecycle';
   return '';
+}
+
+function shouldManageLocalSidecar(cfg) {
+  return !isThinClientConfig(cfg) && Boolean(cfg?.dispatchEnabled || cfg?.controlServer?.enabled);
 }
 
 // Each MCP connection can take over. The normal path reads only the process lock.
@@ -40,7 +45,7 @@ export function watchManagedSidecar(host, start) {
     try {
       const dir = getDataDir();
       const alive = () => isProcessAlive(readSidecarLockMetadata(path.join(dir, 'sidecar.lock'))?.pid);
-      if (alive() || Boolean(getSidecarPauseReason(dir)) || !((c) => c?.dispatchEnabled || c?.controlServer?.enabled)(loadConfig())) return;
+      if (alive() || Boolean(getSidecarPauseReason(dir)) || !shouldManageLocalSidecar(loadConfig())) return;
       const db = getSharedDb();
       const owner = `${process.pid}:${randomUUID()}`;
       let acquired = db.tryAcquireLock(lockKey, owner, SIDECAR_BOOT_MS + CHECK_MS);
@@ -52,7 +57,7 @@ export function watchManagedSidecar(host, start) {
       try {
         const now = Date.now();
         const prev = db.getKv(attemptKey);
-        if (closed || alive() || Boolean(getSidecarPauseReason(dir)) || !((c) => c?.dispatchEnabled || c?.controlServer?.enabled)(loadConfig())) return;
+        if (closed || alive() || Boolean(getSidecarPauseReason(dir)) || !shouldManageLocalSidecar(loadConfig())) return;
         if (prev && now >= prev.at && now < prev.retryAt) return;
         // A quick crash after a valid first heartbeat still counts toward backoff.
         const failures = prev && now >= prev.at && now - prev.at < 60_000 ? prev.failures + 1 : 0;
@@ -73,7 +78,7 @@ export function watchManagedSidecar(host, start) {
   }
 
   function health(db, cfg, current) {
-    if (!enabled || !(cfg.dispatchEnabled || cfg.controlServer?.enabled) || current.running) return current;
+    if (!enabled || !shouldManageLocalSidecar(cfg) || current.running) return current;
     const pauseReason = getSidecarPauseReason(getDataDir());
     if (pauseReason) return { ...current, status: 'paused', pauseReason };
     const attempt = db.getKv(attemptKey);

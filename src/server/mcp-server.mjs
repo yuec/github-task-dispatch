@@ -197,6 +197,7 @@ server.registerTool(
   },
   async (args, extra) => {
     let cfg = loadConfig();
+    if (!isThinClientConfig(cfg)) sidecarLifecycle.ensureStandaloneLifecycleActive();
     if (isThinClientConfig(cfg)) {
       const clientState = await resolveThinClientState(cfg, {
         scopeKey: args?.scopeKey || '',
@@ -488,12 +489,10 @@ function registerUiAction(name, { inputSchema = {} } = {}, handler) {
 }
 
 const actionContext = {
-  hostAdapter,
-  sidecarWatch: sidecarLifecycle.sidecarWatch,
+  hostAdapter, sidecarWatch: sidecarLifecycle.sidecarWatch,
   startManagedSidecar: sidecarLifecycle.startManagedSidecar,
-  stateRuntime,
-  detachThinClient: detachActiveThinClient,
-  getControlClient: getActiveThinClient,
+  ensureStandaloneLifecycleActive: sidecarLifecycle.ensureStandaloneLifecycleActive,
+  stateRuntime, detachThinClient: detachActiveThinClient, getControlClient: getActiveThinClient,
 };
 
 registerPaneActions(registerUiAction, actionContext);
@@ -522,6 +521,7 @@ server.registerTool(
   },
   async (args, extra) => {
     let cfg = loadConfig();
+    if (!isThinClientConfig(cfg)) sidecarLifecycle.ensureStandaloneLifecycleActive();
     if (isThinClientConfig(cfg)) {
       const clientState = await resolveThinClientState(cfg, {
         scopeKey: args?.scopeKey || '',
@@ -605,9 +605,12 @@ server.registerTool(
     const action = String(args?.action || '').trim();
     const cfg = loadConfig();
     if (action === 'ui_control_self_revoke' && isThinClientConfig(cfg)) {
-      return await handleThinClientSelfRevoke({ args, extra, cfg, hostAdapter, stateRuntime });
+      return await handleThinClientSelfRevoke({ args, extra, cfg, hostAdapter, stateRuntime, ensureStandaloneLifecycleActive: sidecarLifecycle.ensureStandaloneLifecycleActive });
     }
     if (isThinClientConfig(cfg)) {
+      if (action === 'ui_check_health' && args?.params?.startSidecar) {
+        throw new Error('当前处于 Thin Client 模式，禁止启动本地 Sidecar。');
+      }
       const healthScopeKey =
         action === 'ui_check_health' ? String(args?.params?.scopeKey || '').trim() : '';
       const clientState = await resolveThinClientState(cfg, {
@@ -704,6 +707,7 @@ server.registerTool(
         return buildControlWritePendingResponse(action);
       }
     }
+    if (!isThinClientConfig(cfg)) sidecarLifecycle.ensureStandaloneLifecycleActive();
     const entry = uiActionHandlers.get(action);
     if (!entry) {
       throw new Error(`Unknown UI action: ${action}`);
@@ -745,6 +749,7 @@ server.registerTool(
         offlineAllowedActions: CONTROL_OFFLINE_ALLOWED_ACTIONS,
       });
     }
+    if (!isThinClientConfig(cfg)) sidecarLifecycle.ensureStandaloneLifecycleActive();
     const entry = uiChannelActionHandlers.get(action);
     if (!entry) {
       throw new Error(`Unknown UI channel action: ${action}`);
@@ -780,13 +785,14 @@ process.on('exit', () => {
 
 const bootCfg = loadConfig();
 const bootThinClient = isThinClientConfig(bootCfg);
-if (!bootThinClient) {
-  await sidecarLifecycle.prepareManagedSidecarLifecycle();
-}
+const bootThinClientSnapshot = bootThinClient ? sidecarLifecycle.captureThinClientBootSnapshot() : null;
+if (!bootThinClient) await sidecarLifecycle.prepareManagedSidecarLifecycle();
 const transport = new StdioServerTransport();
 await server.connect(transport);
 if (bootThinClient) {
-  void resolveThinClientState(bootCfg, { hostAdapter }).catch(() => {});
-} else {
-  sidecarLifecycle.resumeAfterConnect();
-}
+  const postConnectCfg = loadConfig();
+  if (isThinClientConfig(postConnectCfg)) {
+    void sidecarLifecycle.stopOrphanedManagedSidecarOnThinClient({ expectedPairing: bootCfg.controlClient, preSnapshot: bootThinClientSnapshot });
+    void resolveThinClientState(postConnectCfg, { hostAdapter }).catch(() => {});
+  } else sidecarLifecycle.ensureStandaloneLifecycleActive();
+} else sidecarLifecycle.resumeAfterConnect();
