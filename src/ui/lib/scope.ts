@@ -588,3 +588,113 @@ export function shouldHideOfflineBannerActions(params: {
     }) === 'thin_client_offline'
   );
 }
+
+function normalizeScopeKeyLower(raw = ''): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  return parseScopeKeyUi(s)?.scopeKey || s.toLowerCase();
+}
+
+function resolveInitialFocusScopeKey(next: AppState): string {
+  const focus = next.initialFocus;
+  if (!focus) return '';
+  const explicit = String(focus.scopeKey || '').trim();
+  if (explicit) return normalizeScopeKeyLower(explicit);
+  const rawRepo = String(focus.repo || '').trim();
+  if (!rawRepo) return '';
+  return normalizeScopeKeyLower(resolveStateScopeKey(next, rawRepo));
+}
+
+/**
+ * Determine whether an online Thin Client `scopeResyncing` frame with `scope: null`
+ * should retain the previous same-scope snapshot instead of falling back to Skeleton.
+ */
+export function shouldRetainScopeResyncSnapshot(params: {
+  prevSnapshot: AppState | null | undefined;
+  next: AppState;
+  prevScopeKey: string;
+  currentActiveScopeKey?: string;
+  resetActiveRepo?: boolean;
+}): boolean {
+  const { prevSnapshot, next, prevScopeKey, currentActiveScopeKey = '', resetActiveRepo = false } = params;
+  if (resetActiveRepo || !prevSnapshot) return false;
+  if (
+    next.connectionState !== 'online' ||
+    Boolean(next.readonlySnapshot) ||
+    next.scopeResyncing !== true ||
+    next.scope !== null ||
+    Boolean(next.scopeError) ||
+    next.controlMode !== 'thin-client' ||
+    prevSnapshot.controlMode !== 'thin-client' ||
+    prevSnapshot.scope == null
+  ) {
+    return false;
+  }
+  if (!next.centerNodeId || next.centerNodeId !== prevSnapshot.centerNodeId) {
+    return false;
+  }
+  if (next.clusterId !== prevSnapshot.clusterId) {
+    return false;
+  }
+  const normalizedPrevScope = normalizeScopeKeyLower(
+    String(prevSnapshot.scope?.scopeKey || '').trim() || prevScopeKey
+  );
+  if (!normalizedPrevScope) return false;
+
+  const hasFocusTarget = Boolean(
+    String(next.initialFocus?.scopeKey || '').trim() || String(next.initialFocus?.repo || '').trim()
+  );
+  if (hasFocusTarget && resolveInitialFocusScopeKey(next) !== normalizedPrevScope) {
+    return false;
+  }
+
+  const nextActiveSk = normalizeScopeKeyLower(next.activeScopeKey || '');
+  const refActiveSk = normalizeScopeKeyLower(currentActiveScopeKey);
+  if (nextActiveSk) {
+    if (nextActiveSk !== normalizedPrevScope || nextActiveSk !== refActiveSk) return false;
+  } else {
+    if (refActiveSk && refActiveSk !== normalizedPrevScope) return false;
+    const repos = Array.isArray(next.config?.repos) ? next.config.repos : [];
+    const stillHasPrevRepo = repos.some(
+      (r) => normalizeScopeKeyLower(resolveEntryScopeKey(r)) === normalizedPrevScope
+    );
+    if (!stillHasPrevRepo) return false;
+  }
+
+  return true;
+}
+
+/**
+ * Overlay fresh directory/connection/guard fields from `next` onto the retained
+ * scoped snapshot fields from `prevSnapshot` during online `scopeResyncing`.
+ */
+export function applyScopeResyncOverlay(prevSnapshot: AppState, next: AppState): AppState {
+  return {
+    ...next,
+    scope: prevSnapshot.scope,
+    lastSyncedAt: prevSnapshot.lastSyncedAt || 0,
+    config: {
+      ...next.config,
+      subscriptions: prevSnapshot.config?.subscriptions || [],
+    },
+    tasks: prevSnapshot.tasks,
+    tasksTruncated: prevSnapshot.tasksTruncated ?? next.tasksTruncated,
+    occupancies: prevSnapshot.occupancies,
+    stageSummary: prevSnapshot.stageSummary ?? next.stageSummary,
+    syncStates: prevSnapshot.syncStates,
+    agentStates: prevSnapshot.agentStates,
+    syncSummary: prevSnapshot.syncSummary,
+    dependencySummary: prevSnapshot.dependencySummary,
+    identityMismatches: prevSnapshot.identityMismatches,
+    dispatchLogs: prevSnapshot.dispatchLogs,
+    channelCursors: prevSnapshot.channelCursors,
+    channelRuntimeStatus: prevSnapshot.channelRuntimeStatus,
+    channelPreview: prevSnapshot.channelPreview,
+    taskChannelThreads: prevSnapshot.taskChannelThreads,
+    pendingQuickReplyThreads: prevSnapshot.pendingQuickReplyThreads,
+    channelInboxItems: prevSnapshot.channelInboxItems,
+    channelInboxSummary: prevSnapshot.channelInboxSummary,
+    factoryConfigDrift: prevSnapshot.factoryConfigDrift,
+    pendingRebinds: prevSnapshot.pendingRebinds,
+  };
+}

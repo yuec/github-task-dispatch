@@ -9,6 +9,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import type { AppState } from '@/types';
 import {
+  applyScopeResyncOverlay,
   hasMatchingWorkspaceScope,
   isAmbiguousRepoSlug,
   isUiWriteLocked,
@@ -17,6 +18,7 @@ import {
   resolveActiveScopeKey,
   resolveEntryScopeKey,
   shouldRejectStaleHealthySnapshot,
+  shouldRetainScopeResyncSnapshot,
 } from '@/lib/scope';
 import type { ThisWindowInfo } from '@/lib/status';
 import { copyTextToClipboard, parseToolResponse } from '@/lib/utils';
@@ -304,22 +306,38 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
             Boolean(prevScopeKey) &&
             prevScopeKey === activeScopeKeyRef.current));
 
+      const retainScopeResyncSnapshot =
+        !keepPrevCachedSnapshot &&
+        shouldRetainScopeResyncSnapshot({
+          prevSnapshot,
+          next,
+          prevScopeKey,
+          currentActiveScopeKey: activeScopeKeyRef.current,
+          resetActiveRepo,
+        });
+
+      const baseNext: AppState = retainScopeResyncSnapshot
+        ? applyScopeResyncOverlay(prevSnapshot!, next)
+        : {
+            ...next,
+            ...(isOfflineSnapshot ? { connectionState: 'control_offline', readonlySnapshot: true, controlOnline: false } : {}),
+            ...(keepPrevCachedSnapshot
+              ? {
+                  config: prevSnapshot!.config,
+                  tasks: prevSnapshot!.tasks,
+                  occupancies: prevSnapshot!.occupancies,
+                  dispatchLogs: prevSnapshot!.dispatchLogs,
+                  agentStates: prevSnapshot!.agentStates,
+                  syncSummary: prevSnapshot!.syncSummary,
+                  lastSyncedAt: prevSnapshot!.lastSyncedAt || 0,
+                  centerHostId: next.centerHostId || prevSnapshot!.centerHostId || '',
+                  ...(prevSnapshot!.scope !== undefined ? { scope: prevSnapshot!.scope } : {}),
+                }
+              : {}),
+          };
+
       const mergedNext: AppState = {
-        ...next,
-        ...(isOfflineSnapshot ? { connectionState: 'control_offline', readonlySnapshot: true, controlOnline: false } : {}),
-        ...(keepPrevCachedSnapshot
-          ? {
-              config: prevSnapshot!.config,
-              tasks: prevSnapshot!.tasks,
-              occupancies: prevSnapshot!.occupancies,
-              dispatchLogs: prevSnapshot!.dispatchLogs,
-              agentStates: prevSnapshot!.agentStates,
-              syncSummary: prevSnapshot!.syncSummary,
-              lastSyncedAt: prevSnapshot!.lastSyncedAt || 0,
-              centerHostId: next.centerHostId || prevSnapshot!.centerHostId || '',
-              ...(prevSnapshot!.scope !== undefined ? { scope: prevSnapshot!.scope } : {}),
-            }
-          : {}),
+        ...baseNext,
         currentConversationId: resolvedConvId,
         workspaceContext:
           shouldPreservePrevContext && !next.workspaceContext

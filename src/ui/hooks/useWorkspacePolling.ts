@@ -239,7 +239,7 @@ export function useWorkspacePolling({
       !pollInFlightRef.current &&
       !connectInFlightRef?.current &&
       stateRef.current?.controlMode === 'thin-client' &&
-      stateRef.current?.scope === null &&
+      (stateRef.current?.scope === null || Boolean(stateRef.current?.scopeResyncing)) &&
       (activeScopeKeyRef?.current || latestScopeKeyRef.current)
     ) {
       void pollOnce();
