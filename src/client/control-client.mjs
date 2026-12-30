@@ -5,12 +5,13 @@ import { DEFAULT_WRITE_TIMEOUT_MS, createControlClientMutations } from './contro
 import { applyBareDirectoryMutation } from './control-client-directory.mjs';
 import { sendStateGetWithEpochRecovery, syncEpochViaHealth } from './control-client-epoch.mjs';
 import {
-  abortStreamResources, applyValidatedStateHeader, buildClientEventsPath, buildClientHeartbeatPayload, buildClientSnapshotState,
-  computeJitteredBackoffMs, consumeSseStream, createBoundedScopeCache, createInitialClientState,
-  createInitialDirectoryState, executeCliDispatchOnce, extractDirectoryPayload, extractScopePayload,
-  failWithCode, mergeHostRuntimeEntry, normalizeFp, normalizeScopeKeyInput,
-  parseNonNegativeSeq, readStreamErrorBody, resolveAgentLivenessInvalidation, resolveClientHostAdapter,
-  resolveControlTarget, sendSignedClientRequest, toPositiveNumber, validateStateHeaderPayload,
+  abortStreamResources, buildClientEventsPath, buildClientHeartbeatPayload, buildClientSnapshotState,
+  commitValidatedStateHeader, computeJitteredBackoffMs, consumeSseStream, createBoundedScopeCache,
+  createInitialClientState, createInitialDirectoryState, executeCliDispatchOnce,
+  executeResyncWithFenceBackoff, extractDirectoryPayload, extractScopePayload, failWithCode,
+  mergeHostRuntimeEntry, normalizeFp, normalizeScopeKeyInput, parseNonNegativeSeq, readStreamErrorBody,
+  resolveAgentLivenessInvalidation, resolveClientHostAdapter, resolveControlTarget,
+  sendSignedClientRequest, syncHealthWithEpochGuard, toPositiveNumber, validateStateHeaderPayload,
 } from './control-client-state.mjs';
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
@@ -54,6 +55,9 @@ export function createControlClient({
   let lastSeq = 0;
   let reconnectAttempt = 0;
   let reconnectTimer = null;
+  let fencedBackoffAttempt = 0;
+  let fencedBackoffHandle = null;
+  let fencedPendingConfirm = false;
   let heartbeatTimer = null;
   let activeStreamCtrl = null;
   let activeStreamHandle = null;
@@ -97,10 +101,13 @@ export function createControlClient({
   const isLifecycleAlive = (myEpoch) => running && !stopped && myEpoch === lifecycleEpoch;
   const isConnAlive = (myEpoch, myConnEpoch) =>
     running && !stopped && myEpoch === lifecycleEpoch && myConnEpoch === connEpoch;
+  const captureEpochGuard = (myEpoch, myConnEpoch, reqEpoch = myEpoch ?? lifecycleEpoch, reqConn = myConnEpoch ?? connEpoch) =>
+    () => !stopped && reqEpoch === lifecycleEpoch && reqConn === connEpoch && (myEpoch === undefined || running);
 
   const state = createInitialClientState(cleanCenterNodeId);
 
   const clearReconnectTimer = () => { if (reconnectTimer !== null) { clearScheduleFn(reconnectTimer); reconnectTimer = null; } };
+  const clearFencedBackoff = () => { fencedPendingConfirm = false; fencedBackoffHandle?.cancel?.(); fencedBackoffHandle = null; };
   const clearHeartbeatTimer = () => { if (heartbeatTimer !== null) { clearScheduleFn(heartbeatTimer); heartbeatTimer = null; } };
 
   function abortActiveStream() {
@@ -152,6 +159,7 @@ export function createControlClient({
     globalInvalidationGen += 1;
     bareDirectoryInFlight = null;
     clearHeartbeatTimer();
+    clearFencedBackoff();
     abortActiveStream();
     activeEpoch = state.controlEpoch > 0 ? state.controlEpoch : 0;
     state.connectionState = 'control_offline';
@@ -186,9 +194,10 @@ export function createControlClient({
   const assertValidStateHeader = (body) =>
     validateStateHeaderPayload(body, { cleanCenterNodeId, currentControlEpoch: state.controlEpoch });
 
-  function commitStateHeader(validated) {
-    activeEpoch = applyValidatedStateHeader(state, validated);
-  }
+  const commitStateHeader = (validated) => {
+    if (validated?.clusterRole !== undefined) fencedPendingConfirm = false;
+    activeEpoch = commitValidatedStateHeader(state, validated, onStateInvalidated);
+  };
 
   const isOnlineMarkAllowed = (markOnline) =>
     Boolean(markOnline) && running && !stopped && state.connectionState === 'online';
@@ -213,26 +222,26 @@ export function createControlClient({
     }
   }
 
-  async function verifyHealthAndEpoch(targetUrl, target = null) {
-    const { body, nextActiveEpoch } = await syncEpochViaHealth({
-      targetUrl, cleanExpectedFp, timeoutMs: effectiveRequestTimeoutMs,
-      cleanCenterNodeId, currentControlEpoch: state.controlEpoch, activeEpoch, target,
-    });
-    activeEpoch = nextActiveEpoch;
-    return body;
-  }
+  const verifyHealthAndEpoch = (targetUrl, target = null, { myEpoch, myConnEpoch } = {}) => syncHealthWithEpochGuard({
+    syncFn: () => syncEpochViaHealth({ targetUrl, cleanExpectedFp, timeoutMs: effectiveRequestTimeoutMs, cleanCenterNodeId, currentControlEpoch: state.controlEpoch, activeEpoch, target }),
+    isGuardAlive: captureEpochGuard(myEpoch, myConnEpoch),
+    getControlEpoch: () => state.controlEpoch,
+    commitActiveEpoch: (v) => { activeEpoch = v; },
+  });
 
   const buildStatePath = (sk = activeScopeKey) => (sk ? `/v1/state?scopeKey=${encodeURIComponent(sk)}` : '/v1/state');
 
-  const sendStateGetWithEpochSync = (targetUrl, statePath, { myEpoch, myConnEpoch } = {}) =>
-    sendStateGetWithEpochRecovery({
+  const sendStateGetWithEpochSync = (targetUrl, statePath, { myEpoch, myConnEpoch } = {}) => {
+    const isGuardAlive = captureEpochGuard(myEpoch, myConnEpoch);
+    return sendStateGetWithEpochRecovery({
       targetUrl, statePath, sendSignedJson,
       getMinEpoch: () => (state.controlEpoch > 0 ? state.controlEpoch : 1),
       getActiveEpoch: () => activeEpoch,
-      setActiveEpoch: (v) => { activeEpoch = v; },
-      syncHealthFn: (url) => verifyHealthAndEpoch(url),
-      isAlive: () => (myEpoch === undefined ? true : isConnAlive(myEpoch, myConnEpoch)),
+      setActiveEpoch: (v) => { if (isGuardAlive()) activeEpoch = v; },
+      syncHealthFn: (url) => verifyHealthAndEpoch(url, null, { myEpoch, myConnEpoch }),
+      isAlive: isGuardAlive,
     });
+  };
 
   async function ensureBareDirectory(
     targetUrl,
@@ -370,6 +379,7 @@ export function createControlClient({
       }
       throw err;
     }
+    if (!body) return projectSnapshot(scopeCache.get(targetScopeKey)?.scope ?? null, targetScopeKey);
     const validatedHeader = assertValidStateHeader(body);
     const prevCompletedSeq = scopeCompletedSeqMap.get(targetScopeKey) || 0;
     const invalidated = isInvalidatedSince(targetScopeKey, startGen);
@@ -525,11 +535,25 @@ export function createControlClient({
 
   async function resyncAndPull(targetUrl, type, evtData, myEpoch, myConnEpoch) {
     invalidateCaches(type, evtData);
-    await verifyHealthAndEpoch(targetUrl);
+    await verifyHealthAndEpoch(targetUrl, null, { myEpoch, myConnEpoch });
     if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return false;
     await pullState(targetUrl, { myEpoch, myConnEpoch });
     return myEpoch === undefined || isConnAlive(myEpoch, myConnEpoch);
   }
+
+  const handleResyncEvent = (targetUrl, resyncData, seqOverride, myEpoch, myConnEpoch, onAfterPull = null) =>
+    executeResyncWithFenceBackoff({
+      resyncData, seqOverride, getLastSeq: () => lastSeq, onAfterPull,
+      resyncAndPull: () => resyncAndPull(targetUrl, 'resync', resyncData, myEpoch, myConnEpoch),
+      isAlive: () => isConnAlive(myEpoch, myConnEpoch) && state.connectionState === 'online',
+      isFenced: () => state.clusterRole !== 'center' || fencedPendingConfirm,
+      onFencedResync: () => { fencedPendingConfirm = true; },
+      nextDelayMs: () => computeJitteredBackoffMs(fencedBackoffAttempt++, randomFn),
+      resetBackoff: () => { fencedBackoffAttempt = 0; },
+      scheduleFn, clearScheduleFn, setBackoffHandle: (h) => { fencedBackoffHandle = h; },
+      onWakeup: async () => { await verifyHealthAndEpoch(targetUrl, null, { myEpoch, myConnEpoch }); if (isConnAlive(myEpoch, myConnEpoch)) await pullState(targetUrl, { myEpoch, myConnEpoch }); },
+      notifyResync: (seq) => notifyEventListeners({ type: 'resync', data: null, seq }),
+    });
 
   async function handleEventItem(targetUrl, evtType, evtData, myEpoch, myConnEpoch) {
     if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return;
@@ -550,7 +574,9 @@ export function createControlClient({
     } else if (RESYNC_EVENT_TYPES.has(evtType)) {
       await resyncAndPull(targetUrl, evtType, evtData, myEpoch, myConnEpoch);
     }
-    notifyEventListeners({ type: evtType, data: evtData, seq: seqNum });
+    if (myEpoch === undefined || isConnAlive(myEpoch, myConnEpoch)) {
+      notifyEventListeners({ type: evtType, data: evtData, seq: seqNum });
+    }
   }
 
   async function runSseOnce(targetUrl, myEpoch, myConnEpoch) {
@@ -563,10 +589,7 @@ export function createControlClient({
       url: targetUrl, expectedPubKeyFp: cleanExpectedFp, method: 'GET', path: reqPath,
       envelope, timeoutMs: effectiveRequestTimeoutMs, signal: streamAc.signal,
     });
-    if (!isConnAlive(myEpoch, myConnEpoch)) {
-      handle.destroy();
-      return;
-    }
+    if (!isConnAlive(myEpoch, myConnEpoch)) { handle.destroy(); return; }
     activeStreamHandle = handle;
 
     if (handle.status !== 200) {
@@ -580,7 +603,7 @@ export function createControlClient({
       throw failWithCode(parsedCode || fallbackCode, parsedMsg || `SSE stream rejected with status ${handle.status}`);
     }
 
-    const { needsResync } = await consumeSseStream({
+    const { needsResync, resyncData } = await consumeSseStream({
       handle, getControlEpoch: () => state.controlEpoch, isAlive: () => isConnAlive(myEpoch, myConnEpoch),
       onSeq: (seqVal, { force = false } = {}) => { lastSeq = force ? seqVal : Math.max(lastSeq, seqVal); },
       onEvent: (evtType, evtData) => handleEventItem(targetUrl, evtType, evtData, myEpoch, myConnEpoch),
@@ -590,11 +613,7 @@ export function createControlClient({
     if (activeStreamHandle === handle) activeStreamHandle = null;
 
     if (!isConnAlive(myEpoch, myConnEpoch)) return;
-    if (needsResync) {
-      await resyncAndPull(targetUrl, 'resync', null, myEpoch, myConnEpoch);
-      notifyEventListeners({ type: 'resync', data: null, seq: lastSeq });
-      return;
-    }
+    if (needsResync) { await handleResyncEvent(targetUrl, resyncData, undefined, myEpoch, myConnEpoch); return; }
     throw failWithCode('SSE_DISCONNECTED', 'Control SSE stream disconnected');
   }
 
@@ -617,19 +636,20 @@ export function createControlClient({
     if (res.status !== 200 || !res.body?.ok) {
       const code = res.body?.code || `POLL_HTTP_${res.status}`;
       if (code === 'STALE_CONTROL_EPOCH') {
-        await verifyHealthAndEpoch(targetUrl);
-        if (!isConnAlive(myEpoch, myConnEpoch)) return;
-        await pullStateWithEpochSync(targetUrl, { markOnline: true, myEpoch, myConnEpoch });
+        await verifyHealthAndEpoch(targetUrl, null, { myEpoch, myConnEpoch });
+        if (isConnAlive(myEpoch, myConnEpoch)) await pullStateWithEpochSync(targetUrl, { markOnline: true, myEpoch, myConnEpoch });
         return;
+      }
+      if (res.status === 409 && (code === 'CONTROL_FENCED' || code === 'SPLIT_BRAIN_CONFLICT')) {
+        return handleResyncEvent(targetUrl, { reason: code.toLowerCase() }, undefined, myEpoch, myConnEpoch);
       }
       throw failWithCode(code, res.body?.error || `Poll failed (${res.status})`);
     }
     if (res.body.resync) {
-      const ok = await resyncAndPull(targetUrl, 'resync', null, myEpoch, myConnEpoch);
-      if (!ok) return;
       const nextLatestSeq = parseNonNegativeSeq(res.body.latestSeq);
-      if (nextLatestSeq !== null) lastSeq = nextLatestSeq;
-      notifyEventListeners({ type: 'resync', data: null, seq: nextLatestSeq });
+      await handleResyncEvent(targetUrl, res.body, nextLatestSeq, myEpoch, myConnEpoch, () => {
+        if (nextLatestSeq !== null) lastSeq = nextLatestSeq;
+      });
       return;
     }
     const nextLatestSeq = parseNonNegativeSeq(res.body.latestSeq);
@@ -661,17 +681,11 @@ export function createControlClient({
     const myConnEpoch = ++connEpoch;
     connecting = true;
     const target = getResolvedTarget();
-    if (!target.url || target.passive) {
-      enterOffline(target.passive ? 'REGISTRY_PASSIVE_ONLY' : 'NO_CONTROL_TARGET', myEpoch, myConnEpoch);
-      return;
-    }
-    if (!cleanExpectedFp || !cleanCenterNodeId) {
-      enterOffline('MISSING_TRUST_PIN', myEpoch, myConnEpoch);
-      return;
-    }
+    if (!target.url || target.passive) return enterOffline(target.passive ? 'REGISTRY_PASSIVE_ONLY' : 'NO_CONTROL_TARGET', myEpoch, myConnEpoch);
+    if (!cleanExpectedFp || !cleanCenterNodeId) return enterOffline('MISSING_TRUST_PIN', myEpoch, myConnEpoch);
 
     try {
-      await verifyHealthAndEpoch(target.url, target);
+      await verifyHealthAndEpoch(target.url, target, { myEpoch, myConnEpoch });
       if (!isConnAlive(myEpoch, myConnEpoch)) return;
       await pullStateWithEpochSync(target.url, { markOnline: false, myEpoch, myConnEpoch });
       if (!isConnAlive(myEpoch, myConnEpoch)) return;
@@ -680,7 +694,7 @@ export function createControlClient({
       state.hostRuntimes = mergeHostRuntimeEntry(state.hostRuntimes, runtime);
       state.lastSyncedAt = Date.now();
       state.connectionState = 'online'; state.readonlySnapshot = false; state.offlineReason = '';
-      connecting = false; reconnectAttempt = 0;
+      connecting = false; reconnectAttempt = 0; fencedBackoffAttempt = 0; fencedPendingConfirm = false;
       startHeartbeatLoop(target.url, myEpoch, myConnEpoch);
       void runEventLoop(target.url, myEpoch, myConnEpoch);
       notifyEventListeners({ type: 'control_online', data: { centerNodeId: cleanCenterNodeId, controlEpoch: state.controlEpoch }, seq: lastSeq });
@@ -720,6 +734,7 @@ export function createControlClient({
     connEpoch += 1;
     clearReconnectTimer();
     clearHeartbeatTimer();
+    clearFencedBackoff();
     abortActiveStream();
     notifyEventListeners({ type: 'control_offline', data: { reason: 'STOPPED' }, seq: null });
   }

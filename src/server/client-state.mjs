@@ -5,6 +5,8 @@ import { normalizeScopeMappingEntry } from '../shared/cluster/discovery-config.m
 import { parseScopeKey, resolveScopeComponents } from '../shared/scope-key.mjs';
 import { applyGlobalConfigPatch, loadConfig, resolveEphemeralSessionCleanup, saveConfig, withConfigLock } from '../shared/config.mjs';
 import { listChannelProviders } from '../shared/channels/index.mjs';
+import { CLUSTER_ROLES, VALID_CLUSTER_ROLES, sanitizeConflictText } from '../shared/cluster/epoch-guard.mjs';
+import { normalizeFencedAt, normalizeGuardConflict } from '../client/control-client-headers.mjs';
 
 const ALLOWED_THIN_CLIENT_CONFIG_KEYS = new Set(['controlClient', 'controlServer']);
 
@@ -316,6 +318,29 @@ export function buildClientUiState({
 
   const rawPause = pickPlainObject(cs.sidecarPause, snapshot.sidecarPause);
   const activeScopeKey = String(scope.scopeKey || cs.activeScopeKey || cs.scopeKey || '');
+  const controlEpoch = Number(cs.controlEpoch || snapshot.controlEpoch || 0);
+  // In Thin Client mode, these 5 ClusterGuardState fields project remote Center's authoritative guard state (never reading local SQLite).
+  const rawClusterRole = cs.clusterRole !== undefined ? cs.clusterRole : snapshot.clusterRole;
+  const clusterRole =
+    typeof rawClusterRole === 'string' && VALID_CLUSTER_ROLES.has(rawClusterRole)
+      ? rawClusterRole
+      : CLUSTER_ROLES.CENTER;
+  const rawMaxKnownEpoch = cs.maxKnownEpoch !== undefined ? cs.maxKnownEpoch : snapshot.maxKnownEpoch;
+  const maxKnownEpoch =
+    typeof rawMaxKnownEpoch === 'number' && Number.isSafeInteger(rawMaxKnownEpoch) && rawMaxKnownEpoch >= 0
+      ? Math.max(controlEpoch, rawMaxKnownEpoch)
+      : controlEpoch;
+  const isCenterRole = clusterRole === CLUSTER_ROLES.CENTER;
+  const rawFencedReason = cs.fencedReason !== undefined ? cs.fencedReason : snapshot.fencedReason;
+  const fencedReason = isCenterRole
+    ? ''
+    : rawFencedReason !== undefined && rawFencedReason !== null
+      ? sanitizeConflictText(rawFencedReason)
+      : '';
+  const rawConflict = cs.conflict !== undefined ? cs.conflict : snapshot.conflict;
+  const conflict = isCenterRole ? null : normalizeGuardConflict(rawConflict);
+  const rawFencedAt = cs.fencedAt !== undefined ? cs.fencedAt : snapshot.fencedAt;
+  const fencedAt = isCenterRole ? null : normalizeFencedAt(rawFencedAt);
 
   return {
     version: String(cs.version || snapshot.version || getPluginVersion()),
@@ -331,7 +356,12 @@ export function buildClientUiState({
     centerNodeId: String(cs.centerNodeId || snapshot.centerNodeId || ''),
     centerHostId: cs.centerHostId !== undefined ? String(cs.centerHostId || '') : String(snapshot.centerHostId || ''),
     controlNodeId: String(cs.centerNodeId || snapshot.centerNodeId || ''),
-    controlEpoch: Number(cs.controlEpoch || snapshot.controlEpoch || 0),
+    controlEpoch,
+    clusterRole,
+    maxKnownEpoch,
+    fencedReason,
+    conflict,
+    fencedAt,
     activeScopeKey,
     ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
     scope: hasScope ? { scopeKey: String(scope.scopeKey || activeScopeKey || '') } : null,
