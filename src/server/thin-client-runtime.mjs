@@ -22,8 +22,40 @@ let activeThinClient = null;
 let activeThinClientDiscovery = null;
 let activeThinClientRemoteWorker = null;
 let activeThinClientConfigKey = '';
+let activeThinClientPairing = null;
+let activeThinClientGeneration = 0;
 let activeThinClientStartPromise = null;
+let activeThinClientStartGeneration = 0;
+let activeThinClientStartPairing = null;
 let thinClientGeneration = 0;
+const inFlightBootHandles = new Map();
+const generationWaiters = new Set();
+
+function notifyGenerationWaiters() {
+  for (const fn of [...generationWaiters]) {
+    try {
+      fn();
+    } catch (err) {
+      if (process.env.GTD_DEBUG === '1') {
+        console.warn('[thin-client-runtime] generation waiter failed:', err?.message || err);
+      }
+    }
+  }
+}
+
+export function normalizeThinClientPairing(cc) {
+  const obj = cc && typeof cc === 'object' ? cc : {};
+  return {
+    manualUrl: String(obj.manualUrl || '').trim(),
+    expectedPubKeyFp: String(obj.expectedPubKeyFp || '').trim().toLowerCase(),
+  };
+}
+
+export function sameThinClientPairing(a, b) {
+  const na = normalizeThinClientPairing(a);
+  const nb = normalizeThinClientPairing(b);
+  return na.manualUrl === nb.manualUrl && na.expectedPubKeyFp === nb.expectedPubKeyFp;
+}
 
 const scopeSnapshotCache = new Map();
 const scopeRequestSeq = new Map();
@@ -77,21 +109,181 @@ export function getActiveThinClient() {
   return activeThinClient;
 }
 
-export function detachActiveThinClient() {
+export function getThinClientRuntimeSnapshot() {
+  return {
+    generation: thinClientGeneration,
+    activeClient: activeThinClient,
+    activeGeneration: activeThinClientGeneration,
+    activePairing: activeThinClientPairing ? { ...activeThinClientPairing } : null,
+    booting: Boolean(activeThinClientStartPromise),
+    bootGeneration: activeThinClientStartGeneration,
+    bootPairing: activeThinClientStartPairing ? { ...activeThinClientStartPairing } : null,
+  };
+}
+
+/**
+ * Wait up to `timeoutMs` for an already-booting Thin Client matching the pinned generation
+ * and pairing identity, without starting a new one or following a newer generation.
+ */
+export async function waitForActiveThinClient({
+  timeoutMs = 2000,
+  expectedGeneration = null,
+  expectedPairing = null,
+} = {}) {
+  const isGenerationMismatch = () =>
+    expectedGeneration !== null && thinClientGeneration !== expectedGeneration;
+  const isPairingMismatch = (pairing) =>
+    expectedPairing !== null && !sameThinClientPairing(pairing, expectedPairing);
+
+  if (isGenerationMismatch()) {
+    return { client: null, remoteWorker: null, timedOut: false, generationChanged: true };
+  }
+  if (activeThinClient) {
+    if (
+      (expectedGeneration !== null && activeThinClientGeneration !== expectedGeneration) ||
+      isPairingMismatch(activeThinClientPairing)
+    ) {
+      return { client: null, remoteWorker: null, timedOut: false, generationChanged: true };
+    }
+    return {
+      client: activeThinClient,
+      remoteWorker: activeThinClientRemoteWorker,
+      timedOut: false,
+      generationChanged: false,
+    };
+  }
+  if (!activeThinClientStartPromise) {
+    return { client: null, remoteWorker: null, timedOut: false, generationChanged: false };
+  }
+  if (
+    (expectedGeneration !== null && activeThinClientStartGeneration !== expectedGeneration) ||
+    isPairingMismatch(activeThinClientStartPairing)
+  ) {
+    return { client: null, remoteWorker: null, timedOut: false, generationChanged: true };
+  }
+
+  const budgetMs = Math.max(0, Number(timeoutMs) || 0);
+  const deadline = Date.now() + budgetMs;
+  let timedOut = false;
+  while (!activeThinClient && activeThinClientStartPromise) {
+    if (isGenerationMismatch()) {
+      return { client: null, remoteWorker: null, timedOut: false, generationChanged: true };
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      timedOut = true;
+      break;
+    }
+    const pending = activeThinClientStartPromise;
+    let timer = null;
+    let onGenChange = null;
+    const raceRes = await Promise.race([
+      pending.then(() => 'settled', () => 'settled'),
+      new Promise((resolve) => {
+        onGenChange = () => resolve('gen_changed');
+        generationWaiters.add(onGenChange);
+      }),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), remaining);
+        timer.unref?.();
+      }),
+    ]);
+    if (onGenChange) generationWaiters.delete(onGenChange);
+    if (timer !== null) clearTimeout(timer);
+    if (raceRes === 'gen_changed' || isGenerationMismatch()) {
+      return { client: null, remoteWorker: null, timedOut: false, generationChanged: true };
+    }
+    if (raceRes === 'timeout') {
+      timedOut = true;
+      break;
+    }
+    if (pending === activeThinClientStartPromise && !activeThinClient) break;
+  }
+
+  if (isGenerationMismatch()) {
+    return { client: null, remoteWorker: null, timedOut: false, generationChanged: true };
+  }
+  if (activeThinClient) {
+    if (
+      (expectedGeneration !== null && activeThinClientGeneration !== expectedGeneration) ||
+      isPairingMismatch(activeThinClientPairing)
+    ) {
+      return { client: null, remoteWorker: null, timedOut: false, generationChanged: true };
+    }
+    return {
+      client: activeThinClient,
+      remoteWorker: activeThinClientRemoteWorker,
+      timedOut: false,
+      generationChanged: false,
+    };
+  }
+  return {
+    client: null,
+    remoteWorker: null,
+    timedOut,
+    generationChanged: false,
+  };
+}
+
+/**
+ * Stop only the remote dispatch worker attached to the specified client instance and generation.
+ */
+export function stopRemoteWorkerForClient(client, expectedGeneration = null) {
+  if (!client || activeThinClient !== client || !activeThinClientRemoteWorker) return false;
+  if (expectedGeneration !== null && activeThinClientGeneration !== expectedGeneration) return false;
+  activeThinClientRemoteWorker.stop();
+  return true;
+}
+
+/**
+ * Restart the remote dispatch worker only if `client` is still the active online client at its generation.
+ */
+export function restoreRemoteWorkerForClient(client, expectedGeneration = null) {
+  if (!client || activeThinClient !== client || !activeThinClientRemoteWorker) return false;
+  if (expectedGeneration !== null && activeThinClientGeneration !== expectedGeneration) return false;
+  if (client.getState?.()?.connectionState !== 'online') return false;
+  return Boolean(activeThinClientRemoteWorker.start());
+}
+
+export function detachActiveThinClient({ expectedGeneration = null, expectedPairing = null } = {}) {
+  if (expectedGeneration !== null && thinClientGeneration !== expectedGeneration) {
+    return Promise.resolve();
+  }
+  if (expectedPairing !== null) {
+    if (activeThinClient) {
+      if (!sameThinClientPairing(activeThinClientPairing, expectedPairing)) {
+        return Promise.resolve();
+      }
+    } else if (activeThinClientStartPromise) {
+      if (!sameThinClientPairing(activeThinClientStartPairing, expectedPairing)) {
+        return Promise.resolve();
+      }
+    } else if (inFlightBootHandles.size === 0) {
+      return Promise.resolve();
+    }
+  }
   thinClientGeneration += 1;
+  notifyGenerationWaiters();
   const workerToStop = activeThinClientRemoteWorker;
   const clientToStop = activeThinClient;
   const discoveryToStop = activeThinClientDiscovery;
+  const bootToStop = [...inFlightBootHandles.values()];
+  inFlightBootHandles.clear();
   activeThinClientRemoteWorker = null;
   activeThinClient = null;
   activeThinClientDiscovery = null;
   activeThinClientConfigKey = '';
+  activeThinClientPairing = null;
+  activeThinClientGeneration = 0;
   activeThinClientStartPromise = null;
+  activeThinClientStartGeneration = 0;
+  activeThinClientStartPairing = null;
   scopeSnapshotCache.clear();
   scopeRequestSeq.clear();
   scopeCompletedSeq.clear();
   scopeSnapshotInvalidationGen.clear();
   globalSnapshotInvalidationGen += 1;
+  const stopPromises = [];
   if (workerToStop) {
     workerToStop.stop();
   }
@@ -99,7 +291,17 @@ export function detachActiveThinClient() {
     clientToStop.stop();
   }
   if (discoveryToStop) {
-    return discoveryToStop.stop().catch(() => {});
+    stopPromises.push(discoveryToStop.stop().catch(() => {}));
+  }
+  for (const handles of bootToStop) {
+    handles.remoteWorker?.stop?.();
+    handles.client?.stop?.();
+    if (handles.discovery) {
+      stopPromises.push(handles.discovery.stop().catch(() => {}));
+    }
+  }
+  if (stopPromises.length > 0) {
+    return Promise.all(stopPromises).then(() => {});
   }
   return Promise.resolve();
 }
@@ -217,11 +419,16 @@ async function ensureActiveThinClient(cfg, hostAdapter = null) {
 
   const prevStopPromise = detachActiveThinClient();
   const myGen = ++thinClientGeneration;
+  notifyGenerationWaiters();
+  const myPairing = normalizeThinClientPairing(cc);
   activeThinClientConfigKey = nextKey;
+  const bootHandles = { discovery: null, client: null, remoteWorker: null };
+  inFlightBootHandles.set(myGen, bootHandles);
 
   const startPromise = (async () => {
-    await prevStopPromise;
-    if (myGen !== thinClientGeneration) return null;
+    try {
+      await prevStopPromise;
+      if (myGen !== thinClientGeneration) return null;
 
     const dataDir = getDataDir();
     const keyPath = path.join(dataDir, 'identity', 'node.key');
@@ -262,6 +469,7 @@ async function ensureActiveThinClient(cfg, hostAdapter = null) {
           return null;
         }
         discovery = rawDiscovery;
+        bootHandles.discovery = discovery;
       } catch (err) {
         await rawDiscovery.stop().catch(() => {});
         if (myGen !== thinClientGeneration) return null;
@@ -341,6 +549,8 @@ async function ensureActiveThinClient(cfg, hostAdapter = null) {
       return null;
     }
 
+    bootHandles.client = client;
+    bootHandles.remoteWorker = remoteWorker;
     remoteWorker?.start();
     try {
       await client.start();
@@ -357,12 +567,20 @@ async function ensureActiveThinClient(cfg, hostAdapter = null) {
       return null;
     }
 
+    inFlightBootHandles.delete(myGen);
     activeThinClientDiscovery = discovery;
     activeThinClientRemoteWorker = remoteWorker;
+    activeThinClientPairing = myPairing;
+    activeThinClientGeneration = myGen;
     activeThinClient = client;
     return client.getState();
+    } finally {
+      inFlightBootHandles.delete(myGen);
+    }
   })();
 
+  activeThinClientStartGeneration = myGen;
+  activeThinClientStartPairing = myPairing;
   activeThinClientStartPromise = startPromise;
   try {
     const res = await startPromise;
@@ -381,6 +599,8 @@ async function ensureActiveThinClient(cfg, hostAdapter = null) {
   } finally {
     if (activeThinClientStartPromise === startPromise) {
       activeThinClientStartPromise = null;
+      activeThinClientStartGeneration = 0;
+      activeThinClientStartPairing = null;
     }
   }
 }

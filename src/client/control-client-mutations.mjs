@@ -105,8 +105,14 @@ export function validateMutationHeader(body, { cleanCenterNodeId = '', currentCo
   };
 }
 
+const NON_RETRYABLE_SELF_REVOKE_CODES = new Set([
+  'CONTROL_FENCED',
+  'SPLIT_BRAIN_CONFLICT',
+  'PEER_REVOKED',
+]);
+
 /**
- * Create the 8 signed `proto: 1` Thin Client write/query methods with independent write timeout,
+ * Create the signed `proto: 1` Thin Client write/query methods with independent write timeout,
  * zero-retry fail-closed `STALE_CONTROL_EPOCH` handling, and race-safe scope commitment.
  */
 export function createControlClientMutations({
@@ -122,6 +128,7 @@ export function createControlClientMutations({
   getLifecycleEpoch = null,
   resolveHostId,
   commitMutationState,
+  syncHealthFn = null,
 }) {
   function commitMutationResponse(resBody, fallbackScopeKey = '', startLifecycleEpoch = null) {
     if (
@@ -151,7 +158,13 @@ export function createControlClientMutations({
       : null;
     commitMutationState({ targetScopeKey, nextScope, hasScopeField, directoryHash, nextDirectory, validatedHeader });
   }
-  async function sendSignedMutation(method, reqPath, bodyObj, fallbackErrCode, { timeoutMs } = {}) {
+  async function sendSignedMutation(
+    method,
+    reqPath,
+    bodyObj,
+    fallbackErrCode,
+    { timeoutMs, infer409AsStaleEpoch = true } = {}
+  ) {
     if (isStopped() || getConnectionState() !== 'online') {
       throw buildErrorWithCode('CONTROL_OFFLINE', 'Control plane is offline; write actions are disabled');
     }
@@ -187,11 +200,11 @@ export function createControlClientMutations({
       throw err;
     }
 
-    if (res.status !== 200 || !res.body?.ok) {
+    if (res.status !== 200 || res.body?.ok !== true) {
       const httpFallback =
         res.status === 413
           ? 'PAYLOAD_TOO_LARGE'
-          : res.status === 409
+          : res.status === 409 && infer409AsStaleEpoch
             ? 'STALE_CONTROL_EPOCH'
             : res.status === 403
               ? 'FORBIDDEN'
@@ -404,6 +417,75 @@ export function createControlClientMutations({
     return resBody;
   }
 
+  const isSelfRevokeLifecycleAlive = (startEpoch) =>
+    !isStopped() &&
+    getConnectionState() === 'online' &&
+    (startEpoch === null || typeof getLifecycleEpoch !== 'function' || getLifecycleEpoch() === startEpoch);
+
+  async function selfRevokePeer({ timeoutMs, beforeRetryFn = null } = {}) {
+    const startEpoch = typeof getLifecycleEpoch === 'function' ? getLifecycleEpoch() : null;
+    const sendRevokeOnce = () =>
+      sendSignedMutation('POST', '/v1/peers/self-revoke', {}, 'SELF_REVOKE_FAILED', {
+        timeoutMs,
+        infer409AsStaleEpoch: false,
+      });
+    try {
+      const resBody = await sendRevokeOnce();
+      if (resBody?.ok !== true) {
+        throw buildErrorWithCode('SELF_REVOKE_FAILED', 'Invalid self-revoke response payload', {
+          status: 200,
+          body: resBody,
+        });
+      }
+      return resBody;
+    } catch (err) {
+      const errStatus = Number(err?.status || 0);
+      const explicitBodyCode =
+        typeof err?.body?.code === 'string' ? err.body.code.trim().toUpperCase() : '';
+      const errCode = String(err?.code || '').trim().toUpperCase();
+      if (
+        errStatus !== 409 ||
+        explicitBodyCode !== 'STALE_CONTROL_EPOCH' ||
+        errCode !== 'STALE_CONTROL_EPOCH' ||
+        NON_RETRYABLE_SELF_REVOKE_CODES.has(errCode) ||
+        typeof syncHealthFn !== 'function' ||
+        !isSelfRevokeLifecycleAlive(startEpoch)
+      ) {
+        throw err;
+      }
+      if (typeof beforeRetryFn === 'function') {
+        await beforeRetryFn();
+      }
+      const targetUrl = requireControlTarget();
+      try {
+        await syncHealthFn(targetUrl);
+      } catch (syncErr) {
+        if (isOfflineTransportError(syncErr)) {
+          throw buildErrorWithCode(
+            'CONTROL_OFFLINE',
+            String(syncErr?.message || 'Control plane is unreachable'),
+            { cause: syncErr }
+          );
+        }
+        throw syncErr;
+      }
+      if (!isSelfRevokeLifecycleAlive(startEpoch)) {
+        throw err;
+      }
+      if (typeof beforeRetryFn === 'function') {
+        await beforeRetryFn();
+      }
+      const retryBody = await sendRevokeOnce();
+      if (retryBody?.ok !== true) {
+        throw buildErrorWithCode('SELF_REVOKE_FAILED', 'Invalid self-revoke response payload', {
+          status: 200,
+          body: retryBody,
+        });
+      }
+      return retryBody;
+    }
+  }
+
   return {
     identifyHandshake,
     bindHandshake,
@@ -418,5 +500,6 @@ export function createControlClientMutations({
     resolvePendingRebind,
     listGithubRepos,
     connectRepo,
+    selfRevokePeer,
   };
 }
