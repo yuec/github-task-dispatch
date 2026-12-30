@@ -702,3 +702,131 @@ test('Phase 2C: ui_control_claim_epoch recovers fenced local Control, rejects Th
   assert.match(String(blocked.code || ''), /^(CONTROL_WRITE_PENDING|CONTROL_OFFLINE)$/);
   assert.equal(fs.existsSync(path.join(thinDir, 'dispatch.db')), false, 'Thin Client must not create/mutate local DB');
 });
+
+test('Slice A (#376) E2E: real Center projects 5 guard fields through Thin Client + buildClientUiState, suppresses fenced claim storm, and clears on recovery', async (t) => {
+  const dirA = makeTmpDir(t, 'gtd-376-e2e-a-');
+  const dirB = makeTmpDir(t, 'gtd-376-e2e-b-');
+  const peerDir = makeTmpDir(t, 'gtd-376-e2e-peer-');
+
+  const idA = loadOrCreateNodeIdentity(dirA);
+  const idB = loadOrCreateNodeIdentity(dirB);
+  const peer = loadOrCreateNodeIdentity(peerDir);
+
+  const dbA = new DispatchDb(path.join(dirA, 'dispatch.db'));
+  onCleanup(t, () => dbA.close());
+  dbA.initOrGetClusterState({ clusterId: CLUSTER_ID, centerNodeId: idA.nodeId });
+  dbA.conn.prepare('UPDATE cluster_state SET control_epoch = 5, max_known_epoch = 5 WHERE id = 1').run();
+
+  const dbB = new DispatchDb(path.join(dirB, 'dispatch.db'));
+  onCleanup(t, () => dbB.close());
+  dbB.initOrGetClusterState({ clusterId: CLUSTER_ID, centerNodeId: idB.nodeId });
+  dbB.conn.prepare('UPDATE cluster_state SET control_epoch = 6, max_known_epoch = 6 WHERE id = 1').run();
+
+  pairNode(dbA, CLUSTER_ID, idA, peer, 'Thin-376');
+
+  const cfgA = createDefaultConfig();
+  cfgA.repos = [{ id: `repo:${REMOTE_SCOPE}`, scopeKey: REMOTE_SCOPE, repo: 'acme/service', enabled: true }];
+  saveConfig(cfgA, path.join(dirA, 'config.json'));
+
+  const srvA = await createControlServer({ db: dbA, identity: idA, clusterId: CLUSTER_ID, configPath: path.join(dirA, 'config.json') });
+  onCleanup(t, () => srvA.close());
+  const srvB = await createControlServer({ db: dbB, identity: idB, clusterId: CLUSTER_ID });
+  onCleanup(t, () => srvB.close());
+
+  const thinCfg = createDefaultConfig();
+  thinCfg.controlClient = {
+    discoveryMode: 'manual',
+    manualUrl: srvA.url,
+    expectedPubKeyFp: idA.pubKeyFp,
+    registryUrl: '',
+    remoteDispatchEnabled: true,
+    scopeMappings: [{ clusterId: CLUSTER_ID, remoteScopeKey: REMOTE_SCOPE, localScopeKey: LOCAL_SCOPE_A }],
+  };
+
+  const resyncEvents = [];
+  const thinClient = createControlClient({
+    identity: peer,
+    centerNodeId: idA.nodeId,
+    expectedPubKeyFp: idA.pubKeyFp,
+    controlClient: thinCfg.controlClient,
+    hostAdapter: getHostAdapter('codex'),
+    scopeKey: REMOTE_SCOPE,
+    eventMode: 'sse',
+    heartbeatIntervalMs: 60_000,
+  });
+  onCleanup(t, () => thinClient.stop());
+  thinClient.subscribeEvents((evt) => { if (evt?.type === 'resync') resyncEvents.push(evt); });
+
+  let claimCalls = 0;
+  const workerClient = {
+    ...thinClient,
+    claimPendingDispatch: async (...args) => {
+      claimCalls += 1;
+      return await thinClient.claimPendingDispatch(...args);
+    },
+  };
+  const worker = createRemoteDispatchWorker({
+    client: workerClient,
+    hostAdapter: {
+      ...getHostAdapter('codex'),
+      createSession: async () => ({ status: 'started' }),
+      sendMessage: async () => ({ status: 'started' }),
+    },
+    identity: peer,
+    env: process.env,
+    getScopeMappings: () => thinCfg.controlClient.scopeMappings,
+    getLocalRepos: () => [{ id: `repo:${LOCAL_SCOPE_A}`, scopeKey: LOCAL_SCOPE_A, repo: 'acme/service', localPath: createFakeRepoDir(t, 'gtd-376-repo-'), enabled: true }],
+  });
+  onCleanup(t, () => worker.stop());
+
+  await thinClient.start();
+  worker.start();
+  await waitFor(() => thinClient.getState().connectionState === 'online');
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(thinClient.getState().clusterRole, CLUSTER_ROLES.CENTER);
+  const claimsBeforeFence = claimCalls;
+
+  // Fence real Center A via higher epoch beacon from B (epoch 6)
+  const epochFenceA = createEpochFence({
+    getDbFn: () => dbA,
+    getDataDirFn: () => dirA,
+    getIdentityFn: () => idA,
+    instanceBootId: srvA.instanceBootId,
+  });
+  await epochFenceA.handleBeacon({
+    nodeId: idB.nodeId,
+    centerNodeId: idB.nodeId,
+    controlEpoch: 6,
+    pubKeyFp: idB.pubKeyFp,
+    httpsPort: srvB.port,
+    address: '127.0.0.1',
+  });
+  // Kick active SSE sessions via server-side closeAllSessions('CONTROL_FENCED')
+  srvA.events.closeAllSessions('CONTROL_FENCED');
+
+  await waitFor(() => thinClient.getState().clusterRole === CLUSTER_ROLES.FENCED_STANDBY, 4000);
+  const fencedState = thinClient.getState();
+  const fencedUi = buildClientUiState({ clientState: fencedState, cfg: thinCfg, hostAdapter: getHostAdapter('codex') });
+  assert.equal(fencedUi.clusterRole, CLUSTER_ROLES.FENCED_STANDBY);
+  assert.equal(fencedUi.maxKnownEpoch, 6);
+  assert.equal(fencedUi.fencedReason, FENCED_REASONS.HIGHER_EPOCH);
+  assert.ok(fencedUi.conflict && typeof fencedUi.conflict === 'object');
+  assert.ok(Number.isFinite(fencedUi.fencedAt) && fencedUi.fencedAt > 0);
+  assertNoSecretsOrPaths(JSON.stringify(fencedUi.conflict), [dirA, dirB, peerDir]);
+
+  // Wait 350ms while Center stays fenced: fenced resync backoff must prevent resync/claim storm
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.equal(resyncEvents.length, 0, 'real fenced Center must not flood resync listeners');
+  assert.ok(claimCalls - claimsBeforeFence <= 1, `expected bounded claim calls during fence, got ${claimCalls - claimsBeforeFence}`);
+
+  // Recover real Center A to epoch 7 via claimControlEpoch
+  dbA.claimControlEpoch({ centerNodeId: idA.nodeId, reason: 'slice A e2e recovery' });
+  const recovered = await thinClient.fetchScopeState(REMOTE_SCOPE);
+  const recoveredUi = buildClientUiState({ clientState: recovered, cfg: thinCfg, hostAdapter: getHostAdapter('codex') });
+  assert.equal(recoveredUi.clusterRole, CLUSTER_ROLES.CENTER);
+  assert.equal(recoveredUi.controlEpoch, 7);
+  assert.equal(recoveredUi.maxKnownEpoch, 7);
+  assert.equal(recoveredUi.fencedReason, '');
+  assert.equal(recoveredUi.conflict, null);
+  assert.equal(recoveredUi.fencedAt, null);
+});

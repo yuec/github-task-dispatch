@@ -2194,3 +2194,128 @@ test('Issue #347: control-client-state and buildClientUiState propagate normaliz
   });
   assert.equal(coldUi.config.ephemeralSessionCleanup, DEFAULT_EPHEMERAL_SESSION_CLEANUP);
 });
+
+test('Issue #376: buildClientUiState projects 5 remote Center guard fields without redundant keys, stale resurrection, or secret leaks', () => {
+  const adapter = getHostAdapter('codex');
+  const cfg = { controlClient: { manualUrl: 'https://127.0.0.1:9999' } };
+  const syntheticToken = 'ghp_' + 'Z'.repeat(38);
+  const syntheticPem = '-----BEGIN PRIVATE KEY-----\nMIIFakeKeyMaterialForRedLightTestOnly\n-----END PRIVATE KEY-----';
+  const fakePosixPath = path.join('/Users', 'fake-dev', 'secret-dir', 'node.key');
+
+  // 1. Cold offline defaults (lastSyncedAt === 0 / missing guard fields)
+  const cold = buildClientUiState({
+    clientState: { connectionState: 'control_offline', lastSyncedAt: 0 },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(cold.clusterRole, 'center');
+  assert.equal(cold.maxKnownEpoch, 0);
+  assert.equal(cold.fencedReason, '');
+  assert.equal(cold.conflict, null);
+  assert.equal(cold.fencedAt, null);
+  assert.equal('remoteCenterFenced' in cold, false, 'must not introduce redundant remoteCenterFenced field');
+  assert.equal('guardSource' in cold, false, 'must not introduce redundant guardSource field');
+
+  // 2. Projects fenced_standby / split_brain_conflict with defensive sanitization and no fabricated detectedAt
+  const fenced = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      lastSyncedAt: 1798626000000,
+      controlEpoch: 5,
+      clusterRole: 'fenced_standby',
+      maxKnownEpoch: 8,
+      fencedReason: `HIGHER_EPOCH ${syntheticToken} ${fakePosixPath}`,
+      conflict: {
+        reason: `HIGHER_EPOCH ${syntheticPem}`,
+        source: `beacon ${fakePosixPath}`,
+        localEpoch: 5,
+        remoteEpoch: 8,
+        extraLeak: 'DROP_ME',
+      },
+      fencedAt: 1798626000000,
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(fenced.clusterRole, 'fenced_standby');
+  assert.equal(fenced.maxKnownEpoch, 8);
+  assert.equal(fenced.fencedAt, 1798626000000);
+  assert.equal(fenced.fencedReason.includes(syntheticToken), false);
+  assert.equal(fenced.fencedReason.includes(fakePosixPath), false);
+  assert.equal(fenced.conflict?.detectedAt, undefined, 'must not fabricate detectedAt when omitted');
+  assert.equal(fenced.conflict?.extraLeak, undefined);
+  assert.equal(fenced.conflict?.reason?.includes('BEGIN PRIVATE KEY'), false);
+  assert.equal(fenced.conflict?.source?.includes(fakePosixPath), false);
+
+  // 3. Explicit '' / null on clientState MUST NOT fall back to stale snapshot values
+  const explicitCleared = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      controlEpoch: 5,
+      clusterRole: 'split_brain_conflict',
+      maxKnownEpoch: 5,
+      fencedReason: '',
+      conflict: null,
+      fencedAt: null,
+      snapshot: {
+        clusterRole: 'fenced_standby',
+        maxKnownEpoch: 9,
+        fencedReason: 'HIGHER_EPOCH',
+        conflict: { reason: 'HIGHER_EPOCH', localEpoch: 5, remoteEpoch: 9 },
+        fencedAt: 1798626000000,
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(explicitCleared.clusterRole, 'split_brain_conflict');
+  assert.equal(explicitCleared.maxKnownEpoch, 5);
+  assert.equal(explicitCleared.fencedReason, '');
+  assert.equal(explicitCleared.conflict, null);
+  assert.equal(explicitCleared.fencedAt, null);
+
+  // 4. Resolved clusterRole === 'center' MUST force fencedReason='', conflict=null, fencedAt=null
+  const recovered = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      controlEpoch: 6,
+      clusterRole: 'center',
+      maxKnownEpoch: 6,
+      fencedReason: 'STALE_REASON',
+      conflict: { reason: 'STALE_CONFLICT', remoteEpoch: 9 },
+      fencedAt: 1798626000000,
+      snapshot: {
+        clusterRole: 'fenced_standby',
+        maxKnownEpoch: 9,
+        fencedReason: 'HIGHER_EPOCH',
+        conflict: { reason: 'HIGHER_EPOCH' },
+        fencedAt: 1798626000000,
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(recovered.clusterRole, 'center');
+  assert.equal(recovered.maxKnownEpoch, 6);
+  assert.equal(recovered.fencedReason, '');
+  assert.equal(recovered.conflict, null);
+  assert.equal(recovered.fencedAt, null);
+
+  // 5. Invalid conflict ({}, [], string, null) and invalid fencedAt (0, negative, NaN, Infinity, string) normalize to null
+  for (const badConflict of [{}, [], 'bad', null]) {
+    const out = buildClientUiState({
+      clientState: { connectionState: 'online', controlEpoch: 5, clusterRole: 'fenced_standby', conflict: badConflict },
+      cfg,
+      hostAdapter: adapter,
+    });
+    assert.equal(out.conflict, null, `expected null conflict for ${JSON.stringify(badConflict)}`);
+  }
+  for (const badTs of [0, -1, NaN, Infinity, '1798626000000', null]) {
+    const out = buildClientUiState({
+      clientState: { connectionState: 'online', controlEpoch: 5, clusterRole: 'fenced_standby', fencedAt: badTs },
+      cfg,
+      hostAdapter: adapter,
+    });
+    assert.equal(out.fencedAt, null, `expected null fencedAt for ${String(badTs)}`);
+  }
+});

@@ -6025,3 +6025,681 @@ test('issue #337: commitThinClientScopeSnapshot rejects scope=null and ui_connec
     [SCOPE_A, SCOPE_G].sort()
   );
 });
+
+test('issue #376 unit: control-client-headers validates/normalizes 5 guard fields, isFencedResyncReason, consumeSseStream resyncData, and snapshot conflict clone', async (t) => {
+  const { PassThrough } = await import('node:stream');
+  const headersMod = await import(urlFor('src/client/control-client-headers.mjs'));
+  const stateMod = await import(urlFor('src/client/control-client-state.mjs'));
+  const centerNodeId = 'node:1111222233334444';
+  const syntheticPem = '-----BEGIN PRIVATE KEY-----\nMIIFakeKeyMaterialForRedLightTestOnly\n-----END PRIVATE KEY-----';
+  const syntheticToken = 'ghp_' + 'Z'.repeat(38);
+  const syntheticSlackToken = 'xoxb-' + '1234567890';
+  const fakePosixPath = path.join('/Users', 'fake-dev', 'secret-dir', 'node.key');
+
+  // 1. Initial client state defaults for all 5 guard fields
+  const initial = headersMod.createInitialClientState(centerNodeId);
+  assert.equal(initial.clusterRole, 'center');
+  assert.equal(initial.maxKnownEpoch, 0);
+  assert.equal(initial.fencedReason, '');
+  assert.equal(initial.conflict, null);
+  assert.equal(initial.fencedAt, null);
+
+  // 2. isFencedResyncReason matches trimmed lowercased fenced reasons only
+  assert.equal(typeof headersMod.isFencedResyncReason, 'function', 'control-client-headers must export isFencedResyncReason');
+  for (const r of ['fenced_standby', ' FENCED_STANDBY ', 'split_brain_conflict', 'Split_Brain_Conflict', 'control_fenced', '\tCONTROL_FENCED\n']) {
+    assert.equal(headersMod.isFencedResyncReason(r), true, `expected fenced reason: ${JSON.stringify(r)}`);
+  }
+  for (const r of ['salt_epoch_changed', 'stale_control_epoch', 'boot_changed', 'seq_gap', '', '   ', null, undefined, 123, {}]) {
+    assert.equal(headersMod.isFencedResyncReason(r), false, `expected non-fenced reason: ${JSON.stringify(r)}`);
+  }
+
+  // 3. Pre-check priority: identity/epoch errors must throw before guard-field validation
+  assert.throws(
+    () => headersMod.validateStateHeaderPayload(
+      { centerNodeId: 'node:9999888877776666', controlEpoch: 2, clusterRole: 'BAD_ROLE', maxKnownEpoch: -5 },
+      { cleanCenterNodeId: centerNodeId, currentControlEpoch: 1 }
+    ),
+    (err) => err?.code === 'CENTER_NODE_MISMATCH'
+  );
+  assert.throws(
+    () => headersMod.validateStateHeaderPayload(
+      { centerNodeId, centerHostId: 'BAD HOST!', controlEpoch: 2, clusterRole: 'BAD_ROLE', maxKnownEpoch: 'x' },
+      { cleanCenterNodeId: centerNodeId, currentControlEpoch: 1 }
+    ),
+    (err) => err?.code === 'INVALID_CENTER_HOST_ID'
+  );
+  assert.throws(
+    () => headersMod.validateStateHeaderPayload(
+      { centerNodeId, controlEpoch: 0, clusterRole: 'BAD_ROLE', maxKnownEpoch: null },
+      { cleanCenterNodeId: centerNodeId, currentControlEpoch: 1 }
+    ),
+    (err) => err?.code === 'INVALID_CONTROL_EPOCH'
+  );
+  assert.throws(
+    () => headersMod.validateStateHeaderPayload(
+      { centerNodeId, controlEpoch: 3, clusterRole: 'BAD_ROLE', maxKnownEpoch: false },
+      { cleanCenterNodeId: centerNodeId, currentControlEpoch: 5 }
+    ),
+    (err) => err?.code === 'CONTROL_EPOCH_ROLLBACK'
+  );
+
+  // 4. Omitted fields remain undefined (legacy Center & partial mutation compatibility)
+  const omitted = headersMod.validateStateHeaderPayload(
+    { centerNodeId, controlEpoch: 4 },
+    { cleanCenterNodeId: centerNodeId, currentControlEpoch: 4 }
+  );
+  assert.equal(omitted.clusterRole, undefined);
+  assert.equal(omitted.maxKnownEpoch, undefined);
+  assert.equal(omitted.fencedReason, undefined);
+  assert.equal(omitted.conflict, undefined);
+  assert.equal(omitted.fencedAt, undefined);
+
+  // 5. Strict fail-closed validation on invalid explicit clusterRole / maxKnownEpoch
+  for (const badRole of [null, '', '   ', 123, false, {}, [], 'CENTER', 'FENCED_STANDBY', 'standby']) {
+    assert.throws(
+      () => headersMod.validateStateHeaderPayload(
+        { centerNodeId, controlEpoch: 4, clusterRole: badRole },
+        { cleanCenterNodeId: centerNodeId, currentControlEpoch: 4 }
+      ),
+      (err) => err?.code === 'INVALID_CLUSTER_ROLE',
+      `expected INVALID_CLUSTER_ROLE for ${JSON.stringify(badRole)}`
+    );
+  }
+  for (const badMax of [null, '', false, true, [], {}, -1, 1.5, NaN, Infinity, -Infinity, '5']) {
+    assert.throws(
+      () => headersMod.validateStateHeaderPayload(
+        { centerNodeId, controlEpoch: 4, clusterRole: 'center', maxKnownEpoch: badMax },
+        { cleanCenterNodeId: centerNodeId, currentControlEpoch: 4 }
+      ),
+      (err) => err?.code === 'INVALID_MAX_KNOWN_EPOCH',
+      `expected INVALID_MAX_KNOWN_EPOCH for ${String(badMax)}`
+    );
+  }
+  assert.equal(
+    headersMod.validateStateHeaderPayload(
+      { centerNodeId, controlEpoch: 4, clusterRole: 'center', maxKnownEpoch: 0 },
+      { cleanCenterNodeId: centerNodeId, currentControlEpoch: 4 }
+    ).maxKnownEpoch,
+    0
+  );
+
+  // 6. Sanitization & normalization of fencedReason, conflict (with NaN detectedAt), and fencedAt
+  const validPayload = {
+    centerNodeId,
+    controlEpoch: 5,
+    clusterRole: 'fenced_standby',
+    maxKnownEpoch: 8,
+    fencedReason: `HIGHER_EPOCH ${syntheticToken} ${fakePosixPath}`,
+    conflict: {
+      reason: `HIGHER_EPOCH ${syntheticPem} ${syntheticSlackToken}`,
+      source: `beacon ${fakePosixPath}`,
+      localEpoch: 5,
+      remoteEpoch: 8,
+      extraSecretField: 'MUST_DROP',
+    },
+    fencedAt: 1798626000000,
+  };
+  const v1 = headersMod.validateStateHeaderPayload(validPayload, { cleanCenterNodeId: centerNodeId, currentControlEpoch: 5 });
+  const v2 = headersMod.validateStateHeaderPayload(validPayload, { cleanCenterNodeId: centerNodeId, currentControlEpoch: 5 });
+  assert.equal(v1.clusterRole, 'fenced_standby');
+  assert.equal(v1.maxKnownEpoch, 8);
+  assert.equal(v1.fencedAt, 1798626000000);
+  assert.equal(v1.fencedReason.includes(syntheticToken), false);
+  assert.equal(v1.fencedReason.includes(fakePosixPath), false);
+  assert.equal(v1.conflict.detectedAt, undefined, 'must pass NaN so omitted detectedAt is never fabricated');
+  assert.equal(v1.conflict.extraSecretField, undefined);
+  assert.equal(v1.conflict.reason.includes('BEGIN PRIVATE KEY'), false);
+  assert.equal(v1.conflict.reason.includes(syntheticSlackToken), false);
+  assert.equal(v1.conflict.source.includes(fakePosixPath), false);
+  assert.deepEqual(v1.conflict, v2.conflict, 'repeated validation must stay deterministic');
+
+  for (const badConflict of [{}, [], 'text', 42, null]) {
+    const res = headersMod.validateStateHeaderPayload(
+      { centerNodeId, controlEpoch: 5, clusterRole: 'fenced_standby', conflict: badConflict },
+      { cleanCenterNodeId: centerNodeId, currentControlEpoch: 5 }
+    );
+    assert.equal(res.conflict, null, `expected null conflict for ${JSON.stringify(badConflict)}`);
+  }
+  for (const badTs of [0, -100, NaN, Infinity, -Infinity, '1798626000000', null, false]) {
+    const res = headersMod.validateStateHeaderPayload(
+      { centerNodeId, controlEpoch: 5, clusterRole: 'fenced_standby', fencedAt: badTs },
+      { cleanCenterNodeId: centerNodeId, currentControlEpoch: 5 }
+    );
+    assert.equal(res.fencedAt, null, `expected null fencedAt for ${String(badTs)}`);
+  }
+
+  // 7. applyValidatedStateHeader: fenced update, partial omitted preservation, explicit nulls, and center recovery reset
+  const st = headersMod.createInitialClientState(centerNodeId);
+  headersMod.applyValidatedStateHeader(st, v1);
+  assert.equal(st.clusterRole, 'fenced_standby');
+  assert.equal(st.maxKnownEpoch, 8);
+  assert.ok(st.fencedReason.includes('HIGHER_EPOCH'));
+  assert.ok(st.conflict && st.conflict.remoteEpoch === 8);
+  assert.equal(st.fencedAt, 1798626000000);
+
+  // Pre-check error must NOT contaminate state
+  assert.throws(() => {
+    const h = headersMod.validateStateHeaderPayload(
+      { centerNodeId: 'node:0000111122223333', controlEpoch: 9, clusterRole: 'center', maxKnownEpoch: 9 },
+      { cleanCenterNodeId: centerNodeId, currentControlEpoch: st.controlEpoch }
+    );
+    headersMod.applyValidatedStateHeader(st, h);
+  }, (err) => err?.code === 'CENTER_NODE_MISMATCH');
+  assert.equal(st.clusterRole, 'fenced_standby');
+  assert.equal(st.maxKnownEpoch, 8);
+
+  // Omitted clusterRole (partial mutation response) must NEVER clear or overwrite existing 5 guard fields
+  const partialHeader = headersMod.validateStateHeaderPayload(
+    { centerNodeId, controlEpoch: 5, fencedReason: '', conflict: null, fencedAt: null, maxKnownEpoch: 5 },
+    { cleanCenterNodeId: centerNodeId, currentControlEpoch: 5 }
+  );
+  headersMod.applyValidatedStateHeader(st, partialHeader);
+  assert.equal(st.clusterRole, 'fenced_standby');
+  assert.equal(st.maxKnownEpoch, 8);
+  assert.ok(st.fencedReason.includes('HIGHER_EPOCH'));
+  assert.ok(st.conflict !== null);
+  assert.equal(st.fencedAt, 1798626000000);
+
+  // Non-center response with explicit nulls clears those fields and floors maxKnownEpoch >= controlEpoch
+  const fencedLower = headersMod.validateStateHeaderPayload(
+    { centerNodeId, controlEpoch: 6, clusterRole: 'split_brain_conflict', maxKnownEpoch: 3, fencedReason: '', conflict: null, fencedAt: null },
+    { cleanCenterNodeId: centerNodeId, currentControlEpoch: 5 }
+  );
+  headersMod.applyValidatedStateHeader(st, fencedLower);
+  assert.equal(st.clusterRole, 'split_brain_conflict');
+  assert.equal(st.maxKnownEpoch, 6, 'maxKnownEpoch must not drop below controlEpoch');
+  assert.equal(st.fencedReason, '');
+  assert.equal(st.conflict, null);
+  assert.equal(st.fencedAt, null);
+
+  // Same-epoch recovery to 'center' MUST reset maxKnownEpoch (not Math.max with old high value 10)
+  st.clusterRole = 'fenced_standby';
+  st.maxKnownEpoch = 10;
+  st.fencedReason = 'HIGHER_EPOCH';
+  st.conflict = { reason: 'HIGHER_EPOCH', localEpoch: 6, remoteEpoch: 10 };
+  st.fencedAt = 1798626000000;
+  const sameEpochRecovery = headersMod.validateStateHeaderPayload(
+    { centerNodeId, controlEpoch: 6, clusterRole: 'center', maxKnownEpoch: 6, fencedReason: 'STALE', conflict: { reason: 'STALE' }, fencedAt: 999 },
+    { cleanCenterNodeId: centerNodeId, currentControlEpoch: 6 }
+  );
+  headersMod.applyValidatedStateHeader(st, sameEpochRecovery);
+  assert.equal(st.clusterRole, 'center');
+  assert.equal(st.maxKnownEpoch, 6, 'same-epoch recovery must unlock maxKnownEpoch from old 10 back to 6');
+  assert.equal(st.fencedReason, '');
+  assert.equal(st.conflict, null);
+  assert.equal(st.fencedAt, null);
+
+  // Recovery with omitted maxKnownEpoch resets to srvEpoch
+  st.clusterRole = 'fenced_standby';
+  st.maxKnownEpoch = 12;
+  const omittedMaxRecovery = headersMod.validateStateHeaderPayload(
+    { centerNodeId, controlEpoch: 6, clusterRole: 'center' },
+    { cleanCenterNodeId: centerNodeId, currentControlEpoch: 6 }
+  );
+  headersMod.applyValidatedStateHeader(st, omittedMaxRecovery);
+  assert.equal(st.maxKnownEpoch, 6);
+
+  // 8. validateHealthPayload must not project unauthenticated clusterRole/maxKnownEpoch/conflict/fencedAt
+  const healthRes = headersMod.validateHealthPayload(
+    { status: 200, body: { ok: true, centerNodeId, controlEpoch: 6, clusterRole: 'fenced_standby', maxKnownEpoch: 99, conflict: { reason: 'FAKE' }, fencedAt: 123 } },
+    { cleanCenterNodeId: centerNodeId, currentControlEpoch: 6, activeEpoch: 6 }
+  );
+  assert.equal(healthRes.nextActiveEpoch, 6);
+  assert.equal('clusterRole' in healthRes, false);
+
+  // 9. consumeSseStream returns { needsResync, resyncData }
+  const resyncStream = new PassThrough();
+  const resyncPromise = stateMod.consumeSseStream({
+    handle: { stream: resyncStream, destroy: () => resyncStream.destroy() },
+    getControlEpoch: () => 5,
+    isAlive: () => true,
+    onSeq: () => {},
+    onEvent: async () => {},
+  });
+  resyncStream.write('event: resync\ndata: {"reason":"control_fenced","latestSeq":7,"controlEpoch":5}\n\n');
+  const resyncResult = await resyncPromise;
+  assert.equal(resyncResult.needsResync, true);
+  assert.deepEqual(resyncResult.resyncData, { reason: 'control_fenced', latestSeq: 7, controlEpoch: 5 });
+
+  const cleanStream = new PassThrough();
+  const cleanPromise = stateMod.consumeSseStream({
+    handle: { stream: cleanStream, destroy: () => cleanStream.destroy() },
+    getControlEpoch: () => 5,
+    isAlive: () => true,
+    onSeq: () => {},
+    onEvent: async () => {},
+  });
+  cleanStream.end(': keepalive\n\n');
+  const cleanResult = await cleanPromise;
+  assert.equal(cleanResult.needsResync, false);
+  assert.equal(cleanResult.resyncData ?? null, null);
+
+  // 10. buildClientSnapshotState shallow-clones state.conflict
+  const internalState = { ...headersMod.createInitialClientState(centerNodeId), conflict: { reason: 'HIGHER_EPOCH', remoteEpoch: 9 } };
+  const snap = stateMod.buildClientSnapshotState({
+    state: internalState,
+    directory: stateMod.createInitialDirectoryState(),
+    scope: null,
+    activeScopeKey: '',
+  });
+  assert.notEqual(snap.conflict, internalState.conflict, 'snapshot conflict must be shallow-cloned');
+  snap.conflict.reason = 'MUTATED';
+  assert.equal(internalState.conflict.reason, 'HIGHER_EPOCH');
+  void t;
+});
+
+test('issue #376 control-client: fenced resync backoff (SSE initial, mid-stream kick, poll), same-epoch recovery, guard invalidation transitions, enterOffline & stop cancellation', async (t) => {
+  const mods = await loadClusterModules();
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-376-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-376-client-'));
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center.privKeyPem,
+    pubKeyPem: center.pubKeyPem,
+    nodeId: center.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+
+  let serverGuard = {
+    controlEpoch: 5,
+    clusterRole: 'fenced_standby',
+    maxKnownEpoch: 8,
+    fencedReason: 'HIGHER_EPOCH',
+    conflict: { reason: 'HIGHER_EPOCH', localEpoch: 5, remoteEpoch: 8, detectedAt: 1798626000000 },
+    fencedAt: 1798626000000,
+  };
+  let heartbeatStatus = 200;
+  let pollResyncPending = false;
+  let openSseRes = null;
+  let requestLog = [];
+  const server = https.createServer({ key: center.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    requestLog.push(`${req.method} ${url.pathname}${url.searchParams.get('mode') ? `?mode=${url.searchParams.get('mode')}` : ''}`);
+    if (url.pathname === '/v1/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: serverGuard.controlEpoch }));
+      return;
+    }
+    if (url.pathname === '/v1/clients/heartbeat') {
+      res.writeHead(heartbeatStatus, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(
+        heartbeatStatus === 200
+          ? { ok: true, proto: 1, runtime: { nodeId: client.nodeId, hostId: 'custom.376' } }
+          : { ok: false, code: 'HEARTBEAT_FAILED', error: 'simulated heartbeat failure' }
+      ));
+      return;
+    }
+    if (url.pathname === '/v1/state') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        proto: 1,
+        centerNodeId: center.nodeId,
+        controlEpoch: serverGuard.controlEpoch,
+        saltEpoch: 1,
+        instanceBootId: 'boot-376',
+        hostRuntimes: [],
+        directoryHash: 'hash-376',
+        configuredScopeKeys: [],
+        repos: [],
+        scope: null,
+        clusterRole: serverGuard.clusterRole,
+        maxKnownEpoch: serverGuard.maxKnownEpoch,
+        fencedReason: serverGuard.fencedReason,
+        conflict: serverGuard.conflict,
+        fencedAt: serverGuard.fencedAt,
+      }));
+      return;
+    }
+    if (url.pathname === '/v1/events') {
+      const mode = url.searchParams.get('mode');
+      if (mode === 'poll') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (pollResyncPending) {
+          pollResyncPending = false;
+          res.end(JSON.stringify({ ok: true, resync: true, reason: serverGuard.clusterRole, latestSeq: 4, controlEpoch: serverGuard.controlEpoch, events: [] }));
+        } else {
+          res.end(JSON.stringify({ ok: true, resync: false, latestSeq: 4, events: [] }));
+        }
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (serverGuard.clusterRole !== 'center') {
+        res.write(`event: resync\ndata: ${JSON.stringify({ reason: serverGuard.clusterRole, latestSeq: 2, controlEpoch: serverGuard.controlEpoch })}\n\n`);
+        res.end();
+        return;
+      }
+      openSseRes = res;
+      res.write(': ok\n\n');
+      req.on('close', () => { if (openSseRes === res) openSseRes = null; });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `https://127.0.0.1:${server.address().port}`;
+  t.after(() => {
+    openSseRes?.end?.();
+    server.closeAllConnections?.();
+    return new Promise((resolve) => server.close(() => resolve()));
+  });
+
+  // Scenario A: SSE initial fenced resync -> 1000 -> 2000 -> 5000 -> 15000 backoff, transition-only invalidation, conflict clone, same-epoch recovery
+  const schedA = createFakeScheduler();
+  const guardInvalidationsA = [];
+  const resyncEventsA = [];
+  const ccA = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.376'),
+    eventMode: 'sse',
+    heartbeatIntervalMs: 30_000,
+    scheduleFn: schedA.scheduleFn,
+    clearScheduleFn: schedA.clearScheduleFn,
+    randomFn: () => 0.5,
+    onStateInvalidated: (evt) => {
+      if (evt?.type === 'cluster_guard') guardInvalidationsA.push(evt);
+    },
+  });
+  t.after(() => ccA.stop());
+  ccA.subscribeEvents((evt) => { if (evt?.type === 'resync') resyncEventsA.push(evt); });
+
+  const findPendingBackoff = (sched) => sched.timers.find((x) => !x.cancelled && !x.fired && x.delayMs < 30_000);
+  await ccA.start();
+  await waitForCondition(() => Boolean(findPendingBackoff(schedA)));
+  assert.equal(ccA.getState().clusterRole, 'fenced_standby');
+  assert.equal(ccA.getState().maxKnownEpoch, 8);
+  assert.equal(ccA.getState().fencedReason, 'HIGHER_EPOCH');
+  assert.equal(ccA.getState().fencedAt, 1798626000000);
+  assert.equal(resyncEventsA.length, 0, 'fenced resync must NOT wake event listeners with resync');
+  assert.equal(guardInvalidationsA.length, 1, 'center -> fenced_standby must emit 1 cluster_guard invalidation');
+  assert.deepEqual(guardInvalidationsA[0], { type: 'cluster_guard', scopeKey: '' });
+
+  // Mutating getState().conflict must not pollute internal state
+  const snapA = ccA.getState();
+  snapA.conflict.reason = 'MUTATED';
+  assert.equal(ccA.getState().conflict.reason, 'HIGHER_EPOCH');
+
+  const delaysSeen = [];
+  const waitAndFlushBackoff = async (expectedDelay) => {
+    const tmr = await waitForCondition(() => findPendingBackoff(schedA));
+    assert.equal(tmr.delayMs, expectedDelay, `expected fenced backoff delay ${expectedDelay}ms`);
+    delaysSeen.push(tmr.delayMs);
+    requestLog = [];
+    tmr.fired = true;
+    await tmr.fn();
+  };
+
+  await waitAndFlushBackoff(1000);
+  assert.equal(requestLog.includes('GET /v1/health'), true, 'waking from fenced backoff must verify /v1/health');
+  assert.equal(requestLog.includes('GET /v1/state'), true, 'waking from fenced backoff must pull /v1/state');
+  assert.equal(guardInvalidationsA.length, 1, 'identical fenced_standby pull must NOT spam cluster_guard invalidation');
+  assert.equal(resyncEventsA.length, 0);
+
+  // Switch to split_brain_conflict -> emits transition invalidation
+  serverGuard = {
+    controlEpoch: 5,
+    clusterRole: 'split_brain_conflict',
+    maxKnownEpoch: 9,
+    fencedReason: 'SPLIT_BRAIN_CONFLICT',
+    conflict: { reason: 'SPLIT_BRAIN_CONFLICT', localEpoch: 5, remoteEpoch: 5, detectedAt: 1798626001000 },
+    fencedAt: 1798626001000,
+  };
+  await waitAndFlushBackoff(2000);
+  assert.equal(ccA.getState().clusterRole, 'split_brain_conflict');
+  assert.equal(guardInvalidationsA.length, 2, 'fenced_standby -> split_brain_conflict must emit cluster_guard invalidation');
+  assert.equal(resyncEventsA.length, 0);
+
+  await waitAndFlushBackoff(5000);
+  assert.equal(resyncEventsA.length, 0);
+
+  // Recover at the SAME controlEpoch=5 -> waking must call /v1/health + /v1/state and unlock maxKnownEpoch back to 5
+  serverGuard = { controlEpoch: 5, clusterRole: 'center', maxKnownEpoch: 5, fencedReason: '', conflict: null, fencedAt: null };
+  await waitAndFlushBackoff(15000);
+  assert.deepEqual(delaysSeen, [1000, 2000, 5000, 15000]);
+  await waitForCondition(() => ccA.getState().clusterRole === 'center' && resyncEventsA.length === 1);
+  assert.equal(ccA.getState().maxKnownEpoch, 5);
+  assert.equal(ccA.getState().fencedReason, '');
+  assert.equal(ccA.getState().conflict, null);
+  assert.equal(ccA.getState().fencedAt, null);
+  assert.equal(guardInvalidationsA.length, 3, 'split_brain_conflict -> center must emit cluster_guard invalidation');
+
+  // Scenario B: Mid-stream kick (`control_fenced`) resets backoff to 1000ms, enterOffline cancels timer and preserves 5 guard fields
+  await waitForCondition(() => Boolean(openSseRes));
+  serverGuard = {
+    controlEpoch: 5,
+    clusterRole: 'fenced_standby',
+    maxKnownEpoch: 9,
+    fencedReason: 'HIGHER_EPOCH',
+    conflict: { reason: 'HIGHER_EPOCH', localEpoch: 5, remoteEpoch: 9, detectedAt: 1798626002000 },
+    fencedAt: 1798626002000,
+  };
+  openSseRes.write(`event: resync\ndata: ${JSON.stringify({ reason: 'control_fenced', latestSeq: 3, controlEpoch: 5 })}\n\n`);
+  openSseRes.end();
+  const midBackoff = await waitForCondition(() => findPendingBackoff(schedA));
+  assert.equal(midBackoff.delayMs, 1000, 'fencedBackoffAttempt must reset to 0 after recovery');
+  assert.equal(ccA.getState().clusterRole, 'fenced_standby');
+  assert.equal(ccA.getState().maxKnownEpoch, 9);
+  assert.equal(resyncEventsA.length, 1, 'mid-stream control_fenced must NOT emit resync while fenced');
+
+  // Trigger enterOffline via heartbeat failure while fenced backoff timer is pending
+  heartbeatStatus = 500;
+  const hbTimer = schedA.timers.find((x) => !x.cancelled && !x.fired && x.delayMs === 30_000);
+  assert.ok(hbTimer, 'expected pending heartbeat timer');
+  hbTimer.fired = true;
+  await hbTimer.fn();
+  assert.equal(midBackoff.cancelled, true, 'enterOffline must cancel pending fenced backoff timer');
+  assert.equal(ccA.getState().connectionState, 'control_offline');
+  assert.equal(ccA.getState().clusterRole, 'fenced_standby', 'enterOffline must preserve last-known clusterRole');
+  assert.equal(ccA.getState().maxKnownEpoch, 9);
+  assert.equal(ccA.getState().fencedReason, 'HIGHER_EPOCH');
+  assert.equal(ccA.getState().fencedAt, 1798626002000);
+  assert.ok(ccA.getState().conflict && ccA.getState().conflict.remoteEpoch === 9);
+  ccA.stop();
+
+  // Scenario C: Poll mode fenced resync + stop() cancellation
+  heartbeatStatus = 200;
+  serverGuard = {
+    controlEpoch: 5,
+    clusterRole: 'fenced_standby',
+    maxKnownEpoch: 11,
+    fencedReason: 'HIGHER_EPOCH',
+    conflict: { reason: 'HIGHER_EPOCH', localEpoch: 5, remoteEpoch: 11 },
+    fencedAt: 1798626003000,
+  };
+  pollResyncPending = true;
+  const schedC = createFakeScheduler();
+  const resyncEventsC = [];
+  const ccC = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.376'),
+    eventMode: 'poll',
+    pollTimeoutMs: 0,
+    heartbeatIntervalMs: 30_000,
+    scheduleFn: schedC.scheduleFn,
+    clearScheduleFn: schedC.clearScheduleFn,
+    randomFn: () => 0.5,
+  });
+  t.after(() => ccC.stop());
+  ccC.subscribeEvents((evt) => { if (evt?.type === 'resync') resyncEventsC.push(evt); });
+
+  await ccC.start();
+  const pollBackoff = await waitForCondition(() => findPendingBackoff(schedC));
+  assert.equal(pollBackoff.delayMs, 1000);
+  assert.equal(ccC.getState().clusterRole, 'fenced_standby');
+  assert.equal(ccC.getState().maxKnownEpoch, 11);
+  assert.equal(resyncEventsC.length, 0);
+
+  requestLog = [];
+  ccC.stop();
+  assert.equal(pollBackoff.cancelled, true, 'stop() must cancel pending fenced backoff timer');
+  assert.equal(requestLog.length, 0);
+});
+
+test('issue #376 thin-client-runtime: buildOfflineCachedScopeState preserves newer baseState guard fields in both directions', async (t) => {
+  const mods = await loadClusterModules();
+  const runtimeMod = await import(urlFor('src/server/thin-client-runtime.mjs'));
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  const prevDisableRemote = process.env.GTD_DISABLE_REMOTE_DISPATCH;
+  const dataDir = makeTmpDir(t, 'gtd-376-rt-data-');
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-376-rt-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(dataDir);
+  void client;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dataDir;
+  process.env.GTD_DISABLE_REMOTE_DISPATCH = '1';
+  t.after(async () => {
+    await runtimeMod.detachActiveThinClient();
+    runtimeMod.invalidateScopeSnapshotCache('');
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    if (prevDisableRemote === undefined) delete process.env.GTD_DISABLE_REMOTE_DISPATCH;
+    else process.env.GTD_DISABLE_REMOTE_DISPATCH = prevDisableRemote;
+  });
+
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center.privKeyPem,
+    pubKeyPem: center.pubKeyPem,
+    nodeId: center.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  let baseGuard = {
+    controlEpoch: 6,
+    clusterRole: 'center',
+    maxKnownEpoch: 6,
+    fencedReason: '',
+    conflict: null,
+    fencedAt: null,
+  };
+  let openSseRes = null;
+  const mockSrv = https.createServer({ key: center.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    if (url.pathname === '/v1/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: baseGuard.controlEpoch }));
+      return;
+    }
+    if (url.pathname === '/v1/clients/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, runtime: { nodeId: 'node:peer', hostId: 'custom.376' } }));
+      return;
+    }
+    if (url.pathname === '/v1/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      openSseRes = res;
+      res.write(': ok\n\n');
+      req.on('close', () => { if (openSseRes === res) openSseRes = null; });
+      return;
+    }
+    if (url.pathname === '/v1/state') {
+      if (url.searchParams.get('scopeKey')) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'STATE_SYNC_FAILED', error: 'forced scope failure' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        proto: 1,
+        centerNodeId: center.nodeId,
+        controlEpoch: baseGuard.controlEpoch,
+        saltEpoch: 1,
+        instanceBootId: 'boot-376-rt',
+        hostRuntimes: [],
+        directoryHash: 'dir-376',
+        configuredScopeKeys: [SCOPE_A],
+        repos: [{ id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true }],
+        scope: null,
+        clusterRole: baseGuard.clusterRole,
+        maxKnownEpoch: baseGuard.maxKnownEpoch,
+        fencedReason: baseGuard.fencedReason,
+        conflict: baseGuard.conflict,
+        fencedAt: baseGuard.fencedAt,
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `https://127.0.0.1:${mockSrv.address().port}`;
+  t.after(() => {
+    openSseRes?.end?.();
+    mockSrv.closeAllConnections?.();
+    return new Promise((resolve) => mockSrv.close(() => resolve()));
+  });
+
+  const cfg = {
+    version: 3,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+  };
+  const adapter = makeCustomHostAdapter('custom.376');
+
+  // Initialize activeThinClient for cfg first so subsequent commitThinClientScopeSnapshot is not wiped by detachActiveThinClient().
+  await runtimeMod.resolveThinClientState(cfg, { hostAdapter: adapter });
+  await waitForCondition(() => Boolean(openSseRes));
+
+  // Direction 1: fenced cache + recovered center baseState -> MUST NOT resurrect stale fenced guard fields
+  runtimeMod.commitThinClientScopeSnapshot(SCOPE_A, {
+    activeScopeKey: SCOPE_A,
+    scopeKey: SCOPE_A,
+    scope: { scopeKey: SCOPE_A, subscriptions: [], tasks: [{ number: 42 }] },
+    tasks: [{ number: 42 }],
+    lastSyncedAt: 1000,
+    controlEpoch: 5,
+    clusterRole: 'fenced_standby',
+    maxKnownEpoch: 8,
+    fencedReason: 'HIGHER_EPOCH',
+    conflict: { reason: 'HIGHER_EPOCH', localEpoch: 5, remoteEpoch: 8 },
+    fencedAt: 1798626000000,
+  });
+  const res1 = await runtimeMod.resolveThinClientState(cfg, { scopeKey: SCOPE_A, hostAdapter: adapter });
+  assert.equal(res1.connectionState, 'control_offline');
+  assert.deepEqual(res1.tasks, [{ number: 42 }], 'must still retain cached scope tasks');
+  assert.equal(res1.controlEpoch, 6);
+  assert.equal(res1.clusterRole, 'center', 'recovered baseState must override stale fenced cache');
+  assert.equal(res1.maxKnownEpoch, 6);
+  assert.equal(res1.fencedReason, '');
+  assert.equal(res1.conflict, null);
+  assert.equal(res1.fencedAt, null);
+
+  // Direction 2: recovered center cache + newer fenced baseState -> MUST NOT mask new fenced guard fields
+  baseGuard = {
+    controlEpoch: 7,
+    clusterRole: 'fenced_standby',
+    maxKnownEpoch: 9,
+    fencedReason: 'HIGHER_EPOCH',
+    conflict: { reason: 'HIGHER_EPOCH', localEpoch: 7, remoteEpoch: 9 },
+    fencedAt: 1798626111000,
+  };
+  openSseRes.write(`event: resync\ndata: ${JSON.stringify({ reason: 'control_fenced', latestSeq: 2, controlEpoch: 7 })}\n\n`);
+  openSseRes.end();
+  await waitForCondition(() => runtimeMod.getActiveThinClient()?.getState()?.clusterRole === 'fenced_standby');
+  runtimeMod.commitThinClientScopeSnapshot(SCOPE_A, {
+    activeScopeKey: SCOPE_A,
+    scopeKey: SCOPE_A,
+    scope: { scopeKey: SCOPE_A, subscriptions: [], tasks: [{ number: 77 }] },
+    tasks: [{ number: 77 }],
+    lastSyncedAt: 2000,
+    controlEpoch: 6,
+    clusterRole: 'center',
+    maxKnownEpoch: 6,
+    fencedReason: '',
+    conflict: null,
+    fencedAt: null,
+  });
+  const res2 = await runtimeMod.resolveThinClientState(cfg, { scopeKey: SCOPE_A, hostAdapter: adapter });
+  assert.equal(res2.connectionState, 'control_offline');
+  assert.deepEqual(res2.tasks, [{ number: 77 }]);
+  assert.equal(res2.controlEpoch, 7);
+  assert.equal(res2.clusterRole, 'fenced_standby', 'fenced baseState must override stale center cache');
+  assert.equal(res2.maxKnownEpoch, 9);
+  assert.equal(res2.fencedReason, 'HIGHER_EPOCH');
+  assert.deepEqual(res2.conflict, { reason: 'HIGHER_EPOCH', localEpoch: 7, remoteEpoch: 9 });
+  assert.equal(res2.fencedAt, 1798626111000);
+});
