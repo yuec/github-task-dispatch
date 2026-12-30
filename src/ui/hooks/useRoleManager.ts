@@ -1,10 +1,13 @@
 import * as React from 'react';
 import type { AppState, RepoLabelInfo, SubscriptionConfig } from '@/types';
-import { parseScopeKeyUi, resolveEntryScopeKey } from '@/lib/scope';
+import { isStaleBusinessReceipt, isUiWriteLocked, parseScopeKeyUi, resolveEntryScopeKey } from '@/lib/scope';
 import { isControlWritePending, WAVE2_READONLY_HINT } from '@/lib/utils';
 
 export interface UseRoleManagerParams {
   state: AppState | null;
+  stateRef?: React.MutableRefObject<AppState | null>;
+  stateEpochRef?: React.MutableRefObject<number>;
+  writeLockEpochRef?: React.MutableRefObject<number>;
   activeScopeKey?: string;
   activeRepo: string;
   activeSubs: SubscriptionConfig[];
@@ -21,6 +24,9 @@ export interface UseRoleManagerParams {
 
 export function useRoleManager({
   state,
+  stateRef,
+  stateEpochRef,
+  writeLockEpochRef,
   activeScopeKey = '',
   activeRepo,
   activeSubs,
@@ -40,6 +46,35 @@ export function useRoleManager({
 
   const setErrorMsgRef = React.useRef(setErrorMsg);
   setErrorMsgRef.current = setErrorMsg;
+  const latestStateRef = React.useRef<AppState | null>(state);
+  latestStateRef.current = state;
+  const getLatestState = React.useCallback(
+    () => stateRef?.current ?? latestStateRef.current,
+    [stateRef]
+  );
+  const isWriteLockedNow = React.useCallback(
+    () => isUiWriteLocked(getLatestState()),
+    [getLatestState]
+  );
+  const getWriteLockEpoch = React.useCallback(
+    () => writeLockEpochRef?.current ?? 0,
+    [writeLockEpochRef]
+  );
+  const beginWriteGuard = React.useCallback(() => {
+    const startWriteLockEpoch = getWriteLockEpoch();
+    const startStateEpoch = stateEpochRef?.current;
+    const wasWriteLockedAtStart = isWriteLockedNow();
+    return (incomingState?: AppState | null) =>
+      isStaleBusinessReceipt({
+        startWriteLockEpoch,
+        currentWriteLockEpoch: getWriteLockEpoch(),
+        startStateEpoch,
+        currentStateEpoch: stateEpochRef?.current,
+        wasWriteLockedAtStart,
+        latestState: getLatestState(),
+        incomingState,
+      });
+  }, [getLatestState, getWriteLockEpoch, isWriteLockedNow, stateEpochRef]);
 
   const detailSub = React.useMemo(() => {
     if (newRoleDraft) return newRoleDraft;
@@ -104,6 +139,8 @@ export function useRoleManager({
 
   const handleSaveSub = React.useCallback(
     async (sub: SubscriptionConfig, opts?: { syncMissingLabels?: boolean }) => {
+      if (isWriteLockedNow()) return;
+      const isStaleReceipt = beginWriteGuard();
       setErrorMsgRef.current('');
       const opId = beginBusy('保存角色...');
       try {
@@ -114,6 +151,7 @@ export function useRoleManager({
             ? { syncMissingLabels: opts.syncMissingLabels }
             : {}),
         });
+        if (isStaleReceipt(res?.state)) return;
         if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
@@ -123,6 +161,7 @@ export function useRoleManager({
         }
         const nextState = res?.state as AppState | undefined;
         if (nextState) applyNextState(nextState);
+        if (isWriteLockedNow()) return;
         const subScope = resolveEntryScopeKey(sub) || activeScopeKey;
         const created = !sub.id
           ? (nextState?.config?.subscriptions || []).find((s) => !prevIds.has(s.id)) ||
@@ -169,6 +208,7 @@ export function useRoleManager({
           toast({ title: '角色设置已保存', description: sub.name });
         }
       } catch (err: any) {
+        if (isStaleReceipt()) return;
         const msg = err?.message || '保存角色设置失败';
         toast({ variant: 'destructive', title: '保存失败', description: msg });
         throw err;
@@ -176,7 +216,7 @@ export function useRoleManager({
         endBusy(opId);
       }
     },
-    [state, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [isWriteLockedNow, beginWriteGuard, state, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const loadRepoLabels = React.useCallback(
@@ -212,7 +252,8 @@ export function useRoleManager({
   }, [detailSub?.repo, detailSub?.scopeKey, detailTab, loadRepoLabels]);
 
   const handleSyncFactoryDrift = React.useCallback(async () => {
-    if (!activeRepo) return;
+    if (!activeRepo || isWriteLockedNow()) return;
+    const isStaleReceipt = beginWriteGuard();
     setSyncingFactoryDrift(true);
     setErrorMsgRef.current('');
     try {
@@ -221,6 +262,7 @@ export function useRoleManager({
         ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
         syncMissingLabels: true,
       });
+      if (isStaleReceipt(res?.state)) return;
       if (isControlWritePending(res)) {
         toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
         return;
@@ -229,6 +271,7 @@ export function useRoleManager({
         throw new Error(res?.error || res?.message || '同步 Factory 配置失败');
       }
       if (res?.state) applyNextState(res.state as AppState);
+      if (isWriteLockedNow()) return;
       const createdLabels: string[] = Array.isArray(res?.labelSyncResult?.created)
         ? res.labelSyncResult.created
         : [];
@@ -245,37 +288,43 @@ export function useRoleManager({
         void loadRepoLabels(activeScopeKey || activeRepo, true);
       }
     } catch (err: any) {
+      if (isStaleReceipt()) return;
       const msg = err?.message || '同步 Factory 配置失败';
       setErrorMsgRef.current(msg);
       toast({ variant: 'destructive', title: '同步失败', description: msg });
     } finally {
       setSyncingFactoryDrift(false);
     }
-  }, [activeRepo, activeScopeKey, callUiTool, applyNextState, toast, loadRepoLabels]);
+  }, [isWriteLockedNow, beginWriteGuard, activeRepo, activeScopeKey, callUiTool, applyNextState, toast, loadRepoLabels]);
 
   const handleDismissFactoryDrift = React.useCallback(
     async (hash = '') => {
-      if (!activeRepo) return;
+      if (!activeRepo || isWriteLockedNow()) return;
+      const isStaleReceipt = beginWriteGuard();
       try {
         const res = await callUiTool('ui_dismiss_factory_drift', {
           repo: activeRepo,
           ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
           hash,
         });
+        if (isStaleReceipt(res?.state)) return;
         if (res?.state) applyNextState(res.state as AppState);
       } catch {
         // non-fatal
       }
     },
-    [activeRepo, activeScopeKey, callUiTool, applyNextState]
+    [isWriteLockedNow, beginWriteGuard, activeRepo, activeScopeKey, callUiTool, applyNextState]
   );
 
   const handleDeleteSub = React.useCallback(
     async (subscriptionId: string) => {
+      if (isWriteLockedNow()) return;
+      const isStaleReceipt = beginWriteGuard();
       setErrorMsgRef.current('');
       const opId = beginBusy('删除中...');
       try {
         const res = await callUiTool('ui_delete_subscription', { subscriptionId });
+        if (isStaleReceipt(res?.state)) return;
         if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
@@ -284,10 +333,12 @@ export function useRoleManager({
           throw new Error(res?.error || res?.message || '删除角色失败');
         }
         if (res?.state) applyNextState(res.state as AppState);
+        if (isWriteLockedNow()) return;
         setNewRoleDraft(null);
         setDetailSubId('');
         toast('已移除角色订阅');
       } catch (err: any) {
+        if (isStaleReceipt()) return;
         const msg = err?.message || '删除角色失败';
         toast({ variant: 'destructive', title: '删除失败', description: msg });
         throw err;
@@ -295,7 +346,7 @@ export function useRoleManager({
         endBusy(opId);
       }
     },
-    [beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [isWriteLockedNow, beginWriteGuard, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleReleaseSlot = React.useCallback(
@@ -306,6 +357,8 @@ export function useRoleManager({
       memberId?: string;
       slot?: string;
     }) => {
+      if (isWriteLockedNow()) return;
+      const isStaleReceipt = beginWriteGuard();
       setErrorMsgRef.current('');
       const opId = beginBusy('释放中...');
       try {
@@ -320,6 +373,7 @@ export function useRoleManager({
               ? { ...args, scopeKey: activeScopeKey }
               : args;
         const res = await callUiTool('ui_release_slot', payload);
+        if (isStaleReceipt(res?.state)) return;
         if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
@@ -328,8 +382,10 @@ export function useRoleManager({
           throw new Error(res?.error || res?.message || '释放槽位失败');
         }
         if (res?.state) applyNextState(res.state as AppState);
+        if (isWriteLockedNow()) return;
         toast('已释放槽位占用');
       } catch (err: any) {
+        if (isStaleReceipt()) return;
         const msg = err?.message || '释放槽位失败';
         setErrorMsgRef.current(msg);
         toast({ variant: 'destructive', title: '操作失败', description: msg });
@@ -337,7 +393,7 @@ export function useRoleManager({
         endBusy(opId);
       }
     },
-    [activeRepo, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [isWriteLockedNow, beginWriteGuard, activeRepo, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleRetryChannelInbox = React.useCallback(
@@ -347,6 +403,8 @@ export function useRoleManager({
       subscriptionIds?: string[];
       repo?: string;
     }) => {
+      if (isWriteLockedNow()) return;
+      const isStaleReceipt = beginWriteGuard();
       setErrorMsgRef.current('');
       const opId = beginBusy('重试投递...');
       try {
@@ -363,6 +421,7 @@ export function useRoleManager({
               }
             : args;
         const res = await callUiTool('ui_channel_retry_inbox', payload);
+        if (isStaleReceipt(res?.state)) return;
         if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
@@ -371,6 +430,7 @@ export function useRoleManager({
           throw new Error(res?.error || res?.message || '重试外部渠道消息失败');
         }
         if (res?.state) applyNextState(res.state as AppState);
+        if (isWriteLockedNow()) return;
         const dr = res?.drainResult;
         const drainFailed = Number(dr?.failedCount || 0) > 0 || Boolean(dr?.error);
         const waitingTarget = Number(dr?.waitingTargetCount || 0) > 0;
@@ -406,6 +466,7 @@ export function useRoleManager({
           toast('已重新入队投递');
         }
       } catch (err: any) {
+        if (isStaleReceipt()) return;
         const msg = err?.message || '重试外部渠道消息失败';
         setErrorMsgRef.current(msg);
         toast({ variant: 'destructive', title: '重试失败', description: msg });
@@ -413,14 +474,17 @@ export function useRoleManager({
         endBusy(opId);
       }
     },
-    [activeRepo, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [isWriteLockedNow, beginWriteGuard, activeRepo, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleDismissChannelInbox = React.useCallback(
     async (id: number) => {
+      if (isWriteLockedNow()) return;
+      const isStaleReceipt = beginWriteGuard();
       setErrorMsgRef.current('');
       try {
         const res = await callUiTool('ui_channel_dismiss_inbox', { id });
+        if (isStaleReceipt(res?.state)) return;
         if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
@@ -429,14 +493,16 @@ export function useRoleManager({
           throw new Error(res?.error || res?.message || '忽略告警失败');
         }
         if (res?.state) applyNextState(res.state as AppState);
+        if (isWriteLockedNow()) return;
         toast('已忽略该告警消息');
       } catch (err: any) {
+        if (isStaleReceipt()) return;
         const msg = err?.message || '忽略告警失败';
         setErrorMsgRef.current(msg);
         toast({ variant: 'destructive', title: '操作失败', description: msg });
       }
     },
-    [callUiTool, applyNextState, toast]
+    [isWriteLockedNow, beginWriteGuard, callUiTool, applyNextState, toast]
   );
 
   return {

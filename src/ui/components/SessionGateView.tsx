@@ -11,6 +11,7 @@ interface SessionGateViewProps {
   identifySlow?: boolean;
   canRecheck?: boolean;
   rechecking?: boolean;
+  readonly?: boolean;
   errorMsg?: string;
   onIdentify?: () => void;
   onRecheck?: () => void;
@@ -23,6 +24,7 @@ export function SessionGateView({
   identifySlow = false,
   canRecheck = false,
   rechecking = false,
+  readonly = false,
   errorMsg = '',
   onIdentify,
   onRecheck,
@@ -78,6 +80,7 @@ export function SessionGateView({
               <Button
                 type="button"
                 size="sm"
+                disabled={readonly}
                 onClick={onIdentify}
                 className="gap-1.5"
               >
@@ -102,6 +105,7 @@ export function SessionGateView({
             <Button
               type="button"
               size="sm"
+              disabled={readonly}
               onClick={onIdentify}
               className="gap-1.5"
             >

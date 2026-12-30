@@ -119,7 +119,12 @@ export function DeskMoreMenu({
               查看角色详情与设置
             </DropdownMenuItem>
             {onIdentify && (
-              <DropdownMenuItem disabled={identifying} onSelect={() => onIdentify()}>
+              <DropdownMenuItem
+                disabled={readonly || identifying}
+                onSelect={() => {
+                  if (!readonly && !identifying) onIdentify();
+                }}
+              >
                 {identifying ? '重新识别中...' : '重新识别本窗口'}
               </DropdownMenuItem>
             )}
@@ -129,7 +134,9 @@ export function DeskMoreMenu({
                 <DropdownMenuItem
                   className="text-destructive focus:text-destructive"
                   disabled={readonly || working}
-                  onSelect={() => onRequestUnbind(deskTarget, true)}
+                  onSelect={() => {
+                    if (!readonly) onRequestUnbind(deskTarget, true);
+                  }}
                 >
                   解除本窗口绑定
                 </DropdownMenuItem>
@@ -147,7 +154,9 @@ export function DeskMoreMenu({
                   <DropdownMenuItem
                     className="text-destructive focus:text-destructive"
                     disabled={readonly || working}
-                    onSelect={() => onRequestUnbind(deskTarget, false)}
+                    onSelect={() => {
+                      if (!readonly) onRequestUnbind(deskTarget, false);
+                    }}
                   >
                     解除绑定
                   </DropdownMenuItem>
@@ -160,14 +169,18 @@ export function DeskMoreMenu({
                   <>
                     <DropdownMenuItem
                       disabled={readonly || working}
-                      onSelect={() => onRequestSwitch(currentTarget, deskTarget)}
+                      onSelect={() => {
+                        if (!readonly) onRequestSwitch(currentTarget, deskTarget);
+                      }}
                     >
                       {`切换本窗口为 ${name}`}
                     </DropdownMenuItem>
                     {isUnbound && (
                       <DropdownMenuItem
                         disabled={readonly}
-                        onSelect={() => onOpenBindDialog(deskTarget)}
+                        onSelect={() => {
+                          if (!readonly) onOpenBindDialog(deskTarget);
+                        }}
                       >
                         绑定其他对话
                       </DropdownMenuItem>
@@ -177,14 +190,18 @@ export function DeskMoreMenu({
                   <>
                     <DropdownMenuItem
                       disabled={readonly || working}
-                      onSelect={() => onDirectBind(deskTarget)}
+                      onSelect={() => {
+                        if (!readonly && !working) onDirectBind(deskTarget);
+                      }}
                     >
                       {`绑定本窗口为 ${name}`}
                     </DropdownMenuItem>
                     {isUnbound && (
                       <DropdownMenuItem
                         disabled={readonly}
-                        onSelect={() => onOpenBindDialog(deskTarget)}
+                        onSelect={() => {
+                          if (!readonly) onOpenBindDialog(deskTarget);
+                        }}
                       >
                         绑定其他对话
                       </DropdownMenuItem>
@@ -193,7 +210,9 @@ export function DeskMoreMenu({
                 ) : (
                   <DropdownMenuItem
                     disabled={readonly}
-                    onSelect={() => onOpenBindDialog(deskTarget)}
+                    onSelect={() => {
+                      if (!readonly) onOpenBindDialog(deskTarget);
+                    }}
                   >
                     绑定其他对话
                   </DropdownMenuItem>
@@ -214,6 +233,7 @@ export function DeskMoreMenu({
 export function DeskConfirmDialogs({
   pendingSwitch,
   pendingUnbind,
+  disabled = false,
   conversationTitles,
   unbindContext,
   onClearSwitch,
@@ -223,6 +243,7 @@ export function DeskConfirmDialogs({
 }: {
   pendingSwitch: { from: BindWindowTarget; to: BindWindowTarget } | null;
   pendingUnbind: { target: BindWindowTarget; isThisWindow: boolean } | null;
+  disabled?: boolean;
   conversationTitles?: Record<string, string>;
   unbindContext?: UnbindConfirmContext;
   onClearSwitch: () => void;
@@ -251,8 +272,9 @@ export function DeskConfirmDialogs({
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
             <AlertDialogAction
+              disabled={disabled}
               onClick={() => {
-                if (!pendingSwitch) return;
+                if (!pendingSwitch || disabled) return;
                 onConfirmSwitch(pendingSwitch);
               }}
             >
@@ -267,9 +289,12 @@ export function DeskConfirmDialogs({
         conversationTitles={conversationTitles}
         unbindContext={unbindContext}
         isThisWindow={Boolean(pendingUnbind?.isThisWindow)}
+        disabled={disabled}
         onCancel={onClearUnbind}
         onOpenChange={(open) => !open && onClearUnbind()}
-        onConfirm={(target) => onConfirmUnbind(target)}
+        onConfirm={(target) => {
+          if (!disabled) onConfirmUnbind(target);
+        }}
       />
     </>
   );

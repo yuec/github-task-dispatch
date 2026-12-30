@@ -11,10 +11,12 @@ import type { AppState } from '@/types';
 import {
   hasMatchingWorkspaceScope,
   isAmbiguousRepoSlug,
+  isUiWriteLocked,
   parseScopeKeyUi,
   resolveActiveRepoFromScope,
   resolveActiveScopeKey,
   resolveEntryScopeKey,
+  shouldRejectStaleHealthySnapshot,
 } from '@/lib/scope';
 import type { ThisWindowInfo } from '@/lib/status';
 import { copyTextToClipboard, parseToolResponse } from '@/lib/utils';
@@ -54,6 +56,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
   const busyOpsCountRef = React.useRef(0);
   busyOpsCountRef.current = busyOps.length;
   const stateEpochRef = React.useRef(0);
+  const writeLockEpochRef = React.useRef(0);
   const pollInFlightRef = React.useRef(false);
   const connectInFlightCountRef = React.useRef(0);
   const connectInFlightRef = React.useRef(false);
@@ -251,6 +254,10 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
       }: { allowClearConversationId?: boolean; resetActiveRepo?: boolean; fromPoll?: boolean } = {}
     ) => {
       if (!next) return;
+      const prevSnapshot = stateRef.current;
+      if (shouldRejectStaleHealthySnapshot(prevSnapshot, next)) {
+        return;
+      }
       void fromPoll;
       stateEpochRef.current += 1;
       const paneIdentified =
@@ -268,7 +275,6 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
         setPaneIdentifiedConv(paneIdentified);
       }
 
-      const prevSnapshot = stateRef.current;
       const resolvedConvId = allowClearConversationId
         ? next.currentConversationId || ''
         : next.currentConversationId ||
@@ -333,6 +339,9 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
         verifiedConvIdRef.current = resolvedConvId;
       }
 
+      if (isUiWriteLocked(mergedNext)) {
+        writeLockEpochRef.current += 1;
+      }
       stateRef.current = mergedNext;
       setState(mergedNext);
       if (isOfflineSnapshot) {
@@ -496,6 +505,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
       const prev = stateRef.current;
       if (prev) {
         stateEpochRef.current += 1;
+        writeLockEpochRef.current += 1;
         const offlineFallback: AppState = {
           ...prev,
           connectionState: 'control_offline',
@@ -577,6 +587,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
       const prev = stateRef.current;
       if (prev) {
         stateEpochRef.current += 1;
+        writeLockEpochRef.current += 1;
         const offlineFallback: AppState = {
           ...prev,
           connectionState: 'control_offline',
@@ -686,6 +697,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
     setPaneIdentifiedConv,
     verifiedConvIdRef,
     stateEpochRef,
+    writeLockEpochRef,
     dispatchTogglingRef,
     busyOpsCountRef,
     pollInFlightRef,

@@ -7,6 +7,7 @@ import {
   PENDING_UNBIND_TOAST_DESC,
   type UnbindConfirmContext,
 } from '@/lib/per-role-bind-guard';
+import { isUiWriteLocked } from '@/lib/scope';
 import { isControlWritePending, WAVE2_READONLY_HINT } from '@/lib/utils';
 
 export const HANDSHAKE_WAIT_WINDOW_MS = 20_000;
@@ -232,6 +233,7 @@ export async function executeResolvePendingRebind({
   setErrorMsg,
   beginBusy,
   endBusy,
+  isStale,
 }: {
   record: PendingRebindRecord;
   action: 'apply' | 'cancel';
@@ -241,6 +243,7 @@ export async function executeResolvePendingRebind({
   setErrorMsg: (msg: string) => void;
   beginBusy: (label: string) => number;
   endBusy: (id: number) => void;
+  isStale?: () => boolean;
 }) {
   if (!record?.subscriptionId) return;
   setErrorMsg('');
@@ -252,6 +255,7 @@ export async function executeResolvePendingRebind({
       action,
       expectedRevision: record.revision,
     });
+    if (isStale?.() && !isUiWriteLocked(res?.state)) return;
     if (isControlWritePending(res) || res?.controlOffline) {
       toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
       return;
@@ -271,6 +275,7 @@ export async function executeResolvePendingRebind({
         : { title: '待生效切换已立即生效' }
     );
   } catch (err: any) {
+    if (isStale?.()) return;
     const msg = err?.message || '处理待生效切换失败';
     setErrorMsg(msg);
     toast({ variant: 'destructive', title: '操作失败', description: msg });
@@ -289,6 +294,7 @@ export async function executeSwitchWindowMode({
   toast,
   setErrorMsg,
   clearBindTarget,
+  isStale,
 }: {
   target: BindWindowTarget;
   windowMode: 'ephemeral' | 'bound';
@@ -299,6 +305,7 @@ export async function executeSwitchWindowMode({
   toast: (opts: any) => void;
   setErrorMsg: (msg: string) => void;
   clearBindTarget: () => void;
+  isStale?: () => boolean;
 }) {
   setErrorMsg('');
   try {
@@ -310,6 +317,10 @@ export async function executeSwitchWindowMode({
       model: target.model || undefined,
       fallbackModels: target.fallbackModels,
     });
+    if (isStale?.() && !isUiWriteLocked(res?.state)) {
+      clearBindTarget();
+      return;
+    }
     if (isControlWritePending(res)) {
       toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
       clearBindTarget();
@@ -333,6 +344,10 @@ export async function executeSwitchWindowMode({
         : `「${target.label}」已绑定到窗口「${resolvedTitle}」`;
     toast(displacedLabels ? { title: titleText, description: `${displacedLabels} 已变为待绑定` } : titleText);
   } catch (err: any) {
+    if (isStale?.()) {
+      clearBindTarget();
+      return;
+    }
     const msg = err?.message || '设置窗口失败';
     toast({ variant: 'destructive', title: '设置窗口失败', description: msg });
     throw err;
@@ -348,6 +363,7 @@ export async function executeUnbindWindow({
   setErrorMsg,
   beginBusy,
   endBusy,
+  isStale,
 }: {
   target: BindWindowTarget;
   unbindContext?: UnbindConfirmContext | null;
@@ -357,6 +373,7 @@ export async function executeUnbindWindow({
   setErrorMsg: (msg: string) => void;
   beginBusy: (label: string) => number;
   endBusy: (id: number) => void;
+  isStale?: () => boolean;
 }) {
   if (!target?.subscriptionId) return;
   setErrorMsg('');
@@ -367,6 +384,7 @@ export async function executeUnbindWindow({
       memberId: target.memberId,
       windowMode: 'unbind',
     });
+    if (isStale?.() && !isUiWriteLocked(res?.state)) return;
     if (isControlWritePending(res)) {
       toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
       return;
@@ -390,6 +408,7 @@ export async function executeUnbindWindow({
       )
     );
   } catch (err: any) {
+    if (isStale?.()) return;
     const msg = err?.message || '解除窗口绑定失败';
     setErrorMsg(msg);
     toast({ variant: 'destructive', title: '解除失败', description: msg });

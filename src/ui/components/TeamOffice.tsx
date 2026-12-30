@@ -52,6 +52,7 @@ export interface OfficeActions {
   centerHostId?: string;
   controlOnline?: boolean;
   isThinClient?: boolean;
+  readonly?: boolean;
   conversationTitles?: Record<string, string>;
   unbindContext?: UnbindConfirmContext;
   pendingRebinds?: PendingRebindRecord[];
@@ -140,7 +141,7 @@ export function queueLabel(tasks: AgentPendingTask[], blocked: ReadonlySet<numbe
 function deskAction(desk: Desk, props: OfficeProps) {
   const { agent, member, status, tasks } = desk;
   const sub = props.subscriptions.get(agent.subscriptionId);
-  if (status === 'unbound' && sub) {
+  if (status === 'unbound' && sub && !props.readonly) {
     const target = member && sub.poolMembers?.find(m => m.memberId === member.memberId);
     if ((target || sub.routeMode === 'per-role') && props.onOpenBindDialog) {
       const openBindDialog = props.onOpenBindDialog;
@@ -576,18 +577,15 @@ function MemberDesk({
 
 export function TeamOffice(props: OfficeProps) {
   const { agents } = props;
-  const readonly = props.controlOnline === false;
+  const readonly = Boolean(props.readonly) || props.controlOnline === false;
   const desks = React.useMemo(() => getOfficeDesks(agents), [agents]);
   const [showAll, setShowAll] = React.useState(false);
-  const [pendingSwitch, setPendingSwitch] = React.useState<{
-    from: BindWindowTarget;
-    to: BindWindowTarget;
-  } | null>(null);
-  const [pendingUnbind, setPendingUnbind] = React.useState<{
-    target: BindWindowTarget;
-    isThisWindow: boolean;
-  } | null>(null);
+  const [pendingSwitch, setPendingSwitch] = React.useState<{ from: BindWindowTarget; to: BindWindowTarget } | null>(null);
+  const [pendingUnbind, setPendingUnbind] = React.useState<{ target: BindWindowTarget; isThisWindow: boolean } | null>(null);
   const [working, setWorking] = React.useState(false);
+  React.useEffect(() => {
+    if (readonly) { setPendingSwitch(null); setPendingUnbind(null); }
+  }, [readonly]);
 
   const visible = (showAll ? desks : desks.slice(0, 6)).map(desk => ({
     ...desk, ...resolveDeskHostTarget(desk, props),
@@ -643,9 +641,9 @@ export function TeamOffice(props: OfficeProps) {
     currentTarget,
     working,
     readonly,
-    onRequestSwitch: (from, to) => setPendingSwitch({ from, to }),
+    onRequestSwitch: (from, to) => { if (!readonly) setPendingSwitch({ from, to }); },
     onDirectBind: (to) => runWorking(() => props.onSwitchRole?.(null, to)),
-    onRequestUnbind: (target, isThisWindow = false) => setPendingUnbind({ target, isThisWindow }),
+    onRequestUnbind: (target, isThisWindow = false) => { if (!readonly) setPendingUnbind({ target, isThisWindow }); },
   };
 
   return (
@@ -728,17 +726,18 @@ export function TeamOffice(props: OfficeProps) {
       <DeskConfirmDialogs
         pendingSwitch={pendingSwitch}
         pendingUnbind={pendingUnbind}
+        disabled={readonly}
         conversationTitles={props.conversationTitles}
         unbindContext={props.unbindContext}
         onClearSwitch={() => setPendingSwitch(null)}
         onClearUnbind={() => setPendingUnbind(null)}
         onConfirmSwitch={(pair) => {
           setPendingSwitch(null);
-          if (props.onSwitchRole) runWorking(() => props.onSwitchRole!(pair.from, pair.to));
+          if (!readonly && props.onSwitchRole) runWorking(() => props.onSwitchRole!(pair.from, pair.to));
         }}
         onConfirmUnbind={(target) => {
           setPendingUnbind(null);
-          if (props.onUnbind) runWorking(() => props.onUnbind!(target));
+          if (!readonly && props.onUnbind) runWorking(() => props.onUnbind!(target));
         }}
       />
     </>

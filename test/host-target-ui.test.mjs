@@ -543,7 +543,7 @@ test('useRepoOperations suppresses local Sidecar alerts and reports thin-client 
 
   // Online thin-client also suppresses local Sidecar stopped warning.
   m.update({
-    state: { ...thinOfflineState, connectionState: 'online', readonlySnapshot: false, offlineReason: '', auth: { ok: true, login: 'octocat', error: '' } },
+    state: { ...thinOfflineState, connectionState: 'online', readonlySnapshot: false, offlineReason: '', clusterRole: 'center', auth: { ok: true, login: 'octocat', error: '' } },
     activeScopeKey: 'github.com|default|acme/app',
     activeRepo: 'acme/app',
     thisWindowConvId: 'conv-1',
@@ -564,9 +564,9 @@ test('App, views, sheets, and dialogs enforce control_offline readonly guards an
   const appSrc = readSrc('src/ui/App.tsx');
   assert.equal(appSrc.includes('noopWrite'), false, 'App.tsx must not mask readonly buttons with noopWrite');
   assert.match(appSrc, /ControlStatusBanner/);
-  assert.match(appSrc, /onReleaseSlot=\{isReadonlyOffline \? undefined :/);
-  assert.match(appSrc, /onSyncNow=\{isReadonlyOffline \? undefined :/);
-  assert.match(appSrc, /readonly=\{isReadonlyOffline\}/);
+  assert.match(appSrc, /onReleaseSlot=\{isUiReadonly \? undefined :/);
+  assert.match(appSrc, /onSyncNow=\{isUiReadonly \? undefined :/);
+  assert.match(appSrc, /readonly=\{isUiReadonly\}/);
 
   for (const relPath of [
     'src/ui/components/AppHeader.tsx',

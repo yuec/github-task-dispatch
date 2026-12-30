@@ -9,6 +9,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { isRemoteCenterFenced } from '@/lib/scope';
 import { AccountsAndChannelsTab } from './AccountsAndChannelsTab';
 import { ControlConnectionTab } from './ControlConnectionTab';
 import { RepoGeneralTab } from './RepoGeneralTab';
@@ -64,6 +65,7 @@ export function SettingsDialog({
   localRepos = [],
   networkDiagnostics = [],
   readonly = false,
+  stateEpochRef,
   callUiTool,
   onStateUpdated,
   onDisconnectNotice,
@@ -91,6 +93,10 @@ export function SettingsDialog({
 
   const isOffline = connectionState === 'control_offline' || Boolean(readonlySnapshot);
   const isRemoteReadonly = Boolean(readonly || isOffline);
+  const isBusinessReadonly = Boolean(
+    isRemoteReadonly ||
+      isRemoteCenterFenced({ controlMode, connectionState, readonlySnapshot, clusterRole })
+  );
   const rawTab = controlledTab ?? uncontrolledTab;
   const effectiveTab: SettingsTabId = !repoConfig && rawTab === 'repo' ? 'session' : rawTab;
 
@@ -198,7 +204,7 @@ export function SettingsDialog({
             value="repo"
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 text-xs"
           >
-            <fieldset disabled={isRemoteReadonly} className={cn('min-w-0', isRemoteReadonly && 'pointer-events-none opacity-60')}>
+            <fieldset disabled={isBusinessReadonly} className={cn('min-w-0', isBusinessReadonly && 'pointer-events-none opacity-60')}>
             <RepoGeneralTab
               open={open}
               repoConfig={repoConfig}
@@ -218,7 +224,7 @@ export function SettingsDialog({
             value="accounts"
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 text-xs"
           >
-            <fieldset disabled={isRemoteReadonly} className={cn('min-w-0', isRemoteReadonly && 'pointer-events-none opacity-60')}>
+            <fieldset disabled={isBusinessReadonly} className={cn('min-w-0', isBusinessReadonly && 'pointer-events-none opacity-60')}>
             <AccountsAndChannelsTab
               open={open}
               repoConfig={repoConfig}
@@ -255,7 +261,7 @@ export function SettingsDialog({
             value="session"
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 text-xs"
           >
-            <fieldset disabled={isRemoteReadonly} className={cn('min-w-0', isRemoteReadonly && 'pointer-events-none opacity-60')}>
+            <fieldset disabled={isBusinessReadonly} className={cn('min-w-0', isBusinessReadonly && 'pointer-events-none opacity-60')}>
             <SessionScheduleTab
               open={open}
               activeRepo={repoConfig?.repo || ''}
@@ -298,6 +304,7 @@ export function SettingsDialog({
               diagnostics={networkDiagnostics}
               subscriptions={allSubscriptions.length > 0 ? allSubscriptions : subscriptions}
               readonly={readonly}
+              stateEpochRef={stateEpochRef}
               callUiTool={callUiTool}
               onStateUpdated={onStateUpdated}
               onDisconnectNotice={onDisconnectNotice}
