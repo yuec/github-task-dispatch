@@ -814,6 +814,7 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
       }
     } else if (routeMode === 'pool') {
       const members = Array.isArray(sub.poolMembers) ? sub.poolMembers : [];
+      let hasConfirmedMemberRunning = false;
       memberStates = members.map((m) => {
         const memEnabled = m.enabled !== false;
         const memUnitLower = String(m.unit || '').trim().toLowerCase();
@@ -827,6 +828,7 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
         const memWindowBound = m.windowBound !== undefined ? Boolean(m.windowBound) : Boolean(memConvId);
         const memConfigured = m.windowMode === 'ephemeral' || memWindowBound;
         const memHasConfirmedRunning = memActiveTasks.some((t) => !t.isStalled && t.source !== 'github_lease');
+        if (memEnabled && (memHasConfirmedRunning || memConvActive)) hasConfirmedMemberRunning = true;
         const memStalledTasks = memActiveTasks.filter((t) => t.isStalled);
         const memStatus = !memEnabled
           ? 'disabled'
@@ -862,7 +864,10 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
       readyCount = enabledMembers.filter((m) => m.status !== 'unbound').length;
 
       status = resolveRoleStatus({
-        hasConfirmedRunning: busyCount > 0 || activeTasks.some((t) => !t.isStalled && t.source !== 'github_lease'),
+        hasConfirmedRunning:
+          hasConfirmedMemberRunning ||
+          activeTasks.some((t) => !t.isStalled && t.source !== 'github_lease') ||
+          claimedInboxCount > 0,
         hasStalled: stalledCount > 0 || activeTasks.some((t) => t.isStalled),
         hasLeaseTask: activeTasks.some((t) => t.source === 'github_lease'),
         needsBind: readyCount === 0,

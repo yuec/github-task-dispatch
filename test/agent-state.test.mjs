@@ -1916,3 +1916,346 @@ test('buildSanitizedScopeProjection emits sanitized github_lease entries without
     env.cleanup();
   }
 });
+
+test('pool stalled occupancy is not swallowed by another member github_lease, expires cleanly, and respects running occupancy, active conv, and claimed inbox', () => {
+  const repo = 'acme/pool-stall-matrix';
+  const scopeKey = `github.com|default|${repo}`;
+  const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+  const subs = buildPresetSubscriptions(repo, 'factory-v3', { scopeKey });
+  const workerSub = subs.find((s) => s.role === 'worker');
+
+  const occ52 = {
+    scope_key: scopeKey,
+    member_id: 'worker-a',
+    subscription_id: workerSub.id,
+    repo,
+    number: 52,
+    slot: 'default',
+    conversation_id: 'conv-wa-52',
+    unit: 'Worker-A',
+    acquired_at: nowMs - 300_000,
+    expires_at: nowMs + 1_200_000,
+    status: 'busy',
+  };
+  const idleConvA = {
+    id: 'conv-wa-52',
+    runState: 'RUN_STATE_IDLE',
+    updateTime: new Date(nowMs - 240_000).toISOString(),
+  };
+
+  const makeMatrixTasks = (lease53 = {}) => [
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 52,
+      kind: 'issue',
+      title: 'Stalled on A',
+      state: 'open',
+      labels: ['stage:work', 'P1'],
+      stage: 'stage:work',
+      active_leases: {},
+    },
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 53,
+      kind: 'issue',
+      title: 'Candidate task 53',
+      state: 'open',
+      labels: ['stage:work', 'P1'],
+      stage: 'stage:work',
+      active_leases: lease53,
+    },
+  ];
+
+  // 1. No lease & lease on A -> stalled
+  for (const lease53 of [
+    {},
+    {
+      default: {
+        issue: 53,
+        slot: 'default',
+        unit: 'Worker-A',
+        status: 'active',
+        expiresAt: new Date(nowMs + 30 * 60_000).toISOString(),
+      },
+    },
+  ]) {
+    const res = buildAgentStatesForRepo({
+      scopeKey,
+      repo,
+      subscriptions: subs,
+      tasks: makeMatrixTasks(lease53),
+      occupancies: [occ52],
+      livenessProbe: 'api',
+      localConversations: [idleConvA],
+      nowMs,
+    });
+    const w = res.agents.find((a) => a.role === 'worker');
+    assert.equal(w.status, 'stalled');
+    assert.equal(w.isStalled, true);
+    assert.equal(res.syncSummary.activeAgentCount, 0);
+  }
+
+  // 2. Lease on B only -> pool stays stalled, Worker-B stays busy with #53 github_lease
+  const resLeaseOnB = buildAgentStatesForRepo({
+    scopeKey,
+    repo,
+    subscriptions: subs,
+    tasks: makeMatrixTasks({
+      default: {
+        issue: 53,
+        slot: 'default',
+        unit: 'Worker-B',
+        status: 'active',
+        expiresAt: new Date(nowMs + 30 * 60_000).toISOString(),
+      },
+    }),
+    occupancies: [occ52],
+    livenessProbe: 'api',
+    localConversations: [idleConvA],
+    nowMs,
+  });
+  const wLeaseB = resLeaseOnB.agents.find((a) => a.role === 'worker');
+  const mA = wLeaseB.memberStates.find((m) => m.unit === 'Worker-A');
+  const mB = wLeaseB.memberStates.find((m) => m.unit === 'Worker-B');
+  assert.equal(wLeaseB.status, 'stalled');
+  assert.equal(wLeaseB.isStalled, true);
+  assert.equal(wLeaseB.busyCount, 1);
+  assert.equal(wLeaseB.stalledCount, 1);
+  assert.equal(resLeaseOnB.syncSummary.activeAgentCount, 0);
+  assert.equal(mA.status, 'stalled');
+  assert.equal(mB.status, 'busy');
+  assert.equal(mB.activeTasks.some((t) => t.number === 53 && t.source === 'github_lease'), true);
+
+  // 3. Lease on B exactly expired (=== nowMs) -> pool stalled, Worker-B idle, #53 back to pending
+  const resExpiredB = buildAgentStatesForRepo({
+    scopeKey,
+    repo,
+    subscriptions: subs,
+    tasks: makeMatrixTasks({
+      default: {
+        issue: 53,
+        slot: 'default',
+        unit: 'Worker-B',
+        status: 'active',
+        expiresAt: new Date(nowMs).toISOString(),
+      },
+    }),
+    occupancies: [occ52],
+    livenessProbe: 'api',
+    localConversations: [idleConvA],
+    nowMs,
+  });
+  const wExpiredB = resExpiredB.agents.find((a) => a.role === 'worker');
+  assert.equal(wExpiredB.status, 'stalled');
+  assert.equal(wExpiredB.busyCount, 0);
+  assert.equal(wExpiredB.memberStates.find((m) => m.unit === 'Worker-B').status, 'idle');
+  assert.equal(wExpiredB.pendingTasks.some((t) => t.number === 53), true);
+
+  // 4a. B has real running occupancy -> pool busy
+  const resRunningOccB = buildAgentStatesForRepo({
+    scopeKey,
+    repo,
+    subscriptions: subs,
+    tasks: makeMatrixTasks(),
+    occupancies: [
+      occ52,
+      {
+        scope_key: scopeKey,
+        member_id: 'worker-b',
+        subscription_id: workerSub.id,
+        repo,
+        number: 53,
+        slot: 'default',
+        conversation_id: 'conv-wb-53',
+        unit: 'Worker-B',
+        acquired_at: nowMs - 30_000,
+        expires_at: nowMs + 1_200_000,
+        status: 'busy',
+      },
+    ],
+    livenessProbe: 'api',
+    localConversations: [
+      idleConvA,
+      { id: 'conv-wb-53', runState: 'RUN_STATE_RUNNING', updateTime: new Date(nowMs - 2_000).toISOString() },
+    ],
+    nowMs,
+  });
+  const wRunningOccB = resRunningOccB.agents.find((a) => a.role === 'worker');
+  assert.equal(wRunningOccB.status, 'busy');
+  assert.equal(wRunningOccB.isStalled, false);
+  assert.equal(resRunningOccB.syncSummary.activeAgentCount, 1);
+
+  // 4b. B has active conversation without occupancy -> pool busy
+  const boundWorkerSub = {
+    ...workerSub,
+    poolMembers: workerSub.poolMembers.map((m) =>
+      m.unit === 'Worker-B' ? { ...m, windowMode: 'bound', conversationId: 'conv-wb-bound', windowBound: true } : m
+    ),
+  };
+  const resActiveConvB = buildAgentStatesForRepo({
+    scopeKey,
+    repo,
+    subscriptions: [boundWorkerSub],
+    tasks: makeMatrixTasks(),
+    occupancies: [occ52],
+    livenessProbe: 'api',
+    localConversations: [
+      idleConvA,
+      { id: 'conv-wb-bound', runState: 'RUN_STATE_RUNNING', updateTime: new Date(nowMs - 1_000).toISOString() },
+    ],
+    nowMs,
+  });
+  assert.equal(resActiveConvB.agents[0].status, 'busy');
+  assert.equal(resActiveConvB.syncSummary.activeAgentCount, 1);
+
+  // 4c. Disabled member B active conversation must NOT override stalled A
+  const disabledBSub = {
+    ...workerSub,
+    poolMembers: workerSub.poolMembers.map((m) =>
+      m.unit === 'Worker-B'
+        ? { ...m, enabled: false, windowMode: 'bound', conversationId: 'conv-wb-bound', windowBound: true }
+        : m
+    ),
+  };
+  const resDisabledBConv = buildAgentStatesForRepo({
+    scopeKey,
+    repo,
+    subscriptions: [disabledBSub],
+    tasks: makeMatrixTasks(),
+    occupancies: [occ52],
+    livenessProbe: 'api',
+    localConversations: [
+      idleConvA,
+      { id: 'conv-wb-bound', runState: 'RUN_STATE_RUNNING', updateTime: new Date(nowMs - 1_000).toISOString() },
+    ],
+    nowMs,
+  });
+  assert.equal(resDisabledBConv.agents[0].status, 'stalled');
+
+  // 5. Pool has claimed inbox item while A is stalled and B has no lease -> pool busy
+  const resClaimedInbox = buildAgentStatesForRepo({
+    scopeKey,
+    repo,
+    subscriptions: subs,
+    tasks: makeMatrixTasks(),
+    occupancies: [occ52],
+    channelInboxItems: [
+      {
+        id: 1,
+        subscription_id: workerSub.id,
+        status: 'claimed',
+      },
+    ],
+    livenessProbe: 'api',
+    localConversations: [idleConvA],
+    nowMs,
+  });
+  const wClaimed = resClaimedInbox.agents.find((a) => a.role === 'worker');
+  assert.equal(wClaimed.status, 'busy');
+  assert.equal(wClaimed.claimedInboxCount, 1);
+  assert.equal(wClaimed.isStalled, false);
+  assert.equal(resClaimedInbox.syncSummary.activeAgentCount, 1);
+});
+
+test('buildAgentStatesForRepo safely ignores malformed JSON object lease fields in DispatchDb without breaking valid tasks', () => {
+  const repo = 'acme/malformed-lease-db';
+  const scopeKey = `github.com|default|${repo}`;
+  const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+  const futureIso = new Date(nowMs + 30 * 60_000).toISOString();
+  const subs = buildPresetSubscriptions(repo, 'factory-v3', { scopeKey });
+  const db = new DispatchDb(':memory:');
+
+  try {
+    // Valid lease on #100 must continue projecting despite malformed sibling records
+    db.upsertRepoItem(
+      {
+        scopeKey,
+        repo,
+        number: 100,
+        kind: 'issue',
+        title: 'Valid lease task',
+        state: 'open',
+        labels: ['stage:work', 'P1'],
+        stage: 'stage:work',
+        active_leases: {
+          default: {
+            issue: 100,
+            slot: 'default',
+            unit: 'Worker-B',
+            status: 'active',
+            acquiredAt: new Date(nowMs - 10_000).toISOString(),
+            expiresAt: futureIso,
+          },
+        },
+        updated_at_ms: nowMs - 10_000,
+      },
+      nowMs
+    );
+
+    const cases = [
+      {
+        number: 101,
+        lease: { issue: 101, slot: 'default', unit: { toString: 'test' }, status: 'active', expiresAt: futureIso },
+        expectUnitSkipped: true,
+      },
+      {
+        number: 102,
+        lease: { issue: 102, slot: { toString: 'test' }, unit: 'Worker-A', status: 'active', expiresAt: futureIso },
+        expectedSlot: 'candidate-b',
+        slotKey: 'candidate-b',
+      },
+      {
+        number: 103,
+        lease: {
+          issue: 103,
+          slot: 'default',
+          unit: 'Worker-A',
+          status: 'active',
+          acquiredAt: { toString: 'test' },
+          expiresAt: futureIso,
+        },
+        expectedAcquiredAt: 0,
+      },
+    ];
+
+    for (const c of cases) {
+      db.upsertRepoItem(
+        {
+          scopeKey,
+          repo,
+          number: c.number,
+          kind: 'issue',
+          title: `Malformed #${c.number}`,
+          state: 'open',
+          labels: ['stage:work', 'P1'],
+          stage: 'stage:work',
+          active_leases: {
+            [c.slotKey || 'default']: c.lease,
+          },
+          updated_at_ms: nowMs - 5_000,
+        },
+        nowMs
+      );
+
+      const res = buildAgentStatesForRepo({ db, scopeKey, repo, subscriptions: subs, nowMs });
+      const worker = res.agents.find((a) => a.role === 'worker');
+      assert.equal(worker.status, 'busy');
+      assert.equal(worker.activeTasks.some((t) => t.number === 100 && t.source === 'github_lease'), true);
+
+      const found = worker.activeTasks.find((t) => t.number === c.number);
+      if (c.expectUnitSkipped) {
+        assert.equal(found, undefined);
+      } else {
+        assert.ok(found, `expected #${c.number} to project safely`);
+        if (c.expectedSlot) assert.equal(found.slot, c.expectedSlot);
+        if (c.expectedAcquiredAt !== undefined) assert.equal(found.acquiredAt, c.expectedAcquiredAt);
+      }
+    }
+
+    assert.equal(db.conn.prepare('SELECT COUNT(*) AS n FROM worker_occupancy').get().n, 0);
+  } finally {
+    db.close();
+  }
+});

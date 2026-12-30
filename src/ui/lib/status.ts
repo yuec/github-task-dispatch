@@ -946,7 +946,7 @@ export function resolveRepoAgentStates({
       idleCount = enabledMembers.filter((m) => m.status === 'idle').length;
       readyCount = enabledMembers.filter((m) => m.status !== 'unbound').length;
 
-      if (busyCount > 0 || activeTasks.length > 0) status = 'busy';
+      if (busyCount > 0 || activeTasks.length > 0 || claimedInboxCount > 0) status = 'busy';
       else if (readyCount === 0) status = 'unbound';
       else status = 'idle';
     } else {

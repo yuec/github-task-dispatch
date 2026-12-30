@@ -801,3 +801,83 @@ test('TasksView TaskSummary, isActiveTask, and matchesFilterCandidate use strict
     assert.equal(text.includes(hiddenNum), false, `${hiddenNum} must not appear in 进行中 list`);
   }
 });
+
+test('shared lease helpers and resolveRepoAgentStates tolerate non-string JSON object fields without TypeError', async (t) => {
+  const {
+    parseLivenessTimestampMs,
+    resolveLeaseTarget,
+    projectActiveLeasesForSubscriptions,
+  } = await loadLeaseModule();
+  const { ui } = await loadSharedUiBundle(t);
+  const repo = 'acme/malformed-ui-lease';
+  const scopeKey = `github.com|default|${repo}`;
+  const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+  const futureIso = new Date(nowMs + 30 * 60_000).toISOString();
+  const subs = buildPresetSubscriptions(repo, 'factory-v3', { scopeKey });
+  const badObj = { toString: 'test' };
+
+  assert.equal(parseLivenessTimestampMs(badObj), 0);
+  assert.equal(parseLivenessTimestampMs(['2026-12-30T12:00:00.000Z']), 0);
+  assert.equal(resolveLeaseTarget({ unit: badObj }, subs), null);
+
+  const tasks = [
+    makeTask(repo, scopeKey, 500, {
+      active_leases: {
+        default: makeActiveLease(nowMs, { issue: 500, unit: 'Worker-B', expiresAt: futureIso }),
+      },
+    }),
+    makeTask(repo, scopeKey, 501, {
+      active_leases: {
+        default: makeActiveLease(nowMs, { issue: 501, unit: badObj, expiresAt: futureIso }),
+      },
+    }),
+    makeTask(repo, scopeKey, 502, {
+      active_leases: {
+        'candidate-b': makeActiveLease(nowMs, { issue: 502, slot: badObj, unit: 'Worker-A', expiresAt: futureIso }),
+      },
+    }),
+    makeTask(repo, scopeKey, 503, {
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 503,
+          slot: 'default',
+          unit: 'Worker-A',
+          acquiredAt: badObj,
+          expiresAt: futureIso,
+        }),
+      },
+    }),
+  ];
+
+  const projected = projectActiveLeasesForSubscriptions({
+    openTasks: tasks,
+    allRepoSubs: subs,
+    nowMs,
+  });
+  const workerSub = subs.find((s) => s.role === 'worker');
+  const projectedEntries = projected.get(workerSub.id) || [];
+  assert.deepEqual(
+    projectedEntries.map((e) => [e.number, e.slot, e.unit]),
+    [
+      [500, 'default', 'Worker-B'],
+      [502, 'candidate-b', 'Worker-A'],
+      [503, 'default', 'Worker-A'],
+    ]
+  );
+  assert.equal(projectedEntries[2].acquiredAt, 0);
+
+  const uiStates = ui.resolveRepoAgentStates({
+    repo,
+    scopeKey,
+    subscriptions: subs,
+    tasks,
+    occupancies: [],
+    nowMs,
+  });
+  const workerState = uiStates.find((a) => a.role === 'worker');
+  assert.equal(workerState.status, 'busy');
+  assert.equal(workerState.activeTasks.some((at) => at.number === 500 && at.source === 'github_lease'), true);
+  assert.equal(workerState.activeTasks.some((at) => at.number === 501), false);
+  assert.equal(workerState.activeTasks.find((at) => at.number === 502)?.slot, 'candidate-b');
+  assert.equal(workerState.activeTasks.find((at) => at.number === 503)?.acquiredAt, 0);
+});

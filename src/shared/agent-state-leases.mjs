@@ -12,6 +12,22 @@ function isPlainObject(value) {
 }
 
 /**
+ * @param {unknown} value
+ * @returns {string}
+ */
+function trimNonEmptyString(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
+function stringOrEmpty(value) {
+  return typeof value === 'string' ? value : '';
+}
+
+/**
  * Parse timestamps used for acquiredAt, createdAt, or conversation updateTime.
  * Accepts epoch seconds, epoch milliseconds, or ISO/date strings; returns 0 on invalid inputs.
  *
@@ -24,7 +40,12 @@ export function parseLivenessTimestampMs(value) {
     if (!Number.isFinite(value) || value <= 0) return 0;
     return value < 1e12 ? value * 1000 : value;
   }
-  const s = String(value).trim();
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  }
+  if (typeof value !== 'string') return 0;
+  const s = value.trim();
   if (!s) return 0;
   if (/^\d+(\.\d+)?$/.test(s)) {
     const n = Number(s);
@@ -90,7 +111,8 @@ export function hasActiveLease(activeLeases, nowMs = Date.now()) {
  * @returns {{ subscription: Record<string, any>, member: Record<string, any> | null, memberId: string, unit: string } | null}
  */
 export function resolveLeaseTarget(lease, allRepoSubs, item = null, matchItemFn = null) {
-  const unitLower = String(lease?.unit || '').trim().toLowerCase();
+  if (!isPlainObject(lease)) return null;
+  const unitLower = trimNonEmptyString(lease.unit).toLowerCase();
   if (!unitLower || !Array.isArray(allRepoSubs) || allRepoSubs.length === 0) {
     return null;
   }
@@ -103,24 +125,24 @@ export function resolveLeaseTarget(lease, allRepoSubs, item = null, matchItemFn 
   for (const sub of allRepoSubs) {
     if (!isPlainObject(sub)) continue;
     const subEnabled = sub.enabled !== false;
-    const routeMode = String(sub.routeMode || 'per-role');
+    const routeMode = trimNonEmptyString(sub.routeMode) || 'per-role';
 
     if (routeMode === 'pool') {
       if (!subEnabled || !Array.isArray(sub.poolMembers)) continue;
       for (const m of sub.poolMembers) {
         if (!isPlainObject(m) || m.enabled === false) continue;
-        const mUnit = String(m.unit || '').trim();
+        const mUnit = trimNonEmptyString(m.unit);
         if (mUnit.toLowerCase() !== unitLower) continue;
         poolMatches.push({
           subscription: sub,
           member: m,
-          memberId: String(m.memberId || ''),
+          memberId: trimNonEmptyString(m.memberId),
           unit: mUnit,
         });
       }
     } else {
       if (!subEnabled) continue;
-      const sUnit = String(sub.unit || '').trim();
+      const sUnit = trimNonEmptyString(sub.unit);
       if (sUnit.toLowerCase() !== unitLower) continue;
       nonPoolMatches.push({
         subscription: sub,
@@ -196,9 +218,9 @@ export function projectActiveLeasesForSubscriptions({
       if (!entry) continue;
       const num = Number(entry.number);
       if (!Number.isFinite(num) || num <= 0) continue;
-      const slot = String(entry.slot || 'default').trim() || 'default';
+      const slot = trimNonEmptyString(entry.slot) || 'default';
       seenSubNumSlot.add(`${subId}\0${num}\0${slot}`);
-      const unitLower = String(entry.unit || '').trim().toLowerCase();
+      const unitLower = trimNonEmptyString(entry.unit).toLowerCase();
       if (unitLower) {
         seenSubUnitNum.add(`${subId}\0${unitLower}\0${num}`);
       }
@@ -215,11 +237,11 @@ export function projectActiveLeasesForSubscriptions({
     for (const [slotKey, lease] of Object.entries(rawLeases)) {
       if (!isLeaseRecordActive(lease, nowMs)) continue;
       const target = resolveLeaseTarget(lease, allRepoSubs, item, matchItemFn);
-      if (!target || !target.subscription?.id) continue;
+      const subId = trimNonEmptyString(target?.subscription?.id);
+      if (!target || !subId) continue;
 
-      const subId = String(target.subscription.id);
-      const slot = String(lease.slot || slotKey || 'default').trim() || 'default';
-      const unit = String(target.unit || lease.unit || '').trim();
+      const slot = trimNonEmptyString(lease.slot) || trimNonEmptyString(slotKey) || 'default';
+      const unit = trimNonEmptyString(target.unit) || trimNonEmptyString(lease.unit);
       const unitLower = unit.toLowerCase();
 
       const slotDedupKey = `${subId}\0${num}\0${slot}`;
@@ -234,11 +256,11 @@ export function projectActiveLeasesForSubscriptions({
       const stage =
         typeof resolveStageFn === 'function'
           ? resolveStageFn(fullItem)
-          : String(fullItem?.stage || '');
+          : stringOrEmpty(fullItem?.stage);
       const priority =
         typeof resolvePriorityFn === 'function'
           ? resolvePriorityFn(fullItem)
-          : String(fullItem?.priority || '');
+          : stringOrEmpty(fullItem?.priority);
       const assignees =
         typeof normalizeAssigneesFn === 'function'
           ? normalizeAssigneesFn(fullItem)
@@ -265,14 +287,14 @@ export function projectActiveLeasesForSubscriptions({
       const entry = {
         number: num,
         kind: fullItem?.kind === 'pr' ? 'pr' : 'issue',
-        title: String(fullItem?.title || `#${num}`),
-        htmlUrl: String(fullItem?.html_url || ''),
+        title: stringOrEmpty(fullItem?.title) || `#${num}`,
+        htmlUrl: stringOrEmpty(fullItem?.html_url),
         stage,
         priority,
         assignees,
         slot,
         unit,
-        memberId: String(target.memberId || ''),
+        memberId: trimNonEmptyString(target.memberId),
         conversationId: '',
         acquiredAt: parseLivenessTimestampMs(lease.acquiredAt || lease.createdAt),
         expiresAt: parseStrictLeaseExpiryMs(lease.expiresAt),
