@@ -68,6 +68,7 @@ export function ControlStatusBanner({
   onStateUpdated,
 }: ControlStatusBannerProps) {
   const isOffline = connectionState === 'control_offline' || Boolean(readonlySnapshot);
+  const hasGuardAlert = clusterRole === 'fenced_standby' || clusterRole === 'split_brain_conflict';
   const diagList = Array.isArray(diagnostics) ? diagnostics : [];
   const primaryDiag = diagList[0];
 
@@ -77,6 +78,7 @@ export function ControlStatusBanner({
     const displayCode = cleanReason || 'PEER_REVOKED';
     const syncText = lastSyncedAt > 0 ? `最后同步 ${formatTimeAgo(lastSyncedAt)}` : '尚无历史同步时间';
     const reasonText = cleanReason ? ` | ${cleanReason}` : '';
+    const preOfflineGuard = String(fencedReason || '').trim() || clusterRole;
     return (
       <Alert
         variant={isRevoked ? 'destructive' : 'warning'}
@@ -99,6 +101,11 @@ export function ControlStatusBanner({
             <div className="text-[10px] text-muted-foreground">
               {isRevoked ? syncText : `${syncText}${reasonText}`}
             </div>
+            {hasGuardAlert && (
+              <div className="text-[10px] text-muted-foreground">
+                离线前远端护栏态: <span className="font-mono">{preOfflineGuard}</span>
+              </div>
+            )}
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1 self-center">
@@ -132,7 +139,6 @@ export function ControlStatusBanner({
     );
   }
 
-  const hasGuardAlert = clusterRole === 'fenced_standby' || clusterRole === 'split_brain_conflict';
   if (!hasGuardAlert && !primaryDiag) return null;
 
   const code = String(primaryDiag?.code || 'LAN_DIAG');

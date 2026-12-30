@@ -117,15 +117,25 @@ export function ClusterGuardAlert({
               variant={isSplitBrain ? 'destructive' : 'warning'}
               className="px-1.5 py-0 text-[10px]"
             >
-              {isSplitBrain ? '双主脑裂冲突' : '已退让只读'}
+              {isThinClient
+                ? isSplitBrain
+                  ? '远端 Center 双主脑裂冲突'
+                  : '远端 Center 已退让只读'
+                : isSplitBrain
+                  ? '双主脑裂冲突'
+                  : '已退让只读'}
             </Badge>
             <Badge variant="outline" className="font-mono px-1.5 py-0 text-[10px]">
               {displayReason}
             </Badge>
             <AlertTitle className="text-[11px] font-semibold">
-              {isSplitBrain
-                ? '检测到同代际双主冲突，当前 Control 写接口已熔断拦截'
-                : '检测到更高代际 Control 中心，当前节点已自动退让并锁定写入'}
+              {isThinClient
+                ? isSplitBrain
+                  ? '检测到同代际双主冲突，远端 Center 写接口已熔断拦截'
+                  : '检测到更高代际 Control 中心，远端 Center 已自动退让并锁定写入'
+                : isSplitBrain
+                  ? '检测到同代际双主冲突，当前 Control 写接口已熔断拦截'
+                  : '检测到更高代际 Control 中心，当前节点已自动退让并锁定写入'}
             </AlertTitle>
           </div>
           <AlertDescription
@@ -141,7 +151,8 @@ export function ClusterGuardAlert({
                 </span>
               )}
               <span>
-                epoch: 本地 <code className="font-mono">{localEpoch}</code> | 观测最大{' '}
+                epoch: {isThinClient ? '远端' : '本地'}{' '}
+                <code className="font-mono">{localEpoch}</code> | 观测最大{' '}
                 <code className="font-mono">{observedEpoch}</code>
               </span>
               {fencedTimeText && <span>触发于 {fencedTimeText}</span>}
@@ -153,7 +164,7 @@ export function ClusterGuardAlert({
             )}
             <div className="flex flex-wrap items-center gap-1 text-[10px]">
               <Terminal className="h-3 w-3 shrink-0" />
-              <span>终端恢复:</span>
+              <span>{isThinClient ? '请在远端 Center 主机执行:' : '终端恢复:'}</span>
               <code className="break-all rounded bg-background/80 px-1 py-0.5 font-mono text-foreground">
                 dispatch control claim
               </code>

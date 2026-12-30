@@ -6,6 +6,7 @@ import type {
   ControlServerConfig, LocalRepoProjection, SubscriptionConfig,
 } from '@/types';
 import { formatTimeAgo } from '@/lib/utils';
+import { isRemoteCenterFenced } from '@/lib/scope';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -197,6 +198,14 @@ export function ControlConnectionTab({
   const isLocalConnectionEditable = !readonly;
   const isRevokedOffline = isOffline && isControlRevokedOfflineReason(offlineReason);
   const isThinClient = controlMode === 'thin-client';
+  const isRemoteFenced = isRemoteCenterFenced({
+    controlMode,
+    connectionState,
+    readonlySnapshot,
+    clusterRole,
+  });
+  const hasGuardRole = clusterRole === 'fenced_standby' || clusterRole === 'split_brain_conflict';
+  const isSplitBrain = clusterRole === 'split_brain_conflict';
   const isCenterRunning = !isThinClient && controlRuntime?.listening === true;
   const diagList = Array.isArray(diagnostics) ? diagnostics : [];
 
@@ -207,9 +216,22 @@ export function ControlConnectionTab({
       const res = await callUiTool('ui_check_health', {});
       if (!mountedRef.current) return;
       if (res?.state) onStateUpdated(res.state);
-      const nextOffline = res?.connectionState === 'control_offline' || Boolean(res?.readonlySnapshot);
-      const nextReason = String(res?.offlineReason || '').trim();
+      const nextOffline =
+        res?.connectionState === 'control_offline' ||
+        Boolean(res?.readonlySnapshot) ||
+        res?.state?.connectionState === 'control_offline' ||
+        Boolean(res?.state?.readonlySnapshot);
+      const nextReason = String(res?.offlineReason || res?.state?.offlineReason || '').trim();
       const nextRevoked = nextOffline && isControlRevokedOfflineReason(nextReason);
+      const nextFenced = isRemoteCenterFenced({
+        controlMode: res?.controlMode ?? res?.state?.controlMode ?? controlMode,
+        connectionState: nextOffline ? 'control_offline' : 'online',
+        readonlySnapshot: nextOffline,
+        clusterRole: res?.clusterRole ?? res?.state?.clusterRole,
+      });
+      const nextFencedReason = String(
+        res?.fencedReason || res?.state?.fencedReason || res?.clusterRole || res?.state?.clusterRole || ''
+      ).trim();
       if (!nextOffline) setPostPairRefreshWarning('');
       toast(
         nextOffline
@@ -220,7 +242,15 @@ export function ControlConnectionTab({
                 ? `当前设备已被原 Control 撤销或移除（${nextReason || 'PEER_REVOKED'}），请在下方重新配对或切换为本机 Control 中心`
                 : nextReason || '请检查 Control 进程或手动 HTTPS 地址',
             }
-          : { title: '连接状态正常' }
+          : nextFenced
+            ? {
+                variant: 'destructive',
+                title: '远端 Center 处于护栏保护态',
+                description: nextFencedReason
+                  ? `护栏原因：${nextFencedReason}，请在远端 Center 主机恢复`
+                  : '请在远端 Center 主机排查并执行 dispatch control claim',
+              }
+            : { title: '连接状态正常' }
       );
     } catch (err: any) {
       if (!mountedRef.current) return;
@@ -358,6 +388,14 @@ export function ControlConnectionTab({
       );
     }
     if (isThinClient) {
+      if (isRemoteFenced) {
+        return (
+          <Badge variant={isSplitBrain ? 'destructive' : 'warning'}>
+            <AlertTriangle className="mr-1 h-3 w-3" />
+            <span>{isSplitBrain ? '远端 Center 双主冲突' : '远端 Center 护栏只读'}</span>
+          </Badge>
+        );
+      }
       return (
         <Badge variant="info">
           <CheckCircle2 className="mr-1 h-3 w-3" />
@@ -397,9 +435,9 @@ export function ControlConnectionTab({
                   epoch {controlEpoch}
                 </Badge>
               )}
-              {(clusterRole === 'fenced_standby' || clusterRole === 'split_brain_conflict') && (
-                <Badge variant={clusterRole === 'split_brain_conflict' ? 'destructive' : 'warning'} className="font-mono text-[10px]">
-                  {clusterRole}
+              {hasGuardRole && (
+                <Badge variant={isSplitBrain ? 'destructive' : 'warning'} className="font-mono text-[10px]">
+                  {isOffline ? `离线前: ${clusterRole}` : clusterRole}
                 </Badge>
               )}
             </div>
@@ -455,11 +493,19 @@ export function ControlConnectionTab({
               当前处于只读离线快照状态，远端业务写操作已锁定；仍可在下方一键启动本机 Control 中心、重新配对或断开当前接入。
             </AlertDescription>
           </Alert>
-        ) : (clusterRole === 'fenced_standby' || clusterRole === 'split_brain_conflict') ? (
-          <Alert variant={clusterRole === 'split_brain_conflict' ? 'destructive' : 'warning'} className="py-2">
+        ) : hasGuardRole ? (
+          <Alert variant={isSplitBrain ? 'destructive' : 'warning'} className="py-2">
             <AlertTriangle />
             <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
-              护栏保护态（{fencedReason || clusterRole} | maxKnownEpoch={Math.max(controlEpoch, maxKnownEpoch)}），写接口已拦截；请通过顶部告警或终端 <code className="font-mono">dispatch control claim</code> 恢复。
+              {isThinClient ? (
+                <>
+                  远端 Center 处于护栏保护态（{fencedReason || clusterRole} | maxKnownEpoch={Math.max(controlEpoch, maxKnownEpoch)}），业务写操作已锁定；请前往远端 Center 主机排查并执行 <code className="font-mono">dispatch control claim</code> 恢复。
+                </>
+              ) : (
+                <>
+                  护栏保护态（{fencedReason || clusterRole} | maxKnownEpoch={Math.max(controlEpoch, maxKnownEpoch)}），写接口已拦截；请通过顶部告警或终端 <code className="font-mono">dispatch control claim</code> 恢复。
+                </>
+              )}
             </AlertDescription>
           </Alert>
         ) : null}

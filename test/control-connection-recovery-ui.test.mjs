@@ -350,7 +350,10 @@ test('Issue #377 Slice B: SettingsDialog locks 3 business fieldsets on online+fe
     offlineReason: 'CONTROL_UNREACHABLE',
   });
   assert.equal(Boolean(findButtonByText(dlgOfflineFenced, /一键启动 Control 中心/).props.disabled), false);
-  assert.equal(Boolean(findButtonByText(dlgOfflineFenced, /断开并返回单机/).props.disabled), false);
+  const offlineDisconnectBtn = dlgOfflineFenced.findAll(
+    (n) => n.tag === 'button' && n.props?.['aria-label'] === '断开 Thin Client'
+  )[0];
+  assert.ok(offlineDisconnectBtn && !offlineDisconnectBtn.props?.disabled, 'Disconnect button must stay enabled on offline+fenced');
   dlgOfflineFenced.unmount();
 });
 

@@ -60,6 +60,7 @@ import { useThinClientDisconnect } from '@/hooks/useThinClientDisconnect';
 import {
   deriveScopedWorkspaceSlice,
   hasMatchingWorkspaceScope,
+  isRemoteCenterFenced,
   resolveEntryScopeKey,
   resolveFactoryInitTarget,
   shouldEnableLivePolling,
@@ -572,6 +573,7 @@ export function App() {
   }
 
   const isReadonlyOffline = Boolean(state.readonlySnapshot || state.connectionState === 'control_offline');
+  const isUiReadonly = isReadonlyOffline || isRemoteCenterFenced(state);
   const showHostIdentityGuide =
     !hasRepos &&
     !isThinClient &&
@@ -592,16 +594,16 @@ export function App() {
         activeRepo={showRepoWorkspace ? activeRepo : ''}
         activeSubs={activeSubs}
         busyMsg={busyMsg}
-        dispatchToggling={repoOps.dispatchToggling || isReadonlyOffline}
+        dispatchToggling={repoOps.dispatchToggling || isUiReadonly}
         highlightDispatch={
           showRepoWorkspace &&
           activeSubs.length > 0 &&
           setupProgress.nextAction?.kind === 'enable_dispatch'
         }
-        readonly={isReadonlyOffline}
+        readonly={isUiReadonly}
         alertCount={alertCount}
         onOpenSettings={() => openSettings()}
-        onChangeRepo={thisWindow.convId && !isReadonlyOffline ? () => repoOps.handleChangeConversationRepo() : undefined}
+        onChangeRepo={thisWindow.convId && !isUiReadonly ? () => repoOps.handleChangeConversationRepo() : undefined}
         onToggleDispatch={repoOps.handleToggleDispatch}
         onSyncNow={repoOps.handleSyncNow}
         onOpenActivity={() => setActivitySheetOpen(true)}
@@ -625,7 +627,7 @@ export function App() {
               ? '尚未识别本窗口 | 当前模型耗时较长，完成后将自动刷新进入'
               : '尚未识别本窗口'}
           </span>
-          <Button type="button" size="xs" disabled={isReadonlyOffline || Boolean(handshake.identifyWait)} onClick={() => void handshake.startIdentifyWindow()} className="shrink-0">
+          <Button type="button" size="xs" disabled={isUiReadonly || Boolean(handshake.identifyWait)} onClick={() => void handshake.startIdentifyWindow()} className="shrink-0">
             {handshake.identifyWait ? (
               <>
                 <Spinner className="h-3 w-3" />
@@ -672,10 +674,10 @@ export function App() {
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
           <span className="min-w-0 flex-1 truncate">检测到仓库 factory/config.json 已更新，可同步新角色与缺失标签</span>
           <div className="flex shrink-0 items-center gap-1.5">
-            <Button type="button" size="xs" variant="outline" disabled={isReadonlyOffline || roleMgr.syncingFactoryDrift} onClick={() => void roleMgr.handleSyncFactoryDrift()}>
+            <Button type="button" size="xs" variant="outline" disabled={isUiReadonly || roleMgr.syncingFactoryDrift} onClick={() => void roleMgr.handleSyncFactoryDrift()}>
               {roleMgr.syncingFactoryDrift ? '同步中...' : '一键同步'}
             </Button>
-            <Button type="button" size="xs" variant="ghost" disabled={isReadonlyOffline || roleMgr.syncingFactoryDrift} onClick={() => void roleMgr.handleDismissFactoryDrift(activeFactoryDrift?.latestHash || '')}>
+            <Button type="button" size="xs" variant="ghost" disabled={isUiReadonly || roleMgr.syncingFactoryDrift} onClick={() => void roleMgr.handleDismissFactoryDrift(activeFactoryDrift?.latestHash || '')}>
               忽略
             </Button>
           </div>
@@ -689,7 +691,7 @@ export function App() {
           bindingWait={handshake.bindingWait}
           bindingSlow={handshake.bindingSlow}
           thisWindowHasRole={handshake.thisWindowHasRole}
-          busy={Boolean(busyMsg) || isReadonlyOffline}
+          busy={Boolean(busyMsg) || isUiReadonly}
           onBindRole={(sub) => void handshake.startBindCurrentHandshake(buildRoleBindTarget(sub))}
           onBindMember={(sub, member) =>
             void handshake.startBindCurrentHandshake(buildMemberBindTarget(sub, member))
@@ -706,6 +708,7 @@ export function App() {
             identifySlow={handshake.identifySlow}
             canRecheck={Boolean(handshake.pendingIdentifyNonce)}
             rechecking={handshake.recheckingIdentify}
+            readonly={isUiReadonly}
             errorMsg={errorMsg}
             onIdentify={() => void handshake.startIdentifyWindow()}
             onRecheck={() => void handshake.recheckIdentifyWindow()}
@@ -730,7 +733,7 @@ export function App() {
                   ghReposLoading={repoOps.ghReposLoading}
                   ghReposError={repoOps.ghReposError}
                   connectingRepo={repoOps.connectingRepo}
-                  readonly={isReadonlyOffline}
+                  readonly={isUiReadonly}
                   errorMsg={repoOps.connectError || errorMsg}
                   onRefreshGithubRepos={repoOps.refreshGithubRepos}
                   onConnectRepo={repoOps.handleConnectRepo}
@@ -750,7 +753,7 @@ export function App() {
               activeRepo={activeRepo}
               identifying={Boolean(handshake.identifyWait)}
               identifySlow={handshake.identifySlow}
-              readonly={isReadonlyOffline}
+              readonly={isUiReadonly}
               onReturnToRepo={() => {
                 setErrorMsg('');
                 repoOps.setConnectError('');
@@ -768,7 +771,7 @@ export function App() {
             hasScope={hasMatchingScope}
             activeRepo={activeRepo}
             offlineReason={state.offlineReason}
-            busy={Boolean(busyMsg) || isReadonlyOffline}
+            busy={Boolean(busyMsg) || isUiReadonly}
             checkingHealth={repoOps.checkingHealth}
             onRetryHealth={() => void repoOps.handleCheckHealth()}
             onOpenConnectionSettings={() => openSettings({ tab: 'connection' })}
@@ -820,7 +823,7 @@ export function App() {
                   channelRuntimeStatus={state.channelRuntimeStatus}
                   channelAccountAvatars={state.channelAccountAvatars || {}}
                   hostRuntimes={state.hostRuntimes || []}
-                  readonly={isReadonlyOffline}
+                  readonly={isUiReadonly}
                   agentStates={activeAgentStates}
                   syncSummary={extractRepoSyncSummary(state, effectiveScopeKey || activeRepo)}
                   taskSheetOpen={Boolean(taskInspector.inspectedTask)}
@@ -833,8 +836,8 @@ export function App() {
                     taskInspector.openTaskByRepoAndNumber(r, num);
                   }}
                   onOpenExternalUrl={openExternalUrl}
-                  onReleaseSlot={isReadonlyOffline ? undefined : (args) => void roleMgr.handleReleaseSlot(args)}
-                  onSyncNow={isReadonlyOffline ? undefined : () => void repoOps.handleSyncNow()}
+                  onReleaseSlot={isUiReadonly ? undefined : (args) => void roleMgr.handleReleaseSlot(args)}
+                  onSyncNow={isUiReadonly ? undefined : () => void repoOps.handleSyncNow()}
                 />
               </div>
             </div>
@@ -856,7 +859,7 @@ export function App() {
                 taskChannelThreads={state?.taskChannelThreads || []}
                 bossTodos={bossTodos}
                 active
-                readonly={isReadonlyOffline}
+                readonly={isUiReadonly}
                 replyWindowContext={{ convId: thisWindow.convId, localNodeId: state.localNodeId || '', localHostId: state.hostInfo?.id || '', centerNodeId, centerHostId: state.centerHostId || '', hostRuntimes: state.hostRuntimes || [], controlOnline, isThinClient }}
                 onBack={() => setHistoryOpen(false)}
                 onOpenExternalUrl={openExternalUrl}
@@ -940,7 +943,7 @@ export function App() {
         target={handshake.bindTarget}
         currentWindowOccupiedBy={handshake.currentWindowOccupiedBy}
         currentPaneUnavailable={handshake.bindPaneUnavailable}
-        readonly={isReadonlyOffline}
+        readonly={isUiReadonly}
         callUiTool={callUiTool}
         onClose={() => {
           handshake.setBindTarget(null);
@@ -965,7 +968,7 @@ export function App() {
             scopeKey={initTarget.scopeKey}
             initialLocalPath={workspaceLocalPathForRepo(factoryInitRepo)}
             hasExistingSubs={initTarget.hasExistingSubs}
-            readonly={isReadonlyOffline}
+            readonly={isUiReadonly}
             callUiTool={callUiTool}
             onClose={() => setFactoryInitRepo('')}
             onSuccess={(nextState, summary) => {
@@ -985,13 +988,13 @@ export function App() {
         channelInboxItems={activeInboxItems}
         occupancies={activeOccupancies}
         dispatchLogs={activeDispatchLogs}
-        readonly={isReadonlyOffline}
+        readonly={isUiReadonly}
         onReleaseSlot={(args) => void roleMgr.handleReleaseSlot(args)}
         onRetryChannelInbox={(args) => void roleMgr.handleRetryChannelInbox(args)}
         onDismissChannelInbox={(id) => void roleMgr.handleDismissChannelInbox(id)}
         onBindSubscription={handshake.openBindForSubscription}
       />
-      <BusinessFlowSheet open={businessFlowOpen} onOpenChange={setBusinessFlowOpen} repo={showRepoWorkspace ? activeRepo : ''} scopeKey={showRepoWorkspace ? effectiveScopeKey : ''} readonly={isReadonlyOffline} callUiTool={callUiTool} onOpenTask={taskInspector.openTaskByRepoAndNumber} />
+      <BusinessFlowSheet open={businessFlowOpen} onOpenChange={setBusinessFlowOpen} repo={showRepoWorkspace ? activeRepo : ''} scopeKey={showRepoWorkspace ? effectiveScopeKey : ''} readonly={isUiReadonly} callUiTool={callUiTool} onOpenTask={taskInspector.openTaskByRepoAndNumber} />
 
       {/* Team Management Sheet */}
       <TeamSheet
@@ -1020,7 +1023,7 @@ export function App() {
         localHostId={state.hostInfo?.id || ''}
         controlOnline={controlOnline}
         isThinClient={isThinClient}
-        readonly={isReadonlyOffline}
+        readonly={isUiReadonly}
         onBindThisWindow={(to) =>
           thisWindow.convId
             ? handshake.handleSwitchWindowMode(to, 'bound', thisWindow.convId).catch(() => {})
@@ -1057,7 +1060,7 @@ export function App() {
         availableHostAdapters={state.availableHostAdapters || []}
         unbindContext={unbindContext}
         pendingRebinds={activePendingRebinds}
-        readonly={isReadonlyOffline}
+        readonly={isUiReadonly}
         thisWindowConvId={thisWindow.convId}
         channelAccounts={state.config.channelAccounts || []}
         channelAccountAvatars={state.channelAccountAvatars || {}}
@@ -1089,7 +1092,7 @@ export function App() {
         triggerSubId={taskInspector.triggerSubId}
         triggerSlot={taskInspector.triggerSlot}
         dryRunResult={taskInspector.dryRunResult}
-        busy={Boolean(busyMsg) || isReadonlyOffline}
+        busy={Boolean(busyMsg) || isUiReadonly}
         taskLoading={taskInspector.taskLoading}
         taskRefreshing={taskInspector.taskRefreshing}
         isPlaceholder={taskInspector.isTaskPlaceholder}
@@ -1177,7 +1180,7 @@ export function App() {
             oauthStatus={state.channelOAuthStatus || null}
             taskContext={taskContext}
             todoNav={bossTodoNav}
-            readonly={isReadonlyOffline}
+            readonly={isUiReadonly}
             replyDisabledReason={bossReplyGate && !bossReplyGate.allowed ? bossReplyGate.hint : ''}
             previews={bossAttachments.previews}
             onLoadAttachment={bossAttachments.handleLoadAttachment}

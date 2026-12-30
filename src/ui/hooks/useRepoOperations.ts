@@ -2,6 +2,7 @@ import * as React from 'react';
 import type { AppState } from '@/types';
 import type { GithubRepoSummary } from '@/components/ConnectRepoView';
 import {
+  isRemoteCenterFenced,
   isThinClientOfflineState,
   matchesRepoScope,
   parseScopeKeyUi,
@@ -107,11 +108,13 @@ export function useRepoOperations({
     if (!state) return;
     const isReadonlyOffline =
       state.connectionState === 'control_offline' || Boolean(state.readonlySnapshot);
+    const isReadonlyFenced = isRemoteCenterFenced(state);
     const entering = showConnectView && !prevShowConnectRef.current;
     prevShowConnectRef.current = showConnectView;
     if (
       showConnectView &&
       !isReadonlyOffline &&
+      !isReadonlyFenced &&
       (ghReposStatus === 'idle' || (entering && ghReposStatus === 'error'))
     ) {
       void refreshGithubRepos();
@@ -468,6 +471,15 @@ export function useRepoOperations({
           Boolean(res?.readonlySnapshot) ||
           res?.state?.connectionState === 'control_offline' ||
           Boolean(res?.state?.readonlySnapshot);
+        const nextFenced = isRemoteCenterFenced({
+          controlMode: 'thin-client',
+          connectionState: nextOffline ? 'control_offline' : 'online',
+          readonlySnapshot: nextOffline,
+          clusterRole: res?.clusterRole ?? res?.state?.clusterRole,
+        });
+        const nextFencedReason = String(
+          res?.fencedReason || res?.state?.fencedReason || res?.clusterRole || res?.state?.clusterRole || ''
+        ).trim();
         toast(
           nextOffline
             ? {
@@ -478,7 +490,15 @@ export function useRepoOperations({
                   res?.state?.offlineReason ||
                   '请检查 Control 进程或手动 HTTPS 地址',
               }
-            : { title: '连接状态正常' }
+            : nextFenced
+              ? {
+                  variant: 'destructive',
+                  title: '远端 Center 处于护栏保护态',
+                  description: nextFencedReason
+                    ? `护栏原因：${nextFencedReason}，请在远端 Center 主机恢复`
+                    : '请在远端 Center 主机排查并执行 dispatch control claim',
+                }
+              : { title: '连接状态正常' }
         );
         return;
       }

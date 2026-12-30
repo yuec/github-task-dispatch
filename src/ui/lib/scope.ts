@@ -396,6 +396,43 @@ export function isThinClientOfflineState(state: AppState | null | undefined): bo
 }
 
 /**
+ * Return true when an online Thin Client is connected to a Center currently in
+ * a guard state (`fenced_standby` or `split_brain_conflict`).
+ */
+export function isRemoteCenterFenced(
+  state:
+    | Pick<AppState, 'controlMode' | 'connectionState' | 'readonlySnapshot' | 'clusterRole'>
+    | {
+        controlMode?: string;
+        connectionState?: string;
+        readonlySnapshot?: boolean;
+        clusterRole?: string;
+      }
+    | null
+    | undefined
+): boolean {
+  return Boolean(
+    state &&
+      state.controlMode === 'thin-client' &&
+      state.connectionState !== 'control_offline' &&
+      !state.readonlySnapshot &&
+      (state.clusterRole === 'fenced_standby' || state.clusterRole === 'split_brain_conflict')
+  );
+}
+
+/**
+ * Return true when remote business write operations in the UI must be locked
+ * (readonly snapshot, control_offline, or online remote fenced Center).
+ */
+export function isUiWriteLocked(state: AppState | null | undefined): boolean {
+  return Boolean(
+    state?.readonlySnapshot ||
+      state?.connectionState === 'control_offline' ||
+      isRemoteCenterFenced(state)
+  );
+}
+
+/**
  * Verify that Thin Client's projected `state.scope` belongs to the active workspace
  * rather than being null, unready, or a cross-repo scope from another repository.
  */
