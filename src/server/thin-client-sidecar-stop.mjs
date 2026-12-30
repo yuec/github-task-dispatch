@@ -66,6 +66,49 @@ export function inspectVerifiedHostManagedInstance(dataDir) {
 }
 
 /**
+ * Capture pure `sidecar.lock` metadata before MCP transport connect without running `ps`.
+ */
+export function capturePreThinClientBootMetadata(dataDir) {
+  const resolvedDataDir = path.resolve(dataDir);
+  const canonicalTarget = canonicalizePath(resolvedDataDir);
+  const lockMeta = readSidecarLockMetadata(path.join(resolvedDataDir, 'sidecar.lock'));
+  if (!lockMeta || typeof lockMeta !== 'object') {
+    return {
+      dataDir: resolvedDataDir,
+      fromBootMetadata: true,
+      lockMeta: null,
+      lockAlive: false,
+      candidateInstance: null,
+      verifiedInstance: null,
+    };
+  }
+  const pid = Number(lockMeta.pid);
+  const startedAt = Number(lockMeta.startedAt);
+  const validLockDataDir =
+    typeof lockMeta.dataDir === 'string' &&
+    lockMeta.dataDir.trim() &&
+    canonicalizePath(lockMeta.dataDir) === canonicalTarget;
+  const candidateInstance =
+    lockMeta.mode !== 'standalone-control' &&
+    Number.isInteger(pid) &&
+    pid > 0 &&
+    pid !== process.pid &&
+    validLockDataDir &&
+    Number.isFinite(startedAt) &&
+    startedAt > 0
+      ? { pid, startedAt, dataDir: resolvedDataDir }
+      : null;
+  return {
+    dataDir: resolvedDataDir,
+    fromBootMetadata: true,
+    lockMeta,
+    lockAlive: false,
+    candidateInstance,
+    verifiedInstance: null,
+  };
+}
+
+/**
  * Capture lock metadata and verified host-managed instance under `withConfigLock` before Thin Client transition.
  */
 export function capturePreThinClientSidecarSnapshot(dataDir) {
@@ -92,8 +135,20 @@ export async function stopPreThinClientSidecarSafely({
 } = {}) {
   const resolvedDataDir = path.resolve(dataDir);
   const verifiedInstance = preSnapshot?.verifiedInstance || null;
+  const candidateInstance = preSnapshot?.candidateInstance || null;
+  const pinnedInstance = verifiedInstance || candidateInstance;
+  const fromBootMetadata = Boolean(preSnapshot?.fromBootMetadata);
   const preLockMeta = preSnapshot?.lockMeta ?? null;
   const preLockAlive = Boolean(preSnapshot?.lockAlive);
+
+  if (fromBootMetadata && !pinnedInstance && preLockMeta?.mode !== 'standalone-control') {
+    return buildStopReceipt({
+      attempted: false,
+      stopped: false,
+      reason: 'no_lock',
+      dataDir: resolvedDataDir,
+    });
+  }
 
   let configOwned = false;
   let initialStop = null;
@@ -102,16 +157,16 @@ export async function stopPreThinClientSidecarSafely({
     configOwned = ownsThinClientPairing(currentCfg, expectedPairing);
     if (!configOwned) return;
 
-    if (verifiedInstance) {
+    if (pinnedInstance) {
       initialStop = stopManagedSidecar({
         dataDir: resolvedDataDir,
         skipModes: ['standalone-control'],
-        expectedInstance: verifiedInstance,
+        expectedInstance: pinnedInstance,
       });
       return;
     }
 
-    if (preLockMeta?.mode === 'standalone-control' && preLockAlive) {
+    if (preLockMeta?.mode === 'standalone-control' && (preLockAlive || fromBootMetadata)) {
       const curLock = readSidecarLockMetadata(path.join(resolvedDataDir, 'sidecar.lock'));
       if (curLock?.mode === 'standalone-control' && isProcessAlive(curLock.pid)) {
         initialStop = {
@@ -119,6 +174,14 @@ export async function stopPreThinClientSidecarSafely({
           reason: 'mode_skipped',
           mode: 'standalone-control',
           pid: Number(curLock.pid),
+          dataDir: resolvedDataDir,
+        };
+        return;
+      }
+      if (fromBootMetadata) {
+        initialStop = {
+          stopped: false,
+          reason: 'no_lock',
           dataDir: resolvedDataDir,
         };
         return;
@@ -154,7 +217,7 @@ export async function stopPreThinClientSidecarSafely({
         dataDir: resolvedDataDir,
       });
     }
-    if (preLockMeta?.mode === 'standalone-control' && preLockAlive) {
+    if (preLockMeta?.mode === 'standalone-control' && (preLockAlive || fromBootMetadata)) {
       const curLock = readSidecarLockMetadata(path.join(resolvedDataDir, 'sidecar.lock'));
       if (
         curLock?.mode === 'standalone-control' &&
@@ -217,7 +280,7 @@ export async function stopPreThinClientSidecarSafely({
       }
     }
     const safePid =
-      verifiedInstance && (reason === 'pid_mismatch' || reason === 'started_at_mismatch')
+      pinnedInstance && (reason === 'pid_mismatch' || reason === 'started_at_mismatch')
         ? undefined
         : initialStop?.pid;
     return buildStopReceipt({
