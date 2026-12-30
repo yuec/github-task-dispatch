@@ -3,16 +3,6 @@ import { Check, Copy, KeyRound, Play, RefreshCw, Server, Square, Trash2 } from '
 import type { AppState, ControlRuntimeSummary, PairedPeerItem, SubscriptionConfig } from '@/types';
 import { copyTextToClipboard } from '@/lib/utils';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -28,6 +18,7 @@ import {
 import { Separator } from '@/components/ui/separator';
 import { Spinner } from '@/components/ui/spinner';
 import { useToast } from '@/components/ui/toaster';
+import { type AffectedBoundRoleSummary, ControlCenterDialogs } from './ControlCenterDialogs';
 
 export interface ActivePairingState {
   pairingCode: string;
@@ -73,12 +64,7 @@ function formatCountdown(expiresAt: number, nowMs: number): string {
   return `${String(min).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
-export interface AffectedBoundRoleSummary {
-  repo: string;
-  unit: string;
-  role: string;
-  memberId?: string;
-}
+export type { AffectedBoundRoleSummary };
 
 function collectAffectedRolesForNode(
   subscriptions: SubscriptionConfig[] = [],
@@ -173,11 +159,20 @@ export function ControlCenterCard({
   const [revokingNodeId, setRevokingNodeId] = React.useState('');
   const [thinClientConfirmOpen, setThinClientConfirmOpen] = React.useState(false);
   const [revokeTarget, setRevokeTarget] = React.useState<PairedPeerItem | null>(null);
+  const [stopConfirmOpen, setStopConfirmOpen] = React.useState(false);
+  const [stopConfirmFailed, setStopConfirmFailed] = React.useState(false);
 
   const copiedTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const pairCodeInputRef = React.useRef<HTMLInputElement | null>(null);
   const peersReqSeqRef = React.useRef(0);
   const suppressedPeersCountRef = React.useRef<number | null>(null);
+
+  const activePeers = React.useMemo(
+    () => peers.filter((peer) => !peer.revokedAt),
+    [peers]
+  );
+  const affectedPeersCount =
+    activePeers.length > 0 ? activePeers.length : Math.max(0, pairedPeersCount);
 
   const previewAffectedRoles = React.useMemo(
     () => collectAffectedRolesForNode(subscriptions, revokeTarget?.nodeId),
@@ -194,6 +189,8 @@ export function ControlCenterCard({
       setActivePair(null);
       setPairNotice('');
       setRevokeTarget(null);
+      setStopConfirmOpen(false);
+      setStopConfirmFailed(false);
     }
     if (!open) {
       setThinClientConfirmOpen(false);
@@ -271,11 +268,34 @@ export function ControlCenterCard({
     void onExecuteToggleServer(true);
   };
 
-  const handleStopServer = async () => {
+  const handleStopServer = async (): Promise<boolean> => {
     const ok = await onExecuteToggleServer(false);
     if (ok && mountedRef.current) {
       setActivePair(null);
       setPairNotice('');
+      setStopConfirmOpen(false);
+      setStopConfirmFailed(false);
+    }
+    return ok;
+  };
+
+  const handleRequestStop = () => {
+    if (isReadonly || toggling || pairLoading || inFlightRef.current) return;
+    if (affectedPeersCount > 0) {
+      setStopConfirmFailed(false);
+      setStopConfirmOpen(true);
+      return;
+    }
+    void handleStopServer();
+  };
+
+  const handleConfirmStop = async () => {
+    if (isReadonly || toggling || pairLoading || inFlightRef.current) return;
+    setStopConfirmFailed(false);
+    onClearServerError();
+    const ok = await handleStopServer();
+    if (!ok && mountedRef.current) {
+      setStopConfirmFailed(true);
     }
   };
 
@@ -534,7 +554,7 @@ export function ControlCenterCard({
                   size="xs"
                   variant="outline"
                   disabled={isReadonly || toggling || pairLoading}
-                  onClick={() => void handleStopServer()}
+                  onClick={handleRequestStop}
                 >
                   {toggling ? <Spinner className="h-3 w-3" /> : <Square className="h-3 w-3" />}
                   <span>{toggling ? '停止中...' : '停止'}</span>
@@ -723,66 +743,36 @@ export function ControlCenterCard({
         </CardContent>
       </Card>
 
-      <AlertDialog open={thinClientConfirmOpen} onOpenChange={setThinClientConfirmOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>确认切换为本机 Control 中心？</AlertDialogTitle>
-            <AlertDialogDescription>
-              启动本机 Control 中心将断开当前已接入的远程 Center，并清空本地远程连接目标地址（保留当前发现模式与 Registry 地址）。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                setThinClientConfirmOpen(false);
-                void onExecuteToggleServer(true);
-              }}
-            >
-              确认断开并启动
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-
-      <AlertDialog open={Boolean(revokeTarget)} onOpenChange={(next) => !next && setRevokeTarget(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>确认撤销已配对设备？</AlertDialogTitle>
-            <AlertDialogDescription>
-              撤销「{revokeTarget?.displayName || formatShortFp(revokeTarget?.nodeId)}」后，该设备将立即失去集群访问权限，且集群盐值（saltEpoch）将轮换。撤销后，对方端仍会保留原连接配置并在下次启动时提示 PEER_REVOKED，需在对方端重新配对或断开返回单机。
-            </AlertDialogDescription>
-            {previewAffectedRoles.length > 0 && (
-              <Alert variant="warning" className="mt-2 py-2 text-left">
-                <AlertDescription className="space-y-1 text-[11px] [overflow-wrap:anywhere]">
-                  <div className="font-medium">
-                    该设备名下仍有 {previewAffectedRoles.length} 个已绑定角色或池成员：
-                    {formatAffectedRolesSummary(previewAffectedRoles)}
-                  </div>
-                  <div>
-                    撤销不会自动解绑角色；撤销后请前往对应工位详情二次确认解绑，再改绑其他端。
-                  </div>
-                </AlertDescription>
-              </Alert>
-            )}
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              onClick={() => {
-                if (revokeTarget) {
-                  const id = revokeTarget.nodeId;
-                  setRevokeTarget(null);
-                  void handleRevokePeer(id);
-                }
-              }}
-            >
-              确认撤销
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ControlCenterDialogs
+        thinClientConfirmOpen={thinClientConfirmOpen}
+        onThinClientConfirmOpenChange={setThinClientConfirmOpen}
+        onConfirmThinClientStart={() => {
+          setThinClientConfirmOpen(false);
+          void onExecuteToggleServer(true);
+        }}
+        revokeTarget={revokeTarget}
+        onCloseRevokeTarget={() => setRevokeTarget(null)}
+        previewAffectedRoles={previewAffectedRoles}
+        formatAffectedRolesSummary={formatAffectedRolesSummary}
+        onConfirmRevoke={(id) => {
+          setRevokeTarget(null);
+          void handleRevokePeer(id);
+        }}
+        stopConfirmOpen={stopConfirmOpen}
+        onStopConfirmOpenChange={(nextOpen) => {
+          if (!nextOpen && !toggling) {
+            setStopConfirmOpen(false);
+            setStopConfirmFailed(false);
+          }
+        }}
+        affectedPeersCount={affectedPeersCount}
+        activePeers={activePeers}
+        toggling={toggling}
+        stopDisabled={isReadonly || toggling || pairLoading}
+        stopErrorMsg={stopConfirmFailed ? errorMsg || '停止 Control 中心失败，请稍后重试' : ''}
+        onConfirmStop={() => void handleConfirmStop()}
+        formatShortFp={formatShortFp}
+      />
     </>
   );
 }

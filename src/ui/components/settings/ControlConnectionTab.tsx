@@ -702,28 +702,30 @@ export function ControlConnectionTab({
         />
       )}
 
-      <ThinClientPairCard
-        baseId={baseId}
-        open={open}
-        isOffline={isOffline}
-        isReadonly={isRemoteReadonly}
-        canEditLocalConnection={isLocalConnectionEditable}
-        isThinClient={isThinClient}
-        isCenterRunning={isCenterRunning}
-        localCenterStartedSeq={localCenterStartedSeq}
-        centerNodeId={centerNodeId}
-        expectedPubKeyFp={controlClient?.expectedPubKeyFp}
-        offlineReason={offlineReason}
-        inFlightRef={inFlightRef}
-        mountedRef={mountedRef}
-        callUiTool={callUiTool}
-        onStateUpdated={onStateUpdated}
-        onPairSuccess={handlePairSuccess}
-        onDisconnectSuccess={handleDisconnectSuccess}
-        formatControlFailureMessage={formatControlFailureMessage}
-        sanitizeMessageSecret={sanitizeMessageSecret}
-        formatShortFp={formatShortFp}
-      />
+      {!(isCenterRunning && !isThinClient) && (
+        <ThinClientPairCard
+          baseId={baseId}
+          open={open}
+          isOffline={isOffline}
+          isReadonly={isRemoteReadonly}
+          canEditLocalConnection={isLocalConnectionEditable}
+          isThinClient={isThinClient}
+          isCenterRunning={isCenterRunning}
+          localCenterStartedSeq={localCenterStartedSeq}
+          centerNodeId={centerNodeId}
+          expectedPubKeyFp={controlClient?.expectedPubKeyFp}
+          offlineReason={offlineReason}
+          inFlightRef={inFlightRef}
+          mountedRef={mountedRef}
+          callUiTool={callUiTool}
+          onStateUpdated={onStateUpdated}
+          onPairSuccess={handlePairSuccess}
+          onDisconnectSuccess={handleDisconnectSuccess}
+          formatControlFailureMessage={formatControlFailureMessage}
+          sanitizeMessageSecret={sanitizeMessageSecret}
+          formatShortFp={formatShortFp}
+        />
+      )}
 
       {(isThinClient || (controlClient?.scopeMappings?.length || 0) > 0) && (
         <ScopeMappingSection open={open} clusterId={clusterId} controlClient={controlClient} localRepos={localRepos} readonly={readonly} callUiTool={callUiTool} onStateUpdated={onStateUpdated} />

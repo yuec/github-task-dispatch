@@ -4,6 +4,8 @@ import { bundleUiModule, readSrc } from './helpers/host-target-ui-harness.mjs';
 import {
   FAKE_FP,
   FAKE_PAIR_CODE,
+  loadTabUi,
+  mountTab,
   findButtonByText,
   findButtonsByText,
   findButtonByAriaLabel,
@@ -634,4 +636,146 @@ test('Issue #332 AC-3: SettingsDialog & ControlCenterCard display sanitized affe
   await new Promise((r) => setTimeout(r, 20));
   dlg.settle();
   assert.match(dlg.textOf(), /saltEpoch 5/);
+});
+
+test('Issue #362 AC-1 & AC-2: Center stop confirmation with paired peers (cancel/pending/error/confirm), direct stop when 0 active peers, and symmetric ThinClientPairCard hiding', async (t) => {
+  const ui = await loadTabUi(t);
+  assert.match(readSrc('src/ui/components/settings/ControlCenterDialogs.tsx'), /e\.preventDefault\(\)/);
+
+  const calls = [];
+  let toggleMode = 'ok';
+  let resolveToggle = null;
+  let peersPayload = [
+    { nodeId: 'node:1111222233334444', pubKeyFp: FAKE_FP, displayName: 'Office Mac', locality: 'lan', pairedAt: 1000, revokedAt: null },
+    { nodeId: 'node:5555666677778888', pubKeyFp: FAKE_FP, displayName: 'Home Studio', locality: 'lan', pairedAt: 1000, revokedAt: null },
+  ];
+
+  const makeProps = (overrides = {}) => ({
+    open: true,
+    controlMode: 'control',
+    connectionState: 'online',
+    controlServer: { enabled: true, host: '0.0.0.0', port: 9443, displayName: 'Main Center' },
+    controlRuntime: {
+      listening: true,
+      url: 'https://0.0.0.0:9443',
+      host: '0.0.0.0',
+      port: 9443,
+      pid: 200,
+      mode: 'host-managed',
+      nodeId: 'node:9999aaaabbbbcccc',
+      instanceBootId: 'boot-362',
+      pubKeyFp: FAKE_FP,
+      displayName: 'Main Center',
+      lastError: '',
+    },
+    pairedPeersCount: 2,
+    callUiTool: async (name, args) => {
+      calls.push({ name, args });
+      if (name === 'ui_control_peers_list') {
+        return { ok: true, peers: peersPayload };
+      }
+      if (name === 'ui_control_server_toggle') {
+        if (toggleMode === 'deferred') {
+          return new Promise((r) => {
+            resolveToggle = r;
+          });
+        }
+        if (toggleMode === 'fail') {
+          return { ok: false, code: 'CONTROL_STOP_TIMEOUT', error: 'Stop timed out' };
+        }
+        return {
+          ok: true,
+          state: {
+            controlMode: 'control',
+            connectionState: 'online',
+            controlServer: { enabled: false, host: '0.0.0.0', port: 9443, displayName: 'Main Center' },
+            controlRuntime: { listening: false, lastError: '' },
+            pairedPeersCount: 2,
+            config: { repos: [], subscriptions: [], dispatchEnabled: false },
+          },
+        };
+      }
+      return { ok: true };
+    },
+    onStateUpdated: () => {},
+    ...overrides,
+  });
+
+  // 1. Center running (!isThinClient) hides ThinClientPairCard while showing ControlCenterCard
+  const m = mountTab(ui, makeProps());
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  const runningText = m.textOf();
+  assert.match(runningText, /作为 Control 中心（本端托管）/);
+  assert.equal(/接入其他 Control（Thin Client）/.test(runningText), false, 'Running Center must hide ThinClientPairCard');
+  assert.equal(findButtonByText(m, /一键配对并接入/), undefined);
+
+  // 2. Clicking Stop with paired peers opens confirmation AlertDialog; cancel does NOT stop
+  m.clickElement(findButtonByText(m, /^停止$/));
+  const confirmText = m.textOf();
+  assert.match(confirmText, /确认停止 Control 中心？/);
+  assert.match(confirmText, /2 台已配对设备/);
+  assert.match(confirmText, /Office Mac/);
+  assert.match(confirmText, /Home Studio/);
+  assert.match(confirmText, /暂时进入离线只读态/);
+  assert.match(confirmText, /保留信任与配对关系，不会撤销授权/);
+  assert.match(confirmText, /重启 Center 后自动恢复连接/);
+  assert.equal(calls.some((c) => c.name === 'ui_control_server_toggle'), false);
+
+  m.clickElement(findButtonByText(m, /^取消$/));
+  assert.equal(/确认停止 Control 中心？/.test(m.textOf()), false);
+  assert.equal(calls.some((c) => c.name === 'ui_control_server_toggle'), false);
+
+  // 3. Failure during stop keeps confirmation dialog open and renders error inside dialog
+  toggleMode = 'fail';
+  m.clickElement(findButtonByText(m, /^停止$/));
+  m.clickElement(findButtonByText(m, /^确认停止$/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.match(m.textOf(), /确认停止 Control 中心？/);
+  assert.match(m.textOf(), /CONTROL_STOP_TIMEOUT|Stop timed out/);
+
+  // 4. Deferred confirm prevents double-submit, keeps dialog open while pending, closes on success, and restores ThinClientPairCard
+  calls.length = 0;
+  toggleMode = 'deferred';
+  m.clickElement(findButtonByText(m, /^确认停止$/));
+  assert.equal(calls.filter((c) => c.name === 'ui_control_server_toggle').length, 1);
+  assert.match(m.textOf(), /确认停止 Control 中心？/);
+  assert.equal(findButtonByText(m, /^取消$/).props.disabled, true);
+  // Second click while in-flight is ignored
+  const confirmBtns = findButtonsByText(m, /停止中\.\.\./);
+  assert.ok(confirmBtns.length >= 1);
+  m.clickElement(confirmBtns[confirmBtns.length - 1]);
+  assert.equal(calls.filter((c) => c.name === 'ui_control_server_toggle').length, 1);
+
+  resolveToggle({ ok: true, state: { config: { repos: [], subscriptions: [], dispatchEnabled: false } } });
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.equal(/确认停止 Control 中心？/.test(m.textOf()), false, 'Dialog must close after stop succeeds');
+
+  // When Center stops (!isCenterRunning), ThinClientPairCard is restored after ControlCenterCard
+  m.update(makeProps({ controlServer: { enabled: false, host: '0.0.0.0', port: 9443, displayName: 'Main Center' }, controlRuntime: { listening: false, lastError: '' } }));
+  const stoppedText = m.textOf();
+  assert.match(stoppedText, /接入其他 Control（Thin Client）/);
+  assert.ok(findButtonByText(m, /一键配对并接入/));
+  assert.ok(stoppedText.indexOf('作为 Control 中心（本端托管）') < stoppedText.indexOf('接入其他 Control（Thin Client）'));
+
+  // 5. Thin Client mode keeps ThinClientPairCard visible even if controlRuntime.listening is true
+  m.update(makeProps({ controlMode: 'thin-client', connectionState: 'online', centerNodeId: 'node:9999aaaabbbbcccc' }));
+  assert.match(m.textOf(), /接入其他 Control（Thin Client）/);
+  assert.equal(/作为 Control 中心（本端托管）/.test(m.textOf()), false);
+
+  // 6. Zero active peers (pairedPeersCount=0 and only revoked peers) stops directly without confirmation dialog
+  calls.length = 0;
+  toggleMode = 'ok';
+  peersPayload = [{ nodeId: 'node:deadbeef00001111', pubKeyFp: FAKE_FP, displayName: 'Revoked Old', locality: 'lan', pairedAt: 1000, revokedAt: 2000 }];
+  m.update(makeProps({ pairedPeersCount: 0 }));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  m.clickElement(findButtonByText(m, /^停止$/));
+  assert.equal(/确认停止 Control 中心？/.test(m.textOf()), false, '0 active peers must stop directly without confirmation dialog');
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.equal(calls.some((c) => c.name === 'ui_control_server_toggle' && c.args.enabled === false), true);
+  m.unmount();
 });

@@ -347,12 +347,14 @@ test('AC-2, AC-6 & AC-8: running Center card, pairing code generation, candidate
   m.settle();
   assert.match(m.textOf(), /未再次轮换盐值/);
 
-  // Generate code then click Stop -> clears pairingCode & timer; then test open=false and direct unmount()
+  // Generate code then click Stop -> opens confirmation dialog when paired peers exist -> confirm clears pairingCode & timer; then test open=false and direct unmount()
   m.clickElement(findButtonByText(m, /^生成配对码$/));
   await new Promise((r) => setTimeout(r, 15));
   m.settle();
   assert.ok(intervals.size > 0);
   m.clickElement(findButtonByText(m, /^停止$/));
+  assert.match(m.textOf(), /确认停止 Control 中心？/);
+  m.clickElement(findButtonByText(m, /^确认停止$/));
   await new Promise((r) => setTimeout(r, 15));
   m.settle();
   assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.readOnly).length, 0);
