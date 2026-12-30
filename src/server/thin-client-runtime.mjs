@@ -436,42 +436,64 @@ function overlayFreshBaseOnStaleSnapshot(staleSnap, latestBase, { scopeResyncing
   return out;
 }
 
-function buildOfflineCachedScopeState(baseState, targetScopeKey, errCode = '') {
-  const reason = errCode || baseState?.offlineReason || 'CONTROL_UNREACHABLE';
-  if (REVOCATION_OFFLINE_CODES.has(reason)) {
+function resolveRevocationReason(baseState, errCode = '') {
+  const code = String(errCode || '');
+  if (REVOCATION_OFFLINE_CODES.has(code)) return code;
+  const baseReason = baseState?.connectionState !== 'online' ? String(baseState?.offlineReason || '') : '';
+  return REVOCATION_OFFLINE_CODES.has(baseReason) ? baseReason : '';
+}
+
+function guardScopeStateAccess(baseState, targetScopeKey, { errCode = '', offline = Boolean(baseState && baseState.connectionState !== 'online') } = {}) {
+  const revReason = resolveRevocationReason(baseState, errCode);
+  if (revReason) {
     clearScopeSnapshotCaches(targetScopeKey);
-    return buildEmptyScopedState(baseState, targetScopeKey, { offline: true, offlineReason: reason });
+    return buildEmptyScopedState(baseState, targetScopeKey, { offline: true, offlineReason: revReason });
   }
+  if (isScopeRemovedFromLoadedDirectory(baseState, targetScopeKey)) {
+    clearScopeSnapshotCaches(targetScopeKey);
+    return buildEmptyScopedState(baseState, targetScopeKey, {
+      offline,
+      offlineReason: offline ? errCode || baseState?.offlineReason || 'CONTROL_UNREACHABLE' : '',
+      scopeResyncing: false,
+    });
+  }
+  return null;
+}
+
+function buildOfflineCachedScopeState(baseState, targetScopeKey, errCode = '') {
+  const blocked = guardScopeStateAccess(baseState, targetScopeKey, { errCode, offline: true });
+  if (blocked) return blocked;
+  const reason = errCode || baseState?.offlineReason || 'CONTROL_UNREACHABLE';
   const cached = scopeSnapshotCache.get(targetScopeKey)?.snapshot || getStaleScopeSnapshot(targetScopeKey);
-  if (!cached) {
-    return buildEmptyScopedState(baseState, targetScopeKey, { offline: true, offlineReason: reason });
-  }
-  return overlayFreshBaseOnStaleSnapshot(cached, baseState, { offline: true, offlineReason: reason });
+  return cached
+    ? overlayFreshBaseOnStaleSnapshot(cached, baseState, { offline: true, offlineReason: reason })
+    : buildEmptyScopedState(baseState, targetScopeKey, { offline: true, offlineReason: reason });
 }
 
 function getFreshCachedOverlay(targetScopeKey, latestBase) {
+  const blocked = guardScopeStateAccess(latestBase, targetScopeKey);
+  if (blocked) return blocked;
   const cachedSnap = scopeSnapshotCache.get(targetScopeKey)?.snapshot;
   return cachedSnap ? overlayFreshBaseOnStaleSnapshot(cachedSnap, latestBase, { scopeResyncing: false }) : null;
 }
 
+function resolveResyncFallback(latestBase, targetScopeKey) {
+  if (latestBase && latestBase.connectionState !== 'online') return buildOfflineCachedScopeState(latestBase, targetScopeKey);
+  const blocked = guardScopeStateAccess(latestBase, targetScopeKey);
+  if (blocked) return blocked;
+  const staleSnap = getStaleScopeSnapshot(targetScopeKey);
+  return staleSnap
+    ? overlayFreshBaseOnStaleSnapshot(staleSnap, latestBase, { scopeResyncing: true })
+    : buildEmptyScopedState(latestBase, targetScopeKey, { scopeResyncing: true });
+}
+
 function resolveNonFreshFallback(latestBase, targetScopeKey) {
-  if (latestBase && latestBase.connectionState !== 'online') {
-    return buildOfflineCachedScopeState(latestBase, targetScopeKey);
-  }
-  if (latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope?.scopeKey === targetScopeKey) {
+  const blocked = guardScopeStateAccess(latestBase, targetScopeKey);
+  if (blocked) return blocked;
+  if (latestBase?.connectionState === 'online' && latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope?.scopeKey === targetScopeKey) {
     return { ...latestBase, scopeResyncing: false, scopeError: '' };
   }
   return resolveResyncFallback(latestBase, targetScopeKey);
-}
-
-function resolveResyncFallback(latestBase, targetScopeKey) {
-  if (isScopeRemovedFromLoadedDirectory(latestBase, targetScopeKey)) {
-    clearScopeSnapshotCaches(targetScopeKey);
-    return buildEmptyScopedState(latestBase, targetScopeKey, { scopeResyncing: false });
-  }
-  const staleSnap = getStaleScopeSnapshot(targetScopeKey);
-  if (staleSnap) return overlayFreshBaseOnStaleSnapshot(staleSnap, latestBase, { scopeResyncing: true });
-  return buildEmptyScopedState(latestBase, targetScopeKey, { scopeResyncing: true });
 }
 
 async function ensureActiveThinClient(cfg, hostAdapter = null) {
@@ -710,6 +732,12 @@ export async function resolveThinClientState(cfg, { scopeKey = '', repo = '', ho
       if (myGen !== thinClientGeneration || activeThinClient !== clientAtCall) {
         return await waitForLatestThinClientState();
       }
+      const latestBase = clientAtCall.getState() || scopedState;
+      const blocked = guardScopeStateAccess(latestBase, targetScopeKey, {
+        errCode: scopedState?.connectionState !== 'online' ? scopedState?.offlineReason || '' : '',
+      });
+      if (blocked) return blocked;
+      if (latestBase && latestBase.connectionState !== 'online') return buildOfflineCachedScopeState(latestBase, targetScopeKey);
       const currentInvToken = captureSnapshotInvalidationToken(targetScopeKey);
       const currentCacheGen =
         typeof clientAtCall.getCacheGeneration === 'function' ? clientAtCall.getCacheGeneration() : 0;
@@ -719,15 +747,10 @@ export async function resolveThinClientState(cfg, { scopeKey = '', repo = '', ho
       const scopeMissing = scopedState?.scope == null;
       const prevCompleted = scopeCompletedSeq.get(targetScopeKey) || 0;
       if (wasInvalidated || mySeq < prevCompleted || scopeMissing) {
-        const latestBase = clientAtCall.getState();
-        if (!wasInvalidated && mySeq >= prevCompleted && scopeMissing && isScopeRemovedFromLoadedDirectory(latestBase, targetScopeKey)) {
-          clearScopeSnapshotCaches(targetScopeKey);
-          return buildEmptyScopedState(latestBase, targetScopeKey, { scopeResyncing: false });
-        }
         const freshHit = getFreshCachedOverlay(targetScopeKey, latestBase);
         if (freshHit) return freshHit;
-        if ((wasInvalidated || scopeMissing) && attempt === 0 && latestBase?.connectionState === 'online') continue;
-        if (!wasInvalidated && !scopeMissing && latestBase?.connectionState === 'online') {
+        if ((wasInvalidated || scopeMissing) && attempt === 0) continue;
+        if (!wasInvalidated && !scopeMissing) {
           if (latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope?.scopeKey === targetScopeKey) {
             return { ...latestBase, scopeResyncing: false, scopeError: '' };
           }
@@ -744,6 +767,11 @@ export async function resolveThinClientState(cfg, { scopeKey = '', repo = '', ho
       }
       const latestBase = clientAtCall.getState();
       const prevCompleted = scopeCompletedSeq.get(targetScopeKey) || 0;
+      const revReason = resolveRevocationReason(latestBase, err?.code);
+      if (revReason) {
+        clearScopeSnapshotCaches(targetScopeKey);
+        return buildEmptyScopedState(latestBase, targetScopeKey, { offline: true, offlineReason: revReason });
+      }
       if (err?.code === 'INVALID_SCOPE_KEY') {
         const currentInvToken = captureSnapshotInvalidationToken(targetScopeKey);
         if (mySeq < prevCompleted) {

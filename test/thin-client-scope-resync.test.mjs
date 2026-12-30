@@ -15,6 +15,7 @@ import { buildClientUiState } from '../src/server/client-state.mjs';
 import {
   commitThinClientScopeSnapshot,
   detachActiveThinClient,
+  getActiveThinClient,
   hasCachedScopeSnapshot,
   invalidateScopeSnapshotCache,
   resolveThinClientState,
@@ -893,6 +894,12 @@ test('boundary AC3: detachActiveThinClient clears both caches and staleScopeSnap
   assert.equal(hasCachedScopeSnapshot(SCOPE_A), false);
 
   return503 = true;
+  const lruScopeKeys = Array.from({ length: 33 }, (_, idx) => `github.com|default|acme/repo-${String(idx + 1).padStart(2, '0')}`);
+  mock.state.directory = {
+    ...makeBaseDirectoryV1(),
+    directoryHash: 'hash-lru-32',
+    configuredScopeKeys: [SCOPE_A, SCOPE_B, ...lruScopeKeys],
+  };
   const afterDetach = await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_A, hostAdapter: mock.hostAdapter });
   assert.equal(afterDetach.scope, null, 'detachActiveThinClient must clear staleScopeSnapshotCache too');
 
@@ -1158,4 +1165,259 @@ console.log('OK_SUBPROC_393');
     timeout: 15_000,
   });
   assert.match(out, /OK_SUBPROC_393/);
+});
+
+test('reverse AC2 cross-timing: removed repo confirmed via B refresh or A SSE never replays on 503 (fresh or stale) and late 200 never writes back', async (t) => {
+  const mock = await setupMockCenter(t);
+  let mode = 'normal';
+  let heldResolvers = [];
+
+  mock.state.handler = ({ res, scopeKey, buildPayload }) => {
+    if (mode === '503-a' && scopeKey === SCOPE_A) {
+      sendJson(res, 503, { ok: false, code: 'CONTROL_UNREACHABLE', error: 'down' });
+      return;
+    }
+    if (mode === '503-all' && scopeKey) {
+      sendJson(res, 503, { ok: false, code: 'CONTROL_UNREACHABLE', error: 'down' });
+      return;
+    }
+    if (mode === 'hold-a-303' && scopeKey === SCOPE_A) {
+      const payload = buildPayload(makeRichScope(SCOPE_A, { taskNumber: 303 }));
+      heldResolvers.push(() => sendJson(res, 200, payload));
+      return;
+    }
+    sendJson(res, 200, buildPayload(scopeKey ? makeRichScope(scopeKey, { taskNumber: scopeKey === SCOPE_A ? 101 : 102 }) : null));
+  };
+
+  const resetToBothRepos = async () => {
+    await detachActiveThinClient();
+    mode = 'normal';
+    heldResolvers = [];
+    mock.state.directory = makeBaseDirectoryV1();
+  };
+
+  const assertRemovedEmptyOffline = (res, label) => {
+    assert.equal(res.connectionState, 'control_offline', `${label} must retain offline connectionState`);
+    assert.equal(res.readonlySnapshot, true, `${label} must retain readonlySnapshot`);
+    assert.equal(res.bareDirectoryLoaded, true, `${label} must reflect loaded directory`);
+    assert.equal(res.scope, null, `${label} must clear scope`);
+    assert.deepEqual(res.config.subscriptions, [], `${label} must clear subscriptions`);
+    assert.deepEqual(res.pendingRebinds, [], `${label} must clear pendingRebinds`);
+    assert.equal(res.scopeResyncing, false, `${label} must set scopeResyncing=false`);
+    assert.equal(hasCachedScopeSnapshot(SCOPE_A), false, `${label} must clear fresh cache`);
+  };
+
+  // Case 1a: Warm A (fresh cache kept) + B -> remove A -> pull B -> A hits 503
+  await resetToBothRepos();
+  const wA1 = await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_A, hostAdapter: mock.hostAdapter });
+  const wB1 = await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_B, hostAdapter: mock.hostAdapter });
+  assert.equal(wA1.tasks[0]?.number, 101);
+  assert.equal(wB1.tasks[0]?.number, 102);
+  mock.state.directory = {
+    ...makeBaseDirectoryV1(),
+    directoryHash: 'hash-rm-1a',
+    configuredScopeKeys: [SCOPE_B],
+    repos: [{ id: 'rb', scopeKey: SCOPE_B, repo: 'acme/beta', enabled: true }],
+  };
+  await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_B, hostAdapter: mock.hostAdapter });
+  mode = '503-a';
+  const res1a = await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_A, hostAdapter: mock.hostAdapter });
+  assertRemovedEmptyOffline(res1a, '1a fresh cache + B pull + A 503');
+  mode = '503-all';
+  const b1a = await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_B, hostAdapter: mock.hostAdapter });
+  assert.equal(b1a.tasks[0]?.number, 102, '1a unrelated B must recover normally on 503');
+
+  // Case 1b: Warm A + invalidate A (stale-only) -> remove A -> pull B -> A hits 503
+  await resetToBothRepos();
+  await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_A, hostAdapter: mock.hostAdapter });
+  await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_B, hostAdapter: mock.hostAdapter });
+  invalidateScopeSnapshotCache(SCOPE_A);
+  assert.equal(hasCachedScopeSnapshot(SCOPE_A), false);
+  mock.state.directory = {
+    ...makeBaseDirectoryV1(),
+    directoryHash: 'hash-rm-1b',
+    configuredScopeKeys: [SCOPE_B],
+    repos: [{ id: 'rb', scopeKey: SCOPE_B, repo: 'acme/beta', enabled: true }],
+  };
+  await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_B, hostAdapter: mock.hostAdapter });
+  mode = '503-a';
+  const res1b = await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_A, hostAdapter: mock.hostAdapter });
+  assertRemovedEmptyOffline(res1b, '1b stale-only + B pull + A 503');
+  mode = '503-all';
+  const b1b = await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_B, hostAdapter: mock.hostAdapter });
+  assert.equal(b1b.tasks[0]?.number, 102, '1b unrelated B must recover normally on 503');
+
+  // Case 2: Warm A + B -> remove A -> emit A scope_updated -> bare /v1/state 200 -> A hits 503
+  await resetToBothRepos();
+  await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_A, hostAdapter: mock.hostAdapter });
+  await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_B, hostAdapter: mock.hostAdapter });
+  assert.ok(await waitFor(() => mock.sseClients.size === 1), 'SSE must connect for case 2');
+  mock.state.directory = {
+    ...makeBaseDirectoryV1(),
+    directoryHash: 'hash-rm-2',
+    configuredScopeKeys: [SCOPE_B],
+    repos: [{ id: 'rb', scopeKey: SCOPE_B, repo: 'acme/beta', enabled: true }],
+  };
+  const bareBefore2 = mock.state.bareRequests.length;
+  mock.emitSse('scope_updated', { scopeKey: SCOPE_A });
+  assert.ok(
+    await waitFor(() => mock.state.bareRequests.slice(bareBefore2).some((r) => r.directoryHash === 'hash-rm-2') && getActiveThinClient()?.getState?.()?.directoryHash === 'hash-rm-2'),
+    'bare directory refresh must complete with hash-rm-2'
+  );
+  mode = '503-a';
+  const res2 = await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_A, hostAdapter: mock.hostAdapter });
+  assertRemovedEmptyOffline(res2, '2 A scope_updated + bare 200 + A 503');
+
+  // Case 3a & 3b: Late held 200 for A (task 303) released AFTER B scope_updated removes A (with and without A history)
+  for (const withHistory of [true, false]) {
+    await resetToBothRepos();
+    if (withHistory) {
+      await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_A, hostAdapter: mock.hostAdapter });
+    }
+    await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_B, hostAdapter: mock.hostAdapter });
+    assert.ok(await waitFor(() => mock.sseClients.size === 1), 'SSE must connect for case 3');
+
+    mode = 'hold-a-303';
+    const pHeldA = resolveThinClientState(mock.cfg, { scopeKey: SCOPE_A, hostAdapter: mock.hostAdapter });
+    assert.ok(await waitFor(() => heldResolvers.length === 1), `held A 200 must arrive (withHistory=${withHistory})`);
+
+    mock.state.directory = {
+      ...makeBaseDirectoryV1(),
+      directoryHash: `hash-rm-3-${withHistory}`,
+      configuredScopeKeys: [SCOPE_B],
+      repos: [{ id: 'rb', scopeKey: SCOPE_B, repo: 'acme/beta', enabled: true }],
+    };
+    const bareBefore3 = mock.state.bareRequests.length;
+    mock.emitSse('scope_updated', { scopeKey: SCOPE_B });
+    assert.ok(
+      await waitFor(
+        () =>
+          mock.state.bareRequests.slice(bareBefore3).some((r) => r.directoryHash === `hash-rm-3-${withHistory}`) &&
+          getActiveThinClient()?.getState?.()?.directoryHash === `hash-rm-3-${withHistory}`
+      ),
+      'B scope_updated must refresh bare directory removing A'
+    );
+
+    mode = 'normal';
+    heldResolvers.shift()();
+    const res3 = await pHeldA;
+    assert.equal(res3.bareDirectoryLoaded, true);
+    assert.equal(res3.scope, null, `late A 200 must not replay or cache removed repo (withHistory=${withHistory})`);
+    assert.deepEqual(res3.config.subscriptions, []);
+    assert.deepEqual(res3.pendingRebinds, []);
+    assert.equal(res3.scopeResyncing, false);
+    assert.equal(hasCachedScopeSnapshot(SCOPE_A), false, 'late A 200 must not populate fresh cache');
+
+    mode = '503-all';
+    const after3OfflineA = await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_A, hostAdapter: mock.hostAdapter });
+    assert.equal(after3OfflineA.scope, null, 'stale cache must also stay empty on subsequent 503');
+    const after3OfflineB = await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_B, hostAdapter: mock.hostAdapter });
+    assert.equal(after3OfflineB.tasks[0]?.number, 102, 'unrelated B must stay intact');
+  }
+});
+
+test('reverse AC4 cross-timing: B scope_updated revocation clears A caches across in-flight 200 and blocks subsequent normal offline replay', async (t) => {
+  const REVOCATION_CODES = ['PEER_REVOKED', 'NODE_NOT_PAIRED', 'FORBIDDEN', 'SALT_EPOCH_MISMATCH'];
+
+  for (const code of REVOCATION_CODES) {
+    const mock = await setupMockCenter(t);
+    let bareErrorCode = '';
+    let heldResolvers = [];
+    let mode = 'normal';
+
+    mock.state.handler = ({ res, scopeKey, buildPayload }) => {
+      if (!scopeKey && bareErrorCode) {
+        sendJson(res, 403, { ok: false, code: bareErrorCode, error: `revoked: ${bareErrorCode}` });
+        return;
+      }
+      if (mode === '503' && scopeKey) {
+        sendJson(res, 503, { ok: false, code: 'CONTROL_UNREACHABLE', error: 'down' });
+        return;
+      }
+      if (mode === 'hold-a-222' && scopeKey === SCOPE_A) {
+        const payload = buildPayload(makeRichScope(SCOPE_A, { taskNumber: 222 }));
+        heldResolvers.push(() => sendJson(res, 200, payload));
+        return;
+      }
+      sendJson(res, 200, buildPayload(scopeKey ? makeRichScope(scopeKey, { taskNumber: scopeKey === SCOPE_A ? 101 : 102 }) : null));
+    };
+
+    const warmA = await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_A, hostAdapter: mock.hostAdapter });
+    assert.equal(warmA.tasks[0]?.number, 101);
+    assert.equal(hasCachedScopeSnapshot(SCOPE_A), true);
+    assert.ok(await waitFor(() => mock.sseClients.size === 1), `SSE must connect for ${code}`);
+
+    mode = 'hold-a-222';
+    const pInFlightA = resolveThinClientState(mock.cfg, { scopeKey: SCOPE_A, hostAdapter: mock.hostAdapter });
+    assert.ok(await waitFor(() => heldResolvers.length === 1), `in-flight A 200 must be held for ${code}`);
+
+    // Trigger B scope_updated whose bare /v1/state refresh returns 403 revocation code
+    bareErrorCode = code;
+    mock.emitSse('scope_updated', { scopeKey: SCOPE_B });
+    assert.ok(
+      await waitFor(
+        () =>
+          getActiveThinClient()?.getState?.()?.connectionState === 'control_offline' &&
+          getActiveThinClient()?.getState?.()?.offlineReason === code
+      ),
+      `client must enter control_offline with ${code}`
+    );
+
+    // Release A's old 200 response
+    heldResolvers.shift()();
+    const resRev = await pInFlightA;
+    assert.equal(resRev.connectionState, 'control_offline', `${code}: must be control_offline`);
+    assert.equal(resRev.readonlySnapshot, true, `${code}: must be readonlySnapshot`);
+    assert.equal(resRev.offlineReason, code, `${code}: must preserve offlineReason`);
+    assert.equal(resRev.scope, null, `${code}: must not return stale/revoked scope`);
+    assert.deepEqual(resRev.config.subscriptions, [], `${code}: must clear subscriptions`);
+    assert.deepEqual(resRev.pendingRebinds, [], `${code}: must clear pendingRebinds`);
+    assert.equal(hasCachedScopeSnapshot(SCOPE_A), false, `${code}: must clear fresh cache`);
+
+    // Subsequent normal (non-revocation) offline must NOT replay cleared stale snapshot
+    bareErrorCode = '';
+    mode = '503';
+    mock.state.dropEvents = true;
+    mock.state.onHealth = (_req, res) => sendJson(res, 503, { ok: false, code: 'CONTROL_UNREACHABLE', error: 'down' });
+    mock.closeSse();
+    const afterNormalOffline = await resolveThinClientState(mock.cfg, { scopeKey: SCOPE_A, hostAdapter: mock.hostAdapter });
+    assert.equal(afterNormalOffline.connectionState, 'control_offline');
+    assert.equal(afterNormalOffline.scope, null, `${code}: subsequent normal offline must not replay cleared stale cache`);
+    await detachActiveThinClient();
+  }
+
+  // Positive control: non-revocation 503 during B scope_updated still preserves A historical snapshot fallback
+  const ctrlMock = await setupMockCenter(t);
+  let ctrlBare503 = false;
+  let ctrlHeld = [];
+  let ctrlHoldA = false;
+  ctrlMock.state.handler = ({ res, scopeKey, buildPayload }) => {
+    if (!scopeKey && ctrlBare503) {
+      sendJson(res, 503, { ok: false, code: 'CONTROL_UNREACHABLE', error: 'temp down' });
+      return;
+    }
+    if (ctrlHoldA && scopeKey === SCOPE_A) {
+      const payload = buildPayload(makeRichScope(SCOPE_A, { taskNumber: 222 }));
+      ctrlHeld.push(() => sendJson(res, 200, payload));
+      return;
+    }
+    sendJson(res, 200, buildPayload(scopeKey ? makeRichScope(scopeKey, { taskNumber: 101 }) : null));
+  };
+
+  await resolveThinClientState(ctrlMock.cfg, { scopeKey: SCOPE_A, hostAdapter: ctrlMock.hostAdapter });
+  assert.ok(await waitFor(() => ctrlMock.sseClients.size === 1));
+  ctrlHoldA = true;
+  const pCtrlA = resolveThinClientState(ctrlMock.cfg, { scopeKey: SCOPE_A, hostAdapter: ctrlMock.hostAdapter });
+  assert.ok(await waitFor(() => ctrlHeld.length === 1));
+  ctrlBare503 = true;
+  ctrlMock.emitSse('scope_updated', { scopeKey: SCOPE_B });
+  assert.ok(
+    await waitFor(() => getActiveThinClient()?.getState?.()?.connectionState === 'control_offline')
+  );
+  ctrlHeld.shift()();
+  const ctrlRes = await pCtrlA;
+  assert.equal(ctrlRes.connectionState, 'control_offline');
+  assert.equal(ctrlRes.offlineReason, 'CONTROL_UNREACHABLE');
+  assert.ok(ctrlRes.scope, 'non-revocation offline must still recover A snapshot');
+  assert.equal(ctrlRes.tasks[0]?.number, 101);
 });
