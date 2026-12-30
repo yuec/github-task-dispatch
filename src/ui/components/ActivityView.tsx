@@ -1,6 +1,8 @@
 import * as React from 'react';
-import { Activity, AlertTriangle, ChevronDown, ChevronRight, Lock, RotateCcw, Unlock, X } from 'lucide-react';
+import { Activity, AlertTriangle, ChevronDown, ChevronRight, GitBranch, Lock, RotateCcw, Unlock, X } from 'lucide-react';
 import type {
+  AgentActiveTask,
+  AgentRoleState,
   ChannelInboxItem,
   DispatchLogItem,
   OccupancyItem,
@@ -37,6 +39,7 @@ interface ActivityViewProps {
   repo?: string;
   channelInboxItems?: ChannelInboxItem[];
   occupancies: OccupancyItem[];
+  agentStates?: AgentRoleState[];
   dispatchLogs: DispatchLogItem[];
   readonly?: boolean;
   onReleaseSlot: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
@@ -54,6 +57,7 @@ export function ActivityView({
   repo = '',
   channelInboxItems = [],
   occupancies,
+  agentStates,
   dispatchLogs,
   readonly = false,
   onReleaseSlot,
@@ -64,8 +68,40 @@ export function ActivityView({
   const [expandedLogId, setExpandedLogId] = React.useState<number | null>(null);
   const [visibleCount, setVisibleCount] = React.useState(20);
 
+  const githubLeaseTasks = React.useMemo(() => {
+    if (!Array.isArray(agentStates) || agentStates.length === 0) return [];
+    const seen = new Set<string>();
+    const list: Array<{
+      key: string;
+      unit: string;
+      task: AgentActiveTask;
+    }> = [];
+    for (const agent of agentStates) {
+      const candidates = [
+        ...(agent.activeTasks || []),
+        ...(agent.memberStates || []).flatMap((m) => m.activeTasks || []),
+      ];
+      for (const task of candidates) {
+        if (task?.source !== 'github_lease') continue;
+        const slot = String(task.slot || 'default').trim() || 'default';
+        const dedupKey = `${agent.subscriptionId}\0${task.number}\0${slot}`;
+        if (seen.has(dedupKey)) continue;
+        seen.add(dedupKey);
+        list.push({
+          key: dedupKey,
+          unit: String(task.unit || agent.unit || agent.name || '').trim() || agent.subscriptionId,
+          task,
+        });
+      }
+    }
+    return list;
+  }, [agentStates]);
+
   const hasAnyContent =
-    channelInboxItems.length > 0 || occupancies.length > 0 || dispatchLogs.length > 0;
+    channelInboxItems.length > 0 ||
+    occupancies.length > 0 ||
+    githubLeaseTasks.length > 0 ||
+    dispatchLogs.length > 0;
 
   if (!hasAnyContent) {
     return (
@@ -217,7 +253,7 @@ export function ActivityView({
       {occupancies.length > 0 && (
         <section className="space-y-1.5">
           <div className="text-xs font-medium text-muted-foreground">
-            进行中 ({occupancies.length})
+            本地并发占用 ({occupancies.length})
           </div>
           <ItemGroup>
             {occupancies.map((occ) => (
@@ -281,6 +317,55 @@ export function ActivityView({
                 </ItemActions>
               </Item>
             ))}
+          </ItemGroup>
+        </section>
+      )}
+
+      {/* 2b. Readonly GitHub Active Leases */}
+      {githubLeaseTasks.length > 0 && (
+        <section className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
+            <span>GitHub 活跃租约 ({githubLeaseTasks.length})</span>
+            <span className="text-[11px] font-normal">只读映射</span>
+          </div>
+          <ItemGroup>
+            {githubLeaseTasks.map(({ key, unit, task }) => {
+              const slotLabel = String(task.slot || 'default').trim() || 'default';
+              const stageLabel = task.progress?.stageLabel || task.stage;
+              const diffMin = task.expiresAt > 0 ? Math.round((task.expiresAt - Date.now()) / 60_000) : 0;
+              return (
+                <Item key={key}>
+                  <ItemMedia>
+                    <GitBranch className="h-3.5 w-3.5 text-primary" />
+                  </ItemMedia>
+                  <ItemContent>
+                    <ItemTitle className="flex-wrap">
+                      <span>{unit}</span>
+                      <span className="text-muted-foreground">{'->'}</span>
+                      <span className="font-mono">#{task.number}</span>
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        ({slotLabel})
+                      </span>
+                      {stageLabel && (
+                        <Badge variant="secondary" className="shrink-0 text-[10px]">
+                          {stageLabel}
+                        </Badge>
+                      )}
+                      <Badge variant="outline" className="shrink-0 text-[10px]">
+                        只读
+                      </Badge>
+                    </ItemTitle>
+                    <ItemDescription>
+                      {task.expiresAt > 0
+                        ? diffMin > 0
+                          ? `剩余 ${diffMin}m`
+                          : '已过期'
+                        : 'GitHub 评论租约'}
+                    </ItemDescription>
+                  </ItemContent>
+                </Item>
+              );
+            })}
           </ItemGroup>
         </section>
       )}

@@ -1,6 +1,8 @@
 import * as React from 'react';
 import { AlertCircle, AlertTriangle, Cpu, MessageCircle, Monitor } from 'lucide-react';
 import type {
+  AgentActiveTask,
+  AgentRoleState,
   BindingWaitState,
   BindWindowTarget,
   ChannelAccountConfig,
@@ -73,6 +75,7 @@ interface RoleDetailSheetProps {
   defaultAuth?: { ok: boolean; login: string; error: string };
   identityMismatches?: Record<string, IdentityMismatchEntry>;
   occupancies: OccupancyItem[];
+  agentStates?: AgentRoleState[];
   conversationTitles: Record<string, string>;
   bindingWait: BindingWaitState | null;
   bindingSlow?: boolean;
@@ -115,6 +118,7 @@ export function RoleDetailSheet({
   defaultAuth,
   identityMismatches = {},
   occupancies,
+  agentStates,
   conversationTitles,
   bindingWait,
   bindingSlow = false,
@@ -180,6 +184,28 @@ export function RoleDetailSheet({
   const repoMismatchList = listRepoIdentityMismatches(identityMismatches);
   const roleMismatches = sub ? filterMismatchesForRole(repoMismatchList, sub) : [];
   const headerPending = sub ? summarizePendingRebindsForRole(pendingRebinds, sub.id) : null;
+  const roleAgentState =
+    sub && Array.isArray(agentStates)
+      ? agentStates.find((a) => a.subscriptionId === sub.id)
+      : undefined;
+  const renderTaskSourceBadges = (tasks: Array<Pick<AgentActiveTask, 'number' | 'slot' | 'source'>>) =>
+    tasks.length > 0 ? (
+      <div className="mt-1 flex flex-wrap gap-1">
+        {tasks.map((task) => {
+          const isLease = task.source === 'github_lease';
+          const slotSuffix = task.slot && task.slot !== 'default' ? ` (${task.slot})` : '';
+          return (
+            <Badge
+              key={`${task.number}:${task.slot || 'default'}:${task.source || 'occupancy'}`}
+              variant={isLease ? 'info' : 'outline'}
+              className="shrink-0 text-[10px]"
+            >
+              #{task.number}{slotSuffix} {isLease ? 'GitHub 租约' : '本地占用'}
+            </Badge>
+          );
+        })}
+      </div>
+    ) : null;
 
   return (
     <Sheet open={Boolean(sub)} onOpenChange={(open) => !open && onClose()}>
@@ -294,6 +320,17 @@ export function RoleDetailSheet({
                         const busyOcc = occupancies.filter(
                           (o) => o.subscription_id === sub.id && o.member_id === m.memberId
                         );
+                        const memberState = roleAgentState?.memberStates?.find(
+                          (ms) => ms.memberId === m.memberId
+                        );
+                        const memberTasks: Array<Pick<AgentActiveTask, 'number' | 'slot' | 'source'>> =
+                          roleAgentState
+                            ? memberState?.activeTasks || []
+                            : busyOcc.map((o) => ({
+                                number: o.number,
+                                slot: o.slot,
+                                source: 'occupancy',
+                              }));
                         const isBindingMember =
                           bindingWait?.subscriptionId === sub.id &&
                           bindingWait.memberId === m.memberId;
@@ -348,15 +385,16 @@ export function RoleDetailSheet({
                                   </Badge>
                                 ) : null}
                                 <Badge
-                                  variant={disabled ? 'secondary' : busyOcc.length >= m.maxConcurrent ? 'warning' : 'success'}
+                                  variant={disabled ? 'secondary' : memberTasks.length >= m.maxConcurrent ? 'warning' : 'success'}
                                   className="shrink-0"
                                 >
-                                  {disabled ? '已停用' : busyOcc.length >= m.maxConcurrent
-                                    ? `忙碌 (${busyOcc.map((o) => `#${o.number}`).join(',')})`
-                                    : `空闲 ${busyOcc.length}/${m.maxConcurrent}`}
+                                  {disabled ? '已停用' : memberTasks.length >= m.maxConcurrent
+                                    ? `忙碌 (${memberTasks.map((t) => `#${t.number}`).join(',')})`
+                                    : `空闲 ${memberTasks.length}/${m.maxConcurrent}`}
                                 </Badge>
                                 <RoleBindingBadge display={memberDisplay} />
                               </ItemTitle>
+                              {roleAgentState && renderTaskSourceBadges(memberTasks)}
                               <ItemDescription>
                                 {isBindingMember ? (
                                   <span className="inline-flex items-center gap-1">
@@ -416,6 +454,16 @@ export function RoleDetailSheet({
                   ) : (() => {
                     const isBoundRole = isRoleWindowBound(sub);
                     const bindGuard = getPerRoleBindGuard(sub, { conversationTitles });
+                    const roleTasks: Array<Pick<AgentActiveTask, 'number' | 'slot' | 'source'>> =
+                      roleAgentState
+                        ? roleAgentState.activeTasks || []
+                        : occupancies
+                            .filter((o) => o.subscription_id === sub.id)
+                            .map((o) => ({
+                              number: o.number,
+                              slot: o.slot,
+                              source: 'occupancy',
+                            }));
                     const rolePending = findPendingRebind(pendingRebinds, sub.id, '');
                     const roleProbe = rolePending
                       ? resolveOldHostLivenessProbe({
@@ -449,6 +497,7 @@ export function RoleDetailSheet({
                                       : '待绑定接收窗口'}
                             </span>
                           </ItemTitle>
+                          {renderTaskSourceBadges(roleTasks)}
                           <ItemDescription>
                             {bindingWait?.subscriptionId === sub.id && !bindingWait.memberId ? (
                               <span className="inline-flex items-center gap-1">

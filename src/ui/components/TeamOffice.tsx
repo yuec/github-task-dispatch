@@ -80,12 +80,16 @@ const portraits: Record<RoleKind, number> = {
 
 function deskFor(agent: AgentRoleState, member?: PoolMemberRuntimeState, index = 0) {
   const tasks = member?.activeTasks ?? agent.activeTasks;
+  const hasConfirmedRunning = tasks.some(t => !t.isStalled && t.source !== 'github_lease');
+  const hasStalled = tasks.some(t => t.isStalled && t.source !== 'github_lease');
   const status: AgentRuntimeStatus = !agent.enabled || member?.enabled === false
     ? 'disabled'
     : tasks.length
-      ? tasks.every(t => t.isStalled)
-        ? 'stalled'
-        : 'busy'
+      ? hasConfirmedRunning
+        ? 'busy'
+        : hasStalled
+          ? 'stalled'
+          : 'busy'
       : member?.status ?? agent.status;
   const name = member?.unit || agent.name || agent.unit;
   const portrait = member && agent.role === 'worker' ? 3 + index % 2 : portraits[agent.role];
@@ -295,13 +299,15 @@ function ActiveBubble({ task, name, office }: {
   name: string;
   office: OfficeProps;
 }) {
-  const held = needsAttention(task, office.blocked) || Boolean(task.isStalled);
-  const stage = task.isStalled ? '停滞待确认' : phaseText(task, office.blocked) || '执行中';
+  const isLease = task.source === 'github_lease';
+  const held = needsAttention(task, office.blocked) || (!isLease && Boolean(task.isStalled));
+  const stage = !isLease && task.isStalled ? '停滞待确认' : phaseText(task, office.blocked) || '执行中';
   const progress = task.progress;
   const meta = [
     name,
+    isLease ? 'GitHub 租约' : '',
     task.priority,
-    task.isStalled
+    !isLease && task.isStalled
       ? task.lastActiveAt && task.lastActiveAt > 0
         ? '最后活跃 ' + formatElapsedDuration(task.lastActiveAt) + '前'
         : '会话已停滞'
@@ -312,12 +318,19 @@ function ActiveBubble({ task, name, office }: {
     .filter(Boolean).join(' | ');
   return (
     <JobBubble kind="active" number={task.number} held={held} description={meta}
-      label={name + (task.isStalled ? ' 停滞待确认 #' : ' 正在处理 #') + task.number + ' ' + task.title + ' ' + stage}
+      label={name + (isLease ? ' 租约' : '') + (!isLease && task.isStalled ? ' 停滞待确认 #' : ' 正在处理 #') + task.number + ' ' + task.title + ' ' + stage}
       onOpen={() => office.onInspect(task.number)}>
       {() => (
         <>
           <span className="gtd-job-head font-semibold tabular-nums">
-            <span className="truncate">#{task.number}</span>
+            <span className="inline-flex min-w-0 items-center gap-1 truncate">
+              <span className="shrink-0">#{task.number}</span>
+              {isLease && (
+                <span className="shrink-0 rounded bg-primary/12 px-1 py-0 text-[9px] font-medium leading-[1.35] text-primary">
+                  租约
+                </span>
+              )}
+            </span>
             <span className="truncate">{stage}</span>
           </span>
           <span className="gtd-job-copy">
@@ -692,12 +705,13 @@ export function TeamOffice(props: OfficeProps) {
         <JobGroup>
           {agents.filter(a => a.routeMode === 'pool' && a.memberStates.length > 0).map(agent => {
             // A lease can outlive the worker that held it. Keep its task reachable.
-            const assigned = new Set(agent.memberStates.flatMap(m => m.activeTasks.map(t => t.number)));
+            const taskSlotKey = (t: AgentActiveTask) => `${t.number}:${t.slot || 'default'}`;
+            const assigned = new Set(agent.memberStates.flatMap(m => m.activeTasks.map(taskSlotKey)));
             return (
               <React.Fragment key={agent.subscriptionId}>
                 <PendingBubble agent={agent} shared office={props} />
-                {agent.activeTasks.filter(t => !assigned.has(t.number)).map(task => (
-                  <ActiveBubble key={task.number + ':' + task.slot} task={task} name={agent.name} office={props} />
+                {agent.activeTasks.filter(t => !assigned.has(taskSlotKey(t))).map(task => (
+                  <ActiveBubble key={taskSlotKey(task)} task={task} name={agent.name} office={props} />
                 ))}
               </React.Fragment>
             );

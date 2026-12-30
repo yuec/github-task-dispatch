@@ -976,6 +976,7 @@ export function App() {
         repo={activeRepo}
         channelInboxItems={activeInboxItems}
         occupancies={activeOccupancies}
+        agentStates={activeAgentStates}
         dispatchLogs={activeDispatchLogs}
         readonly={isUiReadonly}
         onReleaseSlot={(args) => void roleMgr.handleReleaseSlot(args)}
@@ -1035,6 +1036,7 @@ export function App() {
         defaultAuth={state.auth}
         identityMismatches={activeIdentityMismatches}
         occupancies={activeOccupancies}
+        agentStates={activeAgentStates}
         conversationTitles={state.conversationTitles || {}}
         bindingWait={handshake.bindingWait}
         bindingSlow={handshake.bindingSlow}

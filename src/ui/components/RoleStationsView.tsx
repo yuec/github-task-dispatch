@@ -45,6 +45,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { hasActiveLease } from '../../shared/agent-state-leases.mjs';
 
 export interface RoleStationsViewProps {
   officeActions?: OfficeActions;
@@ -254,7 +255,8 @@ function ActiveWorkstationCard({
   onOpenActivity?: () => void;
   onReleaseSlot?: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
 }) {
-  const isCardStalled = Boolean(stalled || activeTask.isStalled);
+  const isLeaseTask = activeTask.source === 'github_lease';
+  const isCardStalled = !isLeaseTask && Boolean(stalled || activeTask.isStalled);
   const stalledNoticeText = isCardStalled
     ? `持有租约但会话已停滞${
         activeTask.lastActiveAt && activeTask.lastActiveAt > 0
@@ -446,7 +448,7 @@ export function RoleStationsView({
       const matched = taskByNumber.get(Number(t.number));
       const hasTaskLeases =
         Boolean((t as AgentActiveTask).slot) ||
-        Object.keys(matched?.active_leases || {}).length > 0;
+        hasActiveLease(matched?.active_leases);
       return matchesFilter({
         number: Number(t.number),
         kind: t.kind,
@@ -476,7 +478,7 @@ export function RoleStationsView({
         labels: t.labels,
         assignees: t.assignees,
         hasHumanOverride: t.has_human_override,
-        hasLeases: Object.keys(t.active_leases || {}).length > 0,
+        hasLeases: hasActiveLease(t.active_leases),
         isBlocked:
           t.stage === 'stage:blocked' ||
           t.stage === 'stage:human-gate' ||
@@ -645,8 +647,11 @@ export function RoleStationsView({
                   <ActiveWorkstationCard
                     repo={repo}
                     role={agent.role}
-                    busy={agent.enabled && agent.status === 'busy'}
-                    stalled={Boolean(task.isStalled || (agent.enabled && agent.status === 'stalled'))}
+                    busy={agent.enabled && (agent.status === 'busy' || task.source === 'github_lease')}
+                    stalled={
+                      task.source !== 'github_lease' &&
+                      Boolean(task.isStalled || (agent.enabled && agent.status === 'stalled'))
+                    }
                     memberId={resolveFallbackMemberId(agent, task)}
                     owner={
                       agent.memberStates.find((member) => member.memberId === task.memberId)?.unit ||
