@@ -1749,7 +1749,7 @@ test('PR #114 UI closures: RoleStationsView pending drawer TaskRow mismatches, f
       assert.ok(deskBtn, 'Judge desk must open pending drawer');
       stationsMounted.clickElement(deskBtn);
       const sheetContent = stationsMounted.findAll(
-        (el) => el.props?.['data-stub-content'] === '1'
+        (el) => el.props?.['data-slot'] === 'sheet-content'
       )[0];
       assert.ok(sheetContent, 'Pending drawer SheetContent must render');
       assert.ok(
