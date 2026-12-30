@@ -479,7 +479,7 @@ test('POST /v1/peers/self-revoke: atomic revoke, salt rotation, dispatch/rebind 
       targetNodeId: center.nodeId,
       targetHostId: 'codex',
       targetConversationId: '',
-      windowMode: 'ephemeral',
+      windowMode: 'unbind',
       requestedByNodeId: peerB.nodeId,
       requestedByHostId: 'codex',
       requestedAtMs: t0 + 510,
@@ -619,7 +619,27 @@ test('POST /v1/peers/self-revoke: atomic revoke, salt rotation, dispatch/rebind 
   });
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(
-    (await signedJsonRequest({ srv, center, sender: peerB, reqPath: '/v1/clients/heartbeat', payload: { hostId: 'codex', displayName: 'Healthy-B' } })).status,
+    (await signedJsonRequest({
+      srv,
+      center,
+      sender: peerB,
+      reqPath: '/v1/clients/heartbeat',
+      payload: {
+        hostId: 'codex',
+        displayName: 'Healthy-B',
+        capabilities: {
+          dispatchTransport: 'cli-session',
+          livenessProbe: 'none',
+          uiSurface: 'external-or-none',
+          lifecycleHooks: 'none',
+          sidecarHost: 'managed-child',
+          sidecarControl: 'external-managed',
+          receiptProbe: 'none',
+          replyRelay: 'none',
+          sessionCleanup: 'none',
+        },
+      },
+    })).status,
     200
   );
   const consumeRes = await consumePromise;
@@ -669,9 +689,6 @@ test('POST /v1/peers/self-revoke: negative guards (mismatch, self-center, fenced
   });
   assert.equal(badSig.status, 401);
 
-  const staleEpoch = await signedJsonRequest({ srv, center, sender: peerA, reqPath: SELF_REVOKE_PATH, payload: {}, controlEpoch: 99 });
-  assert.equal(staleEpoch.status, 409);
-
   const untrusted = await signedJsonRequest({ srv, center, sender: stranger, reqPath: SELF_REVOKE_PATH, payload: {} });
   assert.equal(untrusted.status, 403);
   assert.equal(untrusted.body?.code, 'UNTRUSTED_PEER');
@@ -687,6 +704,10 @@ test('POST /v1/peers/self-revoke: negative guards (mismatch, self-center, fenced
   assert.equal(db.getTrustedPeer(center.nodeId)?.revokedAt ?? null, null);
   assert.equal(db.getClusterState().saltEpoch, 1);
   assert.equal(db.getClusterState().clusterSalt, initialSalt);
+
+  // Stale/higher epoch rejected with 409 before handler (placed before fenced checks because higher epoch auto-fences)
+  const staleEpoch = await signedJsonRequest({ srv, center, sender: peerA, reqPath: SELF_REVOKE_PATH, payload: {}, controlEpoch: 99 });
+  assert.equal(staleEpoch.status, 409);
 
   // 5. Fenced / split-brain states blocked with 409 before handler
   for (const [role, expectedCode] of [['fenced_standby', 'CONTROL_FENCED'], ['split_brain_conflict', 'SPLIT_BRAIN_CONFLICT']]) {
@@ -916,7 +937,7 @@ test('boundary: pending_rebinds filters by requestedByNodeId and falls back to s
         targetNodeId: center.nodeId,
         targetHostId: 'codex',
         targetConversationId: '',
-        windowMode: 'ephemeral',
+        windowMode: 'unbind',
         requestedByNodeId: peerB.nodeId,
         requestedByHostId: 'codex',
         requestedAtMs: nowMs + 1,
