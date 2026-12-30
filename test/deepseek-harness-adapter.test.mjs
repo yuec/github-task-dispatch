@@ -2167,6 +2167,8 @@ test('DeepSeek Harness panel-managed Sidecar auto-starts, respects manual stop/p
     const pausedHealth = await health(reopenedClient, 2);
     assert.equal(pausedHealth.state.sidecar.running, false);
     assert.equal(pausedHealth.state.sidecar.status, 'paused');
+    assert.equal(pausedHealth.state.sidecar.pauseReason, 'manual');
+    assert.equal(pausedHealth.sidecar.pauseReason, undefined);
     assert.deepEqual(pausedHealth.sidecarPause, { paused: true, lifecyclePaused: false });
     assert.deepEqual(pausedHealth.state.sidecarPause, { paused: true, lifecyclePaused: false });
 

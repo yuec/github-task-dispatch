@@ -545,9 +545,11 @@ export { DispatchTaskDialog } from '@/components/DispatchTaskDialog';
 export { FactoryInitDialog } from '@/components/FactoryInitDialog';
 export { SettingsDialog } from '@/components/settings/SettingsDialog';
 export { RoleSettingsForm } from '@/components/RoleSettingsForm';
+export { RepoSwitcher } from '@/components/RepoSwitcher';
 export { TaskSheet } from '@/components/TaskSheet';
 export { WindowBindDialog } from '@/components/WindowBindDialog';
 export { buildRoleBindTarget } from '@/lib/status';
+export * as statusLib from '@/lib/status';
 `,
     'utf8'
   );
@@ -1741,6 +1743,279 @@ test('P2-1 & P2-3: App surfaces sync/retry errors accurately, preserves overlapp
       'handleRetryChannelInbox must warn when dispatchEnabled === false'
     );
     retryMounted.unmount();
+  } finally {
+    restoreWindow();
+    env.cleanup();
+  }
+});
+
+test('Issue #370 AC-1/AC-2/AC-3/AC-4: watchManagedSidecar reports pauseReason for lifecycle, manual, both markers, and controlServer-only mode', async () => {
+  const env = makeTempEnv('gtd-370-watch-');
+  const prevDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  const prevNoAuto = process.env.GTD_NO_SIDECAR_AUTOSTART;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = env.dir;
+  delete process.env.GTD_NO_SIDECAR_AUTOSTART;
+
+  const [
+    { loadConfig, saveConfig },
+    { DispatchDb },
+    { getHostAdapter },
+    { setSidecarLifecyclePaused, setSidecarPaused },
+    { watchManagedSidecar },
+  ] = await Promise.all([
+    import('../src/shared/config.mjs'),
+    import('../src/shared/db.mjs'),
+    import('../src/shared/hosts/index.mjs'),
+    import('../src/shared/hosts/sidecar-launcher.mjs'),
+    import('../src/server/managed-sidecar.mjs'),
+  ]);
+
+  const cfgPath = path.join(env.dir, 'config.json');
+  const db = new DispatchDb(path.join(env.dir, 'dispatch.db'));
+  let startCount = 0;
+  const watch = watchManagedSidecar(getHostAdapter('codex'), async () => {
+    startCount += 1;
+  });
+
+  try {
+    const baseCurrent = { running: false, status: 'not_started', lastTickAt: 123 };
+
+    // AC-1: only sidecar.lifecycle.paused
+    saveConfig({ version: 1, dispatchEnabled: true, controlServer: { enabled: false }, repos: [], subscriptions: [] }, cfgPath);
+    setSidecarPaused(env.dir, false);
+    setSidecarLifecyclePaused(env.dir, true);
+    await watch.check();
+    assert.equal(startCount, 0, 'check() must stay blocked when sidecar.lifecycle.paused exists');
+    const lifecycleHealth = watch.health(db, loadConfig(cfgPath), baseCurrent);
+    assert.deepEqual(lifecycleHealth, {
+      ...baseCurrent,
+      status: 'paused',
+      pauseReason: 'lifecycle',
+    });
+
+    // AC-2: only sidecar.paused
+    setSidecarLifecyclePaused(env.dir, false);
+    setSidecarPaused(env.dir, true);
+    await watch.check();
+    assert.equal(startCount, 0, 'check() must stay blocked when sidecar.paused exists');
+    const manualHealth = watch.health(db, loadConfig(cfgPath), baseCurrent);
+    assert.deepEqual(manualHealth, {
+      ...baseCurrent,
+      status: 'paused',
+      pauseReason: 'manual',
+    });
+
+    // AC-3: both markers present -> manual wins
+    setSidecarPaused(env.dir, true);
+    setSidecarLifecyclePaused(env.dir, true);
+    await watch.check();
+    assert.equal(startCount, 0, 'check() must stay blocked when both pause markers exist');
+    const bothHealth = watch.health(db, loadConfig(cfgPath), baseCurrent);
+    assert.deepEqual(bothHealth, {
+      ...baseCurrent,
+      status: 'paused',
+      pauseReason: 'manual',
+    });
+
+    // AC-4: dispatchEnabled=false + controlServer.enabled=true + sidecar.lifecycle.paused
+    saveConfig({ version: 1, dispatchEnabled: false, controlServer: { enabled: true }, repos: [], subscriptions: [] }, cfgPath);
+    setSidecarPaused(env.dir, false);
+    setSidecarLifecyclePaused(env.dir, true);
+    await watch.check();
+    assert.equal(startCount, 0, 'check() must stay blocked for controlServer-only lifecycle pause');
+    const ctrlLifecycleHealth = watch.health(db, loadConfig(cfgPath), baseCurrent);
+    assert.deepEqual(ctrlLifecycleHealth, {
+      ...baseCurrent,
+      status: 'paused',
+      pauseReason: 'lifecycle',
+    });
+
+    // Cleared markers fall back to starting without pauseReason
+    setSidecarLifecyclePaused(env.dir, false);
+    setSidecarPaused(env.dir, false);
+    const clearedHealth = watch.health(db, loadConfig(cfgPath), baseCurrent);
+    assert.equal(clearedHealth.status, 'starting');
+    assert.equal(clearedHealth.pauseReason, undefined);
+  } finally {
+    watch.close();
+    db.close();
+    if (prevDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDir;
+    if (prevNoAuto === undefined) delete process.env.GTD_NO_SIDECAR_AUTOSTART;
+    else process.env.GTD_NO_SIDECAR_AUTOSTART = prevNoAuto;
+    env.cleanup();
+  }
+});
+
+test('Issue #370 AC-1/AC-2/AC-3/AC-4: resolveSidecarPauseReason enforces priority and fallback rules', async () => {
+  const env = makeTempEnv('gtd-370-resolve-');
+  try {
+    const ui = await loadM4UiHarness(env.dir);
+    const resolve = ui.statusLib.resolveSidecarPauseReason;
+    assert.equal(typeof resolve, 'function', 'src/ui/lib/status.ts must export resolveSidecarPauseReason');
+
+    const cases = [
+      ['explicit manual overrides lifecyclePaused', { status: 'paused', pauseReason: 'manual' }, { paused: false, lifecyclePaused: true }, 'manual'],
+      ['malformed lifecycle pauseReason with sidecarPause.paused=true returns manual', { status: 'paused', pauseReason: 'lifecycle' }, { paused: true, lifecyclePaused: true }, 'manual'],
+      ['missing pauseReason with both flags true returns manual', { status: 'paused' }, { paused: true, lifecyclePaused: true }, 'manual'],
+      ['explicit lifecycle wins when sidecarPause flags are false', { status: 'paused', pauseReason: 'lifecycle' }, { paused: false, lifecyclePaused: false }, 'lifecycle'],
+      ['explicit lifecycle wins when sidecarPause is missing', { status: 'paused', pauseReason: 'lifecycle' }, undefined, 'lifecycle'],
+      ['missing pauseReason with lifecyclePaused=true returns lifecycle', { status: 'paused' }, { paused: false, lifecyclePaused: true }, 'lifecycle'],
+      ['missing pauseReason and missing sidecarPause defaults to manual', { status: 'paused' }, undefined, 'manual'],
+      ['missing pauseReason with both flags false defaults to manual', { status: 'paused' }, { paused: false, lifecyclePaused: false }, 'manual'],
+      ['undefined inputs default to manual', undefined, undefined, 'manual'],
+    ];
+
+    for (const [label, sidecar, sidecarPause, expected] of cases) {
+      assert.equal(resolve(sidecar, sidecarPause), expected, label);
+    }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Issue #370 AC-1/AC-2/AC-3/AC-4: App healthIssue and RepoSwitcher distinguish lifecycle pause from manual stop', async () => {
+  const env = makeTempEnv('gtd-370-ui-');
+  const restoreWindow = setupMockWindow();
+  try {
+    const ui = await loadM4UiHarness(env.dir);
+    const lifecycleIssue = 'Sidecar 随宿主周期暂停，重载宿主后自动恢复，也可点击手动启动';
+    const manualIssue = 'Sidecar 已手动停止，自动恢复已暂停';
+
+    const cases = [
+      {
+        name: 'AC-1 lifecycle pauseReason',
+        dispatchEnabled: true,
+        controlServer: { enabled: false },
+        sidecar: { running: false, status: 'paused', pauseReason: 'lifecycle' },
+        sidecarPause: { paused: false, lifecyclePaused: true },
+        expectedIssue: lifecycleIssue,
+        forbiddenIssue: manualIssue,
+        expectedLabel: '随宿主周期暂停',
+        forbiddenLabel: '已手动停止',
+      },
+      {
+        name: 'AC-2 manual pauseReason',
+        dispatchEnabled: true,
+        controlServer: { enabled: false },
+        sidecar: { running: false, status: 'paused', pauseReason: 'manual' },
+        sidecarPause: { paused: true, lifecyclePaused: false },
+        expectedIssue: manualIssue,
+        forbiddenIssue: lifecycleIssue,
+        expectedLabel: '已手动停止',
+        forbiddenLabel: '随宿主周期暂停',
+      },
+      {
+        name: 'AC-3 malformed lifecycle pauseReason with sidecarPause.paused=true',
+        dispatchEnabled: true,
+        controlServer: { enabled: false },
+        sidecar: { running: false, status: 'paused', pauseReason: 'lifecycle' },
+        sidecarPause: { paused: true, lifecyclePaused: true },
+        expectedIssue: manualIssue,
+        forbiddenIssue: lifecycleIssue,
+        expectedLabel: '已手动停止',
+        forbiddenLabel: '随宿主周期暂停',
+      },
+      {
+        name: 'AC-4 missing pauseReason and missing sidecarPause defaults to manual',
+        dispatchEnabled: true,
+        controlServer: { enabled: false },
+        sidecar: { running: false, status: 'paused' },
+        sidecarPause: undefined,
+        expectedIssue: manualIssue,
+        forbiddenIssue: lifecycleIssue,
+        expectedLabel: '已手动停止',
+        forbiddenLabel: '随宿主周期暂停',
+      },
+      {
+        name: 'AC-4 missing pauseReason with sidecarPause.lifecyclePaused=true resolves lifecycle',
+        dispatchEnabled: true,
+        controlServer: { enabled: false },
+        sidecar: { running: false, status: 'paused' },
+        sidecarPause: { paused: false, lifecyclePaused: true },
+        expectedIssue: lifecycleIssue,
+        forbiddenIssue: manualIssue,
+        expectedLabel: '随宿主周期暂停',
+        forbiddenLabel: '已手动停止',
+      },
+      {
+        name: 'AC-4 dispatchEnabled=false with controlServer.enabled=true prioritizes lifecycle pause over sidecarOptional',
+        dispatchEnabled: false,
+        controlServer: { enabled: true },
+        sidecar: { running: false, status: 'paused', pauseReason: 'lifecycle' },
+        sidecarPause: { paused: false, lifecyclePaused: true },
+        expectedIssue: lifecycleIssue,
+        forbiddenIssue: 'Sidecar 未运行，仍可手动操作',
+        expectedLabel: '随宿主周期暂停',
+        forbiddenLabel: '已手动停止',
+      },
+    ];
+
+    for (const tc of cases) {
+      const state = makeAppState({
+        hostInfo: { id: 'codex', capabilities: { sidecarHost: 'managed-child', sidecarControl: 'panel-managed' } },
+        sidecar: tc.sidecar,
+        ...(tc.sidecarPause !== undefined ? { sidecarPause: tc.sidecarPause } : {}),
+      });
+      state.config.dispatchEnabled = tc.dispatchEnabled;
+      state.config.controlServer = tc.controlServer;
+
+      const actions = [];
+      ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+        if (name === 'ui_get_state') return toolJson(state);
+        if (args?.action === 'ui_list_github_repos') return toolJson({ repos: [] });
+        actions.push(args?.action);
+        return toolJson({});
+      };
+
+      const appMounted = ui.__mount(
+        () => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))),
+        {}
+      );
+      try {
+        await new Promise((resolve) => setImmediate(resolve));
+        appMounted.settle();
+        const text = appMounted.textOf();
+        assert.ok(text.includes(tc.expectedIssue), `${tc.name}: App healthIssue must include "${tc.expectedIssue}" (got: ${text})`);
+        assert.equal(text.includes(tc.forbiddenIssue), false, `${tc.name}: App healthIssue must not include "${tc.forbiddenIssue}"`);
+        assert.doesNotMatch(text, /Sidecar 未运行/, `${tc.name}: App must not match /Sidecar 未运行/`);
+        assert.equal(
+          appMounted.findAll((el) => el.tag === 'button' && appMounted.textOf(el) === '启动 Sidecar').length,
+          1,
+          `${tc.name}: App must keep 启动 Sidecar action button`
+        );
+        assert.equal(actions.includes('ui_check_health'), false, `${tc.name}: App must not auto-trigger ui_check_health`);
+      } finally {
+        appMounted.unmount();
+      }
+
+      const switcherMounted = ui.__mount(
+        (props) => ui.createElement(ui.RepoSwitcher, props),
+        {
+          state,
+          activeRepo: 'acme/alpha',
+          activeSubs: [],
+          busy: false,
+          onSyncNow: () => {},
+        }
+      );
+      try {
+        const switcherText = switcherMounted.textOf();
+        assert.ok(switcherText.includes(tc.expectedLabel), `${tc.name}: RepoSwitcher must display "${tc.expectedLabel}"`);
+        assert.equal(switcherText.includes(tc.forbiddenLabel), false, `${tc.name}: RepoSwitcher must not display "${tc.forbiddenLabel}"`);
+        const labelSpan = switcherMounted.findAll(
+          (el) => el.tag === 'span' && switcherMounted.textOf(el).trim() === tc.expectedLabel
+        )[0];
+        assert.ok(labelSpan, `${tc.name}: RepoSwitcher must render status span for "${tc.expectedLabel}"`);
+        assert.equal(
+          String(labelSpan.props?.className || '').includes('text-destructive'),
+          false,
+          `${tc.name}: RepoSwitcher paused status must not use text-destructive`
+        );
+      } finally {
+        switcherMounted.unmount();
+      }
+    }
   } finally {
     restoreWindow();
     env.cleanup();
