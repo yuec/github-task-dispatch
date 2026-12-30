@@ -32,6 +32,7 @@ export type SelfRevokeClassification =
       warning: string;
       affectedBoundCount: number;
       affectedRoles: AffectedBoundRoleSummary[];
+      localDispatchDisabled: boolean;
     }
   | {
       kind: 'revoked';
@@ -39,7 +40,11 @@ export type SelfRevokeClassification =
       saltEpoch: number;
       affectedBoundCount: number;
       affectedRoles: AffectedBoundRoleSummary[];
+      localDispatchDisabled: boolean;
     };
+
+const LOCAL_DISPATCH_DISABLED_HINT =
+  '已同步关闭本机遗留的自动派发开关，如需独立运行可重新开启';
 
 interface PairingIdentitySnapshot {
   centerNodeId: string;
@@ -158,6 +163,8 @@ export function classifySelfRevokeResponse(res: any): SelfRevokeClassification {
   const selfRevoke = res.selfRevoke && typeof res.selfRevoke === 'object' ? res.selfRevoke : null;
   const { affectedBoundCount, affectedRoles } = sanitizeAffectedRoles(selfRevoke);
 
+  const localDispatchDisabled = res.localDispatchDisabled === true;
+
   if (res.centerRevoked === false) {
     return {
       kind: 'local_only',
@@ -165,6 +172,7 @@ export function classifySelfRevokeResponse(res: any): SelfRevokeClassification {
       warning: String(res.warning || '').trim(),
       affectedBoundCount,
       affectedRoles,
+      localDispatchDisabled,
     };
   }
 
@@ -175,6 +183,7 @@ export function classifySelfRevokeResponse(res: any): SelfRevokeClassification {
     saltEpoch: Number.isFinite(rawSaltEpoch) && rawSaltEpoch > 0 ? rawSaltEpoch : 0,
     affectedBoundCount,
     affectedRoles,
+    localDispatchDisabled,
   };
 }
 
@@ -347,10 +356,11 @@ export function useThinClientDisconnect({
           classified.affectedBoundCount > 0
             ? `另有 ${classified.affectedBoundCount} 个固定绑窗角色受影响，请前往工位详情二次确认解绑`
             : '';
+        const localDispatchPart = classified.localDispatchDisabled ? LOCAL_DISPATCH_DISABLED_HINT : '';
         callbacksRef.current.toast({
           variant: 'destructive',
           title: '已仅在本地断开，请前往 Center 手动撤销本设备',
-          description: [cleanWarn, rolePart].filter(Boolean).join('；') || undefined,
+          description: [cleanWarn, rolePart, localDispatchPart].filter(Boolean).join('；') || undefined,
         });
         return 'local_only';
       }
@@ -370,12 +380,18 @@ export function useThinClientDisconnect({
       }
 
       if (classified.alreadyRevoked) {
+        const baseDescription =
+          classified.affectedBoundCount > 0
+            ? `仍有 ${classified.affectedBoundCount} 个固定绑窗角色受影响，请前往工位详情二次确认解绑。`
+            : '';
+        const description = classified.localDispatchDisabled
+          ? [baseDescription.replace(/[。；]+$/, ''), LOCAL_DISPATCH_DISABLED_HINT]
+              .filter(Boolean)
+              .join('；')
+          : baseDescription || undefined;
         callbacksRef.current.toast({
           title: '已断开 Thin Client（Center 侧此前已撤销）',
-          description:
-            classified.affectedBoundCount > 0
-              ? `仍有 ${classified.affectedBoundCount} 个固定绑窗角色受影响，请前往工位详情二次确认解绑。`
-              : undefined,
+          description,
         });
       } else {
         const saltPart =
@@ -386,9 +402,10 @@ export function useThinClientDisconnect({
           classified.affectedBoundCount > 0
             ? `仍有 ${classified.affectedBoundCount} 个固定绑窗角色受影响，请前往工位详情二次确认解绑`
             : '';
+        const localDispatchPart = classified.localDispatchDisabled ? LOCAL_DISPATCH_DISABLED_HINT : '';
         callbacksRef.current.toast({
           title: '已断开 Thin Client 并从 Center 撤销',
-          description: [saltPart, rolePart].filter(Boolean).join('；'),
+          description: [saltPart, rolePart, localDispatchPart].filter(Boolean).join('；'),
         });
       }
       return 'revoked';

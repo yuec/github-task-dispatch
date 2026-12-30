@@ -318,14 +318,17 @@ export async function handleThinClientSelfRevoke({
   }
 
   let clearedLocal = false;
+  let localDispatchDisabled = false;
   const latestAfter = await withConfigLock(async () => {
     const latest = loadConfig();
     if (!isThinClientConfig(latest) || !sameThinClientPairing(latest.controlClient, pinnedPairing)) {
       return latest;
     }
     clearedLocal = true;
+    localDispatchDisabled = latest.dispatchEnabled === true;
     const latestCc = latest.controlClient && typeof latest.controlClient === 'object' ? latest.controlClient : {};
     const patch = {
+      dispatchEnabled: false,
       controlClient: {
         discoveryMode: latestCc.discoveryMode || 'lan',
         manualUrl: '',
@@ -346,6 +349,7 @@ export async function handleThinClientSelfRevoke({
       ok: true,
       centerRevoked,
       alreadyRevoked,
+      localDispatchDisabled,
       ...(revokeErrorCode ? { revokeErrorCode } : {}),
       ...(warning ? { warning } : {}),
       ...(selfRevoke ? { selfRevoke } : {}),
