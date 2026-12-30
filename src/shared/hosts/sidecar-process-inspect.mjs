@@ -337,7 +337,10 @@ export function isExpectedSidecarScriptPath(
     }
   }
   if (useDefaultWhitelist && platform !== 'win32') {
-    return isTrustedCodexCacheDaemonScript(normalizedCandidate);
+    if (!isPlatformAbsolute(raw, platform)) {
+      return false;
+    }
+    return isTrustedCodexCacheDaemonScript(raw);
   }
   return false;
 }

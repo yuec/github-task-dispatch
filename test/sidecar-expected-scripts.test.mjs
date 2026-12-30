@@ -770,3 +770,385 @@ test('stopManagedSidecarWithWait handles real lock files for no_lock, not_alive,
   assert.equal(modeSkipped.pid, process.pid);
   assert.equal(modeSkipped.dataDir, resolvedDataDir);
 });
+
+test('raw ../ and ./ segments staying inside codexCacheRoot are rejected across inspect and stop with 0 signals', async (t) => {
+  const expectedMod = await import(EXPECTED_SCRIPTS_MODULE_URL);
+  const tmpHome = makeTmpDir(t, 'gtd-raw-trav-home-');
+  const evilCodexHome = makeTmpDir(t, 'gtd-raw-trav-evil-');
+  const cacheRoot = path.join(tmpHome, '.codex', 'plugins', 'cache');
+  const realScript = touchFile(
+    path.join(cacheRoot, 'gtd-local/github-task-dispatch/1.0.0/src/sidecar/daemon.mjs')
+  );
+  fs.mkdirSync(path.join(cacheRoot, 'nested'), { recursive: true });
+  const rawParentTraversal = `${cacheRoot}/nested/../gtd-local/github-task-dispatch/1.0.0/src/sidecar/daemon.mjs`;
+  const rawDotSegment = `${cacheRoot}/./gtd-local/github-task-dispatch/1.0.0/src/sidecar/daemon.mjs`;
+  const explicitScript = touchFile(path.join(makeTmpDir(t, 'gtd-raw-trav-explicit-'), 'daemon.mjs'));
+
+  assert.equal(expectedMod.isTrustedCodexCacheDaemonScript(realScript, { codexCacheRoot: cacheRoot }), true);
+  assert.equal(expectedMod.isTrustedCodexCacheDaemonScript(rawParentTraversal, { codexCacheRoot: cacheRoot }), false);
+  assert.equal(expectedMod.isTrustedCodexCacheDaemonScript(rawDotSegment, { codexCacheRoot: cacheRoot }), false);
+
+  const dataDir = makeTmpDir(t, 'gtd-raw-trav-data-');
+  const resolvedDataDir = path.resolve(dataDir);
+  const startedAt = Date.now();
+  const fakePid = process.pid + 100101;
+  fs.writeFileSync(
+    path.join(resolvedDataDir, 'sidecar.lock'),
+    JSON.stringify({ pid: fakePid, dataDir: resolvedDataDir, startedAt, mode: 'host-managed' })
+  );
+
+  const out = runProbeWithHome({
+    homeDir: tmpHome,
+    codexHome: evilCodexHome,
+    payload: {
+      pid: fakePid,
+      dataDir: resolvedDataDir,
+      startedAt,
+      realScript,
+      rawParentTraversal,
+      rawDotSegment,
+      explicitScript,
+    },
+    script: `
+      const { isExpectedSidecarScriptPath, inspectManagedSidecarProcess } = await import(${JSON.stringify(PROCESS_INSPECT_MODULE_URL)});
+      const { stopManagedSidecar } = await import(${JSON.stringify(LAUNCHER_MODULE_URL)});
+      const p = JSON.parse(process.env.PROBE_PAYLOAD);
+      const lstart = new Date(p.startedAt).toUTCString();
+      const makePs = (scriptPath) => (_bin, args) => {
+        if (args.includes('command=') && !args.includes('eww')) {
+          return process.execPath + ' ' + scriptPath + ' --data-dir ' + p.dataDir;
+        }
+        if (args.includes('lstart=')) return lstart;
+        if (args.includes('ppid=')) return '1';
+        return '';
+      };
+      const runCase = (scriptPath) => {
+        const signals = [];
+        const match = isExpectedSidecarScriptPath(scriptPath);
+        const inspectRes = inspectManagedSidecarProcess(p.pid, {
+          dataDir: p.dataDir,
+          platform: 'darwin',
+          execFileSyncFn: makePs(scriptPath),
+        });
+        const stopRes = stopManagedSidecar({
+          dataDir: p.dataDir,
+          killFn: (pid, sig) => signals.push({ pid, sig }),
+          isPidAliveFn: () => true,
+          inspectProcessFn: (pid, opts) =>
+            inspectManagedSidecarProcess(pid, {
+              ...opts,
+              platform: 'darwin',
+              execFileSyncFn: makePs(scriptPath),
+            }),
+        });
+        return { match, inspectRes, stopRes, signals };
+      };
+      console.log(JSON.stringify({
+        traversal: runCase(p.rawParentTraversal),
+        dotSeg: runCase(p.rawDotSegment),
+        validControl: runCase(p.realScript),
+        explicitMatchesOwn: isExpectedSidecarScriptPath(p.explicitScript, [p.explicitScript]),
+        explicitRejectsCache: isExpectedSidecarScriptPath(p.realScript, [p.explicitScript]),
+      }));
+    `,
+  });
+
+  for (const [label, res] of [
+    ['parent traversal inside cache', out.traversal],
+    ['dot segment inside cache', out.dotSeg],
+  ]) {
+    assert.equal(res.match, false, `${label}: isExpectedSidecarScriptPath must reject`);
+    assert.equal(res.inspectRes.verified, false, `${label}: inspect must reject`);
+    assert.equal(res.inspectRes.reason, 'not_sidecar_process', `${label}: inspect reason`);
+    assert.equal(res.stopRes.stopped, false, `${label}: stop must reject`);
+    assert.equal(res.stopRes.reason, 'not_sidecar_process', `${label}: stop reason`);
+    assert.deepEqual(res.signals, [], `${label}: must send 0 signals`);
+  }
+
+  assert.equal(out.validControl.match, true);
+  assert.equal(out.validControl.inspectRes.verified, true);
+  assert.equal(out.validControl.stopRes.stopped, true);
+  assert.deepEqual(out.validControl.signals, [{ pid: fakePid, sig: 'SIGTERM' }]);
+  assert.equal(out.explicitMatchesOwn, true);
+  assert.equal(out.explicitRejectsCache, false);
+});
+
+test('stopManagedSidecarWithWait handles lock deletion, lock takeover, escalation error, late exit, and timeout', async (t) => {
+  const { stopManagedSidecar, stopManagedSidecarWithWait } = await import(HOSTS_INDEX_MODULE_URL);
+  const oldPid = process.pid + 100201;
+  const newPid = process.pid + 100202;
+  const oldStartedAt = Date.now();
+  const newStartedAt = oldStartedAt + 5000;
+
+  const setupCase = (name) => {
+    const dataDir = makeTmpDir(t, `gtd-esc-${name}-`);
+    const resolvedDataDir = path.resolve(dataDir);
+    const lockPath = path.join(resolvedDataDir, 'sidecar.lock');
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: oldPid, dataDir: resolvedDataDir, startedAt: oldStartedAt, mode: 'host-managed' })
+    );
+    return { resolvedDataDir, lockPath };
+  };
+
+  const makeWrappedStop = (signals, { onEscalation = null } = {}) => (args) => {
+    if (args.signal === 'SIGKILL' && onEscalation) {
+      return onEscalation(args);
+    }
+    return stopManagedSidecar({
+      ...args,
+      killFn: (pid, sig) => signals.push({ pid, sig }),
+      isPidAliveFn: () => true,
+      inspectProcessFn: () => ({ verified: true, startedAtMs: oldStartedAt, dataDir: args.dataDir }),
+    });
+  };
+
+  // 1. Lock deleted before escalation + persistent timeout -> attempted: false, reason: no_lock, 2 waits on oldPid.
+  {
+    const { resolvedDataDir, lockPath } = setupCase('del-timeout');
+    const signals = [];
+    const waitTargets = [];
+    const res = await stopManagedSidecarWithWait({
+      dataDir: resolvedDataDir,
+      skipModes: ['standalone-control'],
+      stopFn: makeWrappedStop(signals),
+      waitFn: async (args) => {
+        waitTargets.push(args);
+        if (waitTargets.length === 1) {
+          fs.rmSync(lockPath, { force: true });
+          return false;
+        }
+        return false;
+      },
+    });
+    assert.deepEqual(waitTargets.map((w) => w.pid), [oldPid, oldPid]);
+    assert.deepEqual(signals, [{ pid: oldPid, sig: 'SIGTERM' }]);
+    assert.deepEqual(res, {
+      attempted: false,
+      stopped: false,
+      reason: 'no_lock',
+      dataDir: resolvedDataDir,
+    });
+  }
+
+  // 2. Lock deleted before escalation + original PID exits on 2nd wait -> stopped: true, attempted: true.
+  {
+    const { resolvedDataDir, lockPath } = setupCase('del-late-exit');
+    const signals = [];
+    const waitTargets = [];
+    const res = await stopManagedSidecarWithWait({
+      dataDir: resolvedDataDir,
+      skipModes: ['standalone-control'],
+      stopFn: makeWrappedStop(signals),
+      waitFn: async (args) => {
+        waitTargets.push(args);
+        if (waitTargets.length === 1) {
+          fs.rmSync(lockPath, { force: true });
+          return false;
+        }
+        return true;
+      },
+    });
+    assert.deepEqual(waitTargets.map((w) => w.pid), [oldPid, oldPid]);
+    assert.deepEqual(signals, [{ pid: oldPid, sig: 'SIGTERM' }]);
+    assert.deepEqual(res, {
+      attempted: true,
+      stopped: true,
+      reason: 'stopped',
+      pid: oldPid,
+      startedAt: oldStartedAt,
+      mode: 'host-managed',
+      dataDir: resolvedDataDir,
+    });
+  }
+
+  // 3. New PID standalone-control takes over lock + persistent timeout -> mode_skipped with newPid & standalone-control, attempted: false.
+  {
+    const { resolvedDataDir, lockPath } = setupCase('swap-new-pid');
+    const signals = [];
+    const waitTargets = [];
+    const res = await stopManagedSidecarWithWait({
+      dataDir: resolvedDataDir,
+      skipModes: ['standalone-control'],
+      stopFn: makeWrappedStop(signals),
+      waitFn: async (args) => {
+        waitTargets.push(args);
+        if (waitTargets.length === 1) {
+          fs.writeFileSync(
+            lockPath,
+            JSON.stringify({ pid: newPid, dataDir: resolvedDataDir, startedAt: newStartedAt, mode: 'standalone-control' })
+          );
+          return false;
+        }
+        return false;
+      },
+    });
+    assert.deepEqual(waitTargets.map((w) => w.pid), [oldPid, oldPid]);
+    assert.deepEqual(signals, [{ pid: oldPid, sig: 'SIGTERM' }]);
+    assert.deepEqual(res, {
+      attempted: false,
+      stopped: false,
+      reason: 'mode_skipped',
+      pid: newPid,
+      mode: 'standalone-control',
+      dataDir: resolvedDataDir,
+    });
+  }
+
+  // 4. Same PID switches mode to standalone-control + persistent timeout -> mode_skipped with standalone-control, attempted: false.
+  {
+    const { resolvedDataDir, lockPath } = setupCase('swap-same-pid');
+    const signals = [];
+    const waitTargets = [];
+    const res = await stopManagedSidecarWithWait({
+      dataDir: resolvedDataDir,
+      skipModes: ['standalone-control'],
+      stopFn: makeWrappedStop(signals),
+      waitFn: async (args) => {
+        waitTargets.push(args);
+        if (waitTargets.length === 1) {
+          fs.writeFileSync(
+            lockPath,
+            JSON.stringify({ pid: oldPid, dataDir: resolvedDataDir, startedAt: oldStartedAt, mode: 'standalone-control' })
+          );
+          return false;
+        }
+        return false;
+      },
+    });
+    assert.deepEqual(waitTargets.map((w) => w.pid), [oldPid, oldPid]);
+    assert.deepEqual(signals, [{ pid: oldPid, sig: 'SIGTERM' }]);
+    assert.deepEqual(res, {
+      attempted: false,
+      stopped: false,
+      reason: 'mode_skipped',
+      pid: oldPid,
+      mode: 'standalone-control',
+      dataDir: resolvedDataDir,
+    });
+  }
+
+  // 5. New PID standalone-control takes over lock + original PID exits on 2nd wait -> stopped: true, attempted: true.
+  {
+    const { resolvedDataDir, lockPath } = setupCase('swap-late-exit');
+    const signals = [];
+    const waitTargets = [];
+    const res = await stopManagedSidecarWithWait({
+      dataDir: resolvedDataDir,
+      skipModes: ['standalone-control'],
+      stopFn: makeWrappedStop(signals),
+      waitFn: async (args) => {
+        waitTargets.push(args);
+        if (waitTargets.length === 1) {
+          fs.writeFileSync(
+            lockPath,
+            JSON.stringify({ pid: newPid, dataDir: resolvedDataDir, startedAt: newStartedAt, mode: 'standalone-control' })
+          );
+          return false;
+        }
+        return true;
+      },
+    });
+    assert.deepEqual(waitTargets.map((w) => w.pid), [oldPid, oldPid]);
+    assert.deepEqual(signals, [{ pid: oldPid, sig: 'SIGTERM' }]);
+    assert.deepEqual(res, {
+      attempted: true,
+      stopped: true,
+      reason: 'stopped',
+      pid: oldPid,
+      startedAt: oldStartedAt,
+      mode: 'host-managed',
+      dataDir: resolvedDataDir,
+    });
+  }
+
+  // 6. Escalation stopFn throws + original PID exits on 2nd wait -> waits twice on oldPid and resolves stopped: true.
+  {
+    const { resolvedDataDir } = setupCase('err-late-exit');
+    const signals = [];
+    const waitTargets = [];
+    const escalationInstances = [];
+    const res = await stopManagedSidecarWithWait({
+      dataDir: resolvedDataDir,
+      skipModes: ['standalone-control'],
+      stopFn: makeWrappedStop(signals, {
+        onEscalation: (args) => {
+          escalationInstances.push(args.expectedInstance);
+          throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+        },
+      }),
+      waitFn: async (args) => {
+        waitTargets.push(args);
+        return waitTargets.length > 1;
+      },
+    });
+    assert.deepEqual(waitTargets.map((w) => w.pid), [oldPid, oldPid]);
+    assert.deepEqual(escalationInstances, [{ pid: oldPid, startedAt: oldStartedAt, dataDir: resolvedDataDir }]);
+    assert.deepEqual(signals, [{ pid: oldPid, sig: 'SIGTERM' }]);
+    assert.deepEqual(res, {
+      attempted: true,
+      stopped: true,
+      reason: 'stopped',
+      pid: oldPid,
+      startedAt: oldStartedAt,
+      mode: 'host-managed',
+      dataDir: resolvedDataDir,
+    });
+  }
+
+  // 7. Escalation stopFn throws + persistent timeout -> waits twice on oldPid then rethrows error.
+  {
+    const { resolvedDataDir } = setupCase('err-timeout');
+    const signals = [];
+    const waitTargets = [];
+    await assert.rejects(
+      () =>
+        stopManagedSidecarWithWait({
+          dataDir: resolvedDataDir,
+          skipModes: ['standalone-control'],
+          stopFn: makeWrappedStop(signals, {
+            onEscalation: () => {
+              throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+            },
+          }),
+          waitFn: async (args) => {
+            waitTargets.push(args);
+            return false;
+          },
+        }),
+      (err) => err?.code === 'EPERM'
+    );
+    assert.deepEqual(waitTargets.map((w) => w.pid), [oldPid, oldPid]);
+    assert.deepEqual(signals, [{ pid: oldPid, sig: 'SIGTERM' }]);
+  }
+
+  // 8. Control group: unchanged lock -> SIGTERM + wait + SIGKILL(expectedInstance) + wait -> stopped: true.
+  {
+    const { resolvedDataDir } = setupCase('control-unchanged');
+    const signals = [];
+    const waitTargets = [];
+    const res = await stopManagedSidecarWithWait({
+      dataDir: resolvedDataDir,
+      skipModes: ['standalone-control'],
+      stopFn: makeWrappedStop(signals),
+      waitFn: async (args) => {
+        waitTargets.push(args);
+        return waitTargets.length > 1;
+      },
+    });
+    assert.deepEqual(waitTargets.map((w) => w.pid), [oldPid, oldPid]);
+    assert.deepEqual(signals, [
+      { pid: oldPid, sig: 'SIGTERM' },
+      { pid: oldPid, sig: 'SIGKILL' },
+    ]);
+    assert.deepEqual(res, {
+      attempted: true,
+      stopped: true,
+      reason: 'stopped',
+      pid: oldPid,
+      startedAt: oldStartedAt,
+      mode: 'host-managed',
+      dataDir: resolvedDataDir,
+    });
+  }
+});

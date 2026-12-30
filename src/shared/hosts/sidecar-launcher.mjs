@@ -529,9 +529,9 @@ export function stopManagedSidecar({
 
 const NON_ATTEMPTED_STOP_REASONS = new Set(['no_lock', 'not_alive', 'mode_skipped']);
 
-function buildStopWithWaitResult(stopRes, { attempted, stopped, reason, dataDir }) {
+function buildStopWithWaitResult(stopRes, { stopped, reason, dataDir }) {
   return {
-    attempted,
+    attempted: !NON_ATTEMPTED_STOP_REASONS.has(reason),
     stopped,
     reason,
     ...(stopRes?.pid ? { pid: stopRes.pid } : {}),
@@ -564,7 +564,6 @@ export async function stopManagedSidecarWithWait({
   if (!stopRes?.stopped) {
     const reason = stopRes?.reason || 'stop_failed';
     return buildStopWithWaitResult(stopRes, {
-      attempted: !NON_ATTEMPTED_STOP_REASONS.has(reason),
       stopped: false,
       reason,
       dataDir: resolvedDataDir,
@@ -576,8 +575,18 @@ export async function stopManagedSidecarWithWait({
     pid: stopRes.pid,
     timeoutMs,
   });
-  if (!stopped) {
-    const killRes = stopFn({
+  if (stopped) {
+    return buildStopWithWaitResult(stopRes, {
+      stopped: true,
+      reason: 'stopped',
+      dataDir: resolvedDataDir,
+    });
+  }
+
+  let killRes = null;
+  let killError = null;
+  try {
+    killRes = stopFn({
       ...baseArgs,
       signal: 'SIGKILL',
       expectedInstance: {
@@ -586,28 +595,35 @@ export async function stopManagedSidecarWithWait({
         dataDir: stopRes.dataDir || resolvedDataDir,
       },
     });
-    if (killRes?.stopped) {
-      stopped = await waitFn({
-        dataDir: resolvedDataDir,
-        pid: stopRes.pid,
-        timeoutMs,
-      });
-    } else if (killRes?.reason === 'not_alive') {
-      stopped = true;
-    } else {
-      return buildStopWithWaitResult(stopRes, {
-        attempted: true,
-        stopped: false,
-        reason: killRes?.reason || 'sigkill_failed',
-        dataDir: resolvedDataDir,
-      });
-    }
+  } catch (err) {
+    killError = err;
   }
 
-  return buildStopWithWaitResult(stopRes, {
-    attempted: true,
-    stopped,
-    reason: stopped ? 'stopped' : 'timeout',
+  stopped = await waitFn({
+    dataDir: resolvedDataDir,
+    pid: stopRes.pid,
+    timeoutMs,
+  });
+  if (stopped) {
+    return buildStopWithWaitResult(stopRes, {
+      stopped: true,
+      reason: 'stopped',
+      dataDir: resolvedDataDir,
+    });
+  }
+  if (killError) {
+    throw killError;
+  }
+  if (killRes?.stopped) {
+    return buildStopWithWaitResult(killRes, {
+      stopped: false,
+      reason: 'timeout',
+      dataDir: resolvedDataDir,
+    });
+  }
+  return buildStopWithWaitResult(killRes, {
+    stopped: false,
+    reason: killRes?.reason || 'sigkill_failed',
     dataDir: resolvedDataDir,
   });
 }

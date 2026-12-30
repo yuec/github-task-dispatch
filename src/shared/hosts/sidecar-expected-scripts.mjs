@@ -76,7 +76,9 @@ export function resolveDefaultExpectedSidecarScripts({
 export function isTrustedCodexCacheDaemonScript(candidatePath, { codexCacheRoot } = {}) {
   if (typeof candidatePath !== 'string' || !candidatePath.trim()) return false;
   const rawCandidate = candidatePath.trim();
-  if (!path.isAbsolute(rawCandidate)) return false;
+  if (rawCandidate.includes('\0') || !path.isAbsolute(rawCandidate)) return false;
+  const rawSegments = rawCandidate.split(/[\\/]/);
+  if (rawSegments.includes('..') || rawSegments.includes('.')) return false;
 
   const resolvedCandidate = path.resolve(rawCandidate);
   let isSymlink = false;
