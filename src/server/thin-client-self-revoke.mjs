@@ -14,6 +14,7 @@ import {
 
 const SELF_REVOKE_BOOT_WAIT_MS = 2000;
 const SELF_REVOKE_REQUEST_TIMEOUT_MS = 5000;
+const LOCAL_PAIRING_GUARD_ABORT = Symbol('LOCAL_PAIRING_GUARD_ABORT');
 
 const KNOWN_OFFLINE_REVOKE_CODES = new Set([
   'CONTROL_FENCED',
@@ -283,6 +284,7 @@ export async function handleThinClientSelfRevoke({
           if (conflict) {
             const conflictErr = new Error('Pairing configuration changed during self-revoke refresh');
             conflictErr.code = 'PAIRING_CHANGED_CONCURRENTLY';
+            conflictErr[LOCAL_PAIRING_GUARD_ABORT] = true;
             throw conflictErr;
           }
         },
@@ -299,7 +301,8 @@ export async function handleThinClientSelfRevoke({
         selfRevoke = projectSelfRevokePayload(res);
       }
     } catch (err) {
-      if (err?.code === 'PAIRING_CHANGED_CONCURRENTLY') {
+      if (err?.[LOCAL_PAIRING_GUARD_ABORT] === true) {
+        restoreRemoteWorkerForClient(client, pinnedGeneration);
         return await buildConcurrentPairingChangeResponse({
           latestCfg: loadConfig(),
           hostAdapter,

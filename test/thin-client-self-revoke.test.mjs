@@ -1961,3 +1961,354 @@ test('MCP stdio regression(#360): cross-window re-pair to B while health refresh
   await mcp1.close();
   await mcp2.close();
 });
+
+test('MCP stdio regression(#360): re-pair during 409 STALE_CONTROL_EPOCH health refresh restores online remote worker (claims subsequent dispatch_queued, skips restore if offline)', async (t) => {
+  // 1. Online original instance: worker is restored and claims subsequent dispatch_queued SSE event
+  {
+    const dir = makeTmpDir(t, 'gtd-sr-refresh-worker-');
+    const clientIdentity = loadOrCreateNodeIdentity(dir);
+    let hangNextHealth = false;
+    let markHealthArrived = null;
+    const healthArrived = new Promise((resolve) => {
+      markHealthArrived = resolve;
+    });
+    let releaseHealth = null;
+    const healthGate = new Promise((resolve) => {
+      releaseHealth = resolve;
+    });
+    onCleanup(t, () => releaseHealth());
+
+    let epoch = 1;
+    const centerA = await createMockControlHttps(t, {
+      clusterId: 'cluster-refresh-wrk-a',
+      getEpoch: () => epoch,
+      onHealth: async (_req, res) => {
+        if (hangNextHealth) {
+          hangNextHealth = false;
+          markHealthArrived();
+          await healthGate;
+          epoch = 2;
+        }
+        if (res.writableEnded || res.destroyed) return undefined;
+        return sendJsonRes(res, 200, {
+          ok: true,
+          proto: 1,
+          clusterId: 'cluster-refresh-wrk-a',
+          centerNodeId: centerA.identity.nodeId,
+          controlEpoch: epoch,
+          saltEpoch: 1,
+          instanceBootId: 'boot-refresh-wrk-a',
+        });
+      },
+      onSelfRevoke: (_req, res) => {
+        hangNextHealth = true;
+        return sendJsonRes(res, 409, { ok: false, code: 'STALE_CONTROL_EPOCH', error: 'epoch stale' });
+      },
+    });
+    const centerB = await createRealCenter(t, { clusterId: 'cluster-refresh-wrk-b' });
+    const codeB = makeFreshPairingCode(centerB);
+
+    writeThinClientConfig(dir, {
+      manualUrl: centerA.url,
+      expectedPubKeyFp: centerA.identity.pubKeyFp,
+      discoveryMode: 'manual',
+      remoteDispatchEnabled: true,
+    });
+
+    const mcp1 = startMcpStdioClient(t, {
+      dataDir: dir,
+      hostId: 'codex',
+      extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '0' },
+    });
+    await mcp1.init();
+
+    await waitUntil(async () => {
+      const res = parseToolPayload(await mcp1.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+      return res.body?.connectionState === 'online' ? res.body : null;
+    }, 5000);
+    await waitUntil(() => centerA.openStreams.size === 1, 3000);
+
+    const pushDispatchQueued = (seq) => {
+      const streams = [...centerA.openStreams];
+      assert.ok(streams.length >= 1, 'Center A must keep an open SSE stream on Window 1');
+      const payload = `id: ${seq}\nevent: dispatch_queued\ndata: ${JSON.stringify({
+        seq,
+        targetNodeId: clientIdentity.nodeId,
+        targetHostId: 'codex',
+        routeMode: 'per-role',
+        scopeKey: SCOPE_ALPHA,
+      })}\n\n`;
+      for (const stream of streams) {
+        if (!stream.writableEnded && !stream.destroyed) {
+          stream.write(payload);
+        }
+      }
+    };
+
+    pushDispatchQueued(1);
+    const firstClaimSeen = await waitUntil(
+      () => centerA.hits('/v1/dispatches/claim', 'POST').length >= 1,
+      3000
+    );
+    assert.equal(firstClaimSeen, true, 'initial dispatch_queued must trigger 1st claim');
+    const claimsBeforeRevoke = centerA.hits('/v1/dispatches/claim', 'POST').length;
+
+    const mcp2 = startMcpStdioClient(t, {
+      dataDir: dir,
+      hostId: 'codex',
+      extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '1' },
+    });
+    await mcp2.init();
+    await waitUntil(async () => {
+      const res = parseToolPayload(await mcp2.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+      return res.body?.connectionState === 'online' ? res.body : null;
+    }, 5000);
+
+    const revokePromise = mcp1
+      .rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } }, 10_000)
+      .then(parseToolPayload);
+    await healthArrived;
+
+    const pairB = parseToolPayload(
+      await mcp2.rpc('tools/call', {
+        name: 'ui_action',
+        arguments: { action: 'ui_control_pair_accept', params: { pairingCode: codeB } },
+      })
+    );
+    assert.equal(pairB.body?.ok, true);
+    assert.equal(pairB.body?.centerNodeId, centerB.identity.nodeId);
+
+    releaseHealth();
+    const revOut = await revokePromise;
+    assert.equal(revOut.body?.ok, false, `Expected PAIRING_CHANGED_CONCURRENTLY, got: ${JSON.stringify(revOut.body)}`);
+    assert.equal(revOut.body?.code, 'PAIRING_CHANGED_CONCURRENTLY');
+    assert.equal(centerA.hits(SELF_REVOKE_PATH, 'POST').length, 1, 'Center A must receive exactly 1 self-revoke POST');
+
+    // Original Window 1 client is still online on Center A; its restored worker must claim the next SSE dispatch_queued
+    pushDispatchQueued(2);
+    const restoredClaimSeen = await waitUntil(
+      () => centerA.hits('/v1/dispatches/claim', 'POST').length >= claimsBeforeRevoke + 1,
+      3000
+    );
+    assert.equal(
+      restoredClaimSeen,
+      true,
+      'restored worker on still-online Window 1 client must claim subsequent dispatch_queued'
+    );
+
+    const peerB = centerB.db.conn
+      .prepare('SELECT revoked_at FROM trusted_peers WHERE node_id = ?')
+      .get(clientIdentity.nodeId);
+    assert.equal(peerB?.revoked_at ?? null, null, 'Center B must NOT be revoked');
+    const savedAfter = loadConfig(path.join(dir, 'config.json'));
+    assert.equal(savedAfter.controlClient.manualUrl, centerB.srv.url);
+    assert.equal(savedAfter.controlClient.expectedPubKeyFp, centerB.identity.pubKeyFp);
+
+    await mcp1.close();
+    await mcp2.close();
+  }
+
+  // 2. Offline original instance: if Center A goes offline before health completes, worker must NOT be restored
+  {
+    const dir = makeTmpDir(t, 'gtd-sr-refresh-offline-wrk-');
+    const clientIdentity = loadOrCreateNodeIdentity(dir);
+    let hangNextHealth = false;
+    let failHealthOffline = false;
+    let markHealthArrived = null;
+    const healthArrived = new Promise((resolve) => {
+      markHealthArrived = resolve;
+    });
+    let releaseHealth = null;
+    const healthGate = new Promise((resolve) => {
+      releaseHealth = resolve;
+    });
+    onCleanup(t, () => releaseHealth());
+
+    const centerA = await createMockControlHttps(t, {
+      clusterId: 'cluster-refresh-off-a',
+      onHealth: async (_req, res) => {
+        if (hangNextHealth) {
+          hangNextHealth = false;
+          markHealthArrived();
+          await healthGate;
+        }
+        if (res.writableEnded || res.destroyed) return undefined;
+        if (failHealthOffline) {
+          return sendJsonRes(res, 503, { ok: false, code: 'CONTROL_OFFLINE', error: 'offline' });
+        }
+        return sendJsonRes(res, 200, {
+          ok: true,
+          proto: 1,
+          clusterId: 'cluster-refresh-off-a',
+          centerNodeId: centerA.identity.nodeId,
+          controlEpoch: 1,
+          saltEpoch: 1,
+          instanceBootId: 'boot-refresh-off-a',
+        });
+      },
+      onHeartbeat: (_req, res) => {
+        if (failHealthOffline) {
+          return sendJsonRes(res, 503, { ok: false, code: 'CONTROL_OFFLINE', error: 'offline' });
+        }
+        return sendJsonRes(res, 200, {
+          ok: true,
+          runtime: { nodeId: clientIdentity.nodeId, hostId: 'codex', status: 'online' },
+        });
+      },
+      onSelfRevoke: (_req, res) => {
+        hangNextHealth = true;
+        return sendJsonRes(res, 409, { ok: false, code: 'STALE_CONTROL_EPOCH', error: 'epoch stale' });
+      },
+    });
+    const centerB = await createRealCenter(t, { clusterId: 'cluster-refresh-off-b' });
+    const codeB = makeFreshPairingCode(centerB);
+
+    writeThinClientConfig(dir, {
+      manualUrl: centerA.url,
+      expectedPubKeyFp: centerA.identity.pubKeyFp,
+      discoveryMode: 'manual',
+      remoteDispatchEnabled: true,
+    });
+
+    const mcp1 = startMcpStdioClient(t, {
+      dataDir: dir,
+      hostId: 'codex',
+      extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '0' },
+    });
+    const mcp2 = startMcpStdioClient(t, {
+      dataDir: dir,
+      hostId: 'codex',
+      extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '1' },
+    });
+    await mcp1.init();
+    await mcp2.init();
+
+    await waitUntil(async () => {
+      const res = parseToolPayload(await mcp1.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+      return res.body?.connectionState === 'online' ? res.body : null;
+    }, 5000);
+    await waitUntil(async () => {
+      const res = parseToolPayload(await mcp2.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+      return res.body?.connectionState === 'online' ? res.body : null;
+    }, 5000);
+    await waitUntil(() => centerA.openStreams.size >= 1, 3000);
+
+    const revokePromise = mcp1
+      .rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } }, 10_000)
+      .then(parseToolPayload);
+    await healthArrived;
+
+    const pairB = parseToolPayload(
+      await mcp2.rpc('tools/call', {
+        name: 'ui_action',
+        arguments: { action: 'ui_control_pair_accept', params: { pairingCode: codeB } },
+      })
+    );
+    assert.equal(pairB.body?.ok, true);
+
+    // Drop Center A streams and make health/heartbeat fail so Window 1 client transitions offline before revoke completes
+    failHealthOffline = true;
+    centerA.closeStreams();
+    await waitUntil(async () => {
+      const res = parseToolPayload(await mcp1.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+      return res.body?.connectionState !== 'online' ? res.body : null;
+    }, 4000).catch(() => null);
+    releaseHealth();
+
+    const revOut = await revokePromise;
+    assert.equal(revOut.body?.ok, false);
+    assert.equal(revOut.body?.code, 'PAIRING_CHANGED_CONCURRENTLY');
+    assert.equal(centerA.hits(SELF_REVOKE_PATH, 'POST').length, 1);
+
+    const claimsAtEnd = centerA.hits('/v1/dispatches/claim', 'POST').length;
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(
+      centerA.hits('/v1/dispatches/claim', 'POST').length,
+      claimsAtEnd,
+      'offline original instance must NOT restore worker or issue claims'
+    );
+    const peerB = centerB.db.conn
+      .prepare('SELECT revoked_at FROM trusted_peers WHERE node_id = ?')
+      .get(clientIdentity.nodeId);
+    assert.equal(peerB?.revoked_at ?? null, null, 'Center B must remain unrevoked');
+
+    await mcp1.close();
+    await mcp2.close();
+  }
+});
+
+test('MCP stdio regression(#360): remote HTTP 500 or 200 carrying PAIRING_CHANGED_CONCURRENTLY degrades honestly and disconnects locally', async (t) => {
+  for (const scenario of [
+    {
+      name: '500_PAIRING_CHANGED_CONCURRENTLY',
+      status: 500,
+      body: { ok: false, code: 'PAIRING_CHANGED_CONCURRENTLY', error: `spoofed ${SECRET_URL}` },
+    },
+    {
+      name: '200_PAIRING_CHANGED_CONCURRENTLY',
+      status: 200,
+      body: { ok: false, code: 'PAIRING_CHANGED_CONCURRENTLY', status: 'revoked' },
+    },
+  ]) {
+    const dir = makeTmpDir(t, `gtd-sr-spoof-pcc-${scenario.name}-`);
+    const clientIdentity = loadOrCreateNodeIdentity(dir);
+    const mock = await createMockControlHttps(t, {
+      onSelfRevoke: (_req, res) => sendJsonRes(res, scenario.status, scenario.body),
+    });
+    writeThinClientConfig(dir, {
+      manualUrl: mock.url,
+      expectedPubKeyFp: mock.identity.pubKeyFp,
+      discoveryMode: 'manual',
+      remoteDispatchEnabled: true,
+    });
+
+    const mcp = startMcpStdioClient(t, {
+      dataDir: dir,
+      hostId: 'codex',
+      extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '0' },
+    });
+    await mcp.init();
+    await waitUntil(async () => {
+      const res = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+      return res.body?.connectionState === 'online' ? res.body : null;
+    }, 5000);
+    await waitUntil(() => mock.openStreams.size === 1, 3000);
+
+    const stream = [...mock.openStreams][0];
+    stream.write(
+      `id: 1\nevent: dispatch_queued\ndata: ${JSON.stringify({
+        seq: 1,
+        targetNodeId: clientIdentity.nodeId,
+        targetHostId: 'codex',
+        routeMode: 'per-role',
+        scopeKey: SCOPE_ALPHA,
+      })}\n\n`
+    );
+    const initialClaim = await waitUntil(() => mock.hits('/v1/dispatches/claim', 'POST').length >= 1, 3000);
+    assert.equal(initialClaim, true, `${scenario.name}: initial dispatch_queued must trigger claim`);
+
+    const out = parseToolPayload(
+      await mcp.rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } })
+    );
+    assert.equal(out.body?.ok, true, `${scenario.name} must disconnect locally instead of treating remote code as local conflict`);
+    assert.equal(out.body?.centerRevoked, false);
+    assert.equal(out.body?.alreadyRevoked, false);
+    assert.equal(out.body?.revokeErrorCode, 'SELF_REVOKE_FAILED');
+    assert.notEqual(out.body?.code, 'PAIRING_CHANGED_CONCURRENTLY');
+    assertSanitizedChineseWarning(out.body?.warning, { extraForbidden: [mock.url, SECRET_URL] });
+
+    const saved = loadConfig(path.join(dir, 'config.json'));
+    assert.equal(saved.controlClient.manualUrl, '');
+    assert.equal(saved.controlClient.expectedPubKeyFp, '');
+
+    const sseClosed = await waitUntil(() => mock.openStreams.size === 0, 2000);
+    assert.equal(sseClosed, true, `${scenario.name} must close SSE stream after local disconnect`);
+    const claimsAfter = mock.hits('/v1/dispatches/claim', 'POST').length;
+    const hbAfter = mock.hits('/v1/clients/heartbeat', 'POST').length;
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(mock.hits('/v1/dispatches/claim', 'POST').length, claimsAfter, 'worker must stay stopped');
+    assert.equal(mock.hits('/v1/clients/heartbeat', 'POST').length, hbAfter, 'heartbeats must stay stopped');
+
+    await mcp.close();
+  }
+});
