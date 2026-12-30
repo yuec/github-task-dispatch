@@ -81,7 +81,7 @@ export function inspectSidecarProcess(
   }
 
   try {
-    const command = execFileSyncFn('ps', ['-p', String(pid), '-o', 'command='], {
+    const command = execFileSyncFn('ps', ['-ww', '-p', String(pid), '-o', 'command='], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();

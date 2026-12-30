@@ -53,5 +53,6 @@ export {
   sidecarLifecyclePaused,
   sidecarPaused,
   stopManagedSidecar,
+  stopManagedSidecarWithWait,
   waitForManagedSidecarStopped,
 } from './sidecar-launcher.mjs';
