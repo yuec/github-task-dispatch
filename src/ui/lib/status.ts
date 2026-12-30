@@ -34,6 +34,9 @@ import {
   resolveActiveRepoFromScope,
 } from '@/lib/scope';
 import {
+  projectActiveLeasesForSubscriptions,
+} from '../../shared/agent-state-leases.mjs';
+import {
   buildMemberBindTarget,
   buildRoleBindTarget,
   canReplyInControlChannel,
@@ -813,6 +816,7 @@ export function resolveRepoAgentStates({
       conversationId: String(occ.conversation_id || ''),
       acquiredAt: Number(occ.acquired_at || 0),
       expiresAt: Number(occ.expires_at || 0),
+      source: 'occupancy',
       dependencyState: item?.dependencyState || 'ready',
       blockedByOpen: Array.isArray(item?.blockedByOpen) ? item.blockedByOpen : [],
       ...(item?.cyclePeers?.length ? { cyclePeers: item.cyclePeers } : {}),
@@ -820,16 +824,42 @@ export function resolveRepoAgentStates({
     };
   };
 
+  const occTasksBySubId = new Map<string, AgentActiveTask[]>();
+  for (const sub of repoSubs) {
+    if (sub.enabled === false) {
+      occTasksBySubId.set(sub.id, []);
+      continue;
+    }
+    const subOccs = activeOccupancies
+      .filter((o) => o.subscription_id === sub.id)
+      .sort((a, b) => Number(a.acquired_at || 0) - Number(b.acquired_at || 0));
+    occTasksBySubId.set(sub.id, subOccs.map(buildActiveEntry));
+  }
+
+  const projectedLeasesBySubId = projectActiveLeasesForSubscriptions({
+    openTasks,
+    allRepoSubs: repoSubs,
+    activeTasksBySubId: occTasksBySubId,
+    taskByNumber,
+    matchItemFn: (item, sub) =>
+      matchesItemForAgentFrontend(item as TaskItem, sub as SubscriptionConfig, buildEffectiveRulesFrontend(sub as SubscriptionConfig)),
+    nowMs,
+    normalizeAssigneesFn: (it) => (Array.isArray(it?.assignees) ? it.assignees : []),
+    resolveStageFn: (it) => resolveTaskStage(it as Partial<TaskItem>, normalizeItemLabels(it?.labels)),
+    resolvePriorityFn: (it) => resolveTaskPriority(it as Partial<TaskItem>, normalizeItemLabels(it?.labels)),
+    computeProgressFn: (it) => computeTaskPipelineProgress(it as Partial<TaskItem>),
+  });
+
   return repoSubs.map((sub): AgentRoleState => {
     const routeMode = sub.routeMode || 'per-role';
     const role = sub.role || 'custom';
     const enabled = sub.enabled !== false;
 
-    const subOccs = activeOccupancies
-      .filter((o) => o.subscription_id === sub.id)
-      .sort((a, b) => Number(a.acquired_at || 0) - Number(b.acquired_at || 0));
-
-    const activeTasks = enabled ? subOccs.map(buildActiveEntry) : [];
+    const occTasks = occTasksBySubId.get(sub.id) || [];
+    const leaseTasks = enabled
+      ? ((projectedLeasesBySubId.get(sub.id) || []) as AgentActiveTask[])
+      : [];
+    const activeTasks = enabled ? [...occTasks, ...leaseTasks] : [];
     const activeNumSet = new Set(activeTasks.map((t) => t.number));
 
     const subInbox = (inboxItems || []).filter((i) => i && i.subscription_id === sub.id);
@@ -872,11 +902,13 @@ export function resolveRepoAgentStates({
       memberStates = (sub.poolMembers || []).map((m): PoolMemberRuntimeState => {
         const memEnabled = m.enabled !== false;
         const memUnitLower = String(m.unit || '').trim().toLowerCase();
-        const memOccs = subOccs.filter((o) => {
-          if (o.member_id) return o.member_id === m.memberId;
-          return memUnitLower && String(o.unit || '').trim().toLowerCase() === memUnitLower;
-        });
-        const memActiveTasks = memEnabled ? memOccs.map(buildActiveEntry) : [];
+        const memActiveTasks = memEnabled
+          ? activeTasks.filter((at) =>
+              at.memberId
+                ? at.memberId === m.memberId
+                : Boolean(memUnitLower && String(at.unit || '').trim().toLowerCase() === memUnitLower)
+            )
+          : [];
         const memConvId = String(m.conversationId || '').trim();
         const memBound = isMemberWindowBound(m);
         const memConfigured = m.windowMode === 'ephemeral' || memBound;
@@ -884,7 +916,7 @@ export function resolveRepoAgentStates({
         let memStatus: PoolMemberRuntimeState['status'] = 'idle';
         if (!memEnabled) {
           memStatus = 'disabled';
-        } else if (memOccs.length > 0) {
+        } else if (memActiveTasks.length > 0) {
           memStatus = 'busy';
         } else if (!memConfigured) {
           memStatus = 'unbound';
@@ -914,12 +946,12 @@ export function resolveRepoAgentStates({
       idleCount = enabledMembers.filter((m) => m.status === 'idle').length;
       readyCount = enabledMembers.filter((m) => m.status !== 'unbound').length;
 
-      if (busyCount > 0 || subOccs.length > 0) status = 'busy';
+      if (busyCount > 0 || activeTasks.length > 0) status = 'busy';
       else if (readyCount === 0) status = 'unbound';
       else status = 'idle';
     } else {
       const needsBind = routeMode === 'per-role' && !isRoleWindowBound(sub);
-      const isBusy = subOccs.length > 0 || claimedInboxCount > 0;
+      const isBusy = activeTasks.length > 0 || claimedInboxCount > 0;
       if (isBusy) status = 'busy';
       else if (needsBind) status = 'unbound';
       else status = 'idle';
