@@ -23,7 +23,10 @@ import { getHostAdapter } from '../src/shared/hosts/index.mjs';
 import { getBindEventRecord, getIdentifyNonceResult, recordIdentifyNonce } from '../src/shared/operations/handshake-store.mjs';
 import { opBindConversation } from '../src/shared/operations/session.mjs';
 import { runStaticHygiene } from '../scripts/static-hygiene.mjs';
+import { buildIsolatedEnv, installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
 import { bundleUiModule } from './helpers/host-target-ui-harness.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const __filename = fileURLToPath(import.meta.url);
 const PROJECT_ROOT = path.resolve(path.dirname(__filename), '..');
@@ -237,12 +240,11 @@ function readDiskConfig(cfgPath) {
 
 function startMcpStdioClient({ dataDir, extraEnv = {} }) {
   const proc = spawn(process.execPath, [path.join(PROJECT_ROOT, 'src/server/mcp-server.mjs')], {
-    env: {
-      ...process.env,
+    env: buildIsolatedEnv({
       GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
       GITHUB_TASK_DISPATCH_DISABLE_SIDECAR_AUTOSTART: '1',
       ...extraEnv,
-    },
+    }),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   let buffer = '';
@@ -920,13 +922,12 @@ test('AC-1/AC-2/AC-3 Judge regressions: CLI probe, cross-node redaction, local p
   });
   await new Promise((resolve) => lsSrv.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => lsSrv.close(resolve)));
-  const cliEnv = {
-    ...process.env,
+  const cliEnv = buildIsolatedEnv({
     GITHUB_TASK_DISPATCH_DATA_DIR: centerDir,
     GTD_HOST_ID: 'antigravity',
     ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsSrv.address().port}`,
     ANTIGRAVITY_CSRF_TOKEN: 'cli-mock-csrf',
-  };
+  });
 
   const cliRunning = await runCli(
     ['window', 'bind', '--sub', 'sub:alpha:planner', '--mode', 'unbind'],
@@ -1171,14 +1172,13 @@ test('AC-1/AC-2/AC-3 Judge Round-2 regressions: mixed-host CLI liveness, tx disp
   });
   await new Promise((resolve) => lsSrv.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => lsSrv.close(resolve)));
-  const mixedCliEnv = {
-    ...process.env,
+  const mixedCliEnv = buildIsolatedEnv({
     GITHUB_TASK_DISPATCH_DATA_DIR: centerDir,
     GTD_HOST_ID: 'antigravity',
     CODEX_THREAD_ID: 'cx-mixed-env-leak',
     ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsSrv.address().port}`,
     ANTIGRAVITY_CSRF_TOKEN: 'cli-mixed-csrf',
-  };
+  });
 
   lsProbeCount = 0;
   const mixedQueue = await runCli(
@@ -1221,6 +1221,7 @@ test('AC-1/AC-2/AC-3 Judge Round-2 regressions: mixed-host CLI liveness, tx disp
     subscriptionId: 'sub:alpha:planner',
     windowMode: 'unbind',
     livenessProbe: 'none',
+    env: buildIsolatedEnv(),
     configPath: cfgPath,
   });
   await runCli(
@@ -1437,13 +1438,12 @@ test('AC-1/AC-3 Judge Round-3 regressions: implicit Center empty hostId probes a
   };
   seedImplicitAndExplicit();
 
-  const cliEnv = {
-    ...process.env,
+  const cliEnv = buildIsolatedEnv({
     GITHUB_TASK_DISPATCH_DATA_DIR: centerDir,
     GTD_HOST_ID: 'antigravity',
     ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsSrv.address().port}`,
     ANTIGRAVITY_CSRF_TOKEN: 'round3-mock-csrf',
-  };
+  });
 
   // 1. RUNNING -> both implicit (hostId='') and explicit (hostId='antigravity') probe LS once and queue unbind pendingRebind
   lsMode = 'running';
@@ -1572,28 +1572,14 @@ test('AC-3 r3 CLI explicit --conversation anti-pollution regression matrix', asy
   await new Promise((resolve) => lsSrv.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => lsSrv.close(resolve)));
 
-  const buildCleanCliEnv = (overrides = {}) => {
-    const env = {
-      ...process.env,
+  const buildCleanCliEnv = (overrides = {}) =>
+    buildIsolatedEnv({
       GITHUB_TASK_DISPATCH_DATA_DIR: centerDir,
       GITHUB_TASK_DISPATCH_CODEX_BIN: '/nonexistent/codex',
       ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsSrv.address().port}`,
       ANTIGRAVITY_CSRF_TOKEN: 'r3-mock-csrf',
-    };
-    for (const k of [
-      'GTD_HOST_ID',
-      'GTD_HOST',
-      'ANTIGRAVITY_CONVERSATION_ID',
-      'ANTIGRAVITY_PROJECT_ID',
-      'CLAUDE_CODE_SESSION_ID',
-      'GTD_CONVERSATION_ID',
-      'MCP_CONVERSATION_ID',
-      'CODEX_THREAD_ID',
-    ]) {
-      delete env[k];
-    }
-    return { ...env, ...overrides };
-  };
+      ...overrides,
+    });
 
   const reseedPlanner = () => {
     let cfg = readDiskConfig(cfgPath);
@@ -2435,7 +2421,7 @@ test('Issue #316 AC-3/AC-4: isBindingTargetBusy ignores revoked-peer orphans whi
   assert.equal(queuedBeta.pending, true);
   const cliRevoke = await runCli(
     ['control', 'peers', 'revoke', '--node-id', nodeC.nodeId],
-    { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: centerDir }, configPath: cfgPath }
+    { env: buildIsolatedEnv({ GITHUB_TASK_DISPATCH_DATA_DIR: centerDir }), configPath: cfgPath }
   );
   assert.equal(cliRevoke.data.status, 'revoked');
   assert.equal(cliRevoke.data.reconciledDispatchCount, 1);
@@ -2475,7 +2461,7 @@ test('Issue #316 Judge regressions: fail-closed Center liveness on CLI/UI revoke
   insertPeer(db.conn, unrelatedPeer1, 'cluster-pending-rebind-test', 'Unrelated 1', baseMs + 110);
   const cliRevokeFailClosed = await runCli(
     ['control', 'peers', 'revoke', '--node-id', unrelatedPeer1.nodeId],
-    { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: centerDir }, configPath: cfgPath }
+    { env: buildIsolatedEnv({ GITHUB_TASK_DISPATCH_DATA_DIR: centerDir }), configPath: cfgPath }
   );
   assert.equal(cliRevokeFailClosed.data.status, 'revoked');
   assert.equal(cliRevokeFailClosed.data.reconciledDispatchCount, 0);
@@ -2655,7 +2641,7 @@ test('Issue #316 Judge regressions: fail-closed Center liveness on CLI/UI revoke
 
   const cliCustomCfg = await runCli(
     ['control', 'peers', 'revoke', '--node-id', peerF.nodeId],
-    { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: centerDir }, configPath: customCfgPath }
+    { env: buildIsolatedEnv({ GITHUB_TASK_DISPATCH_DATA_DIR: centerDir }), configPath: customCfgPath }
   );
   assert.equal(cliCustomCfg.data.status, 'revoked');
   assert.equal(cliCustomCfg.data.reconciledDispatchCount, 1);

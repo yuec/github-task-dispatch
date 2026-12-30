@@ -39,6 +39,9 @@ import {
   upsertChannelAccount,
 } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const SAMPLE_PNG_BUFFER = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',

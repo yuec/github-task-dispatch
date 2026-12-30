@@ -29,6 +29,9 @@ import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import { buildFactoryScaffoldFiles } from '../src/shared/factory-init.mjs';
 import { githubSecretKey } from '../src/shared/github-accounts.mjs';
 import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

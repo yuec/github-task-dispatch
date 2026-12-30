@@ -21,6 +21,9 @@ import {
 import { DispatchDb } from '../src/shared/db.mjs';
 import { runTickOnce } from '../src/shared/orchestrator.mjs';
 import { createSidecarRunner, hasActiveControlChannel } from '../src/sidecar/daemon.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

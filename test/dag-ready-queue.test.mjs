@@ -22,6 +22,9 @@ import { evaluateAndDispatchRepo, processDueRetries } from '../src/shared/orches
 import { createStateRuntime } from '../src/server/state.mjs';
 import { getHostAdapter } from '../src/shared/hosts/index.mjs';
 import { setChannelSecret } from '../src/shared/channels/secret-store.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

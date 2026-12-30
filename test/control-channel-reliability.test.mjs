@@ -26,6 +26,9 @@ import {
 import { DispatchDb } from '../src/shared/db.mjs';
 import { setGhAuthCacheEntry } from '../src/shared/github-sync.mjs';
 import { createSidecarRunner } from '../src/sidecar/daemon.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

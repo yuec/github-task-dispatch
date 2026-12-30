@@ -15,6 +15,9 @@ import {
 import { parseFactoryConfigToSubscriptions } from '../src/shared/factory-protocol.mjs';
 import { githubSecretKey } from '../src/shared/github-accounts.mjs';
 import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 function makeTempEnv(prefix = 'gtd-rework-test-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

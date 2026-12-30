@@ -15,6 +15,9 @@ import { antigravityAdapter, registerHostAdapter } from '../src/shared/hosts/ind
 import { processDueRetries } from '../src/shared/orchestrator.mjs';
 import { buildDispatchPrompt } from '../src/shared/prompt-builder.mjs';
 import { mockCodex } from './helpers/codex-stdio.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 function createTempDb() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-disp-test-'));

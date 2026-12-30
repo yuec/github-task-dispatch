@@ -32,7 +32,10 @@ import { opReleaseSlot } from '../src/shared/operations/tasks.mjs';
 import { selectDispatchTargets } from '../src/shared/pool-scheduler.mjs';
 import { createControlHost } from '../src/sidecar/control-host.mjs';
 import { createSidecarRunner } from '../src/sidecar/daemon.mjs';
+import { createMockHostAdapter, installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
 import { pairNode } from './helpers/thin-client-ui-harness.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const SCOPE_ALPHA = 'github.com|default|acme/alpha';
 const CONV_A = '1111aaaa-1111-4111-8111-111111111111';
@@ -371,14 +374,15 @@ test('AC-1: drainChannelInbox keeps Control messages in pending status while pen
     execCalls += 1;
     return { stdout: '{}', stderr: '' };
   };
-  const deferred = await drainChannelInbox(db, cfg, { execFn, awaitInboxDrain: true });
+  const hostAdapter = createMockHostAdapter({ execFn });
+  const deferred = await drainChannelInbox(db, cfg, { execFn, hostAdapter, awaitInboxDrain: true });
   assert.equal(deferred.deferredCount, 1);
   assert.equal(execCalls, 0);
   const rowAfter = db.conn.prepare('SELECT status FROM channel_inbox WHERE event_key = ?').get('slack:C123:1001.0001');
   assert.equal(rowAfter?.status, 'pending', 'must remain pending instead of waiting_target');
 
   db.setKv('pending_rebinds', {}, Date.now());
-  const drained = await drainChannelInbox(db, cfg, { execFn, awaitInboxDrain: true });
+  const drained = await drainChannelInbox(db, cfg, { execFn, hostAdapter, awaitInboxDrain: true });
   assert.equal(drained.deferredCount, 0);
   assert.ok(drained.dispatchedCount >= 1 || execCalls >= 1);
 });

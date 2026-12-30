@@ -47,7 +47,14 @@ import {
   computeNormalizedBindTarget,
 } from '../src/shared/pending-rebinds-store.mjs';
 import { selectDispatchTargets } from '../src/shared/pool-scheduler.mjs';
+import {
+  buildIsolatedEnv,
+  createMockHostAdapter,
+  installHostEnvIsolationHooks,
+} from './helpers/env-isolation.mjs';
 import { bundleUiModule } from './helpers/host-target-ui-harness.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const __filename = fileURLToPath(import.meta.url);
 const PROJECT_ROOT = path.resolve(path.dirname(__filename), '..');
@@ -270,13 +277,12 @@ function seedPendingRecord(db, rec, nowMs = Date.now()) {
 
 function runMcpStdioClient(t, dataDir, extraEnv = {}) {
   const child = spawn(process.execPath, [MCP_SERVER_PATH], {
-    env: {
-      ...process.env,
+    env: buildIsolatedEnv({
       GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
       GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
       GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT: '1',
       ...extraEnv,
-    },
+    }),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   let stdoutBuf = '';
@@ -315,12 +321,11 @@ function runMcpStdioClient(t, dataDir, extraEnv = {}) {
 function runCliSubprocess(args, dataDir, extraEnv = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['--no-warnings', BIN_DISPATCH, ...args], {
-      env: {
-        ...process.env,
+      env: buildIsolatedEnv({
         GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
         GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
         ...extraEnv,
-      },
+      }),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -1537,7 +1542,8 @@ test('AC-3: idempotent rebind (including legacy empty scope and hostId case) and
     nodeId: nodeA.nodeId,
     hostId: 'codex',
     configPath: cfgPath,
-    hostAdapter: getHostAdapter('codex'),
+    hostAdapter: createMockHostAdapter({ id: 'codex', name: 'Mock Codex' }),
+    env: buildIsolatedEnv(),
   });
   assert.equal(wbDisplace.pending, false);
   assert.ok(wbDisplace.displaced.some((d) => d.memberId === 'w-a'));

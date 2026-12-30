@@ -27,6 +27,9 @@ import {
 } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 function makeTempEnv(prefix = 'gtd-progress-test-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

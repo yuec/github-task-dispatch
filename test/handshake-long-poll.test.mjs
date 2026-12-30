@@ -24,6 +24,13 @@ import {
   watchHandshakeSignals,
 } from '../src/shared/handshake-events.mjs';
 import { opBindConversation, opIdentifyWindow } from '../src/shared/operations/session.mjs';
+import {
+  buildIsolatedEnv,
+  createMockHostAdapter,
+  installHostEnvIsolationHooks,
+} from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -95,12 +102,10 @@ function makeMockStateRuntime() {
 function startMcpStdioClient({ dataDir, extraEnv = {} }) {
   const proc = spawn(process.execPath, [path.join(PROJECT_ROOT, 'src/server/mcp-server.mjs')], {
     cwd: PROJECT_ROOT,
-    env: {
-      ...process.env,
+    env: buildIsolatedEnv({
       GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
-      GTD_HOST: 'claude',
       ...extraEnv,
-    },
+    }),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   let buf = '';
@@ -214,6 +219,8 @@ test('Handshake wait 1: pre-emitted identify/bind events hit SQLite immediately 
       subscriptionId: env.subId,
       conversationId: 'conv-early-bind',
       windowMode: 'bound',
+      hostAdapter: createMockHostAdapter(),
+      env: buildIsolatedEnv(),
       configPath: env.cfgPath,
     });
     const bindRes = await coordinator.waitForHandshake({
@@ -282,6 +289,8 @@ test('Handshake wait 2: in-process EventEmitter wakes identify and bind waits in
         subscriptionId: env.subId,
         conversationId: 'conv-inproc-bind',
         windowMode: 'bound',
+        hostAdapter: createMockHostAdapter(),
+        env: buildIsolatedEnv(),
         configPath: env.cfgPath,
       });
     }, 20);
@@ -346,10 +355,9 @@ test('Handshake wait 3: cross-process atomic .handshake.seq update wakes stdio M
         ],
         {
           cwd: PROJECT_ROOT,
-          env: {
-            ...process.env,
+          env: buildIsolatedEnv({
             GITHUB_TASK_DISPATCH_DATA_DIR: env.dir,
-          },
+          }),
           stdio: ['ignore', 'pipe', 'pipe'],
         }
       );
@@ -783,6 +791,8 @@ test('Handshake wait 8: bucketed concurrency isolates different nonces and ident
       subscriptionId: env.subId,
       conversationId: 'conv-role-bucket',
       windowMode: 'bound',
+      hostAdapter: createMockHostAdapter(),
+      env: buildIsolatedEnv(),
       configPath: env.cfgPath,
     });
     const bindRoleNewRes = await bindRoleWaitNew;
@@ -794,6 +804,8 @@ test('Handshake wait 8: bucketed concurrency isolates different nonces and ident
       memberId: 'Worker-A',
       conversationId: 'conv-member-bucket',
       windowMode: 'bound',
+      hostAdapter: createMockHostAdapter(),
+      env: buildIsolatedEnv(),
       configPath: env.cfgPath,
     });
     const bindMemberRes = await bindMemberWait;

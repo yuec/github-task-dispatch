@@ -51,6 +51,9 @@ import {
   importFactoryConfig,
 } from '../src/shared/workspace.mjs';
 import { acquireSidecarLock, createSidecarRunner } from '../src/sidecar/daemon.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 function makeTempEnv(prefix = 'gtd-m1-fix-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

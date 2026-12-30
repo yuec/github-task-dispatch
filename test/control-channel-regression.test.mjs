@@ -24,6 +24,9 @@ import {
 import { createDefaultConfig, normalizeConfig, saveConfig, upsertChannelAccount } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 import { createSidecarRunner } from '../src/sidecar/daemon.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

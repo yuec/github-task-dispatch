@@ -22,6 +22,9 @@ import {
 } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 import { parseFactoryConfigToSubscriptions } from '../src/shared/factory-protocol.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 function makeTempEnv() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-channel-test-'));

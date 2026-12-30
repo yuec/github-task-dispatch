@@ -437,6 +437,9 @@ async function handleWatchdogRecovery(
     notifyFn,
     fetchFn,
     secretsPath,
+    env = process.env,
+    hostAdapter = null,
+    hostRegistry = undefined,
     dispatched,
     watchdogResults,
     watchdogEscalations,
@@ -566,6 +569,9 @@ async function handleWatchdogRecovery(
       nowMs,
       execFn,
       notifyFn,
+      env,
+      hostAdapter,
+      ...(hostRegistry ? { hostRegistry } : {}),
     });
 
     const handled =
@@ -954,6 +960,9 @@ async function handleWatchdogRecovery(
         nowMs,
         execFn,
         notifyFn,
+        env,
+        hostAdapter,
+        ...(hostRegistry ? { hostRegistry } : {}),
       });
       controlDispatchStatus = ctrlRes.status || '';
     }
@@ -1148,6 +1157,9 @@ async function emitControlDependencyAlert(
     notifyFn,
     fetchFn,
     secretsPath,
+    env = process.env,
+    hostAdapter = null,
+    hostRegistry = undefined,
     extra = {},
   }
 ) {
@@ -1344,6 +1356,9 @@ async function emitControlDependencyAlert(
         nowMs,
         execFn,
         notifyFn,
+        env,
+        hostAdapter,
+        ...(hostRegistry ? { hostRegistry } : {}),
       });
       controlDispatchStatus = ctrlRes.status || '';
     }
@@ -1395,6 +1410,9 @@ async function handleClaimLeaseIdentityMismatch(
     notifyFn = null,
     fetchFn,
     secretsPath = '',
+    env = process.env,
+    hostAdapter = null,
+    hostRegistry = undefined,
     identityAlerts = null,
   } = {}
 ) {
@@ -1451,6 +1469,9 @@ async function handleClaimLeaseIdentityMismatch(
           notifyFn,
           fetchFn,
           secretsPath,
+          env,
+          hostAdapter,
+          hostRegistry,
           extra: {
             number: mismatch.number,
             actionType: mismatch.actionType,
@@ -1489,6 +1510,9 @@ async function handleReworkCircuitBreak(
     notifyFn = null,
     fetchFn,
     secretsPath = '',
+    env = process.env,
+    hostAdapter = null,
+    hostRegistry = undefined,
     circuitBreaks = [],
     circuitBreakEscalations = [],
   } = {}
@@ -1644,6 +1668,9 @@ async function handleReworkCircuitBreak(
     notifyFn,
     fetchFn,
     secretsPath,
+    env,
+    hostAdapter,
+    hostRegistry,
     extra: {
       number: num,
       subscriptionId: sub.id,
@@ -1699,6 +1726,9 @@ export async function evaluateAndDispatchRepo(
     livenessGraceMs = undefined,
     maxLeaseRetries = undefined,
     instanceId = '',
+    env = process.env,
+    hostAdapter = null,
+    hostRegistry = undefined,
   } = {}
 ) {
   const repoScope = resolveOrchScope(repoConfig);
@@ -1775,6 +1805,9 @@ export async function evaluateAndDispatchRepo(
         notifyFn,
         fetchFn,
         secretsPath,
+        env,
+        hostAdapter,
+        hostRegistry,
         extra: {
           number: mismatch.number,
           actionType: mismatch.actionType,
@@ -2199,6 +2232,9 @@ export async function evaluateAndDispatchRepo(
         nowMs,
         execFn,
         notifyFn,
+        env,
+        hostAdapter,
+        ...(hostRegistry ? { hostRegistry } : {}),
       });
       if (res.code === 'github_account_auth_failed') {
         console.warn(
@@ -2221,6 +2257,9 @@ export async function evaluateAndDispatchRepo(
           notifyFn,
           fetchFn,
           secretsPath,
+          env,
+          hostAdapter,
+          hostRegistry,
           identityAlerts,
         });
         blockedIdentityNumbers.add(blockNum);
@@ -2277,6 +2316,9 @@ export async function evaluateAndDispatchRepo(
       notifyFn,
       fetchFn,
       secretsPath,
+      env,
+      hostAdapter,
+      hostRegistry,
       dispatched,
       watchdogResults,
       watchdogEscalations,
@@ -2312,6 +2354,9 @@ export async function evaluateAndDispatchRepo(
         notifyFn,
         fetchFn,
         secretsPath,
+        env,
+        hostAdapter,
+        hostRegistry,
         extra: {
           numbers: cycle.numbers,
           edges: cycle.edges,
@@ -2395,6 +2440,9 @@ export async function evaluateAndDispatchRepo(
         notifyFn,
         fetchFn,
         secretsPath,
+        env,
+        hostAdapter,
+        hostRegistry,
         extra: {
           number: num,
           blockedByOpen: depMeta.blockedByOpen,
@@ -2483,6 +2531,9 @@ export async function evaluateAndDispatchRepo(
       notifyFn,
       fetchFn,
       secretsPath,
+      env,
+      hostAdapter,
+      hostRegistry,
       extra: {
         number: num,
         prNumber: num,
@@ -2578,6 +2629,9 @@ export async function processDueRetries(
     authLogin = '',
     instanceId = '',
     secretsPath = '',
+    env = process.env,
+    hostAdapter = null,
+    hostRegistry = undefined,
   } = {}
 ) {
   if (cfg.dispatchEnabled !== true) return [];
@@ -2679,6 +2733,9 @@ export async function processDueRetries(
       nowMs,
       execFn,
       notifyFn,
+      env,
+      hostAdapter,
+      ...(hostRegistry ? { hostRegistry } : {}),
     });
     if (res.code === 'github_account_auth_failed') {
       console.warn(
@@ -2932,6 +2989,7 @@ export async function runTickOnce(
     localConversations = undefined,
     localConversationsFetched = false,
     hostAdapter = null,
+    hostRegistry = undefined,
     env = process.env,
     configPath = '',
     livenessGraceMs = undefined,
@@ -3058,6 +3116,9 @@ export async function runTickOnce(
       localConversations: effectiveLocalConversations,
       livenessGraceMs,
       maxLeaseRetries,
+      env,
+      hostAdapter,
+      hostRegistry,
     });
     dispatchResults.push(...dRes.dispatched);
     const failedScopedDispatch = dRes.dispatched.find(
@@ -3124,6 +3185,9 @@ export async function runTickOnce(
     fetchFn,
     authLogin: auth.login,
     secretsPath,
+    env,
+    hostAdapter,
+    hostRegistry,
   });
   for (const r of retryResults) {
     if (r?.code === 'github_account_auth_failed') {
@@ -3142,6 +3206,9 @@ export async function runTickOnce(
           execFn,
           notifyFn,
           secretsPath,
+          env,
+          hostAdapter,
+          hostRegistry,
         });
 
   let sessionCleanup = {

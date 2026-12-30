@@ -8,6 +8,13 @@ import { DispatchDb } from '../src/shared/db.mjs';
 import { extractItemSignals } from '../src/shared/factory-protocol.mjs';
 import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
 import { selectDispatchTargets } from '../src/shared/pool-scheduler.mjs';
+import {
+  createMockHostAdapter,
+  installHostEnvIsolationHooks,
+  isolateProcessHostEnv,
+} from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 function createTempDb() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-pool-test-'));
@@ -193,7 +200,8 @@ test('worker pool queues 3rd issue during full occupancy and automatically dispa
     };
 
     // Tick 1: #101 -> Worker-A, #102 -> Worker-B, #103 -> queued_busy
-    const tick1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: now, execFn });
+    const hostAdapter = createMockHostAdapter({ execFn });
+    const tick1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: now, execFn, hostAdapter });
     assert.equal(calls.length, 2);
     assert.equal(
       tick1.dispatched.find((d) => d.number === 103)?.status,
@@ -215,6 +223,7 @@ test('worker pool queues 3rd issue during full occupancy and automatically dispa
     const tick2 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
       nowMs: now + 5000,
       execFn,
+      hostAdapter,
     });
     assert.equal(calls.length, 3);
     assert.equal(calls[2], 'conv-wa');
@@ -422,7 +431,8 @@ test('pool members in ephemeral windowMode dispatch via new-conversation without
       };
     };
 
-    const res = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: now, execFn });
+    const hostAdapter = createMockHostAdapter({ execFn });
+    const res = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: now, execFn, hostAdapter });
     assert.deepEqual(cmds, ['new-conversation', 'new-conversation']);
     assert.equal(
       res.dispatched.find((d) => d.number === 203)?.status,
@@ -497,9 +507,11 @@ test('Worker-B active GitHub lease blocks duplicate Worker-A occupancy on subseq
       return { stdout: JSON.stringify({ conversationId: `conv-${execCalls}` }), stderr: '' };
     };
 
+    const hostAdapter = createMockHostAdapter({ execFn });
     const tick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
       nowMs: t0 + 50 * 60_000,
       execFn,
+      hostAdapter,
     });
     assert.equal(execCalls, 0);
     assert.equal(tick.dispatched[0]?.status, 'skipped_leased');
@@ -612,6 +624,8 @@ test('orchestrator suppresses stale wake:worker on stage_reentry and subsequent 
       return { stdout: JSON.stringify({ conversationId: `conv-${callSeq}` }), stderr: '' };
     };
 
+    const hostAdapter = createMockHostAdapter({ execFn });
+
     const setLabels = (labels, ts) => {
       const stage = labels.find((l) => l.startsWith('stage:')) || '';
       db.upsertRepoItem(
@@ -635,7 +649,7 @@ test('orchestrator suppresses stale wake:worker on stage_reentry and subsequent 
     // 1. Initial stage:work -> stage_enter dispatches worker once
     const tEnter = 1_798_427_000_000;
     setLabels(['stage:work', 'P2'], tEnter);
-    const tick1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tEnter, execFn });
+    const tick1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tEnter, execFn, hostAdapter });
     assert.deepEqual(
       tick1.dispatched.map((d) => [d.subscriptionId, d.status]),
       [['sub:worker-pool', 'sent']]
@@ -644,7 +658,7 @@ test('orchestrator suppresses stale wake:worker on stage_reentry and subsequent 
     // 2. Worker finishes -> stage:judge (worker exits stage_rule, judge enters)
     const tJudge1 = tEnter + 60_000;
     setLabels(['stage:judge', 'P2'], tJudge1);
-    const tick2 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tJudge1, execFn });
+    const tick2 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tJudge1, execFn, hostAdapter });
     assert.deepEqual(
       tick2.dispatched.map((d) => [d.subscriptionId, d.status]),
       [['sub:judge', 'sent']]
@@ -665,7 +679,7 @@ test('orchestrator suppresses stale wake:worker on stage_reentry and subsequent 
         created_at_ms: tReentryGitHubSec,
       },
     ]);
-    const tick3 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tReentry, execFn });
+    const tick3 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tReentry, execFn, hostAdapter });
     const tick3Workers = tick3.dispatched.filter((d) => d.subscriptionId === 'sub:worker-pool');
     assert.equal(tick3Workers.length, 1, 'stage_reentry + same-second wake:worker must dispatch Worker only once');
     assert.equal(tick3Workers[0].status, 'sent');
@@ -697,7 +711,7 @@ test('orchestrator suppresses stale wake:worker on stage_reentry and subsequent 
         created_at_ms: tFollowup,
       },
     ]);
-    const tick4 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tFollowup + 500, execFn });
+    const tick4 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tFollowup + 500, execFn, hostAdapter });
     assert.deepEqual(
       tick4.dispatched.map((d) => [d.subscriptionId, d.status]).sort(),
       [
@@ -717,13 +731,13 @@ test('orchestrator suppresses stale wake:worker on stage_reentry and subsequent 
     // 5. AC-1: Worker finishes and moves Issue back to stage:judge -> subsequent ticks must NOT re-dispatch old wake:worker:rework
     const tJudge2 = tFollowup + 60_000;
     setLabels(['stage:judge', 'P2'], tJudge2);
-    const tick5 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tJudge2, execFn });
+    const tick5 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tJudge2, execFn, hostAdapter });
     assert.deepEqual(
       tick5.dispatched.map((d) => [d.subscriptionId, d.status]),
       [['sub:judge', 'sent']]
     );
 
-    const tick6 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tJudge2 + 35_000, execFn });
+    const tick6 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tJudge2 + 35_000, execFn, hostAdapter });
     assert.equal(
       tick6.dispatched.filter((d) => d.subscriptionId === 'sub:worker-pool').length,
       0,
@@ -773,6 +787,7 @@ test('AC-3: Control exiting stage:spec to stage:work still delivers post-enter c
         execCalls.push(args);
         return { stdout: JSON.stringify({ conversationId: 'conv-ctrl-spec' }), stderr: '' };
       };
+      const hostAdapter = createMockHostAdapter({ execFn });
 
       const t0 = 1_798_427_000_000;
       const setItem = (labels, ts) => {
@@ -811,7 +826,7 @@ test('AC-3: Control exiting stage:spec to stage:work still delivers post-enter c
 
       // T+0: Control enters stage:spec and dispatches once
       setItem(['stage:spec', 'P2'], t0);
-      const tick0 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0, execFn });
+      const tick0 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0, execFn, hostAdapter });
       assert.equal(tick0.dispatched.length, 1);
       assert.equal(tick0.dispatched[0].status, 'sent');
 
@@ -822,7 +837,7 @@ test('AC-3: Control exiting stage:spec to stage:work still delivers post-enter c
       }
 
       // T+20s: First poll sees stage:work -> Control exits stage:spec (stage_exit must NOT raise wake watermark to T+20s)
-      const tick20 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 20_000, execFn });
+      const tick20 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 20_000, execFn, hostAdapter });
       assert.equal(tick20.dispatched.length, 0);
       assert.equal(db.getLabelEpoch(controlSub.id, scopeKey, 291, 'stage_rule').is_active, 0);
       assert.equal(db.getLabelEpoch(controlSub.id, scopeKey, 291, 'stage_rule_enter').last_transition_at, t0);
@@ -832,7 +847,7 @@ test('AC-3: Control exiting stage:spec to stage:work still delivers post-enter c
       }
 
       // T+30s: Poll sees wake:control:clarify (T+12s > T+0) -> delivered exactly once
-      const tick30 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 30_000, execFn });
+      const tick30 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 30_000, execFn, hostAdapter });
       assert.equal(
         tick30.dispatched.length,
         1,
@@ -845,7 +860,7 @@ test('AC-3: Control exiting stage:spec to stage:work still delivers post-enter c
       );
 
       // T+40s: Subsequent poll must not duplicate delivery
-      const tick40 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 40_000, execFn });
+      const tick40 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 40_000, execFn, hostAdapter });
       assert.equal(tick40.dispatched.length, 0);
       assert.equal(execCalls.length, 2, `Expected 1 stage_enter + 1 wake:control (${commentSyncTiming})`);
     } finally {
@@ -928,6 +943,7 @@ test('AC-1 & AC-2 upgrade boundary: legacy DB without stage_rule_enter suppresse
         callSeq += 1;
         return { stdout: JSON.stringify({ conversationId: `conv-${callSeq}` }), stderr: '' };
       };
+      const hostAdapter = createMockHostAdapter({ execFn });
 
       const setItem = (labels, ts) => {
         const stage = labels.find((l) => l.startsWith('stage:')) || '';
@@ -952,21 +968,21 @@ test('AC-1 & AC-2 upgrade boundary: legacy DB without stage_rule_enter suppresse
       const t0 = 1_798_427_000_000;
       // Control enters stage:spec at t0, then exits to stage:work
       setItem(['stage:spec', 'P2'], t0);
-      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0, execFn });
+      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0, execFn, hostAdapter });
 
       // Worker e1 -> Judge -> Worker e2 reentry
       const tWork1 = t0 + 10_000;
       setItem(['stage:work', 'P2'], tWork1);
-      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tWork1, execFn });
+      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tWork1, execFn, hostAdapter });
 
       const tJudge1 = tWork1 + 60_000;
       setItem(['stage:judge', 'P2'], tJudge1);
-      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tJudge1, execFn });
+      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tJudge1, execFn, hostAdapter });
 
       const tReentry = tJudge1 + 60_250;
       const tReentrySec = Math.floor(tReentry / 1000) * 1000;
       setItem(['stage:work', 'P2'], tReentry);
-      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tReentry, execFn });
+      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tReentry, execFn, hostAdapter });
 
       if (useSlotSuffix) {
         // Rewrite e2 event_key to slot-suffixed variant (as produced by Best-of-2 / multi-slot)
@@ -994,7 +1010,7 @@ test('AC-1 & AC-2 upgrade boundary: legacy DB without stage_rule_enter suppresse
             created_at_ms: tFollow,
           },
         ]);
-        const followTick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tFollow + 500, execFn });
+        const followTick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tFollow + 500, execFn, hostAdapter });
         assert.equal(
           followTick.dispatched.filter((d) => d.subscriptionId === 'sub:worker-pool').length,
           1
@@ -1004,7 +1020,7 @@ test('AC-1 & AC-2 upgrade boundary: legacy DB without stage_rule_enter suppresse
       // Move back to stage:judge and strip stage_rule_enter to mimic an un-upgraded legacy DB
       const tJudge2 = tReentry + 26 * 60_000;
       setItem(['stage:judge', 'P2'], tJudge2);
-      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tJudge2, execFn });
+      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tJudge2, execFn, hostAdapter });
       db.conn.prepare("DELETE FROM label_epochs WHERE rule_key = 'stage_rule_enter'").run();
 
       // Now sync a delayed rework comment created in the exact same second as e2 reentry
@@ -1031,6 +1047,7 @@ test('AC-1 & AC-2 upgrade boundary: legacy DB without stage_rule_enter suppresse
       const postUpgradeTick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
         nowMs: tJudge2 + 10_000,
         execFn,
+        hostAdapter,
       });
       assert.equal(
         postUpgradeTick.dispatched.filter((d) => d.subscriptionId === 'sub:worker-pool').length,
@@ -1047,5 +1064,83 @@ test('AC-1 & AC-2 upgrade boundary: legacy DB without stage_rule_enter suppresse
       else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
       cleanup();
     }
+  }
+});
+
+test('isolation regression: ambient GTD_HOST_ID=codex and CODEX_HOME never invoke codex binary or write sessions', async () => {
+  const { db, cleanup } = createTempDb();
+  const sentinelRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-codex-sentinel-'));
+  const sentinelCodexHome = path.join(sentinelRoot, 'codex-home');
+  const sentinelLog = path.join(sentinelRoot, 'codex-invoked.log');
+  const sentinelBin = path.join(sentinelRoot, 'codex');
+  fs.mkdirSync(sentinelCodexHome, { recursive: true });
+  fs.writeFileSync(
+    sentinelBin,
+    `#!/bin/sh\necho "invoked:$*" >> "${sentinelLog}"\nexit 1\n`,
+    { mode: 0o755 }
+  );
+
+  // Override process.env inside this test to simulate an ambient Codex host shell
+  const iso = isolateProcessHostEnv({ hostId: 'codex', codexBin: sentinelBin });
+  process.env.CODEX_HOME = sentinelCodexHome;
+  process.env.CODEX_THREAD_ID = '01900000-0000-7000-8000-000000000000';
+  process.env.CODEX_SESSION_ID = 'codex-session-leak-check';
+
+  try {
+    const scopeKey = 'github.com|default|acme/app';
+    const workerSub = {
+      ...makeWorkerPoolSub(),
+      poolMembers: makeWorkerPoolSub().poolMembers.map((m) => ({
+        ...m,
+        windowMode: 'ephemeral',
+        conversationId: '',
+      })),
+    };
+    const cfg = normalizeConfig({
+      dispatchEnabled: true,
+      notifyDesktop: false,
+      repos: [{ repo: 'acme/app', enabled: true }],
+      subscriptions: [workerSub],
+    });
+    const t0 = 1_798_427_000_000;
+    db.upsertRepoItem(
+      {
+        scopeKey,
+        repo: 'acme/app',
+        number: 291,
+        kind: 'issue',
+        title: 'Isolation regression guard',
+        state: 'open',
+        labels: ['stage:work', 'P2'],
+        stage: 'stage:work',
+        priority: 'P2',
+        priority_rank: 2,
+        updated_at_ms: t0,
+      },
+      t0
+    );
+
+    const calls = [];
+    const execFn = async (bin, args) => {
+      calls.push({ bin, args });
+      return { stdout: JSON.stringify({ conversationId: 'mock-conv-291' }), stderr: '' };
+    };
+    const hostAdapter = createMockHostAdapter({ execFn });
+    const tick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: t0,
+      execFn,
+      hostAdapter,
+      env: { HOME: iso.homeDir, CODEX_HOME: sentinelCodexHome },
+    });
+
+    assert.equal(tick.dispatched.length, 1);
+    assert.equal(tick.dispatched[0].status, 'sent');
+    assert.equal(calls.length, 1);
+    assert.equal(fs.existsSync(sentinelLog), false, 'codex binary must never be spawned');
+    assert.deepEqual(fs.readdirSync(sentinelCodexHome), [], 'CODEX_HOME must remain empty (0 new sessions)');
+  } finally {
+    iso.restore();
+    cleanup();
+    fs.rmSync(sentinelRoot, { recursive: true, force: true });
   }
 });

@@ -24,6 +24,9 @@ import {
   assertHostAdapterManifestConsistency,
 } from './helpers/host-contract.mjs';
 import { createUiTestHarness } from './helpers/ui-harness.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

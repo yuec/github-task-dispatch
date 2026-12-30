@@ -18,6 +18,9 @@ import { performManualTrigger } from '../src/shared/operations/tasks.mjs';
 import { processDueRetries } from '../src/shared/orchestrator.mjs';
 import { isBindingTargetBusy } from '../src/shared/pending-rebinds-busy.mjs';
 import { selectDispatchTargets } from '../src/shared/pool-scheduler.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const SCOPE_A = 'github.com|default|acme/app';
 const CENTER_NODE = 'node:0000111122223333';

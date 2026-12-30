@@ -15,6 +15,9 @@ import { DispatchDb } from '../src/shared/db.mjs';
 import { deepseekHarnessAdapter } from '../src/shared/hosts/index.mjs';
 import { cleanupFinishedEphemeralSessions, runTickOnce, syncEphemeralDeleteBaseline } from '../src/shared/orchestrator.mjs';
 import { createUiTestHarness } from './helpers/ui-harness.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
