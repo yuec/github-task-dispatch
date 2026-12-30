@@ -157,7 +157,7 @@ export async function executeDispatchTarget(
     onDispatchAbort = null,
     controlNodeId = undefined,
     env = process.env,
-    hostRegistry = getDefaultHostRegistry(),
+    hostRegistry = getDefaultHostRegistry(), hostAdapter: hostAdapterOverride = null,
     nowMs = Date.now(),
     execFn = null,
     notifyFn = null,
@@ -200,7 +200,7 @@ export async function executeDispatchTarget(
     controlNodeId: effectiveControlNodeId,
     db,
     env,
-    hostRegistry,
+    hostRegistry, hostAdapter: hostAdapterOverride,
   });
   const { targetNodeId, targetHostId } = routeDecision;
   const isRemoteNodeTarget = Boolean(

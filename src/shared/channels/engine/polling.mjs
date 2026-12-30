@@ -25,6 +25,9 @@ export async function pollControlChannels(
     skipInboxDrain = false,
     awaitInboxDrain = true,
     dispatchCoordinator = null,
+    env = process.env,
+    hostAdapter = null,
+    hostRegistry = undefined,
   } = {}
 ) {
   const results = [];
@@ -53,6 +56,9 @@ export async function pollControlChannels(
           secretsPath,
           awaitCompletion: awaitInboxDrain,
           coordinator: dispatchCoordinator,
+          env,
+          hostAdapter,
+          hostRegistry,
         });
       }
       results.push({
@@ -77,6 +83,9 @@ export async function pollControlChannels(
           secretsPath,
           awaitCompletion: awaitInboxDrain,
           coordinator: dispatchCoordinator,
+          env,
+          hostAdapter,
+          hostRegistry,
         });
       }
       results.push({
@@ -387,6 +396,9 @@ export async function pollControlChannels(
           fetchFn,
           sleepFn,
           secretsPath,
+          env,
+          hostAdapter,
+          hostRegistry,
         });
         if (res?.enqueued) {
           enqueuedCount++;
@@ -426,6 +438,9 @@ export async function pollControlChannels(
           secretsPath,
           awaitCompletion: awaitInboxDrain,
           coordinator: dispatchCoordinator,
+          env,
+          hostAdapter,
+          hostRegistry,
         });
         dispatchedCount = drainRes.dispatchedCount;
         launchedCount = drainRes.launchedCount || 0;

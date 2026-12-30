@@ -17,6 +17,9 @@ import {
   recordIdentifyNonce,
 } from '../src/shared/operations.mjs';
 import { executeWorkspaceHook, extractHookPayload } from '../scripts/workspace-hook.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

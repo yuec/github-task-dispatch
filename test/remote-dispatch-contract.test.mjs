@@ -21,6 +21,9 @@ import { DispatchDb } from '../src/shared/db.mjs';
 import { executeDispatchTarget } from '../src/shared/dispatcher.mjs';
 import { createControlHost } from '../src/sidecar/control-host.mjs';
 import { createSidecarRunner } from '../src/sidecar/daemon.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const WORKTREE_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const SCOPE_A = 'github.com|default|acme/app';

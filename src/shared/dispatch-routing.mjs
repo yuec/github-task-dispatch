@@ -242,6 +242,7 @@ export function resolveDispatchRouteTarget({
   conn = null,
   env = process.env,
   hostRegistry = getDefaultHostRegistry(),
+  hostAdapter = null,
 } = {}) {
   const routeMode = String(target?.routeMode || subscription?.routeMode || 'per-role').trim();
   const targetNodeId = String(target?.nodeId || subscription?.nodeId || '').trim();
@@ -262,7 +263,7 @@ export function resolveDispatchRouteTarget({
     };
   }
 
-  const localActiveAdapter = resolveLocalActiveAdapter(hostRegistry, env);
+  const localActiveAdapter = hostAdapter || resolveLocalActiveAdapter(hostRegistry, env);
 
   if (
     targetNodeId &&
@@ -334,7 +335,9 @@ export function resolveDispatchRouteTarget({
     };
   }
 
-  const targetAdapter = targetHostId ? hostRegistry.get(targetHostId) : localActiveAdapter;
+  const targetAdapter = targetHostId
+    ? (hostAdapter && hostAdapter.id === targetHostId ? hostAdapter : hostRegistry.get(targetHostId))
+    : localActiveAdapter;
   const sameNode =
     !targetNodeId || (Boolean(cleanControlNodeId) && targetNodeId === cleanControlNodeId);
 

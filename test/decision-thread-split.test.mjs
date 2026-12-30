@@ -18,6 +18,9 @@ import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import { opChannelSend } from '../src/shared/operations/channels.mjs';
 import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
 import { createUiTestHarness } from './helpers/ui-harness.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const stubHostAdapter = {
   id: 'antigravity',

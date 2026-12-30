@@ -6,6 +6,9 @@ import test from 'node:test';
 import { normalizeConfig, removeRepo } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 function createTempDb() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-db-test-'));

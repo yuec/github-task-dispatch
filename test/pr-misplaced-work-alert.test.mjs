@@ -8,6 +8,9 @@ import { normalizeConfig } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 import { buildPresetSubscriptions } from '../src/shared/factory-init.mjs';
 import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 function makeTempEnv(prefix = 'gtd-pr-misplaced-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

@@ -194,6 +194,9 @@ export async function dispatchInboundChannelMessage({
   fetchFn,
   sleepFn,
   secretsPath = '',
+  env = process.env,
+  hostAdapter = null,
+  hostRegistry = undefined,
 }) {
   const ch = subscription?.humanChannel || {};
   const targetChannel = String(msg?.channelId || ch.channelId || '').trim();
@@ -453,6 +456,9 @@ export async function dispatchInboundChannelMessage({
     secretsPath,
     awaitCompletion: awaitInboxDrain,
     coordinator: dispatchCoordinator,
+    env,
+    hostAdapter,
+    hostRegistry,
   });
 
   return {
@@ -488,6 +494,9 @@ export async function drainChannelInbox(
     awaitCompletion = true,
     coordinator = null,
     onCompleted = null,
+    env = process.env,
+    hostAdapter = null,
+    hostRegistry = undefined,
   } = {}
 ) {
   const reclaimedCount = db.reclaimStaleChannelInboxClaims(staleClaimMs, nowMs);
@@ -750,6 +759,9 @@ export async function drainChannelInbox(
             nowMs,
             execFn,
             notifyFn,
+            env,
+            hostAdapter,
+            ...(hostRegistry ? { hostRegistry } : {}),
           });
           lastDispatchResult = dispatchResult;
         } catch (err) {

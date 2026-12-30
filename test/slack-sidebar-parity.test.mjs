@@ -37,6 +37,9 @@ import {
   getSidecarLockPath,
   releaseSidecarLock,
 } from '../src/sidecar/daemon.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 function makeTempEnv(prefix = 'gtd-parity-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

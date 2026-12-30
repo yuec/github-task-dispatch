@@ -17,6 +17,9 @@ import {
   renderJudgePlaybook,
 } from '../src/shared/factory-init.mjs';
 import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 function makeTempEnv(prefix = 'gtd-hg-suppress-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

@@ -31,6 +31,9 @@ import { registerRoleActions } from '../src/server/actions/role.mjs';
 import { registerSidecarActions } from '../src/server/actions/sidecar.mjs';
 import { createStateRuntime } from '../src/server/state.mjs';
 import { createUiTestHarness } from './helpers/ui-harness.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 function makeTmpDir(prefix = 'gtd-scope-v8-e2e-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

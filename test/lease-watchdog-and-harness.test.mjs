@@ -21,6 +21,9 @@ import {
   createUiTestHarness,
   installUiGlobals,
 } from './helpers/ui-harness.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);

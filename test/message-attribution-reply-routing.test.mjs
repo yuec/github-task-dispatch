@@ -17,6 +17,9 @@ import {
 import { createDefaultConfig, saveConfig, upsertChannelAccount } from '../src/shared/config.mjs';
 import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import { createUiTestHarness } from './helpers/ui-harness.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const stubHostAdapter = {
   id: 'antigravity',

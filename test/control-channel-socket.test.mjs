@@ -14,6 +14,9 @@ import {
 } from '../src/shared/channels/index.mjs';
 import { createDefaultConfig, upsertChannelAccount } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 function encodeWsFrame(opcode, payloadBuf = Buffer.alloc(0)) {
   const len = payloadBuf.length;
