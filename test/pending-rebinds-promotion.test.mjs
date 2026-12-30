@@ -1574,12 +1574,32 @@ test('AC-1 & AC-3: non-noop direct bind and noop bind clearing control pendingRe
   assert.equal(started.started, true);
 
   let initialTickDone = false;
+  let watchConfigReadCount = 0;
+  let holdWatcherLivenessPromise = null;
+  let releaseWatcherLiveness = null;
+  const pauseWatcherLiveness = () => {
+    if (!holdWatcherLivenessPromise) {
+      holdWatcherLivenessPromise = new Promise((resolve) => {
+        releaseWatcherLiveness = () => {
+          holdWatcherLivenessPromise = null;
+          releaseWatcherLiveness = null;
+          resolve();
+        };
+      });
+    }
+  };
   const runner = createSidecarRunner({
     configPath: ctx.configPath,
     getDbFn: () => ctx.db,
-    loadConfigFn: () => loadConfig(ctx.configPath),
+    loadConfigFn: () => {
+      watchConfigReadCount += 1;
+      return loadConfig(ctx.configPath);
+    },
     hostAdapter: controlHostAdapter,
-    listLocalConversationsFn: async () => ({ available: true, sessions: [{ id: CONV_A, runState: sidecarRunState }, { id: CONV_C, runState: sidecarRunState }] }),
+    listLocalConversationsFn: async () => {
+      if (holdWatcherLivenessPromise) await holdWatcherLivenessPromise;
+      return { available: true, sessions: [{ id: CONV_A, runState: sidecarRunState }, { id: CONV_C, runState: sidecarRunState }] };
+    },
     drainChannelsFn: async () => { drainCount += 1; },
     runTickFn: async () => { initialTickDone = true; },
     controlHost,
@@ -1588,7 +1608,10 @@ test('AC-1 & AC-3: non-noop direct bind and noop bind clearing control pendingRe
     unrefTimers: true,
   });
   runner.start();
-  t.after(() => runner.stop({ closeDb: false }));
+  t.after(() => {
+    releaseWatcherLiveness?.();
+    return runner.stop({ closeDb: false });
+  });
   assert.ok(await waitUntil(() => initialTickDone, 1500));
 
   const client = await startPairedClient(t, { server: started.server, center, peer, hostAdapter: controlHostAdapter });
@@ -1618,7 +1641,10 @@ test('AC-1 & AC-3: non-noop direct bind and noop bind clearing control pendingRe
   assert.equal(queueRes1.pendingRebind?.revision, 1);
   assert.ok(await waitUntil(() => receivedSse.some((e) => e.data?.pending === true && e.data?.revision === 1), 1500));
 
-  // 2. Release occupancy & make host idle while sidecar watcher keeps polling; direct non-noop bind to CONV_C must clear rev 1 and trigger drain once
+  // 2. Pause watcher liveness probe before releasing occupancy so an interval tick cannot race
+  // between releaseOccupancy() and directBindRes, then resume watcher ticks and verify single settlement.
+  pauseWatcherLiveness();
+  await new Promise((r) => setTimeout(r, 0));
   ctx.db.releaseOccupancy({ scopeKey: SCOPE_ALPHA, subscriptionId: ctrlSub.id });
   hostRunState = RUN_IDLE;
   const directBindRes = parseToolBody(
@@ -1637,9 +1663,20 @@ test('AC-1 & AC-3: non-noop direct bind and noop bind clearing control pendingRe
   assert.equal(loadConfig(ctx.configPath).subscriptions[0].conversationId, CONV_C);
   assert.equal(getPendingRebind(ctx.db, { subscriptionId: ctrlSub.id }), null);
 
+  const ticksAtDirectBind = watchConfigReadCount;
+  releaseWatcherLiveness?.();
   sidecarRunState = RUN_IDLE;
-  assert.ok(await waitUntil(() => drainCount >= 1, 1500), 'non-noop direct bind clearing control pendingRebind must trigger drainChannelsFn');
-  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(
+    await waitUntil(
+      () =>
+        drainCount >= 1 &&
+        settledEvents.length >= 1 &&
+        receivedSse.some((e) => e.data?.clearedRevision === 1) &&
+        watchConfigReadCount >= ticksAtDirectBind + 2,
+      1500
+    ),
+    'non-noop direct bind clearing control pendingRebind must trigger drainChannelsFn, SSE clearedRevision=1, and survive watcher ticks'
+  );
 
   assert.equal(drainCount, 1, 'non-noop direct bind clearing control pendingRebind must trigger drainChannelsFn exactly once');
   assert.equal(settledEvents.length, 1);
@@ -1686,9 +1723,18 @@ test('AC-1 & AC-3: non-noop direct bind and noop bind clearing control pendingRe
   assert.equal(noopBindRes.noop, true);
   assert.equal(getPendingRebind(ctx.db, { subscriptionId: ctrlSub.id }), null);
 
+  const ticksAtNoopBind = watchConfigReadCount;
   sidecarRunState = RUN_IDLE;
-  assert.ok(await waitUntil(() => drainCount >= 2, 1500));
-  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(
+    await waitUntil(
+      () =>
+        drainCount >= 2 &&
+        settledEvents.length >= 2 &&
+        receivedSse.some((e) => e.data?.clearedRevision === 2) &&
+        watchConfigReadCount >= ticksAtNoopBind + 2,
+      1500
+    )
+  );
 
   assert.equal(drainCount, 2, 'noop bind clearing control pendingRebind must trigger drainChannelsFn once more');
   assert.equal(settledEvents.length, 2);

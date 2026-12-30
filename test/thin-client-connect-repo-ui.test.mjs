@@ -1535,4 +1535,86 @@ test('issue #338 rework: ConnectRepoView keeps bare default same-slug repo visib
   assert.ok(wsSection && availSection2);
   assert.equal(mounted.textOf(wsSection).includes('含 Factory v3'), true);
   assert.equal(mounted.textOf(availSection2).includes('含 Factory v3'), false);
+
+  // 3a. Under current onConnectRepo(repo) contract, unconfigured ghRepos holding acct-b|acme/foo must expose ONE connect entry (no duplicate manual row)
+  connectCalls.length = 0;
+  const linkCalls = [];
+  mounted.update({
+    isThinClient: true,
+    repos: [],
+    workspaceContext: null,
+    ghRepos: [
+      {
+        nameWithOwner: 'acme/foo',
+        scopeKey: 'github.com|acct-b|acme/foo',
+        description: 'Acct-B foo from Center',
+        isPrivate: false,
+        updatedAt: '',
+      },
+    ],
+    ghReposLoading: false,
+    ghReposError: '',
+    errorMsg: '',
+    connectingRepo: '',
+    readonly: false,
+    sessionIsolated: true,
+    onRefreshGithubRepos: () => {},
+    onConnectRepo: (...args) => connectCalls.push(args),
+    onLinkExistingRepo: (...args) => linkCalls.push(args),
+  });
+  const search3 = mounted.findAll((el) => el.tag === 'input')[0];
+  mounted.changeValue(search3, 'acme/foo');
+  const manualConnectBtns3a = mounted.findAll(
+    (el) => el.tag === 'button' && mounted.textOf(el).trim() === '接入 acme/foo'
+  );
+  const listConnectBtns3a = mounted.findAll(
+    (el) => el.tag === 'button' && mounted.textOf(el).trim() === '接入'
+  );
+  assert.equal(manualConnectBtns3a.length, 0, 'Duplicate manual connect row must NOT appear alongside list connect row under single-repo contract');
+  assert.equal(listConnectBtns3a.length, 1, 'Exactly one connect button must be rendered for acme/foo');
+  mounted.clickElement(listConnectBtns3a[0]);
+  assert.deepEqual(connectCalls, [['acme/foo']]);
+
+  // 3b. Default-account fallback: when acct-b|acme/foo is already configured (filtered from availableGhRepos), manual default connect row remains available alongside link-existing
+  connectCalls.length = 0;
+  const fooAcctB = makeRepoEntry('acme/foo', { accountId: 'acct-b', githubAccountId: 'acct-b' });
+  mounted.update({
+    isThinClient: true,
+    repos: [fooAcctB],
+    workspaceContext: null,
+    ghRepos: [
+      {
+        nameWithOwner: 'acme/foo',
+        scopeKey: 'github.com|acct-b|acme/foo',
+        description: 'Acct-B foo from Center',
+        isPrivate: false,
+        updatedAt: '',
+      },
+    ],
+    ghReposLoading: false,
+    ghReposError: '',
+    errorMsg: '',
+    connectingRepo: '',
+    readonly: false,
+    sessionIsolated: true,
+    onRefreshGithubRepos: () => {},
+    onConnectRepo: (...args) => connectCalls.push(args),
+    onLinkExistingRepo: (...args) => linkCalls.push(args),
+  });
+  const manualConnectBtns3b = mounted.findAll(
+    (el) => el.tag === 'button' && mounted.textOf(el).trim() === '接入 acme/foo'
+  );
+  const listConnectBtns3b = mounted.findAll(
+    (el) => el.tag === 'button' && mounted.textOf(el).trim() === '接入'
+  );
+  const linkBtns3b = mounted.findAll(
+    (el) => el.tag === 'button' && mounted.textOf(el).trim() === '关联本对话'
+  );
+  assert.equal(listConnectBtns3b.length, 0);
+  assert.equal(linkBtns3b.length, 1);
+  assert.equal(manualConnectBtns3b.length, 1, 'Manual default fallback connect row must appear when only acct-b|acme/foo is configured');
+  mounted.clickElement(linkBtns3b[0]);
+  mounted.clickElement(manualConnectBtns3b[0]);
+  assert.deepEqual(linkCalls, [['acme/foo', 'github.com|acct-b|acme/foo']]);
+  assert.deepEqual(connectCalls, [['acme/foo']]);
 });
