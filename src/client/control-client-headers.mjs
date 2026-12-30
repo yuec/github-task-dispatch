@@ -234,6 +234,7 @@ export async function executeResyncWithFenceBackoff({
   resyncAndPull,
   isAlive,
   isFenced,
+  onFencedResync = null,
   nextDelayMs,
   resetBackoff,
   scheduleFn,
@@ -243,9 +244,11 @@ export async function executeResyncWithFenceBackoff({
   onAfterPull = null,
   notifyResync,
 }) {
+  const fencedReason = isFencedResyncReason(resyncData?.reason);
+  if (fencedReason) onFencedResync?.();
   if (!(await resyncAndPull())) return;
   onAfterPull?.();
-  if (isFencedResyncReason(resyncData?.reason) || isFenced()) {
+  if (fencedReason || isFenced()) {
     const recovered = await runFencedBackoffLoop({
       isAlive, isFenced, nextDelayMs, scheduleFn, clearScheduleFn, setBackoffHandle, onWakeup,
     });

@@ -831,3 +831,162 @@ test('Slice A (#376) E2E: real Center projects 5 guard fields through Thin Clien
   assert.equal(recoveredUi.conflict, null);
   assert.equal(recoveredUi.fencedAt, null);
 });
+
+test('Slice A (#376) E2E: long-poll suspended kick (CONTROL_FENCED & SPLIT_BRAIN_CONFLICT 409) projects guard before retry, suppresses storm, and recovers', async (t) => {
+  const dirA = makeTmpDir(t, 'gtd-376-poll-e2e-a-');
+  const dirB = makeTmpDir(t, 'gtd-376-poll-e2e-b-');
+  const peerDir = makeTmpDir(t, 'gtd-376-poll-e2e-peer-');
+
+  const idA = loadOrCreateNodeIdentity(dirA);
+  const idB = loadOrCreateNodeIdentity(dirB);
+  const peer = loadOrCreateNodeIdentity(peerDir);
+
+  const dbA = new DispatchDb(path.join(dirA, 'dispatch.db'));
+  onCleanup(t, () => dbA.close());
+  dbA.initOrGetClusterState({ clusterId: CLUSTER_ID, centerNodeId: idA.nodeId });
+  dbA.conn.prepare('UPDATE cluster_state SET control_epoch = 5, max_known_epoch = 5 WHERE id = 1').run();
+
+  const dbB = new DispatchDb(path.join(dirB, 'dispatch.db'));
+  onCleanup(t, () => dbB.close());
+  dbB.initOrGetClusterState({ clusterId: CLUSTER_ID, centerNodeId: idB.nodeId });
+  dbB.conn.prepare('UPDATE cluster_state SET control_epoch = 6, max_known_epoch = 6 WHERE id = 1').run();
+
+  pairNode(dbA, CLUSTER_ID, idA, peer, 'Thin-376-Poll');
+  pairNode(dbA, CLUSTER_ID, idA, idB, 'Center-B');
+
+  const cfgA = createDefaultConfig();
+  cfgA.repos = [{ id: `repo:${REMOTE_SCOPE}`, scopeKey: REMOTE_SCOPE, repo: 'acme/service', enabled: true }];
+  saveConfig(cfgA, path.join(dirA, 'config.json'));
+
+  const srvA = await createControlServer({ db: dbA, identity: idA, clusterId: CLUSTER_ID, configPath: path.join(dirA, 'config.json') });
+  onCleanup(t, () => srvA.close());
+  const srvB = await createControlServer({ db: dbB, identity: idB, clusterId: CLUSTER_ID });
+  onCleanup(t, () => srvB.close());
+
+  const thinCfg = createDefaultConfig();
+  thinCfg.controlClient = {
+    discoveryMode: 'manual',
+    manualUrl: srvA.url,
+    expectedPubKeyFp: idA.pubKeyFp,
+    registryUrl: '',
+    remoteDispatchEnabled: true,
+    scopeMappings: [{ clusterId: CLUSTER_ID, remoteScopeKey: REMOTE_SCOPE, localScopeKey: LOCAL_SCOPE_A }],
+  };
+
+  const resyncEvents = [];
+  const thinClient = createControlClient({
+    identity: peer,
+    centerNodeId: idA.nodeId,
+    expectedPubKeyFp: idA.pubKeyFp,
+    controlClient: thinCfg.controlClient,
+    hostAdapter: getHostAdapter('codex'),
+    scopeKey: REMOTE_SCOPE,
+    eventMode: 'poll',
+    pollTimeoutMs: 20_000,
+    heartbeatIntervalMs: 60_000,
+    randomFn: () => 0.5,
+  });
+  onCleanup(t, () => thinClient.stop());
+  thinClient.subscribeEvents((evt) => { if (evt?.type === 'resync') resyncEvents.push(evt); });
+
+  let claimCalls = 0;
+  const worker = createRemoteDispatchWorker({
+    client: {
+      ...thinClient,
+      claimPendingDispatch: async (...args) => {
+        claimCalls += 1;
+        return await thinClient.claimPendingDispatch(...args);
+      },
+    },
+    hostAdapter: {
+      ...getHostAdapter('codex'),
+      createSession: async () => ({ status: 'started' }),
+      sendMessage: async () => ({ status: 'started' }),
+    },
+    identity: peer,
+    env: process.env,
+    getScopeMappings: () => thinCfg.controlClient.scopeMappings,
+    getLocalRepos: () => [{ id: `repo:${LOCAL_SCOPE_A}`, scopeKey: LOCAL_SCOPE_A, repo: 'acme/service', localPath: createFakeRepoDir(t, 'gtd-376-poll-repo-'), enabled: true }],
+  });
+  onCleanup(t, () => worker.stop());
+
+  await thinClient.start();
+  worker.start();
+  await waitFor(() => thinClient.getState().connectionState === 'online');
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const claimsBeforeFence = claimCalls;
+
+  const epochFenceA = createEpochFence({
+    getDbFn: () => dbA,
+    getDataDirFn: () => dirA,
+    getIdentityFn: () => idA,
+    instanceBootId: srvA.instanceBootId,
+  });
+
+  // 1. Higher-epoch beacon -> suspended Poll gets HTTP 409 CONTROL_FENCED -> immediate pull before 1000ms retry
+  const fenceRes = await epochFenceA.handleBeacon({
+    nodeId: idB.nodeId,
+    centerNodeId: idB.nodeId,
+    controlEpoch: 6,
+    pubKeyFp: idB.pubKeyFp,
+    httpsPort: srvB.port,
+    address: '127.0.0.1',
+  });
+  assert.equal(fenceRes.action, FENCED_REASONS.HIGHER_EPOCH);
+  srvA.events.closeAllSessions('CONTROL_FENCED');
+
+  await waitFor(() => thinClient.getState().clusterRole === CLUSTER_ROLES.FENCED_STANDBY, 300);
+  assert.equal(thinClient.getState().connectionState, 'online');
+  assert.equal(thinClient.getState().maxKnownEpoch, 6);
+  assert.equal(thinClient.getState().fencedReason, FENCED_REASONS.HIGHER_EPOCH);
+  assert.equal(resyncEvents.length, 0);
+  assert.ok(claimCalls - claimsBeforeFence <= 1);
+
+  // Recover Center A to epoch 7 -> backoff wakeup pulls state & emits resync
+  dbA.claimControlEpoch({ centerNodeId: idA.nodeId, reason: 'poll 409 control_fenced recovery' });
+  await waitFor(() => thinClient.getState().clusterRole === CLUSTER_ROLES.CENTER && resyncEvents.length === 1, 3000);
+  assert.equal(thinClient.getState().controlEpoch, 7);
+  assert.equal(thinClient.getState().maxKnownEpoch, 7);
+  assert.equal(thinClient.getState().fencedReason, '');
+  assert.equal(thinClient.getState().conflict, null);
+  assert.equal(thinClient.getState().fencedAt, null);
+
+  // 2. Same-epoch clone beacon -> suspended Poll gets HTTP 409 SPLIT_BRAIN_CONFLICT -> immediate pull before 1000ms retry
+  const dirClone = makeTmpDir(t, 'gtd-376-poll-clone-');
+  const dbClone = new DispatchDb(path.join(dirClone, 'dispatch.db'));
+  onCleanup(t, () => dbClone.close());
+  dbClone.initOrGetClusterState({ clusterId: CLUSTER_ID, centerNodeId: idA.nodeId });
+  dbClone.conn.prepare('UPDATE cluster_state SET control_epoch = 7, max_known_epoch = 7 WHERE id = 1').run();
+  const srvClone = await createControlServer({ db: dbClone, identity: idA, clusterId: CLUSTER_ID });
+  onCleanup(t, () => srvClone.close());
+
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const splitRes = await epochFenceA.handleBeacon({
+    nodeId: idA.nodeId,
+    centerNodeId: idA.nodeId,
+    controlEpoch: 7,
+    pubKeyFp: idA.pubKeyFp,
+    instanceBootId: srvClone.instanceBootId,
+    httpsPort: srvClone.port,
+    address: '127.0.0.1',
+  });
+  assert.equal(splitRes.action, 'split_brain_conflict');
+  srvA.events.closeAllSessions('SPLIT_BRAIN_CONFLICT');
+
+  await waitFor(() => thinClient.getState().clusterRole === CLUSTER_ROLES.SPLIT_BRAIN_CONFLICT, 300);
+  assert.equal(thinClient.getState().connectionState, 'online');
+  assert.equal(thinClient.getState().maxKnownEpoch, 7);
+  assert.equal(thinClient.getState().fencedReason, FENCED_REASONS.SPLIT_BRAIN_CONFLICT);
+  const splitUi = buildClientUiState({ clientState: thinClient.getState(), cfg: thinCfg, hostAdapter: getHostAdapter('codex') });
+  assertNoSecretsOrPaths(JSON.stringify(splitUi.conflict), [dirA, dirB, peerDir]);
+  assert.equal(resyncEvents.length, 1, 'split_brain_conflict fence must not emit resync before recovery');
+
+  // Recover Center A to epoch 8 -> backoff wakeup pulls state & emits resync
+  dbA.claimControlEpoch({ centerNodeId: idA.nodeId, reason: 'poll 409 split_brain recovery' });
+  await waitFor(() => thinClient.getState().clusterRole === CLUSTER_ROLES.CENTER && resyncEvents.length === 2, 3000);
+  assert.equal(thinClient.getState().controlEpoch, 8);
+  assert.equal(thinClient.getState().maxKnownEpoch, 8);
+  assert.equal(thinClient.getState().fencedReason, '');
+  assert.equal(thinClient.getState().conflict, null);
+  assert.equal(thinClient.getState().fencedAt, null);
+});

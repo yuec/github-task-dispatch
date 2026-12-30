@@ -6541,6 +6541,256 @@ test('issue #376 control-client: fenced resync backoff (SSE initial, mid-stream 
   assert.equal(requestLog.length, 0);
 });
 
+test('issue #376 control-client rework: omitted clusterRole fenced resync avoids tight loop & Poll 409 CONTROL_FENCED/SPLIT_BRAIN_CONFLICT pull guard & backoff', async (t) => {
+  const mods = await loadClusterModules();
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-376-rw-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-376-rw-client-'));
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center.privKeyPem,
+    pubKeyPem: center.pubKeyPem,
+    nodeId: center.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+
+  let stateMode = 'omit_role';
+  let serverGuard = { controlEpoch: 5, clusterRole: 'center', maxKnownEpoch: 5, fencedReason: '', conflict: null, fencedAt: null };
+  let pollQueue = [];
+  let pendingPollRes = null;
+  let reqLog = [];
+
+  const server = https.createServer({ key: center.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    const tag = `${req.method} ${url.pathname}${url.searchParams.get('mode') ? `?mode=${url.searchParams.get('mode')}` : ''}`;
+    reqLog.push(tag);
+    if (url.pathname === '/v1/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: serverGuard.controlEpoch }));
+      return;
+    }
+    if (url.pathname === '/v1/clients/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, runtime: { nodeId: client.nodeId, hostId: 'custom.376' } }));
+      return;
+    }
+    if (url.pathname === '/v1/state') {
+      const payload = {
+        ok: true,
+        proto: 1,
+        centerNodeId: center.nodeId,
+        controlEpoch: serverGuard.controlEpoch,
+        saltEpoch: 1,
+        instanceBootId: 'boot-376-rw',
+        hostRuntimes: [],
+        directoryHash: 'hash-376-rw',
+        configuredScopeKeys: [],
+        repos: [],
+        scope: null,
+      };
+      if (stateMode === 'full') {
+        Object.assign(payload, {
+          clusterRole: serverGuard.clusterRole,
+          maxKnownEpoch: serverGuard.maxKnownEpoch,
+          fencedReason: serverGuard.fencedReason,
+          conflict: serverGuard.conflict,
+          fencedAt: serverGuard.fencedAt,
+        });
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+      return;
+    }
+    if (url.pathname === '/v1/events' && url.searchParams.get('mode') === 'poll') {
+      if (pollQueue.length > 0) {
+        const next = pollQueue.shift();
+        res.writeHead(next.status || 200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(next.body));
+        return;
+      }
+      pendingPollRes = res;
+      req.on('close', () => { if (pendingPollRes === res) pendingPollRes = null; });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `https://127.0.0.1:${server.address().port}`;
+  t.after(() => {
+    pendingPollRes?.end?.();
+    server.closeAllConnections?.();
+    return new Promise((resolve) => server.close(() => resolve()));
+  });
+
+  const findPendingBackoff = (sched) => sched.timers.find((x) => !x.cancelled && !x.fired && x.delayMs < 30_000);
+
+  // Case 1: Omitted clusterRole in /v1/state + 5 queued fenced_standby resync responses must NOT tight-loop
+  for (let i = 0; i < 5; i++) {
+    pollQueue.push({ status: 200, body: { ok: true, resync: true, reason: 'fenced_standby', latestSeq: i + 1, controlEpoch: 5, events: [] } });
+  }
+  const sched1 = createFakeScheduler();
+  const resyncEvents1 = [];
+  const cc1 = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.376'),
+    eventMode: 'poll',
+    pollTimeoutMs: 5000,
+    heartbeatIntervalMs: 30_000,
+    scheduleFn: sched1.scheduleFn,
+    clearScheduleFn: sched1.clearScheduleFn,
+    randomFn: () => 0.5,
+  });
+  t.after(() => cc1.stop());
+  cc1.subscribeEvents((evt) => { if (evt?.type === 'resync') resyncEvents1.push(evt); });
+
+  await cc1.start();
+  const tmr1 = await waitForCondition(() => findPendingBackoff(sched1));
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(tmr1.delayMs, 1000, 'omitted clusterRole after fenced resync must still enter 1000ms backoff');
+  assert.equal(cc1.getState().clusterRole, 'center', 'omitted clusterRole must preserve existing 5 guard fields');
+  assert.equal(cc1.getState().maxKnownEpoch, 0);
+  assert.equal(resyncEvents1.length, 0, 'must NOT notify resync (or wake worker) before center is confirmed');
+  assert.equal(reqLog.filter((r) => r === 'GET /v1/events?mode=poll').length, 1, 'must NOT tight-loop /v1/events');
+  assert.equal(reqLog.filter((r) => r === 'GET /v1/state').length, 2, 'must only pull initial state + 1 resync state');
+
+  // Wake at 1000ms while /v1/state STILL omits clusterRole -> must NOT treat as confirmed recovery; steps to 2000ms
+  reqLog = [];
+  tmr1.fired = true;
+  await tmr1.fn();
+  const tmr2 = await waitForCondition(() => findPendingBackoff(sched1));
+  assert.equal(tmr2.delayMs, 2000);
+  assert.equal(reqLog.includes('GET /v1/health'), true);
+  assert.equal(reqLog.includes('GET /v1/state'), true);
+  assert.equal(resyncEvents1.length, 0, 'still unconfirmed when clusterRole omitted');
+
+  // Wake at 2000ms with explicit clusterRole: 'center' -> confirmed recovery emits resync; also test stop() cancellation on separate client
+  stateMode = 'full';
+  pollQueue = [];
+  tmr2.fired = true;
+  await tmr2.fn();
+  await waitForCondition(() => resyncEvents1.length === 1);
+  assert.equal(cc1.getState().clusterRole, 'center');
+  cc1.stop();
+
+  // Verify stop() cancels backoff while clusterRole is still omitted
+  stateMode = 'omit_role';
+  reqLog = [];
+  pollQueue = [{ status: 200, body: { ok: true, resync: true, reason: 'split_brain_conflict', latestSeq: 9, controlEpoch: 5, events: [] } }];
+  const sched1b = createFakeScheduler();
+  const cc1b = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.376'),
+    eventMode: 'poll',
+    pollTimeoutMs: 5000,
+    heartbeatIntervalMs: 30_000,
+    scheduleFn: sched1b.scheduleFn,
+    clearScheduleFn: sched1b.clearScheduleFn,
+    randomFn: () => 0.5,
+  });
+  t.after(() => cc1b.stop());
+  await cc1b.start();
+  const cancelTmr = await waitForCondition(() => findPendingBackoff(sched1b));
+  reqLog = [];
+  cc1b.stop();
+  assert.equal(cancelTmr.cancelled, true, 'stop() must cancel omitted-role fenced backoff timer');
+  assert.equal(reqLog.length, 0);
+
+  // Case 2: Suspended Poll receives HTTP 409 CONTROL_FENCED -> immediate pull + backoff -> recovery; then 409 SPLIT_BRAIN_CONFLICT; then 403 PEER_REVOKED offline
+  stateMode = 'full';
+  pollQueue = [];
+  pendingPollRes = null;
+  serverGuard = { controlEpoch: 5, clusterRole: 'center', maxKnownEpoch: 5, fencedReason: '', conflict: null, fencedAt: null };
+  const sched2 = createFakeScheduler();
+  const resyncEvents2 = [];
+  const guardInv2 = [];
+  const cc2 = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.376'),
+    eventMode: 'poll',
+    pollTimeoutMs: 5000,
+    heartbeatIntervalMs: 30_000,
+    scheduleFn: sched2.scheduleFn,
+    clearScheduleFn: sched2.clearScheduleFn,
+    randomFn: () => 0.5,
+    onStateInvalidated: (evt) => { if (evt?.type === 'cluster_guard') guardInv2.push(evt); },
+  });
+  t.after(() => cc2.stop());
+  cc2.subscribeEvents((evt) => { if (evt?.type === 'resync') resyncEvents2.push(evt); });
+
+  await cc2.start();
+  await waitForCondition(() => Boolean(pendingPollRes));
+  assert.equal(cc2.getState().clusterRole, 'center');
+
+  // Kick suspended poll with 409 CONTROL_FENCED
+  serverGuard = {
+    controlEpoch: 5,
+    clusterRole: 'fenced_standby',
+    maxKnownEpoch: 6,
+    fencedReason: 'HIGHER_EPOCH',
+    conflict: { reason: 'HIGHER_EPOCH', localEpoch: 5, remoteEpoch: 6, detectedAt: 1798626010000 },
+    fencedAt: 1798626010000,
+  };
+  pendingPollRes.writeHead(409, { 'Content-Type': 'application/json' });
+  pendingPollRes.end(JSON.stringify({ ok: false, code: 'CONTROL_FENCED', error: 'Control node is fenced' }));
+  pendingPollRes = null;
+
+  const poll409Tmr1 = await waitForCondition(() => findPendingBackoff(sched2));
+  assert.equal(poll409Tmr1.delayMs, 1000);
+  assert.equal(cc2.getState().connectionState, 'online');
+  assert.equal(cc2.getState().clusterRole, 'fenced_standby');
+  assert.equal(cc2.getState().maxKnownEpoch, 6);
+  assert.equal(guardInv2.length, 1);
+  assert.equal(resyncEvents2.length, 0);
+
+  // Recover Center -> wakeup clears guard and emits resync
+  serverGuard = { controlEpoch: 6, clusterRole: 'center', maxKnownEpoch: 6, fencedReason: '', conflict: null, fencedAt: null };
+  poll409Tmr1.fired = true;
+  await poll409Tmr1.fn();
+  await waitForCondition(() => cc2.getState().clusterRole === 'center' && resyncEvents2.length === 1);
+  assert.equal(cc2.getState().maxKnownEpoch, 6);
+
+  // Kick next suspended poll with 409 SPLIT_BRAIN_CONFLICT
+  await waitForCondition(() => Boolean(pendingPollRes));
+  serverGuard = {
+    controlEpoch: 6,
+    clusterRole: 'split_brain_conflict',
+    maxKnownEpoch: 6,
+    fencedReason: 'SPLIT_BRAIN_CONFLICT',
+    conflict: { reason: 'SPLIT_BRAIN_CONFLICT', localEpoch: 6, remoteEpoch: 6, detectedAt: 1798626011000 },
+    fencedAt: 1798626011000,
+  };
+  pendingPollRes.writeHead(409, { 'Content-Type': 'application/json' });
+  pendingPollRes.end(JSON.stringify({ ok: false, code: 'SPLIT_BRAIN_CONFLICT', error: 'Control node is fenced' }));
+  pendingPollRes = null;
+
+  const poll409Tmr2 = await waitForCondition(() => findPendingBackoff(sched2));
+  assert.equal(poll409Tmr2.delayMs, 1000);
+  assert.equal(cc2.getState().connectionState, 'online');
+  assert.equal(cc2.getState().clusterRole, 'split_brain_conflict');
+  assert.equal(resyncEvents2.length, 1);
+
+  serverGuard = { controlEpoch: 7, clusterRole: 'center', maxKnownEpoch: 7, fencedReason: '', conflict: null, fencedAt: null };
+  poll409Tmr2.fired = true;
+  await poll409Tmr2.fn();
+  await waitForCondition(() => cc2.getState().clusterRole === 'center' && resyncEvents2.length === 2);
+
+  // Non-guard error (403 PEER_REVOKED) must still enter control_offline
+  await waitForCondition(() => Boolean(pendingPollRes));
+  pendingPollRes.writeHead(403, { 'Content-Type': 'application/json' });
+  pendingPollRes.end(JSON.stringify({ ok: false, code: 'PEER_REVOKED', error: 'Peer revoked' }));
+  pendingPollRes = null;
+  await waitForCondition(() => cc2.getState().connectionState === 'control_offline');
+  assert.equal(cc2.getState().offlineReason, 'PEER_REVOKED');
+});
+
 test('issue #376 thin-client-runtime: buildOfflineCachedScopeState preserves newer baseState guard fields in both directions', async (t) => {
   const mods = await loadClusterModules();
   const runtimeMod = await import(urlFor('src/server/thin-client-runtime.mjs'));
