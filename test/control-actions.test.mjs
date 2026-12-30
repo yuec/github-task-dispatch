@@ -588,16 +588,41 @@ test('BLCK-2 & BLCK-4: discoveryMode=lan switch detaches UDP discovery & module 
   assert.equal(toggled.body?.wasThinClient, true);
   assert.equal(await tryBindExclusive(), 'OK', 'LAN discovery UDP socket must be closed after toggling to Control Center');
 
-  // Re-applying identical controlClient config must spin up a fresh ControlClient instead of returning stopped cache
-  saveConfig({ version: 1, dispatchEnabled: false, repos: [], subscriptions: [], controlClient: lanClientCfg }, path.join(mcpDir, 'config.json'));
-  const s2 = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
-  assert.equal(s2.body?.connectionState, 'online');
-
   const lanLockPath = path.join(mcpDir, 'sidecar.lock');
   assert.equal(fs.existsSync(lanLockPath), true, 'Expected sidecar.lock from managed sidecar');
   const lanSidecarPid = Number(JSON.parse(fs.readFileSync(lanLockPath, 'utf8')).pid);
   assert.ok(Number.isInteger(lanSidecarPid) && lanSidecarPid !== process.pid);
   assert.equal(isPidAlive(lanSidecarPid), true);
+
+  // Re-applying identical controlClient config must spin up a fresh ControlClient instead of returning stopped cache
+  saveConfig({ version: 1, dispatchEnabled: false, repos: [], subscriptions: [], controlClient: lanClientCfg }, path.join(mcpDir, 'config.json'));
+  const s2 = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+  assert.equal(s2.body?.connectionState, 'online');
+
+  const mcpDb = new DispatchDb(path.join(mcpDir, 'dispatch.db'));
+  onCleanup(t, () => mcpDb.close());
+  const stopDeadline = Date.now() + 10_000;
+  let stoppedHb = null;
+  while (Date.now() < stopDeadline) {
+    stoppedHb = mcpDb.getKv('sidecar_heartbeat', null);
+    if (
+      !isPidAlive(lanSidecarPid) &&
+      !fs.existsSync(lanLockPath) &&
+      stoppedHb?.running === false &&
+      stoppedHb?.status === 'stopped' &&
+      stoppedHb?.stoppedReason === 'thin_client_mode'
+    ) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(isPidAlive(lanSidecarPid), false, 'Managed sidecar must exit when config switches back to Thin Client');
+  assert.equal(fs.existsSync(lanLockPath), false, 'sidecar.lock must be removed after Thin Client shutdown');
+  assert.equal(stoppedHb?.running, false);
+  assert.equal(stoppedHb?.status, 'stopped');
+  assert.equal(stoppedHb?.stoppedReason, 'thin_client_mode');
+  mcpDb.close();
+
   await mcp.close();
   assert.equal(isPidAlive(lanSidecarPid), false, 'Managed daemon.mjs from gtd-lan-detach-* must be terminated on close');
 });
