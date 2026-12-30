@@ -774,3 +774,74 @@ test('Issue #362 AC-1 & AC-2: Center stop confirmation with paired peers (cancel
   assert.equal(calls.some((c) => c.name === 'ui_control_server_toggle' && c.args.enabled === false), true);
   m.unmount();
 });
+
+test('Issue #368: ControlCenterDialogs revokeTarget Alert sits outside AlertDialogHeader as direct AlertDialogContent child', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react';
+     export { ControlCenterDialogs } from '@/components/settings/ControlCenterDialogs';`
+  );
+
+  const makeDialogProps = (previewAffectedRoles) => ({
+    thinClientConfirmOpen: false,
+    onThinClientConfirmOpenChange: () => {},
+    onConfirmThinClientStart: () => {},
+    revokeTarget: {
+      nodeId: 'node:peer111122223333',
+      pubKeyFp: FAKE_FP,
+      displayName: 'Office Mac',
+      locality: 'lan',
+      pairedAt: 1000,
+      revokedAt: null,
+    },
+    onCloseRevokeTarget: () => {},
+    previewAffectedRoles,
+    formatAffectedRolesSummary: (roles) => roles.map((r) => `${r.repo} / ${r.unit}`).join('、'),
+    onConfirmRevoke: () => {},
+    stopConfirmOpen: false,
+    onStopConfirmOpenChange: () => {},
+    affectedPeersCount: 0,
+    activePeers: [],
+    toggling: false,
+    stopDisabled: false,
+    stopErrorMsg: '',
+    onConfirmStop: () => {},
+    formatShortFp: (fp) => String(fp || '').slice(0, 8),
+  });
+
+  const m = ui.__mount(
+    (p) => ui.createElement(ui.ControlCenterDialogs, p),
+    makeDialogProps([
+      { repo: 'acme/alpha', unit: 'Judge', role: 'judge' },
+      { repo: 'acme/beta', unit: 'Worker-A', role: 'worker', memberId: 'w-a' },
+    ])
+  );
+  t.after(() => m.unmount());
+
+  const openDialogs = m.findAll((n) => n.tag === 'div' && n.props?.['data-stub-content'] === '1');
+  assert.equal(openDialogs.length, 1, 'Only revokeTarget dialog should be open');
+  const directChildren = (openDialogs[0].children || []).filter((c) => c && typeof c === 'object');
+  assert.equal(directChildren.length, 3, 'revokeTarget AlertDialogContent must have Header, Alert, and Footer as direct children');
+
+  const [headerNode, alertNode, footerNode] = directChildren;
+  assert.match(String(headerNode.props?.className || ''), /\bshrink-0\b/);
+  assert.equal(
+    (headerNode.children || []).filter((c) => c && typeof c === 'object').map((c) => c.tag).join(','),
+    'h2,p',
+    'AlertDialogHeader must contain only Title (h2) and Description (p)'
+  );
+  assert.equal(headerNode.children?.includes(alertNode), false);
+  assert.equal(alertNode.props?.role, 'alert');
+  assert.match(String(alertNode.props?.className || ''), /\bshrink-0\b/);
+  assert.equal(/\bmt-2\b/.test(String(alertNode.props?.className || '')), false);
+  assert.match(m.textOf(alertNode), /该设备名下仍有 2 个已绑定角色或池成员/);
+  assert.match(m.textOf(footerNode), /确认撤销/);
+
+  // Boundary: empty previewAffectedRoles renders only Header and Footer with zero Alerts
+  m.update(makeDialogProps([]));
+  const emptyDialogs = m.findAll((n) => n.tag === 'div' && n.props?.['data-stub-content'] === '1');
+  assert.equal(emptyDialogs.length, 1);
+  const emptyChildren = (emptyDialogs[0].children || []).filter((c) => c && typeof c === 'object');
+  assert.equal(emptyChildren.length, 2);
+  assert.equal(m.findAll((n) => n.props?.role === 'alert').length, 0);
+});
