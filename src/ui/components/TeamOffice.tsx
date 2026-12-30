@@ -20,24 +20,23 @@ import type {
   BindWindowTarget,
   HostRuntimeItem,
   PendingRebindRecord,
-  PoolMemberConfig,
   PoolMemberRuntimeState,
   RoleKind,
   SubscriptionConfig,
 } from '@/types';
-import { findPendingRebind, formatPendingRebindLabel, resolveRoleHostDisplay } from '@/lib/binding-status';
+import { findPendingRebind, formatPendingRebindLabel } from '@/lib/binding-status';
+import { describeRoleBindingDisplay, safeConversationTitle } from '@/lib/role-binding-display';
+import { RoleHostBadge, RoleWindowTag } from '@/components/RoleBindingBadge';
 import {
   buildMemberBindTarget,
   buildRoleBindTarget,
   findWindowAssignments,
-  isBoundToLocalWindow,
   isMemberWindowBound,
   isRoleWindowBound,
   resolveRoleBotAvatar,
-  type TargetHostCheckContext,
   type ThisWindowInfo,
 } from '@/lib/status';
-import { formatElapsedDuration } from '@/lib/utils';
+import { cn, formatElapsedDuration } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import type { UnbindConfirmContext } from '@/lib/per-role-bind-guard';
 import { DeskConfirmDialogs, DeskMoreMenu } from '@/components/TeamOfficeMenu';
@@ -385,23 +384,9 @@ function PendingBubble({ agent, compact = false, shared = false, office }: {
   );
 }
 
-function resolveDeskHostTarget(
-  desk: Desk,
-  subscriptions: Map<string, SubscriptionConfig>,
-  hostRuntimes?: HostRuntimeItem[],
-  targetCtx?: TargetHostCheckContext & { centerHostId?: string }
-): {
-  sub: SubscriptionConfig | undefined;
-  memberCfg: PoolMemberConfig | undefined;
-  targetHostLabel: string;
-  targetOffline: boolean;
-} {
-  const sub = subscriptions.get(desk.agent.subscriptionId);
-  const memberCfg =
-    desk.member && sub ? sub.poolMembers?.find((m) => m.memberId === desk.member?.memberId) : undefined;
-  if (!sub) {
-    return { sub: undefined, memberCfg: undefined, targetHostLabel: '', targetOffline: false };
-  }
+function resolveDeskHostTarget(desk: Desk, office: OfficeProps) {
+  const sub = office.subscriptions.get(desk.agent.subscriptionId);
+  const memberCfg = desk.member && sub?.poolMembers?.find(m => m.memberId === desk.member?.memberId);
   const memberForDisplay = desk.member
     ? {
         ...desk.member,
@@ -409,24 +394,24 @@ function resolveDeskHostTarget(
         windowBound: memberCfg?.windowBound ?? desk.member.windowBound,
         boundNodeId: memberCfg?.boundNodeId || desk.member.boundNodeId,
         boundHostId: memberCfg?.boundHostId || desk.member.boundHostId,
-        conversationId: memberCfg?.conversationId || desk.member.conversationId,
+        conversationId: memberCfg?.conversationId ?? desk.member.conversationId,
         windowMode: memberCfg?.windowMode ?? desk.member.windowMode,
       }
     : undefined;
-  const display = resolveRoleHostDisplay({
+  const display = sub && describeRoleBindingDisplay({
     sub,
     member: memberForDisplay,
-    centerNodeId: targetCtx?.centerNodeId,
-    centerHostId: targetCtx?.centerHostId,
-    hostRuntimes,
-    controlOnline: targetCtx?.controlOnline,
+    status: desk.status,
+    thisWindowConvId: office.thisWindow?.convId,
+    localNodeId: office.localNodeId,
+    localHostId: office.localHostId,
+    isThinClient: office.isThinClient,
+    centerNodeId: office.centerNodeId,
+    centerHostId: office.centerHostId,
+    hostRuntimes: office.hostRuntimes,
+    controlOnline: office.controlOnline,
   });
-  return {
-    sub,
-    memberCfg,
-    targetHostLabel: display.label,
-    targetOffline: Boolean(display.label) && display.offline,
-  };
+  return { sub, memberCfg, display };
 }
 
 function MemberDesk({
@@ -436,7 +421,7 @@ function MemberDesk({
   reserveHostSlot,
   reservePendingSlot,
 }: {
-  desk: Desk;
+  desk: Desk & ReturnType<typeof resolveDeskHostTarget>;
   office: OfficeProps;
   menuHandlers: DeskMenuHandlers;
   reserveHostSlot: boolean;
@@ -445,17 +430,9 @@ function MemberDesk({
   const { agent, member, name, status, portrait, tasks } = desk;
   const { label, Icon } = statusMeta[status];
   const action = deskAction(desk, office);
-  const targetCtx = {
-    centerNodeId: office.centerNodeId,
-    centerHostId: office.centerHostId,
-    controlOnline: office.controlOnline,
-  };
-  const { sub, memberCfg, targetHostLabel, targetOffline } = resolveDeskHostTarget(
-    desk,
-    office.subscriptions,
-    office.hostRuntimes,
-    targetCtx
-  );
+  const { sub, memberCfg, display } = desk;
+  const kind = display?.windows[0];
+  const isThisWindow = kind === 'this';
   const isFixedMode = sub
     ? sub.routeMode !== 'active-pane' && sub.routeMode !== 'notify-only'
     : false;
@@ -468,36 +445,23 @@ function MemberDesk({
         : null
     : null;
   const convId = office.thisWindow?.convId || '';
-  const deskBoundRef = member
-    ? {
-        conversationId: memberCfg?.conversationId ?? member.conversationId ?? '',
-        boundNodeId: memberCfg?.boundNodeId || member.boundNodeId || sub?.boundNodeId || '',
-        boundHostId: memberCfg?.boundHostId || member.boundHostId || sub?.boundHostId || '',
-        hostId: memberCfg?.hostId || sub?.hostId || '',
-      }
-    : {
-        conversationId: sub?.conversationId ?? agent.conversationId ?? '',
-        boundNodeId: sub?.boundNodeId ?? agent.boundNodeId ?? '',
-        boundHostId: sub?.boundHostId ?? agent.boundHostId ?? '',
-        hostId: sub?.hostId ?? '',
-      };
-  const isThisWindow = Boolean(
-    isFixedMode &&
-      sub?.routeMode !== 'ephemeral' &&
-      (sub?.routeMode !== 'pool' || Boolean(member)) &&
-      isBoundToLocalWindow(deskBoundRef, convId, office.localNodeId, office.isThinClient, office.localHostId)
-  );
-
-  const hostNote = targetHostLabel
-    ? targetOffline
-      ? `，目标离线 (${targetHostLabel})`
-      : `，目标宿主 ${targetHostLabel}`
-    : '';
-
+  const runtime = status === 'busy' && !tasks.length
+    ? (agent.claimedInboxCount ? '投递中' : '对话中')
+    : label;
+  const taskCount = tasks.length > 1 ? tasks.length + ' 项' : '';
+  // The plate itself is the container. Reserve space for the complete runtime
+  // label before showing the prefix text or a multi-task count.
+  const longStatus = status === 'stalled';
+  const mediumStatus = runtime.length === 3 && status !== 'unbound';
+  const prefixClass = longStatus ? '@max-[118px]/plate:hidden'
+    : mediumStatus ? '@max-[96px]/plate:hidden' : '@max-[84px]/plate:hidden';
+  const plateWidth = taskCount ? 'w-[172px]' : longStatus ? 'w-[132px]' : mediumStatus ? 'w-[110px]' : 'w-[100px]';
   const pendingLabel = formatPendingRebindLabel(
     findPendingRebind(office.pendingRebinds, agent.subscriptionId, member?.memberId || '')
   );
-  const detail = (isThisWindow ? '当前窗口，' : '') + name + '，' + label + hostNote + (pendingLabel ? `，${pendingLabel}` : '') + '，' + action.label;
+  const description = [display?.description, display && status === 'unbound' ? '' : runtime, taskCount, pendingLabel]
+    .filter(Boolean).join(' | ');
+  const detail = [name, description, action.label].join('，');
   const avatar = resolveRoleBotAvatar(sub, office.channelAccountAvatars);
   const hasQueue = !member && (agent.pendingTasks.length > 0 || (agent.role === 'control' && agent.pendingInboxCount > 0));
   const queue = hasQueue && <PendingBubble agent={agent} compact={tasks.length > 0} office={office} />;
@@ -512,82 +476,72 @@ function MemberDesk({
         <ActiveBubble key={task.number + ':' + task.slot} task={task} name={name} office={office} />
       ))}
       <div className="gtd-office-desk-wrap">
-        <Button
-          type="button"
-          variant="ghost"
-          data-desk={member?.memberId ?? agent.subscriptionId}
-          data-status={status}
-          data-this-window={isThisWindow ? 'true' : undefined}
-          aria-label={detail}
-          aria-haspopup={action.open ? 'dialog' : undefined}
-          className="gtd-office-desk"
-          disabled={!action.open}
-          onClick={action.open}
-        >
-          <span aria-hidden="true" className="gtd-office-portrait">
-            {isThisWindow && <span aria-hidden="true" className="gtd-office-here-glow" />}
-            <span
-              className="gtd-office-person"
-              data-portrait={portrait}
-              data-motion={status === 'busy' || status === 'idle' ? `${portrait}-${status}` : undefined}
-            />
-            {avatar && (
-              <span className="absolute -right-0.5 bottom-0 z-[2] inline-flex h-4 w-4 shrink-0 aspect-square items-center justify-center overflow-hidden rounded-full bg-background ring-1 ring-background">
-                <RoleAvatar role={agent.role} imageUrl={avatar} label={name} size="sm" className="h-4 w-4" />
-              </span>
-            )}
-          </span>
-          <span className="gtd-office-nameplate">
-            <span className="block max-w-full truncate font-semibold">{name}</span>
-            <span className="gtd-office-state">
-              {isThisWindow && (
-                <>
-                  <span className="gtd-office-here-tag">
-                    <span aria-hidden="true" className="gtd-office-here-dot" />
-                    <span>本窗</span>
-                  </span>
-                  <span aria-hidden="true" className="text-muted-foreground/50">|</span>
-                </>
-              )}
-              <Icon aria-hidden="true" className="size-3" />
-              {status === 'busy' && !tasks.length ? (agent.claimedInboxCount ? '投递中' : '对话中') : label}
-              {tasks.length > 1 && <span>{tasks.length} 项</span>}
-            </span>
-            {reserveHostSlot && (
-              targetHostLabel ? (
-                <span className="gtd-office-host-slot mt-0.5 flex h-4 max-w-full min-w-0 items-center justify-center">
-                  <Badge
-                    variant={targetOffline ? 'warning' : 'outline'}
-                    data-target-host={targetHostLabel}
-                    data-target-offline={targetOffline ? 'true' : undefined}
-                    className="h-4 max-w-full min-w-0 overflow-hidden px-1 py-0 font-mono text-[9px] leading-none"
-                  >
-                    <span className="min-w-0 truncate">
-                      {targetOffline ? '目标离线' : targetHostLabel}
-                    </span>
-                  </Badge>
-                </span>
-              ) : (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              data-desk={member?.memberId ?? agent.subscriptionId}
+              data-status={status}
+              data-this-window={isThisWindow ? 'true' : undefined}
+              aria-label={detail}
+              aria-haspopup={action.open ? 'dialog' : undefined}
+              className="gtd-office-desk"
+              disabled={!action.open}
+              onClick={action.open}
+            >
+              <span aria-hidden="true" className="gtd-office-portrait">
+                {isThisWindow && <span aria-hidden="true" className="gtd-office-here-glow" />}
                 <span
-                  aria-hidden="true"
-                  data-host-slot="placeholder"
-                  className="gtd-office-host-slot mt-0.5 block h-4 max-w-full"
+                  className="gtd-office-person"
+                  data-portrait={portrait}
+                  data-motion={status === 'busy' || status === 'idle' ? `${portrait}-${status}` : undefined}
                 />
-              )
-            )}
-            {reservePendingSlot && (
-              pendingLabel ? (
-                <span className="gtd-office-host-slot mt-0.5 flex h-4 max-w-full min-w-0 items-center justify-center">
-                  <Badge variant="info" title={pendingLabel} data-pending-rebind={pendingLabel} className="h-4 max-w-full min-w-0 overflow-hidden px-1 py-0 text-[9px] leading-none">
-                    <span className="min-w-0 truncate">{pendingLabel}</span>
-                  </Badge>
+                {avatar && (
+                  <span className="absolute -right-0.5 bottom-0 z-[2] inline-flex h-4 w-4 shrink-0 aspect-square items-center justify-center overflow-hidden rounded-full bg-background ring-1 ring-background">
+                    <RoleAvatar role={agent.role} imageUrl={avatar} label={name} size="sm" className="h-4 w-4" />
+                  </span>
+                )}
+              </span>
+              <span className={cn('gtd-office-nameplate @container/plate', plateWidth)}>
+                <span className="block max-w-full truncate font-semibold">{name}</span>
+                <span className="gtd-office-state" data-window-binding={status === 'unbound' ? kind : undefined}>
+                  {kind && status !== 'unbound' && <RoleWindowTag kind={kind} deskLabelClass={prefixClass} />}
+                  <Icon aria-hidden="true" className={cn('size-3', longStatus && '@max-[88px]/plate:hidden')} />
+                  {runtime}
+                  {taskCount && <span className="@max-[156px]/plate:hidden">{taskCount}</span>}
                 </span>
-              ) : (
-                <span aria-hidden="true" data-pending-slot="placeholder" className="gtd-office-host-slot mt-0.5 block h-4 max-w-full" />
-              )
-            )}
-          </span>
-        </Button>
+                {reserveHostSlot && (
+                  display?.host.label ? (
+                    <span className="gtd-office-host-slot mt-0.5 flex h-4 max-w-full min-w-0 items-center justify-center">
+                      <RoleHostBadge host={display.host} className="h-4 px-1 py-0 text-[9px] @max-[84px]/plate:px-0.5 @max-[84px]/plate:text-[8px]">
+                        {display.host.offline ? '目标离线' : display.host.label}
+                      </RoleHostBadge>
+                    </span>
+                  ) : (
+                    <span
+                      aria-hidden="true"
+                      data-host-slot="placeholder"
+                      className="gtd-office-host-slot mt-0.5 block h-4 max-w-full"
+                    />
+                  )
+                )}
+                {reservePendingSlot && (
+                  pendingLabel ? (
+                    <span className="gtd-office-host-slot mt-0.5 flex h-4 max-w-full min-w-0 items-center justify-center">
+                      <Badge variant="info" title={pendingLabel} data-pending-rebind={pendingLabel} className="h-4 max-w-full min-w-0 overflow-hidden px-1 py-0 text-[9px] leading-none">
+                        <span className="min-w-0 truncate">{pendingLabel}</span>
+                      </Badge>
+                    </span>
+                  ) : (
+                    <span aria-hidden="true" data-pending-slot="placeholder" className="gtd-office-host-slot mt-0.5 block h-4 max-w-full" />
+                  )
+                )}
+              </span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent className="[overflow-wrap:anywhere]">{description}</TooltipContent>
+        </Tooltip>
 
         {sub && office.onOpenRoleDetail && office.onOpenBindDialog && (
           <DeskMoreMenu
@@ -599,7 +553,7 @@ function MemberDesk({
             isFixedMode={isFixedMode}
             isActiveRole={isActiveRole}
             convId={convId}
-            windowTitle={convId ? office.conversationTitles?.[convId] || '' : ''}
+            windowTitle={convId ? safeConversationTitle(convId, office.conversationTitles) : ''}
             identifying={Boolean(office.identifying)}
             currentTarget={menuHandlers.currentTarget}
             working={menuHandlers.working}
@@ -635,15 +589,10 @@ export function TeamOffice(props: OfficeProps) {
   } | null>(null);
   const [working, setWorking] = React.useState(false);
 
-  const visible = showAll ? desks : desks.slice(0, 6);
-  const targetCtx = {
-    centerNodeId: props.centerNodeId,
-    centerHostId: props.centerHostId,
-    controlOnline: props.controlOnline,
-  };
-  const hasAnyTargetHost = visible.some((desk) =>
-    Boolean(resolveDeskHostTarget(desk, props.subscriptions, props.hostRuntimes, targetCtx).targetHostLabel)
-  );
+  const visible = (showAll ? desks : desks.slice(0, 6)).map(desk => ({
+    ...desk, ...resolveDeskHostTarget(desk, props),
+  }));
+  const hasAnyTargetHost = visible.some(desk => desk.display?.host.label);
   const hasAnyPendingRebind = visible.some((desk) =>
     Boolean(findPendingRebind(props.pendingRebinds, desk.agent.subscriptionId, desk.member?.memberId || ''))
   );

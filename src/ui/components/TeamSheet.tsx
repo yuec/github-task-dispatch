@@ -19,7 +19,6 @@ import {
   filterMismatchesForRole,
   getControlChannelHealth,
   getRoleReadiness,
-  isBoundToLocalWindow,
   isMemberWindowBound,
   isRoleWindowBound,
   listRepoIdentityMismatches,
@@ -27,7 +26,9 @@ import {
   resolveRoleBotAvatar,
   type ThisWindowInfo,
 } from '@/lib/status';
-import { resolveRoleHostDisplay, summarizePendingRebindsForRole } from '@/lib/binding-status';
+import { RoleBindingBadge, RoleReadinessBadge } from '@/components/RoleBindingBadge';
+import { describeRoleBindingDisplay, bindingWindowTitle } from '@/lib/role-binding-display';
+import { summarizePendingRebindsForRole } from '@/lib/binding-status';
 import { cn } from '@/lib/utils';
 import { RoleAvatar, type AvatarStatus } from '@/components/RoleAvatar';
 import { Badge } from '@/components/ui/badge';
@@ -51,7 +52,6 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
-import { Spinner } from '@/components/ui/spinner';
 
 interface TeamSheetProps {
   open: boolean;
@@ -127,32 +127,13 @@ export function TeamSheet({
   onOpenHumanChannel,
   onOpenCreateCustom,
 }: TeamSheetProps) {
-  const convId = thisWindow.convId;
   const effectiveCenterNodeId = centerNodeId || controlNodeId || '';
   const targetCtx = { centerNodeId: effectiveCenterNodeId, controlOnline };
   const repoMismatchList = listRepoIdentityMismatches(identityMismatches);
 
-  const getWindowDestination = (sub: SubscriptionConfig, ready: number, total: number): string => {
-    if (sub.routeMode === 'pool') {
-      return `${ready}/${total} 个成员已就绪`;
-    }
-    if (sub.routeMode === 'ephemeral') {
-      return '自动新开窗口';
-    }
-    if (sub.routeMode === 'active-pane') {
-      return '当前侧栏认领';
-    }
-    if (sub.routeMode === 'notify-only') {
-      return '仅桌面通知';
-    }
-    if (sub.conversationId) {
-      const title = conversationTitles?.[sub.conversationId] || sub.conversationId.slice(0, 8);
-      return `窗口: ${title}`;
-    }
-    if (isRoleWindowBound(sub)) {
-      return '固定窗口（远端节点）';
-    }
-    return '待绑定窗口';
+  const bindingContext = {
+    ...targetCtx, centerHostId, hostRuntimes, localNodeId, localHostId, isThinClient,
+    thisWindowConvId: thisWindow.convId,
   };
 
   return (
@@ -174,13 +155,9 @@ export function TeamSheet({
             <ItemGroup>
               {subscriptions.map((sub) => {
                 const readiness = getRoleReadiness(sub, bindingWait, hostRuntimes, targetCtx);
-                const hostDisplay = resolveRoleHostDisplay({
-                  sub,
-                  centerNodeId: effectiveCenterNodeId,
-                  centerHostId,
-                  hostRuntimes,
-                  controlOnline,
-                });
+                const display = describeRoleBindingDisplay({ sub, ...bindingContext });
+                const destination = sub.routeMode === 'per-role' && isRoleWindowBound(sub)
+                  ? bindingWindowTitle(sub.conversationId, conversationTitles) : '';
                 const pendingSummary = summarizePendingRebindsForRole(pendingRebinds, sub.id);
                 const chHealth =
                   sub.role === 'control'
@@ -191,28 +168,6 @@ export function TeamSheet({
                         channelAccounts
                       )
                     : null;
-                const isThisWindow = Boolean(
-                  sub.routeMode !== 'ephemeral' &&
-                    sub.routeMode !== 'active-pane' &&
-                    sub.routeMode !== 'notify-only' &&
-                    (sub.routeMode === 'pool'
-                      ? (sub.poolMembers || []).some((m) =>
-                          isBoundToLocalWindow(
-                            {
-                              conversationId: m.conversationId,
-                              boundNodeId: m.boundNodeId || sub.boundNodeId,
-                              boundHostId: m.boundHostId || sub.boundHostId,
-                              hostId: m.hostId || sub.hostId,
-                            },
-                            convId,
-                            localNodeId,
-                            isThinClient,
-                            localHostId
-                          )
-                        )
-                      : isBoundToLocalWindow(sub, convId, localNodeId, isThinClient, localHostId))
-                );
-                const destination = getWindowDestination(sub, readiness.ready, readiness.total);
                 const roleEff = resolveEffectiveGithubAccount({
                   repoConfig,
                   subscription: sub,
@@ -243,30 +198,7 @@ export function TeamSheet({
                     <ItemContent>
                       <ItemTitle className="flex-wrap">
                         <span className="truncate font-semibold">{sub.name}</span>
-                        {isThisWindow && (
-                          <Badge variant="info" className="shrink-0">
-                            本窗口
-                          </Badge>
-                        )}
-                        <Badge
-                          variant={readiness.variant}
-                          className={cn('shrink-0', readiness.state === 'binding' && 'animate-pulse')}
-                        >
-                          {readiness.state === 'binding' && <Spinner className="h-2.5 w-2.5" />}
-                          <span>{readiness.label}</span>
-                        </Badge>
-                        {hostDisplay.label && (
-                          <Badge
-                            variant={hostDisplay.offline ? 'warning' : 'outline'}
-                            data-target-host={hostDisplay.label}
-                            data-target-offline={hostDisplay.offline ? 'true' : undefined}
-                            className="max-w-full min-w-0 shrink-0 overflow-hidden font-mono text-[10px]"
-                          >
-                            <span className="min-w-0 truncate">
-                              {hostDisplay.offline ? `离线: ${hostDisplay.label}` : hostDisplay.label}
-                            </span>
-                          </Badge>
-                        )}
+                        <RoleReadinessBadge readiness={readiness} display={display} pool={sub.routeMode === 'pool'} />
                         {pendingSummary.label && (
                           <Badge
                             variant="info"
@@ -292,7 +224,8 @@ export function TeamSheet({
                         ) : null}
                       </ItemTitle>
 
-                      <ItemDescription>
+                      <ItemDescription className="flex items-center gap-1.5">
+                        <RoleBindingBadge display={display} />
                         {chHealth?.enabled && (
                           <span
                             className={cn(
@@ -319,7 +252,7 @@ export function TeamSheet({
                             </span>
                           </span>
                         )}
-                        <span>{destination}</span>
+                        {destination && <span className="truncate" title={destination}>{destination}</span>}
                       </ItemDescription>
                     </ItemContent>
 

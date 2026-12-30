@@ -2,6 +2,7 @@ import * as React from 'react';
 import { MoreHorizontal } from 'lucide-react';
 import type { BindWindowTarget, SubscriptionConfig } from '@/types';
 import { getPerRoleBindGuard, type UnbindConfirmContext } from '@/lib/per-role-bind-guard';
+import { formatBoundWindowLabel, safeConversationTitle } from '@/lib/role-binding-display';
 import { UnbindConfirmAlertDialog } from '@/components/UnbindConfirmAlertDialog';
 import {
   AlertDialog,
@@ -72,7 +73,17 @@ export function DeskMoreMenu({
   onRequestUnbind,
   hasUnbindHandler,
 }: DeskMoreMenuProps) {
-  const shortId = convId ? convId.slice(0, 8) : '';
+  const safeWindowTitle =
+    safeConversationTitle(convId, conversationTitles) ||
+    (windowTitle && (!convId || !windowTitle.includes(convId.trim())) ? windowTitle.trim() : '');
+  const thisWindowHeader =
+    formatBoundWindowLabel(
+      convId,
+      safeWindowTitle ? { [convId]: safeWindowTitle } : conversationTitles,
+      'pipe'
+    ) ||
+    safeWindowTitle ||
+    '固定窗口';
   const canSwitch = Boolean(isFixedMode && isActiveRole && deskTarget);
   const bindGuard = deskTarget ? getPerRoleBindGuard(deskTarget, { conversationTitles }) : null;
 
@@ -95,7 +106,7 @@ export function DeskMoreMenu({
             <DropdownMenuLabel className="space-y-0.5">
               <div className="truncate font-semibold text-foreground">{name}</div>
               <div className="truncate font-mono text-[10px] font-normal text-muted-foreground">
-                {windowTitle ? `${windowTitle} | ` : ''}窗口 {shortId}
+                {thisWindowHeader}
               </div>
             </DropdownMenuLabel>
             <DropdownMenuSeparator />

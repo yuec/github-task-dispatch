@@ -1,0 +1,783 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { countFileLines } from '../scripts/static-hygiene.mjs';
+import { createUiTestHarness } from './helpers/ui-harness.mjs';
+
+const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const readSrc = (relPath) => fs.readFileSync(path.join(PROJECT_ROOT, relPath), 'utf8');
+
+const NODE_CENTER = 'node:center-380';
+const NODE_PEER = 'node:peer-380';
+const MIDDLE_DOT = '\u00b7';
+const SECRET_CONV_THIS = 'conv-this-secret-11112222';
+const SECRET_CONV_OTHER = 'conv-other-secret-33334444';
+const SECRET_CONV_REMOTE = 'conv-remote-secret-55556666';
+const SECRET_CONV_STALE = 'conv-stale-secret-77778888';
+
+function makeSub(overrides = {}) {
+  return {
+    id: 'sub:worker',
+    scopeKey: 'github.com|default|acme/app',
+    gitHost: 'github.com',
+    accountId: 'default',
+    repo: 'acme/app',
+    name: 'Worker',
+    unit: 'Worker',
+    role: 'worker',
+    enabled: true,
+    routeMode: 'per-role',
+    conversationId: '',
+    windowBound: false,
+    boundNodeId: '',
+    boundHostId: '',
+    nodeId: '',
+    hostId: '',
+    model: 'inherit',
+    fallbackModels: [],
+    maxConcurrent: 1,
+    poolMembers: [],
+    rules: {
+      itemKinds: ['issue'],
+      allLabels: [],
+      anyLabels: [],
+      excludeLabels: [],
+      wakeAgentIds: [],
+      watchMentions: [],
+      allowSelfWakeMarkers: true,
+      respectLeases: true,
+      bestOf2Enabled: false,
+      bestOf2Slots: [],
+    },
+    ...overrides,
+  };
+}
+
+function makeAgent(sub, overrides = {}) {
+  const isPool = sub.routeMode === 'pool';
+  return {
+    subscriptionId: sub.id,
+    repo: sub.repo,
+    unit: sub.unit,
+    name: sub.name,
+    role: sub.role,
+    routeMode: sub.routeMode,
+    enabled: sub.enabled !== false,
+    model: sub.model || 'inherit',
+    conversationId: sub.conversationId || '',
+    windowBound: Boolean(sub.windowBound),
+    boundNodeId: sub.boundNodeId || '',
+    boundHostId: sub.boundHostId || '',
+    maxConcurrent: sub.maxConcurrent || 1,
+    status: sub.enabled === false ? 'disabled' : isPool || sub.routeMode !== 'per-role' || sub.windowBound ? 'idle' : 'unbound',
+    busyCount: 0,
+    idleCount: 1,
+    readyCount: 1,
+    totalMembers: isPool ? (sub.poolMembers || []).length : 1,
+    memberStates: isPool
+      ? (sub.poolMembers || []).map((m) => ({
+          memberId: m.memberId,
+          unit: m.unit,
+          windowMode: m.windowMode || 'bound',
+          conversationId: m.conversationId || '',
+          windowBound: Boolean(m.windowBound),
+          boundNodeId: m.boundNodeId || '',
+          boundHostId: m.boundHostId || '',
+          model: m.model || 'inherit',
+          modelFamily: '',
+          capabilities: [],
+          maxConcurrent: m.maxConcurrent || 1,
+          enabled: m.enabled !== false,
+          status: m.enabled === false ? 'disabled' : m.windowBound || m.windowMode === 'ephemeral' ? 'idle' : 'unbound',
+          activeTasks: [],
+        }))
+      : [],
+    activeTasks: [],
+    pendingTasks: [],
+    pendingInboxCount: 0,
+    pendingCount: 0,
+    ...overrides,
+  };
+}
+
+function makeHostRuntimes() {
+  return [
+    { nodeId: NODE_CENTER, hostId: 'antigravity', online: true, status: 'online' },
+    { nodeId: NODE_CENTER, hostId: 'codex', online: true, status: 'online' },
+    { nodeId: NODE_PEER, hostId: 'codex', online: true, status: 'online' },
+    { nodeId: NODE_PEER, hostId: 'offline-cli', online: false, status: 'offline' },
+  ];
+}
+
+function assertNoSecretOrMiddleDot(text, label) {
+  assert.equal(text.includes(MIDDLE_DOT), false, `${label} must not contain U+00B7`);
+  for (const secret of [SECRET_CONV_THIS, SECRET_CONV_OTHER, SECRET_CONV_REMOTE, SECRET_CONV_STALE]) {
+    assert.equal(text.includes(secret), false, `${label} must not leak full conversationId ${secret}`);
+  }
+}
+
+test('Issue #380 line limits and zero U+00B7 hygiene hold', () => {
+  const checked = [
+    ['src/ui/lib/role-binding-display.ts', 800],
+    ['src/ui/lib/per-role-bind-guard.ts', 800],
+    ['src/ui/components/RoleBindingBadge.tsx', 800],
+    ['src/ui/components/TeamOffice.tsx', 800],
+    ['src/ui/components/TeamOfficeMenu.tsx', 800],
+    ['src/ui/lib/binding-status.ts', 800],
+    ['src/ui/components/TeamSheet.tsx', 800],
+    ['src/ui/components/RoleDetailSheet.tsx', 800],
+  ];
+  for (const [relPath, maxLines] of checked) {
+    const src = readSrc(relPath);
+    assert.ok(countFileLines(src) <= maxLines, `${relPath} exceeded ${maxLines} lines (${countFileLines(src)})`);
+    assert.equal(src.includes(MIDDLE_DOT), false, `${relPath} contains forbidden U+00B7`);
+  }
+});
+
+test('describeRoleBindingDisplay covers 5 window kinds, 4 host sources, pool aggregation, and edge guards', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-role-binding-unit-' });
+  const ui = await harness.loadBundle({
+    entryCode: `export * from '@/lib/role-binding-display';`,
+  });
+
+  const baseCtx = {
+    thisWindowConvId: SECRET_CONV_THIS,
+    localNodeId: NODE_CENTER,
+    localHostId: 'antigravity',
+    centerNodeId: NODE_CENTER,
+    centerHostId: 'antigravity',
+    hostRuntimes: makeHostRuntimes(),
+    controlOnline: true,
+    isThinClient: false,
+  };
+
+  // 1. this window + bound host
+  const subThis = makeSub({
+    id: 'sub:ctrl',
+    name: 'Control',
+    role: 'control',
+    windowBound: true,
+    conversationId: SECRET_CONV_THIS,
+    boundNodeId: NODE_CENTER,
+    boundHostId: 'antigravity',
+  });
+  const dThis = ui.describeRoleBindingDisplay({ sub: subThis, ...baseCtx });
+  assert.deepEqual(dThis.windows, ['this']);
+  assert.equal(dThis.host.source, 'bound');
+  assert.equal(dThis.host.label, 'antigravity');
+  assert.equal(dThis.description, '已绑本窗 | 绑定端侧 antigravity');
+  assertNoSecretOrMiddleDot(dThis.description, 'this description');
+
+  // 2. other window + bound host
+  const subOther = makeSub({
+    id: 'sub:plan',
+    name: 'Planner',
+    role: 'planner',
+    windowBound: true,
+    conversationId: SECRET_CONV_OTHER,
+    boundNodeId: NODE_CENTER,
+    boundHostId: 'codex',
+  });
+  const dOther = ui.describeRoleBindingDisplay({ sub: subOther, ...baseCtx });
+  assert.deepEqual(dOther.windows, ['other']);
+  assert.equal(dOther.host.source, 'bound');
+  assert.equal(dOther.description, '已绑他窗 | 绑定端侧 codex');
+
+  // 3. remote window (even with redacted conversationId & nodeId != host.label)
+  const subRemote = makeSub({
+    id: 'sub:judge',
+    name: 'Judge',
+    role: 'judge',
+    windowBound: true,
+    conversationId: '',
+    boundNodeId: NODE_PEER,
+    boundHostId: 'codex',
+  });
+  const dRemote = ui.describeRoleBindingDisplay({ sub: subRemote, ...baseCtx });
+  assert.deepEqual(dRemote.windows, ['remote']);
+  assert.equal(dRemote.host.source, 'bound');
+  assert.equal(dRemote.host.label, 'codex');
+  assert.ok(dRemote.description.startsWith('已绑远端 | 绑定端侧 codex'));
+
+  // Remote with empty boundHostId does not duplicate nodeId
+  const subRemoteNodeOnly = makeSub({
+    id: 'sub:remote-node',
+    windowBound: true,
+    conversationId: SECRET_CONV_REMOTE,
+    boundNodeId: NODE_PEER,
+    boundHostId: '',
+  });
+  const dRemoteNodeOnly = ui.describeRoleBindingDisplay({ sub: subRemoteNodeOnly, ...baseCtx });
+  assert.deepEqual(dRemoteNodeOnly.windows, ['remote']);
+  assert.equal(dRemoteNodeOnly.description, `已绑远端 | 绑定端侧 ${NODE_PEER}`);
+  assertNoSecretOrMiddleDot(dRemoteNodeOnly.description, 'remote node-only description');
+
+  // 4. ephemeral with stale conversationId/windowBound must NEVER become this/other/bound
+  const subEphemDefault = makeSub({
+    id: 'sub:ephem-default',
+    routeMode: 'ephemeral',
+    windowBound: true,
+    conversationId: SECRET_CONV_THIS,
+    boundNodeId: NODE_CENTER,
+    boundHostId: 'codex',
+  });
+  const dEphemDefault = ui.describeRoleBindingDisplay({ sub: subEphemDefault, ...baseCtx });
+  assert.deepEqual(dEphemDefault.windows, ['ephemeral']);
+  assert.equal(dEphemDefault.host.source, 'center-default');
+  assert.equal(dEphemDefault.host.label, 'antigravity');
+  assert.equal(dEphemDefault.description, '自动新窗 | 默认 Center（antigravity），未指定固定端侧');
+
+  const subEphemExplicit = makeSub({
+    id: 'sub:ephem-explicit',
+    routeMode: 'ephemeral',
+    nodeId: NODE_PEER,
+    hostId: 'codex',
+  });
+  const dEphemExplicit = ui.describeRoleBindingDisplay({ sub: subEphemExplicit, ...baseCtx });
+  assert.deepEqual(dEphemExplicit.windows, ['ephemeral']);
+  assert.equal(dEphemExplicit.host.source, 'explicit');
+  assert.equal(dEphemExplicit.description, '自动新窗 | 指定端侧 codex');
+
+  // 5. unbound + explicit offline target
+  const subUnboundOffline = makeSub({
+    id: 'sub:unbound',
+    routeMode: 'per-role',
+    windowBound: false,
+    conversationId: SECRET_CONV_STALE,
+    nodeId: NODE_PEER,
+    hostId: 'offline-cli',
+  });
+  const dUnboundOffline = ui.describeRoleBindingDisplay({
+    sub: subUnboundOffline,
+    status: 'unbound',
+    ...baseCtx,
+  });
+  assert.deepEqual(dUnboundOffline.windows, ['unbound']);
+  assert.equal(dUnboundOffline.host.source, 'explicit');
+  assert.equal(dUnboundOffline.host.offline, true);
+  assert.equal(dUnboundOffline.description, '待绑定窗口 | 指定端侧 offline-cli | 目标离线');
+
+  // 6. pool aggregation skips disabled members & aggregates distinct window kinds
+  const subPool = makeSub({
+    id: 'sub:pool',
+    routeMode: 'pool',
+    poolMembers: [
+      { memberId: 'w-1', unit: 'Worker-1', windowMode: 'bound', windowBound: true, conversationId: SECRET_CONV_THIS, boundNodeId: NODE_CENTER, boundHostId: 'antigravity', maxConcurrent: 1, enabled: true },
+      { memberId: 'w-2', unit: 'Worker-2', windowMode: 'ephemeral', maxConcurrent: 1, enabled: true },
+      { memberId: 'w-3', unit: 'Worker-3', windowMode: 'bound', windowBound: true, conversationId: SECRET_CONV_OTHER, boundNodeId: NODE_PEER, boundHostId: 'codex', maxConcurrent: 1, enabled: false },
+    ],
+  });
+  const dPool = ui.describeRoleBindingDisplay({ sub: subPool, ...baseCtx });
+  assert.deepEqual(dPool.windows, ['this', 'ephemeral']);
+  assert.equal(dPool.host.source, 'none');
+  assert.equal(dPool.description.includes('Worker-3'), false);
+
+  // 7. bindingWindowTitle & formatBoundWindowLabel never expose full conversationId (leaking title or <=8 char ID)
+  assert.equal(ui.bindingWindowTitle('', {}), '固定窗口（远端节点）');
+  assert.equal(ui.bindingWindowTitle(SECRET_CONV_THIS, { [SECRET_CONV_THIS]: `Title ${SECRET_CONV_THIS}` }), SECRET_CONV_THIS.slice(0, 8));
+  assert.equal(ui.bindingWindowTitle(SECRET_CONV_THIS, { [SECRET_CONV_THIS]: 'Control Main' }), 'Control Main');
+  assert.equal(ui.bindingWindowTitle('cid-123', {}), '固定窗口');
+  assert.equal(ui.bindingWindowTitle('cid-123', { 'cid-123': 'Title cid-123' }), '固定窗口');
+  assert.equal(ui.bindingWindowTitle('cid-123', { 'cid-123': 'Short Window' }), 'Short Window');
+
+  assert.equal(ui.formatBoundWindowLabel('synthetic-conv-1234567890', { 'synthetic-conv-1234567890': 'Planner synthetic-conv-1234567890' }), '窗口 syntheti');
+  assert.equal(ui.formatBoundWindowLabel('cid-123', {}), '固定窗口');
+  assert.equal(ui.formatBoundWindowLabel('cid-123', { 'cid-123': 'Planner Main' }), 'Planner Main');
+  assert.equal(ui.formatBoundWindowLabel(SECRET_CONV_THIS, { [SECRET_CONV_THIS]: 'Control Main' }, 'paren'), 'Control Main (conv-thi)');
+  assert.equal(ui.formatBoundWindowLabel(SECRET_CONV_THIS, { [SECRET_CONV_THIS]: 'Control Main' }, 'pipe'), 'Control Main | 窗口 conv-thi');
+});
+
+test('TeamOffice, TeamSheet, and RoleDetailSheet render consistent dual-axis semantics without regressions', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-role-binding-views-' });
+  const ui = await harness.loadBundle({
+    entryCode: `
+      export { TooltipProvider } from '@/components/ui/tooltip';
+      export { TeamOffice } from '@/components/TeamOffice';
+      export { TeamSheet } from '@/components/TeamSheet';
+      export { RoleDetailSheet } from '@/components/RoleDetailSheet';
+    `,
+  });
+
+  const subs = [
+    makeSub({
+      id: 'sub:ctrl',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      windowBound: true,
+      conversationId: SECRET_CONV_THIS,
+      boundNodeId: NODE_CENTER,
+      boundHostId: 'antigravity',
+    }),
+    makeSub({
+      id: 'sub:plan',
+      name: 'Planner',
+      unit: 'Planner',
+      role: 'planner',
+      windowBound: true,
+      conversationId: SECRET_CONV_OTHER,
+      boundNodeId: NODE_CENTER,
+      boundHostId: 'codex',
+    }),
+    makeSub({
+      id: 'sub:judge',
+      name: 'Judge',
+      unit: 'Judge',
+      role: 'judge',
+      windowBound: true,
+      conversationId: SECRET_CONV_REMOTE,
+      boundNodeId: NODE_PEER,
+      boundHostId: 'codex',
+    }),
+    makeSub({
+      id: 'sub:sensor',
+      name: 'Sensor',
+      unit: 'Sensor',
+      role: 'sensor',
+      routeMode: 'ephemeral',
+      nodeId: NODE_PEER,
+      hostId: 'offline-cli',
+    }),
+    makeSub({
+      id: 'sub:pool',
+      name: 'WorkerPool',
+      unit: 'WorkerPool',
+      role: 'worker',
+      routeMode: 'pool',
+      poolMembers: [
+        { memberId: 'w-ephem', unit: 'Worker-Ephem', windowMode: 'ephemeral', windowBound: true, conversationId: SECRET_CONV_THIS, maxConcurrent: 1, enabled: true },
+        { memberId: 'w-unbound', unit: 'Worker-Unbound', windowMode: 'bound', windowBound: false, nodeId: NODE_CENTER, hostId: 'codex', maxConcurrent: 1, enabled: true },
+        { memberId: 'w-offline', unit: 'Worker-Offline', windowMode: 'ephemeral', nodeId: NODE_PEER, hostId: 'offline-cli', maxConcurrent: 1, enabled: true },
+        { memberId: 'w-disabled', unit: 'Worker-Disabled', windowMode: 'bound', windowBound: false, maxConcurrent: 1, enabled: false },
+      ],
+    }),
+  ];
+
+  const agents = subs.map((s) => makeAgent(s));
+  const subMap = new Map(subs.map((s) => [s.id, s]));
+  const hostRuntimes = makeHostRuntimes();
+  const pendingRebinds = [
+    {
+      subscriptionId: 'sub:plan',
+      memberId: '',
+      scopeKey: 'github.com|default|acme/app',
+      targetNodeId: NODE_PEER,
+      targetHostId: 'codex',
+      targetConversationId: '',
+      windowMode: 'bound',
+      requestedAtMs: 1_700_000_000_000,
+      revision: 1,
+      reason: 'busy',
+    },
+  ];
+  const titles = {
+    [SECRET_CONV_THIS]: 'Control Main',
+    [SECRET_CONV_OTHER]: 'Planner Codex',
+    [SECRET_CONV_REMOTE]: 'Remote Judge',
+  };
+
+  // 1. TeamOffice
+  const officeMounted = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamOffice, p)),
+    {
+      agents,
+      blocked: new Set(),
+      subscriptions: subMap,
+      channelAccountAvatars: {},
+      hostRuntimes,
+      pendingRebinds,
+      thisWindow: { convId: SECRET_CONV_THIS, source: 'host', identifiedAt: 1 },
+      localNodeId: NODE_CENTER,
+      localHostId: 'antigravity',
+      centerNodeId: NODE_CENTER,
+      centerHostId: 'antigravity',
+      controlOnline: true,
+      isThinClient: false,
+      conversationTitles: titles,
+      onInspect: () => {},
+      onQueue: () => {},
+      onOpenRoleDetail: () => {},
+      onOpenBindDialog: () => {},
+    }
+  );
+
+  // Check all 7 desks (>6 requires clicking showAll)
+  const expandBtn = officeMounted.findAll((el) => el.tag === 'button' && officeMounted.textOf(el).includes('再看'))[0];
+  assert.ok(expandBtn, 'Expected expand button when desks > 6');
+  officeMounted.clickElement(expandBtn);
+
+  const deskById = (id) =>
+    officeMounted.findAll((el) => el.tag === 'button' && el.props?.['data-desk'] === id)[0];
+
+  const ctrlDesk = deskById('sub:ctrl');
+  const planDesk = deskById('sub:plan');
+  const judgeDesk = deskById('sub:judge');
+  const ephemDesk = deskById('w-ephem');
+  const unboundDesk = deskById('w-unbound');
+  const offlineDesk = deskById('w-offline');
+  const disabledDesk = deskById('w-disabled');
+
+  assert.equal(ctrlDesk.props['data-this-window'], 'true');
+  assert.ok(officeMounted.findAll((el) => el.props?.['data-window-binding'] === 'this', ctrlDesk).length === 1);
+  assert.ok(officeMounted.findAll((el) => el.props?.['data-host-source'] === 'bound', ctrlDesk).length === 1);
+
+  assert.equal(planDesk.props['data-this-window'], undefined);
+  assert.ok(officeMounted.findAll((el) => el.props?.['data-window-binding'] === 'other', planDesk).length === 1);
+  assert.ok(officeMounted.findAll((el) => el.props?.['data-pending-rebind'] === '待生效 -> codex', planDesk).length === 1);
+
+  assert.ok(officeMounted.findAll((el) => el.props?.['data-window-binding'] === 'remote', judgeDesk).length === 1);
+  assert.ok(officeMounted.findAll((el) => el.props?.['data-host-source'] === 'bound', judgeDesk).length === 1);
+
+  // Ephemeral negative checks: must NOT mark this-window or other, and default Center must use border-dashed
+  assert.equal(ephemDesk.props['data-this-window'], undefined);
+  assert.ok(officeMounted.findAll((el) => el.props?.['data-window-binding'] === 'ephemeral', ephemDesk).length === 1);
+  assert.equal(officeMounted.findAll((el) => el.props?.['data-window-binding'] === 'this' || el.props?.['data-window-binding'] === 'other', ephemDesk).length, 0);
+  const ephemHost = officeMounted.findAll((el) => el.props?.['data-host-source'] === 'center-default', ephemDesk)[0];
+  assert.ok(ephemHost && String(ephemHost.props.className).includes('border-dashed'), 'center-default host must use border-dashed');
+
+  // Bound & explicit hosts must NOT have border-dashed
+  const unboundHost = officeMounted.findAll((el) => el.props?.['data-host-source'] === 'explicit', unboundDesk)[0];
+  assert.ok(unboundHost && !String(unboundHost.props.className).includes('border-dashed'), 'explicit host must be solid');
+  assert.equal(officeMounted.textOf(unboundDesk).match(/待绑定/g)?.length, 1, 'unbound desk must not repeat 待绑定');
+
+  // Offline host preserves data-target-host and data-target-offline
+  const offlineHost = officeMounted.findAll((el) => el.props?.['data-target-host'] === 'offline-cli', offlineDesk)[0];
+  assert.equal(offlineHost?.props['data-target-offline'], 'true');
+
+  // Disabled desk preserves 已停用
+  assert.ok(officeMounted.textOf(disabledDesk).includes('已停用'));
+
+  // Ordering inside nameplate: window tag precedes runtime status, and responsive @container/plate is present
+  const ctrlPlate = officeMounted.findAll((el) => String(el.props?.className || '').includes('@container/plate'), ctrlDesk)[0];
+  assert.ok(ctrlPlate, 'Nameplate must declare @container/plate for narrow-card responsiveness');
+  const ctrlStateText = officeMounted.textOf(officeMounted.findAll((el) => String(el.props?.className || '').includes('gtd-office-state'), ctrlDesk)[0]);
+  assert.ok(ctrlStateText.indexOf('本窗') < ctrlStateText.indexOf('空闲'), `Expected 本窗 before 空闲, got "${ctrlStateText}"`);
+
+  assertNoSecretOrMiddleDot(officeMounted.textOf(), 'TeamOffice text');
+  for (const d of [ctrlDesk, planDesk, judgeDesk, ephemDesk, unboundDesk, offlineDesk, disabledDesk]) {
+    assertNoSecretOrMiddleDot(String(d.props['aria-label'] || ''), 'TeamOffice aria-label');
+  }
+  officeMounted.unmount();
+
+  // 2. TeamSheet
+  const teamMounted = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamSheet, p)),
+    {
+      open: true,
+      onOpenChange: () => {},
+      subscriptions: subs,
+      bindingWait: null,
+      thisWindow: { convId: SECRET_CONV_THIS, source: 'host', identifiedAt: 1 },
+      thisWindowHasRole: true,
+      conversationTitles: titles,
+      hostRuntimes,
+      pendingRebinds,
+      centerNodeId: NODE_CENTER,
+      centerHostId: 'antigravity',
+      localNodeId: NODE_CENTER,
+      localHostId: 'antigravity',
+      controlOnline: true,
+      isThinClient: false,
+      onBindThisWindow: () => {},
+      onOpenBindDialog: () => {},
+      onOpenRoleDetail: () => {},
+      onOpenCreateCustom: () => {},
+    }
+  );
+  const teamText = teamMounted.textOf();
+  for (const tag of ['this', 'other', 'remote', 'ephemeral', 'unbound']) {
+    assert.ok(teamMounted.findAll((el) => el.props?.['data-window-binding'] === tag).length >= 1, `TeamSheet missing ${tag} window tag`);
+  }
+  assert.ok(teamMounted.findAll((el) => el.props?.['data-host-source'] === 'bound').length >= 1);
+  assert.ok(teamMounted.findAll((el) => el.props?.['data-target-offline'] === 'true').length >= 1);
+  assertNoSecretOrMiddleDot(teamText, 'TeamSheet');
+  teamMounted.unmount();
+
+  // 3. RoleDetailSheet on WorkerPool
+  const detailMounted = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleDetailSheet, p)),
+    {
+      sub: subs[4],
+      repos: ['acme/app'],
+      occupancies: [],
+      conversationTitles: titles,
+      bindingWait: null,
+      hostInfo: { id: 'antigravity', name: 'Antigravity' },
+      centerNodeId: NODE_CENTER,
+      centerHostId: 'antigravity',
+      localNodeId: NODE_CENTER,
+      controlOnline: true,
+      isThinClient: false,
+      hostRuntimes,
+      pendingRebinds: [],
+      thisWindowConvId: SECRET_CONV_THIS,
+      activeTab: 'overview',
+      onTabChange: () => {},
+      onClose: () => {},
+      onOpenBindDialog: () => {},
+      onUnbind: () => {},
+      onOpenHumanChannel: () => {},
+      onSaveSub: async () => {},
+      onDeleteSub: async () => {},
+    }
+  );
+  const detailText = detailMounted.textOf();
+  assert.ok(detailMounted.findAll((el) => el.props?.['data-window-binding'] === 'ephemeral').length >= 1);
+  assert.ok(detailMounted.findAll((el) => el.props?.['data-window-binding'] === 'unbound').length >= 1);
+  assert.ok(detailMounted.findAll((el) => el.props?.['data-host-source'] === 'center-default').length >= 1);
+  assert.ok(detailMounted.findAll((el) => el.props?.['data-host-source'] === 'explicit').length >= 1);
+  assert.ok(detailText.includes('已停用'), 'RoleDetailSheet must mark disabled pool member as 已停用');
+  assertNoSecretOrMiddleDot(detailText, 'RoleDetailSheet');
+  detailMounted.unmount();
+});
+
+function assertNoFullIdAnywhere(mounted, fullId, label) {
+  const visible = mounted.textOf();
+  assert.equal(visible.includes(fullId), false, `${label} visible text leaked full conversationId "${fullId}": ${visible}`);
+  assert.equal(visible.includes(MIDDLE_DOT), false, `${label} must not contain U+00B7`);
+  const allNodes = mounted.findAll(() => true);
+  for (const node of allNodes) {
+    for (const attr of ['aria-label', 'aria-description', 'title']) {
+      const val = node.props?.[attr];
+      if (typeof val === 'string') {
+        assert.equal(val.includes(fullId), false, `${label} ${attr} leaked full conversationId "${fullId}": ${val}`);
+        assert.equal(val.includes(MIDDLE_DOT), false, `${label} ${attr} must not contain U+00B7`);
+      }
+    }
+  }
+}
+
+test('Issue #380 regression: fixed per-role RoleDetailSheet and TeamOffice/DeskMoreMenu redact titles containing full ID and short IDs <= 8 chars', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-role-binding-redact-' });
+  const ui = await harness.loadBundle({
+    entryCode: `
+      export { TooltipProvider } from '@/components/ui/tooltip';
+      export { TeamOffice } from '@/components/TeamOffice';
+      export { RoleDetailSheet } from '@/components/RoleDetailSheet';
+    `,
+  });
+
+  const LEAK_CONV_ID = 'synthetic-conv-1234567890';
+  const SHORT_CONV_ID = 'cid-123';
+  const SHORT_NAMED_ID = 'cid-456';
+  const THIS_LEAK_ID = 'this-conv-9876543210';
+
+  const makePerRoleProps = (sub, titles, thisWindowConvId = 'conv-other-host-window') => ({
+    sub,
+    repos: ['acme/app'],
+    occupancies: [],
+    conversationTitles: titles,
+    bindingWait: null,
+    hostInfo: { id: 'antigravity', name: 'Antigravity' },
+    centerNodeId: NODE_CENTER,
+    centerHostId: 'antigravity',
+    localNodeId: NODE_CENTER,
+    controlOnline: true,
+    isThinClient: false,
+    hostRuntimes: makeHostRuntimes(),
+    pendingRebinds: [],
+    thisWindowConvId,
+    activeTab: 'overview',
+    onTabChange: () => {},
+    onClose: () => {},
+    onOpenBindDialog: () => {},
+    onUnbind: async () => {},
+    onOpenHumanChannel: () => {},
+    onSaveSub: async () => {},
+    onDeleteSub: async () => {},
+  });
+
+  // 1. RoleDetailSheet on fixed per-role with title containing full conversationId
+  const leakSub = makeSub({
+    id: 'sub:plan-leak',
+    name: 'Planner',
+    unit: 'Planner',
+    role: 'planner',
+    routeMode: 'per-role',
+    windowBound: true,
+    conversationId: LEAK_CONV_ID,
+    boundNodeId: NODE_CENTER,
+    boundHostId: 'codex',
+  });
+  const leakTitles = { [LEAK_CONV_ID]: `Planner ${LEAK_CONV_ID}` };
+
+  const detailLeak = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleDetailSheet, p)),
+    makePerRoleProps(leakSub, leakTitles)
+  );
+  const leakText = detailLeak.textOf();
+  assert.match(leakText, /已绑定至 codex \| 窗口 syntheti，请先手动解绑/);
+  assert.ok(leakText.includes('syntheti'));
+  assertNoFullIdAnywhere(detailLeak, LEAK_CONV_ID, 'RoleDetailSheet(leaking-title)');
+
+  // Unbind protection & dialog stay intact without leaking
+  const replaceLeakBtn = detailLeak.findAll((el) => el.tag === 'button' && /^(绑定|更换)$/.test(detailLeak.textOf(el)))[0];
+  assert.equal(Boolean(replaceLeakBtn?.props?.disabled), true, 'Bound per-role replace button must stay disabled');
+  const unbindLeakBtn = detailLeak.findAll((el) => el.tag === 'button' && /^解除$/.test(detailLeak.textOf(el)))[0];
+  assert.ok(unbindLeakBtn, 'Expected unbind button in RoleDetailSheet');
+  detailLeak.clickElement(unbindLeakBtn);
+  assertNoFullIdAnywhere(detailLeak, LEAK_CONV_ID, 'RoleDetailSheet(leaking-title-unbind-dialog)');
+  assert.ok(detailLeak.textOf().includes('codex | 窗口 syntheti'));
+  detailLeak.unmount();
+
+  // 2. RoleDetailSheet on fixed per-role with short ID (<= 8 chars) and NO title
+  const shortSub = makeSub({
+    id: 'sub:plan-short',
+    name: 'Planner',
+    unit: 'Planner',
+    role: 'planner',
+    routeMode: 'per-role',
+    windowBound: true,
+    conversationId: SHORT_CONV_ID,
+    boundNodeId: NODE_CENTER,
+    boundHostId: 'codex',
+  });
+  const detailShort = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleDetailSheet, p)),
+    makePerRoleProps(shortSub, {})
+  );
+  const shortText = detailShort.textOf();
+  assert.match(shortText, /已绑定至 codex \| 固定窗口，请先手动解绑/);
+  assertNoFullIdAnywhere(detailShort, SHORT_CONV_ID, 'RoleDetailSheet(short-id-no-title)');
+
+  const replaceShortBtn = detailShort.findAll((el) => el.tag === 'button' && /^(绑定|更换)$/.test(detailShort.textOf(el)))[0];
+  assert.equal(Boolean(replaceShortBtn?.props?.disabled), true);
+  detailShort.clickElement(detailShort.findAll((el) => el.tag === 'button' && /^解除$/.test(detailShort.textOf(el)))[0]);
+  assertNoFullIdAnywhere(detailShort, SHORT_CONV_ID, 'RoleDetailSheet(short-id-unbind-dialog)');
+  assert.ok(detailShort.textOf().includes('codex | 固定窗口'));
+  detailShort.unmount();
+
+  // 3. RoleDetailSheet on fixed per-role with short ID (<= 8 chars) and normal title preserves normal title
+  const shortNamedSub = makeSub({
+    ...shortSub,
+    id: 'sub:plan-short-named',
+    conversationId: SHORT_NAMED_ID,
+  });
+  const detailShortNamed = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleDetailSheet, p)),
+    makePerRoleProps(shortNamedSub, { [SHORT_NAMED_ID]: 'Planner Main' })
+  );
+  assert.match(detailShortNamed.textOf(), /已绑定至 codex \| Planner Main，请先手动解绑/);
+  assertNoFullIdAnywhere(detailShortNamed, SHORT_NAMED_ID, 'RoleDetailSheet(short-id-normal-title)');
+  detailShortNamed.unmount();
+
+  // 4. TeamOffice + DeskMoreMenu covering !isThisWindow (leaking title & short ID) AND isThisWindow (leaking title & short ID)
+  const ctrlThisLeak = makeSub({
+    id: 'sub:ctrl-this-leak',
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    routeMode: 'per-role',
+    windowBound: true,
+    conversationId: THIS_LEAK_ID,
+    boundNodeId: NODE_CENTER,
+    boundHostId: 'antigravity',
+  });
+  const judgeShort = makeSub({
+    id: 'sub:judge-short',
+    name: 'Judge',
+    unit: 'Judge',
+    role: 'judge',
+    routeMode: 'per-role',
+    windowBound: true,
+    conversationId: SHORT_CONV_ID,
+    boundNodeId: NODE_CENTER,
+    boundHostId: 'codex',
+  });
+
+  const officeMounted = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamOffice, p)),
+    {
+      agents: [ctrlThisLeak, leakSub, judgeShort].map((s) => makeAgent(s)),
+      blocked: new Set(),
+      subscriptions: new Map([
+        [ctrlThisLeak.id, ctrlThisLeak],
+        [leakSub.id, leakSub],
+        [judgeShort.id, judgeShort],
+      ]),
+      channelAccountAvatars: {},
+      hostRuntimes: makeHostRuntimes(),
+      pendingRebinds: [],
+      thisWindow: { convId: THIS_LEAK_ID, source: 'host', identifiedAt: 1 },
+      localNodeId: NODE_CENTER,
+      localHostId: 'antigravity',
+      centerNodeId: NODE_CENTER,
+      centerHostId: 'antigravity',
+      controlOnline: true,
+      isThinClient: false,
+      conversationTitles: {
+        ...leakTitles,
+        [THIS_LEAK_ID]: `Control ${THIS_LEAK_ID}`,
+      },
+      onInspect: () => {},
+      onQueue: () => {},
+      onOpenRoleDetail: () => {},
+      onOpenBindDialog: () => {},
+      onUnbind: async () => {},
+    }
+  );
+
+  // Open each station's menu trigger and inspect rendered menu + aria-labels
+  for (const roleName of ['Control', 'Planner', 'Judge']) {
+    const trigger = officeMounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === `${roleName} 操作菜单`
+    )[0];
+    assert.ok(trigger, `Expected DeskMoreMenu trigger for ${roleName}`);
+    officeMounted.clickElement(trigger);
+  }
+
+  const officeText = officeMounted.textOf();
+  assert.match(officeText, /窗口 this-con/);
+  assert.match(officeText, /已绑定至 codex \| 窗口 syntheti，请先解绑/);
+  assert.match(officeText, /已绑定至 codex \| 固定窗口，请先解绑/);
+  assertNoFullIdAnywhere(officeMounted, THIS_LEAK_ID, 'TeamOffice(this-window-leaking-title)');
+  assertNoFullIdAnywhere(officeMounted, LEAK_CONV_ID, 'TeamOffice(other-window-leaking-title)');
+  assertNoFullIdAnywhere(officeMounted, SHORT_CONV_ID, 'TeamOffice(other-window-short-id)');
+
+  // Clicking unbind in TeamOffice menu opens UnbindConfirmAlertDialog without leaking IDs
+  const unbindMenuBtns = officeMounted.findAll((el) => el.tag === 'button' && /^解除绑定$/.test(officeMounted.textOf(el)));
+  assert.equal(unbindMenuBtns.length, 2, 'Both bound other-window stations must expose 解除绑定');
+  officeMounted.clickElement(unbindMenuBtns[0]);
+  assertNoFullIdAnywhere(officeMounted, LEAK_CONV_ID, 'TeamOffice(unbind-dialog-leaking-title)');
+  officeMounted.unmount();
+
+  // 5. TeamOffice isThisWindow with short ID <= 8 and no title
+  const ctrlThisShort = makeSub({
+    ...ctrlThisLeak,
+    id: 'sub:ctrl-this-short',
+    conversationId: SHORT_CONV_ID,
+  });
+  const officeShortThis = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamOffice, p)),
+    {
+      agents: [makeAgent(ctrlThisShort)],
+      blocked: new Set(),
+      subscriptions: new Map([[ctrlThisShort.id, ctrlThisShort]]),
+      channelAccountAvatars: {},
+      hostRuntimes: makeHostRuntimes(),
+      pendingRebinds: [],
+      thisWindow: { convId: SHORT_CONV_ID, source: 'host', identifiedAt: 1 },
+      localNodeId: NODE_CENTER,
+      localHostId: 'antigravity',
+      centerNodeId: NODE_CENTER,
+      centerHostId: 'antigravity',
+      controlOnline: true,
+      isThinClient: false,
+      conversationTitles: {},
+      onInspect: () => {},
+      onQueue: () => {},
+      onOpenRoleDetail: () => {},
+      onOpenBindDialog: () => {},
+      onUnbind: async () => {},
+    }
+  );
+  const ctrlTrigger = officeShortThis.findAll(
+    (el) => el.tag === 'button' && el.props?.['aria-label'] === 'Control 操作菜单'
+  )[0];
+  officeShortThis.clickElement(ctrlTrigger);
+  assert.ok(officeShortThis.textOf().includes('固定窗口'));
+  assertNoFullIdAnywhere(officeShortThis, SHORT_CONV_ID, 'TeamOffice(this-window-short-id)');
+  officeShortThis.unmount();
+});
