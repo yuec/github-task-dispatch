@@ -67,6 +67,12 @@ export function SettingsDialog({
   callUiTool,
   onStateUpdated,
   onDisconnectNotice,
+  disconnecting,
+  disconnectError,
+  disconnectSuccessSeq,
+  onClearDisconnectError,
+  onDisconnectThinClient,
+  onPairingCompleted,
   onClose,
   onOpenFactoryInit,
   onDeleteRepo,
@@ -295,6 +301,12 @@ export function SettingsDialog({
               callUiTool={callUiTool}
               onStateUpdated={onStateUpdated}
               onDisconnectNotice={onDisconnectNotice}
+              disconnecting={disconnecting}
+              disconnectError={disconnectError}
+              disconnectSuccessSeq={disconnectSuccessSeq}
+              onClearDisconnectError={onClearDisconnectError}
+              onDisconnectThinClient={onDisconnectThinClient}
+              onPairingCompleted={onPairingCompleted}
             />
           </TabsContent>
         </Tabs>

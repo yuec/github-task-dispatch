@@ -185,6 +185,8 @@ function makeThinClientAppState(overrides = {}) {
     localNodeId: overrides.localNodeId ?? LOCAL_NODE_ID,
     centerNodeId: overrides.centerNodeId ?? CENTER_NODE_ID,
     activeScopeKey: overrides.activeScopeKey ?? alphaScope,
+    sessionRepo: overrides.sessionRepo ?? 'acme/alpha',
+    sessionScopeKey: overrides.sessionScopeKey ?? overrides.activeScopeKey ?? alphaScope,
     hostInfo: {
       id: 'antigravity',
       name: 'Antigravity',
@@ -229,6 +231,8 @@ function makeStandaloneAppState(overrides = {}) {
     offlineReason: '',
     centerNodeId: '',
     activeScopeKey: '',
+    sessionRepo: '',
+    sessionScopeKey: '',
     repos: [],
     subscriptions: [],
     controlClient: {
@@ -335,6 +339,8 @@ test('Slice C structural: extracted modules, shadcn/ui reuse, prop forwarding, l
     'DisconnectNoticeBanner must be placed below ControlStatusBanner and before <main> (outside showRepoWorkspace)'
   );
   assert.match(appSrc, /onPairSuccess|controlMode === 'thin-client' && .*connectionState === 'online'/);
+  assert.match(appSrc, /useThinClientDisconnect/);
+  assert.match(appSrc, /onDisconnectThinClient=/);
 });
 
 test('Slice C unit: affected-roles helper filters bound roles cleanly and sanitizes conversationId', async (t) => {
@@ -675,6 +681,26 @@ test('Slice C action & toast: calls ui_control_self_revoke (0 ui_save_config), e
   assert.equal(s4.notices.length, 0, 'PAIRING_CHANGED_CONCURRENTLY must NOT emit disconnect notice');
   assert.equal(s4.states.length, 1, 'PAIRING_CHANGED_CONCURRENTLY must still sync res.state');
   assert.equal(s4.states[0].centerNodeId, 'node:newcenter99990000');
+
+  // 5. Malformed / incomplete receipts must NEVER claim Center revoke or salt rotation; conflict code takes priority
+  for (const [label, malformedRes, expectedPattern] of [
+    ['missing centerRevoked', { ok: true, state: makeStandaloneAppState() }, /断开结果未确认/],
+    ['string "false" centerRevoked', { ok: true, centerRevoked: 'false', state: makeStandaloneAppState() }, /断开结果未确认/],
+    ['string "true" centerRevoked', { ok: true, centerRevoked: 'true', state: makeStandaloneAppState() }, /断开结果未确认/],
+    ['conflict without ok field', { code: 'PAIRING_CHANGED_CONCURRENTLY', state: newPairingState }, /PAIRING_CHANGED_CONCURRENTLY/],
+    ['conflict even with ok:true', { ok: true, code: 'PAIRING_CHANGED_CONCURRENTLY', state: newPairingState }, /PAIRING_CHANGED_CONCURRENTLY/],
+  ]) {
+    const sBad = await runDisconnectScenario({ response: malformedRes });
+    const txt = sBad.m.textOf();
+    assert.equal(
+      /已断开 Thin Client|已仅在本地断开|Center 侧此前已撤销|集群盐值已轮换/.test(txt),
+      false,
+      `${label} must NEVER show revoke success, local-only disconnect, or salt rotation`
+    );
+    assert.match(txt, expectedPattern, `${label} must show expected unconfirmed or conflict feedback`);
+    assert.equal(isDestructiveToastRendered(sBad.m), true, `${label} must render destructive toast`);
+    assert.equal(sBad.notices.length, 0, `${label} must NOT emit disconnect notice`);
+  }
 });
 
 test('Slice C App e2e: DisconnectNoticeBanner survives closeSettings() with 0 repos, warns on degrade, sanitizes secrets, and auto-clears on dismiss / re-pair / online refresh', async (t) => {
@@ -892,4 +918,402 @@ test('Slice C App e2e: DisconnectNoticeBanner survives closeSettings() with 0 re
     false,
     'External state refresh to thin-client online must auto-clear DisconnectNoticeBanner'
   );
+});
+
+test('Slice C unit: classifySelfRevokeResponse prioritizes conflict codes and rejects incomplete receipts', async (t) => {
+  const mod = await bundleUiModule(
+    t,
+    `export { classifySelfRevokeResponse } from '@/hooks/useThinClientDisconnect';`
+  );
+
+  assert.equal(mod.classifySelfRevokeResponse({ code: 'PAIRING_CHANGED_CONCURRENTLY', state: {} }).kind, 'conflict');
+  assert.equal(mod.classifySelfRevokeResponse({ ok: true, code: 'PAIRING_CHANGED_CONCURRENTLY', state: {} }).kind, 'conflict');
+  assert.equal(mod.classifySelfRevokeResponse({ ok: true, state: {} }).kind, 'unconfirmed');
+  assert.equal(mod.classifySelfRevokeResponse({ ok: true, centerRevoked: 'false', state: {} }).kind, 'unconfirmed');
+  assert.equal(mod.classifySelfRevokeResponse({ ok: true, centerRevoked: 'true', state: {} }).kind, 'unconfirmed');
+  assert.equal(mod.classifySelfRevokeResponse({ state: {} }).kind, 'unconfirmed');
+  assert.equal(mod.classifySelfRevokeResponse({ ok: false, error: 'boom' }).kind, 'error');
+  assert.equal(mod.classifySelfRevokeResponse({ ok: true, centerRevoked: false, revokeErrorCode: 'CONTROL_OFFLINE' }).kind, 'local_only');
+  assert.equal(mod.classifySelfRevokeResponse({ ok: true, centerRevoked: true, alreadyRevoked: false }).kind, 'revoked');
+});
+
+test('Slice C rework regression: async disconnect survives poll/close/tab-switch, prevents double-submit, preserves newer pairing, and surfaces cross-repo conflict outside dialog', async (t) => {
+  const ui = await bundleThinClientUiHarness(t);
+
+  const openConnectionTab = async (mounted) => {
+    const settingsBtn = mounted.findAll(
+      (n) => n.tag === 'button' && n.props?.['aria-label'] === '设置'
+    )[0];
+    assert.ok(settingsBtn, 'Expected Settings button');
+    mounted.clickElement(settingsBtn);
+    await waitForAppText(mounted, /连接与诊断/);
+    const connTab = findButtonByText(mounted, /连接与诊断/);
+    assert.ok(connTab, 'Expected 连接与诊断 tab trigger');
+    mounted.clickElement(connTab);
+    await flushUiTicks(mounted);
+  };
+
+  function deferred() {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  // Intercept 4s workspace poll interval so tests can deterministically trigger a poll winning the race
+  const realSetInterval = globalThis.setInterval;
+  let pollCallbacks = [];
+  globalThis.setInterval = (fn, ms, ...rest) => {
+    if (ms === 4000) {
+      pollCallbacks.push(fn);
+    }
+    return realSetInterval(fn, ms, ...rest);
+  };
+  t.after(() => {
+    globalThis.setInterval = realSetInterval;
+  });
+
+  // 1. Poll beats pending disconnect (standalone 0-repo state arrives first, closing SettingsDialog) ->
+  //    late centerRevoked=false & late affectedBoundCount=2 responses MUST STILL surface banner & toast
+  for (const raceCase of [
+    {
+      name: 'offline degrade after poll closed Settings',
+      response: (standalone) => ({
+        ok: true,
+        centerRevoked: false,
+        alreadyRevoked: false,
+        revokeErrorCode: 'CONTROL_OFFLINE',
+        warning: '无法连接 Center，已仅在本地断开。',
+        state: standalone,
+      }),
+      expectPattern: /CONTROL_OFFLINE/,
+      expectToastPattern: /已仅在本地断开，请前往 Center 手动撤销本设备/,
+      expectDestructive: true,
+    },
+    {
+      name: 'authoritative 2 roles after poll closed Settings',
+      response: (standalone) => ({
+        ok: true,
+        centerRevoked: true,
+        alreadyRevoked: false,
+        selfRevoke: {
+          status: 'revoked',
+          nodeId: LOCAL_NODE_ID,
+          revokedAt: Date.now(),
+          saltEpoch: 11,
+          reconciledDispatchCount: 0,
+          promotedRebindCount: 0,
+          affectedBoundCount: 2,
+          affectedRoles: [
+            { repo: 'acme/alpha', unit: 'Judge', role: 'judge' },
+            { repo: 'acme/beta', unit: 'Worker-A', role: 'worker', memberId: 'w-a' },
+          ],
+        },
+        state: standalone,
+      }),
+      expectPattern: /acme\/beta \/ Worker-A/,
+      expectToastPattern: /已断开 Thin Client 并从 Center 撤销/,
+      expectDestructive: false,
+    },
+  ]) {
+    pollCallbacks = [];
+    let currentState = makeThinClientAppState();
+    const standalone = makeStandaloneAppState({ repos: [], subscriptions: [], activeScopeKey: '' });
+    const pendingRevoke = deferred();
+    let selfRevokeCalls = 0;
+
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') return toolJson(currentState);
+      if (name === 'ui_action' && args?.action === 'ui_control_self_revoke') {
+        selfRevokeCalls += 1;
+        return toolJson(await pendingRevoke.promise);
+      }
+      return toolJson({ ok: true });
+    };
+
+    const m = ui.__mount(
+      () =>
+        ui.createElement(
+          ui.ToastProvider,
+          null,
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+        ),
+      {}
+    );
+    t.after(() => m.unmount());
+
+    await waitForAppText(m, /acme\/alpha/);
+    await openConnectionTab(m);
+    m.clickElement(findButtonByAriaLabel(m, '断开 Thin Client'));
+    m.clickElement(findButtonByText(m, /^确认断开$/));
+    await flushUiTicks(m);
+    assert.equal(selfRevokeCalls, 1, `${raceCase.name}: expected 1 in-flight self-revoke call`);
+
+    // Simulate 4s poll winning before ui_control_self_revoke resolves -> switches to standalone 0-repo & closes Settings
+    currentState = standalone;
+    assert.ok(pollCallbacks.length > 0, `${raceCase.name}: expected 4s poll callback`);
+    await pollCallbacks[pollCallbacks.length - 1]();
+    await flushUiTicks(m);
+    assert.equal(/设置中心/.test(m.textOf()), false, `${raceCase.name}: Settings must auto-close on scope change`);
+
+    // Now resolve the pending disconnect -> banner + toast must still appear
+    pendingRevoke.resolve(raceCase.response(standalone));
+    const afterText = await waitForAppText(m, raceCase.expectPattern);
+    assert.match(afterText, raceCase.expectPattern, `${raceCase.name}: banner must appear`);
+    assert.match(afterText, raceCase.expectToastPattern, `${raceCase.name}: toast must appear`);
+    assert.equal(isDestructiveToastRendered(m), raceCase.expectDestructive);
+    m.unmount();
+  }
+
+  // 2. Esc/close + reopen double-submit mutex & tab switch unmount survival (consumed exactly once)
+  {
+    let currentState = makeThinClientAppState();
+    const standalone = makeStandaloneAppState({ repos: [], subscriptions: [], activeScopeKey: '' });
+    const pendingRevoke = deferred();
+    let selfRevokeCalls = 0;
+
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') return toolJson(currentState);
+      if (name === 'ui_action' && args?.action === 'ui_control_self_revoke') {
+        selfRevokeCalls += 1;
+        return toolJson(await pendingRevoke.promise);
+      }
+      return toolJson({ ok: true });
+    };
+
+    const m = ui.__mount(
+      () =>
+        ui.createElement(
+          ui.ToastProvider,
+          null,
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+        ),
+      {}
+    );
+    t.after(() => m.unmount());
+
+    await waitForAppText(m, /acme\/alpha/);
+    await openConnectionTab(m);
+    m.clickElement(findButtonByAriaLabel(m, '断开 Thin Client'));
+    m.clickElement(findButtonByText(m, /^确认断开$/));
+    await flushUiTicks(m);
+    assert.equal(selfRevokeCalls, 1);
+
+    // Switch to another tab inside SettingsDialog (unmounts ControlConnectionTab)
+    m.clickElement(findButtonByText(m, /常规与仓库/));
+    await flushUiTicks(m);
+    // Switch back -> disconnect button must stay disabled with spinner, preventing duplicate submit
+    m.clickElement(findButtonByText(m, /连接与诊断/));
+    await flushUiTicks(m);
+    const disBtnWhileInFlight = findButtonByAriaLabel(m, '断开 Thin Client');
+    assert.equal(Boolean(disBtnWhileInFlight?.props?.disabled), true, 'Reopened tab must keep disconnect disabled while in-flight');
+    m.clickElement(disBtnWhileInFlight);
+    await flushUiTicks(m);
+    assert.equal(selfRevokeCalls, 1, 'Duplicate click while in-flight must not invoke a second self-revoke');
+
+    // Close SettingsDialog (simulate Esc/close button via Dialog Close -> onOpenChange(false))
+    const closeDialogBtn = m.findAll(
+      (n) => n.tag === 'button' && n.props?.['data-stub-close'] === '1'
+    )[0];
+    assert.ok(closeDialogBtn, 'Expected SettingsDialog Close button');
+    m.clickElement(closeDialogBtn);
+    await flushUiTicks(m);
+    assert.equal(/设置中心/.test(m.textOf()), false, 'SettingsDialog must close on Close/Esc');
+
+    // Reopen SettingsDialog while still in-flight -> still locked
+    await openConnectionTab(m);
+    assert.equal(Boolean(findButtonByAriaLabel(m, '断开 Thin Client')?.props?.disabled), true);
+
+    // Switch tab again so ControlConnectionTab is unmounted when response finally resolves
+    m.clickElement(findButtonByText(m, /常规与仓库/));
+    await flushUiTicks(m);
+    currentState = standalone;
+    pendingRevoke.resolve({
+      ok: true,
+      centerRevoked: true,
+      alreadyRevoked: false,
+      selfRevoke: {
+        status: 'revoked',
+        nodeId: LOCAL_NODE_ID,
+        revokedAt: Date.now(),
+        saltEpoch: 12,
+        reconciledDispatchCount: 0,
+        promotedRebindCount: 0,
+        affectedBoundCount: 2,
+        affectedRoles: [
+          { repo: 'acme/alpha', unit: 'Judge', role: 'judge' },
+          { repo: 'acme/beta', unit: 'Worker-A', role: 'worker', memberId: 'w-a' },
+        ],
+      },
+      state: standalone,
+    });
+    const resolvedTxt = await waitForAppText(m, /acme\/beta \/ Worker-A/);
+    assert.match(resolvedTxt, /已断开 Thin Client 并从 Center 撤销/);
+    assert.equal(selfRevokeCalls, 1, 'Result must be consumed once from single request');
+    m.unmount();
+  }
+
+  // 3. Stale disconnect response MUST NOT overwrite a subsequent new pairing
+  {
+    pollCallbacks = [];
+    const betaScope = 'github.com|default|acme/beta';
+    const newCenterState = makeThinClientAppState({
+      centerNodeId: 'node:newcenter88887777',
+      activeScopeKey: betaScope,
+      sessionRepo: 'acme/beta',
+      sessionScopeKey: betaScope,
+      repos: [makeRepo('acme/beta', betaScope)],
+      subscriptions: [
+        {
+          ...makeSub({
+            id: 'sub:beta:worker',
+            repo: 'acme/beta',
+            unit: 'Worker-A',
+            role: 'worker',
+            routeMode: 'per-role',
+            boundNodeId: LOCAL_NODE_ID,
+            nodeId: LOCAL_NODE_ID,
+          }),
+          scopeKey: betaScope,
+        },
+      ],
+      controlClient: {
+        discoveryMode: 'manual',
+        manualUrl: 'https://192.168.1.99:49889',
+        expectedPubKeyFp: 'e'.repeat(64),
+        registryUrl: '',
+      },
+    });
+    let currentState = makeThinClientAppState();
+    const standalone = makeStandaloneAppState({ repos: [], subscriptions: [], activeScopeKey: '' });
+    const pendingRevoke = deferred();
+
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') return toolJson(currentState);
+      if (name === 'ui_action' && args?.action === 'ui_control_self_revoke') {
+        return toolJson(await pendingRevoke.promise);
+      }
+      return toolJson({ ok: true });
+    };
+
+    const m = ui.__mount(
+      () =>
+        ui.createElement(
+          ui.ToastProvider,
+          null,
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+        ),
+      {}
+    );
+    t.after(() => m.unmount());
+
+    await waitForAppText(m, /acme\/alpha/);
+    await openConnectionTab(m);
+    m.clickElement(findButtonByAriaLabel(m, '断开 Thin Client'));
+    m.clickElement(findButtonByText(m, /^确认断开$/));
+    await flushUiTicks(m);
+
+    // Poll delivers a newer active thin-client pairing (Repo B / Center B) while disconnect is still in-flight
+    currentState = newCenterState;
+    assert.ok(pollCallbacks.length > 0);
+    await pollCallbacks[pollCallbacks.length - 1]();
+    await waitForAppText(m, /acme\/beta/);
+
+    // Now the stale self-revoke resolves with standalone -> MUST NOT overwrite Center B or show disconnect toast/banner
+    pendingRevoke.resolve({
+      ok: true,
+      centerRevoked: true,
+      alreadyRevoked: false,
+      selfRevoke: {
+        status: 'revoked',
+        nodeId: LOCAL_NODE_ID,
+        revokedAt: Date.now(),
+        saltEpoch: 14,
+        affectedBoundCount: 1,
+        affectedRoles: [{ repo: 'acme/alpha', unit: 'Judge', role: 'judge' }],
+      },
+      state: standalone,
+    });
+    await flushUiTicks(m, 40);
+    const txt = m.textOf();
+    assert.match(txt, /acme\/beta/, 'Stale disconnect response must not overwrite newer Repo B pairing');
+    assert.equal(/已断开 Thin Client|Center 侧仍有/.test(txt), false, 'Stale disconnect must not emit toast or banner over new pairing');
+    m.unmount();
+  }
+
+  // 4. Cross-repo PAIRING_CHANGED_CONCURRENTLY (A -> B scope switch closes Settings) keeps B AND shows visible error + code outside dialog
+  {
+    const betaScope = 'github.com|default|acme/beta';
+    let currentState = makeThinClientAppState();
+    const repoBState = makeThinClientAppState({
+      centerNodeId: 'node:newcenter99990000',
+      activeScopeKey: betaScope,
+      sessionRepo: 'acme/beta',
+      sessionScopeKey: betaScope,
+      repos: [makeRepo('acme/beta', betaScope)],
+      subscriptions: [
+        {
+          ...makeSub({
+            id: 'sub:beta:worker',
+            repo: 'acme/beta',
+            unit: 'Worker-A',
+            role: 'worker',
+            routeMode: 'per-role',
+            boundNodeId: LOCAL_NODE_ID,
+            nodeId: LOCAL_NODE_ID,
+          }),
+          scopeKey: betaScope,
+        },
+      ],
+      controlClient: {
+        discoveryMode: 'manual',
+        manualUrl: 'https://192.168.1.99:49889',
+        expectedPubKeyFp: 'f'.repeat(64),
+        registryUrl: '',
+      },
+    });
+
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') return toolJson(currentState);
+      if (name === 'ui_action' && args?.action === 'ui_control_self_revoke') {
+        currentState = repoBState;
+        return toolJson({
+          ok: false,
+          code: 'PAIRING_CHANGED_CONCURRENTLY',
+          error: '配对配置在断开期间已并发变更，已保留新配置。',
+          state: repoBState,
+        });
+      }
+      return toolJson({ ok: true });
+    };
+
+    const m = ui.__mount(
+      () =>
+        ui.createElement(
+          ui.ToastProvider,
+          null,
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+        ),
+      {}
+    );
+    t.after(() => m.unmount());
+
+    await waitForAppText(m, /acme\/alpha/);
+    await openConnectionTab(m);
+    m.clickElement(findButtonByAriaLabel(m, '断开 Thin Client'));
+    m.clickElement(findButtonByText(m, /^确认断开$/));
+    const afterConflictTxt = await waitForAppText(m, /PAIRING_CHANGED_CONCURRENTLY/);
+
+    assert.equal(/设置中心/.test(afterConflictTxt), false, 'Scope change A -> B closes SettingsDialog');
+    assert.match(afterConflictTxt, /acme\/beta/, 'Repo B must be preserved');
+    assert.match(afterConflictTxt, /配对配置在断开期间已并发变更/, 'Conflict error text must be visible outside closed dialog');
+    assert.match(afterConflictTxt, /PAIRING_CHANGED_CONCURRENTLY/, 'Conflict error code must be visible outside closed dialog');
+    assert.equal(/已断开 Thin Client|已仅在本地断开/.test(afterConflictTxt), false);
+    assert.equal(isDestructiveToastRendered(m), true, 'Conflict error must render destructive toast outside dialog');
+    assert.equal(/Center 侧仍有/.test(afterConflictTxt), false, 'Conflict must not render disconnect notice banner');
+    m.unmount();
+  }
 });

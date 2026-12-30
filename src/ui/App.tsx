@@ -56,6 +56,7 @@ import { useWindowHandshake } from '@/hooks/useWindowHandshake';
 import { useRepoOperations } from '@/hooks/useRepoOperations';
 import { useRoleManager } from '@/hooks/useRoleManager';
 import { useTaskInspector } from '@/hooks/useTaskInspector';
+import { useThinClientDisconnect } from '@/hooks/useThinClientDisconnect';
 import {
   deriveScopedWorkspaceSlice,
   hasMatchingWorkspaceScope,
@@ -391,6 +392,8 @@ export function App() {
     },
     [closeSettings]
   );
+
+  const thinClientDisconnect = useThinClientDisconnect({ stateRef, callUiTool, onStateUpdated: applyNextState, onDisconnectNotice: handleDisconnectNotice, toast });
 
   React.useEffect(() => {
     if (state?.controlMode === 'thin-client' && state?.connectionState === 'online') setDisconnectNotice(null);
@@ -924,6 +927,8 @@ export function App() {
         callUiTool={callUiTool}
         onStateUpdated={applyNextState}
         onDisconnectNotice={handleDisconnectNotice}
+        disconnecting={thinClientDisconnect.disconnecting} disconnectError={thinClientDisconnect.disconnectError} disconnectSuccessSeq={thinClientDisconnect.disconnectSuccessSeq}
+        onClearDisconnectError={thinClientDisconnect.clearDisconnectError} onDisconnectThinClient={thinClientDisconnect.executeDisconnect} onPairingCompleted={thinClientDisconnect.markPairingChanged}
         onClose={closeSettings}
         onOpenFactoryInit={(repo) => setFactoryInitRepo(repo)}
         onDeleteRepo={repoOps.handleDeleteRepo}

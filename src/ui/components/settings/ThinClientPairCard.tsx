@@ -2,11 +2,12 @@ import * as React from 'react';
 import { AlertTriangle, Eye, EyeOff, Link2, Pencil, RefreshCw, Unplug, X } from 'lucide-react';
 import type { AppState, SubscriptionConfig } from '@/types';
 import type { DisconnectNoticeState } from '@/components/DisconnectNoticeBanner';
-import { isControlRevokedOfflineReason } from '../ControlStatusBanner';
 import {
-  type AffectedBoundRoleSummary,
-  collectAffectedRolesForNode,
-} from './affected-roles';
+  type ThinClientDisconnectOutcome,
+  useThinClientDisconnect,
+} from '@/hooks/useThinClientDisconnect';
+import { isControlRevokedOfflineReason } from '../ControlStatusBanner';
+import { collectAffectedRolesForNode } from './affected-roles';
 import { ThinClientDisconnectDialog } from './ThinClientDisconnectDialog';
 import {
   MAX_PAIRING_CODE_BYTES,
@@ -74,6 +75,11 @@ export interface ThinClientPairCardProps {
   onPairSuccess: (res: any) => Promise<void>;
   onDisconnectSuccess: () => void;
   onDisconnectNotice?: (notice: DisconnectNoticeState | null) => void;
+  disconnecting?: boolean;
+  disconnectError?: string;
+  disconnectSuccessSeq?: number;
+  onClearDisconnectError?: () => void;
+  onDisconnectThinClient?: () => Promise<ThinClientDisconnectOutcome>;
   formatControlFailureMessage: (res: any, fallback: string) => string;
   sanitizeMessageSecret: (msg: string, secret: string) => string;
   formatShortFp: (fp?: string) => string;
@@ -100,6 +106,11 @@ export function ThinClientPairCard({
   onPairSuccess,
   onDisconnectSuccess,
   onDisconnectNotice,
+  disconnecting: controlledDisconnecting,
+  disconnectError: controlledDisconnectError,
+  disconnectSuccessSeq = 0,
+  onClearDisconnectError,
+  onDisconnectThinClient,
   formatControlFailureMessage,
   sanitizeMessageSecret,
   formatShortFp,
@@ -111,7 +122,6 @@ export function ThinClientPairCard({
   const [editingPairCode, setEditingPairCode] = React.useState(false);
   const [pairing, setPairing] = React.useState(false);
   const [resuming, setResuming] = React.useState(false);
-  const [disconnecting, setDisconnecting] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState('');
   const [pendingResume, setPendingResume] = React.useState<PendingPairResume | null>(null);
   const [missingReposConfirm, setMissingReposConfirm] = React.useState<MissingReposConfirmation | null>(
@@ -124,6 +134,31 @@ export function ThinClientPairCard({
   const prevIsThinClientRef = React.useRef(isThinClient);
   const isRevokedOffline = isControlRevokedOfflineReason(offlineReason);
   const prevRevokedOfflineRef = React.useRef(isRevokedOffline);
+  const fallbackStateRef = React.useRef<AppState | null>(null);
+  fallbackStateRef.current = {
+    controlMode: isThinClient ? 'thin-client' : 'control',
+    connectionState: isOffline ? 'control_offline' : 'online',
+    centerNodeId,
+    config: { controlClient: { expectedPubKeyFp } },
+  } as AppState;
+  const localDisconnect = useThinClientDisconnect({
+    stateRef: fallbackStateRef,
+    callUiTool,
+    onStateUpdated,
+    onDisconnectSuccess,
+    onDisconnectNotice,
+    toast,
+  });
+  const disconnecting = onDisconnectThinClient
+    ? Boolean(controlledDisconnecting)
+    : localDisconnect.disconnecting;
+  const effectiveDisconnectError = onDisconnectThinClient
+    ? String(controlledDisconnectError || '')
+    : localDisconnect.disconnectError;
+  const clearEffectiveDisconnectError = onDisconnectThinClient
+    ? onClearDisconnectError
+    : localDisconnect.clearDisconnectError;
+  const displayedError = errorMsg || effectiveDisconnectError;
   const previewAffectedRoles = React.useMemo(
     () => collectAffectedRolesForNode(subscriptions, localNodeId),
     [subscriptions, localNodeId]
@@ -138,11 +173,23 @@ export function ThinClientPairCard({
       setShowPairingCode(false);
       setEditingPairCode(false);
       setErrorMsg('');
+      clearEffectiveDisconnectError?.();
       setPendingResume(null);
       setMissingReposConfirm(null);
       setDisconnectOpen(false);
     }
-  }, [open]);
+  }, [open, clearEffectiveDisconnectError]);
+
+  React.useEffect(() => {
+    if (disconnectSuccessSeq > 0) {
+      setDisconnectOpen(false);
+      setEditingPairCode(false);
+      setPairingCode('');
+      setShowPairingCode(false);
+      setPendingResume(null);
+      setMissingReposConfirm(null);
+    }
+  }, [disconnectSuccessSeq]);
 
   React.useEffect(() => {
     const prev = prevIsThinClientRef.current;
@@ -233,6 +280,8 @@ export function ThinClientPairCard({
       setShowPairingCode(false);
       setEditingPairCode(false);
       setErrorMsg('');
+      clearEffectiveDisconnectError?.();
+      localDisconnect.markPairingChanged();
       setPendingResume(null);
       setMissingReposConfirm(null);
       await onPairSuccess(res);
@@ -273,7 +322,8 @@ export function ThinClientPairCard({
 
   const handlePairSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canEditLocal || inFlightRef.current) return;
+    if (!canEditLocal || inFlightRef.current || disconnecting) return;
+    clearEffectiveDisconnectError?.();
     const trimmed = pairingCode.trim();
     const localDiag = diagnosePairingCodeInput(trimmed, showPairingCode);
     if (localDiag) {
@@ -304,7 +354,8 @@ export function ThinClientPairCard({
   };
 
   const handleResumePair = async () => {
-    if (!canEditLocal || !pendingResume || inFlightRef.current) return;
+    if (!canEditLocal || !pendingResume || inFlightRef.current || disconnecting) return;
+    clearEffectiveDisconnectError?.();
     const target = pendingResume;
     inFlightRef.current = true;
     setResuming(true);
@@ -334,7 +385,8 @@ export function ThinClientPairCard({
   };
 
   const handleConfirmMissingRepos = async () => {
-    if (!missingReposConfirm || inFlightRef.current) return;
+    if (!missingReposConfirm || inFlightRef.current || disconnecting) return;
+    clearEffectiveDisconnectError?.();
     inFlightRef.current = true;
     setConfirmingMissingRepos(true);
     setMissingReposConfirm((prev) => (prev ? { ...prev, confirmError: '' } : null));
@@ -351,6 +403,8 @@ export function ThinClientPairCard({
         setShowPairingCode(false);
         setEditingPairCode(false);
         setErrorMsg('');
+        clearEffectiveDisconnectError?.();
+        localDisconnect.markPairingChanged();
         setPendingResume(null);
         setMissingReposConfirm(null);
         await onPairSuccess(res);
@@ -374,107 +428,29 @@ export function ThinClientPairCard({
     }
   };
 
+  // Disconnect request (ui_control_self_revoke), mutex, and classification live in useThinClientDisconnect.
   const handleDisconnectThinClient = async () => {
-    if (!canEditLocal || !isThinClient || inFlightRef.current) return;
-    inFlightRef.current = true;
-    setDisconnecting(true);
+    if (!canEditLocal || !isThinClient || disconnecting || inFlightRef.current) return;
+    setDisconnectOpen(false);
     setErrorMsg('');
-    try {
-      const res = await callUiTool('ui_control_self_revoke', {});
-      if (!mountedRef.current) return;
-      if (res?.state) onStateUpdated(res.state);
-      if (res?.ok === false) {
-        setErrorMsg(formatControlFailureMessage(res, '断开 Thin Client 失败'));
-        return;
-      }
-      setDisconnectOpen(false);
+    clearEffectiveDisconnectError?.();
+    const outcome = onDisconnectThinClient
+      ? await onDisconnectThinClient()
+      : await localDisconnect.executeDisconnect();
+    if (!mountedRef.current) return;
+    if (outcome === 'revoked' || outcome === 'local_only') {
       setEditingPairCode(false);
       setPairingCode('');
       setShowPairingCode(false);
       setPendingResume(null);
       setMissingReposConfirm(null);
-      onDisconnectSuccess();
-
-      const selfRevoke = res?.selfRevoke && typeof res.selfRevoke === 'object' ? res.selfRevoke : null;
-      const safeRoles: AffectedBoundRoleSummary[] = (
-        Array.isArray(selfRevoke?.affectedRoles) ? selfRevoke.affectedRoles : []
-      )
-        .filter((r: any) => r && typeof r === 'object')
-        .map((r: any) => ({
-          repo: String(r.repo || '').trim(),
-          unit: String(r.unit || '').trim(),
-          role: String(r.role || '').trim(),
-          ...(r.memberId ? { memberId: String(r.memberId).trim() } : {}),
-        }));
-      const affectedCount =
-        typeof selfRevoke?.affectedBoundCount === 'number'
-          ? selfRevoke.affectedBoundCount
-          : safeRoles.length;
-      const centerRevoked = res?.centerRevoked !== false;
-      const alreadyRevoked = res?.alreadyRevoked === true;
-      const revokeErrorCode = String(res?.revokeErrorCode || '').trim();
-      const warning = String(res?.warning || '').trim();
-
-      if (!centerRevoked || affectedCount > 0) {
-        onDisconnectNotice?.({
-          centerRevoked,
-          alreadyRevoked,
-          revokeErrorCode,
-          warning,
-          affectedBoundCount: affectedCount,
-          affectedRoles: safeRoles,
-        });
-      } else {
-        onDisconnectNotice?.(null);
-      }
-
-      if (!centerRevoked) {
-        const cleanWarn = (warning || (revokeErrorCode ? `原因码: ${revokeErrorCode}` : '')).replace(
-          /[。；]+$/,
-          ''
-        );
-        const rolePart =
-          affectedCount > 0
-            ? `另有 ${affectedCount} 个固定绑窗角色受影响，请前往工位详情二次确认解绑`
-            : '';
-        toast({
-          variant: 'destructive',
-          title: '已仅在本地断开，请前往 Center 手动撤销本设备',
-          description: [cleanWarn, rolePart].filter(Boolean).join('；') || undefined,
-        });
-      } else if (alreadyRevoked) {
-        toast({
-          title: '已断开 Thin Client（Center 侧此前已撤销）',
-          description:
-            affectedCount > 0
-              ? `仍有 ${affectedCount} 个固定绑窗角色受影响，请前往工位详情二次确认解绑。`
-              : undefined,
-        });
-      } else {
-        const saltEpoch = Number(selfRevoke?.saltEpoch || 0);
-        const saltPart =
-          saltEpoch > 0 ? `集群盐值已轮换至 saltEpoch ${saltEpoch}` : '集群盐值已轮换';
-        const rolePart =
-          affectedCount > 0
-            ? `仍有 ${affectedCount} 个固定绑窗角色受影响，请前往工位详情二次确认解绑`
-            : '';
-        toast({
-          title: '已断开 Thin Client 并从 Center 撤销',
-          description: [saltPart, rolePart].filter(Boolean).join('；'),
-        });
-      }
-    } catch (err: any) {
-      if (!mountedRef.current) return;
-      setErrorMsg(err?.message || '断开 Thin Client 失败');
-    } finally {
-      inFlightRef.current = false;
-      if (mountedRef.current) setDisconnecting(false);
     }
   };
 
   const handleStartEditPairCode = () => {
     if (actionDisabled) return;
     setErrorMsg('');
+    clearEffectiveDisconnectError?.();
     setEditingPairCode(true);
   };
 
@@ -507,10 +483,10 @@ export function ThinClientPairCard({
         </CardHeader>
 
         <CardContent className="space-y-3">
-          {errorMsg && (
+          {displayedError && (
             <Alert variant="destructive" className="py-2">
               <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
-                {errorMsg}
+                {displayedError}
               </AlertDescription>
             </Alert>
           )}

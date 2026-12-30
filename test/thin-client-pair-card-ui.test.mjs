@@ -155,7 +155,12 @@ test('Issue #331 AC-1..AC-4: ThinClientPairCard pendingResume retry, cancel-afte
             missingCount: 1,
           };
         }
-        return { ok: true, state: { controlMode: 'control', connectionState: 'online', config: { repos: [], subscriptions: [], dispatchEnabled: false } } };
+        return {
+          ok: true,
+          centerRevoked: true,
+          alreadyRevoked: false,
+          state: { controlMode: 'control', connectionState: 'online', config: { repos: [], subscriptions: [], dispatchEnabled: false } },
+        };
       },
       onStateUpdated: () => {},
       onPairSuccess: async () => {},

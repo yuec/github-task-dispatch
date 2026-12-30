@@ -27,6 +27,7 @@ import type {
 } from '@/types';
 import type { SlackDialogFocus } from '@/components/slack/types';
 import type { DisconnectNoticeState } from '@/components/DisconnectNoticeBanner';
+import type { ThinClientDisconnectOutcome } from '@/hooks/useThinClientDisconnect';
 
 export type SettingsTabId = 'repo' | 'accounts' | 'session' | 'connection';
 
@@ -88,6 +89,12 @@ export interface SettingsDialogProps {
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onStateUpdated: (next: AppState) => void;
   onDisconnectNotice?: (notice: DisconnectNoticeState | null) => void;
+  disconnecting?: boolean;
+  disconnectError?: string;
+  disconnectSuccessSeq?: number;
+  onClearDisconnectError?: () => void;
+  onDisconnectThinClient?: () => Promise<ThinClientDisconnectOutcome>;
+  onPairingCompleted?: () => void;
   onClose: () => void;
   onOpenFactoryInit: (repo: string) => void;
   onDeleteRepo: (repo: string) => Promise<void>;
