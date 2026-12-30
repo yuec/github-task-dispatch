@@ -304,24 +304,30 @@ test('Issue #377 Slice B: SettingsDialog locks 3 business fieldsets on online+fe
     onDeleteRepo: async () => {},
   };
 
-  // Control check: healthy online thin-client keeps all 3 business fieldsets enabled
+  // Control check: healthy online thin-client keeps all 3 business fieldsets editable and hides ControlCenterCard (#343)
   const dlgHealthy = mountSettingsDialog(ui, { ...baseProps, clusterRole: 'center', fencedReason: '' });
   const healthyFieldsets = dlgHealthy.findAll((n) => n.tag === 'fieldset');
   assert.equal(healthyFieldsets.length >= 3, true);
   assert.equal(healthyFieldsets.every((fs) => !fs.props?.disabled), true, 'Healthy online thin-client must keep business fieldsets editable');
+  assert.equal(findButtonByText(dlgHealthy, /一键启动 Control 中心/), undefined, 'Healthy online thin-client must keep ControlCenterCard hidden (#343)');
   dlgHealthy.unmount();
 
-  // Online + fenced_standby / split_brain_conflict locks all 3 business fieldsets while keeping recovery actions & ScopeMappingSection clickable
+  // Online + fenced_standby / split_brain_conflict locks all 3 business fieldsets while keeping recovery actions, ScopeMappingSection, and local Center start (with confirm) enabled
   for (const tc of [
     { clusterRole: 'fenced_standby', fencedReason: 'HIGHER_EPOCH' },
     { clusterRole: 'split_brain_conflict', fencedReason: 'SPLIT_BRAIN_CONFLICT' },
   ]) {
+    const calls = [];
     const dlg = mountSettingsDialog(ui, {
       ...baseProps,
       clusterRole: tc.clusterRole,
       fencedReason: tc.fencedReason,
       controlEpoch: 5,
       maxKnownEpoch: 8,
+      callUiTool: async (name, args) => {
+        calls.push({ name, args });
+        return { ok: true, state: { controlMode: 'control', connectionState: 'online', config: { repos: [], subscriptions: [], dispatchEnabled: false } } };
+      },
     });
     const fieldsets = dlg.findAll((n) => n.tag === 'fieldset');
     assert.equal(fieldsets.length >= 3, true);
@@ -334,9 +340,25 @@ test('Issue #377 Slice B: SettingsDialog locks 3 business fieldsets on online+fe
     const editPairBtn = dlg.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '修改配对码')[0];
     const disconnectIconBtn = dlg.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '断开 Thin Client')[0];
     const addMapBtn = findButtonByText(dlg, /添加映射|保存映射/);
+    const startCenterBtn = findButtonByText(dlg, /一键启动 Control 中心/);
     assert.ok(editPairBtn && !editPairBtn.props?.disabled, 'Re-pair button must stay enabled during remote fence');
     assert.ok(disconnectIconBtn && !disconnectIconBtn.props?.disabled, 'Disconnect button must stay enabled during remote fence');
     assert.ok(addMapBtn && !addMapBtn.props?.disabled, 'ScopeMappingSection must stay editable during remote fence');
+    assert.ok(startCenterBtn && !startCenterBtn.props?.disabled, `Local start Center button must stay enabled for online ${tc.clusterRole}`);
+    assert.equal(findButtonByText(dlg, /接管为 Control/), undefined, 'Remote takeover button must NEVER render in Thin Client');
+
+    // Clicking start opens confirmation first without immediate switch
+    dlg.clickElement(startCenterBtn);
+    assert.match(dlg.textOf(), /确认切换为本机 Control 中心？/);
+    assert.equal(calls.some((c) => c.name === 'ui_control_server_toggle'), false, 'Clicking start must confirm before toggling');
+    dlg.clickElement(findButtonByText(dlg, /^取消$/));
+    assert.equal(calls.some((c) => c.name === 'ui_control_server_toggle'), false, 'Cancelling confirm must NOT toggle');
+
+    // Confirming invokes ui_control_server_toggle({ enabled: true })
+    dlg.clickElement(findButtonByText(dlg, /一键启动 Control 中心/));
+    dlg.clickElement(findButtonByText(dlg, /确认断开并启动/));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(calls.some((c) => c.name === 'ui_control_server_toggle' && c.args?.enabled === true), true);
     dlg.unmount();
   }
 

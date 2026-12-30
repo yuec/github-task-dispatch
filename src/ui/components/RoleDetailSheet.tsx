@@ -149,6 +149,9 @@ export function RoleDetailSheet({
   const [confirmUnbind, setConfirmUnbind] = React.useState<BindWindowTarget | null>(null);
   const [unbinding, setUnbinding] = React.useState(false);
   const [resolvingKey, setResolvingKey] = React.useState('');
+  React.useEffect(() => {
+    if (readonly) setConfirmUnbind(null);
+  }, [readonly]);
   const triggerResolvePending = (record: PendingRebindRecord, action: 'apply' | 'cancel') => {
     if (!onResolvePendingRebind || readonly || resolvingKey) return;
     const key = `${record.subscriptionId}:${record.memberId || ''}`;
@@ -458,9 +461,9 @@ export function RoleDetailSheet({
                                     size="xs"
                                     variant="ghost"
                                     disabled={readonly || unbinding}
-                                    onClick={() =>
-                                      setConfirmUnbind(buildMemberBindTarget(sub, m))
-                                    }
+                                    onClick={() => {
+                                      if (!readonly) setConfirmUnbind(buildMemberBindTarget(sub, m));
+                                    }}
                                   >
                                     解除
                                   </Button>
@@ -567,7 +570,9 @@ export function RoleDetailSheet({
                                   size="xs"
                                   variant="ghost"
                                   disabled={readonly || unbinding}
-                                  onClick={() => setConfirmUnbind(buildRoleBindTarget(sub))}
+                                  onClick={() => {
+                                    if (!readonly) setConfirmUnbind(buildRoleBindTarget(sub));
+                                  }}
                                 >
                                   解除
                                 </Button>
@@ -736,9 +741,14 @@ export function RoleDetailSheet({
         target={confirmUnbind}
         conversationTitles={conversationTitles}
         unbindContext={unbindContext ?? { centerNodeId: effectiveCenterNodeId, centerHostId, hostRuntimes, availableHostAdapters, hostInfo, isThinClient }}
+        disabled={readonly || unbinding}
         onCancel={() => setConfirmUnbind(null)}
         onOpenChange={(open) => !open && setConfirmUnbind(null)}
         onConfirm={(target) => {
+          if (readonly) {
+            setConfirmUnbind(null);
+            return;
+          }
           setConfirmUnbind(null);
           setUnbinding(true);
           Promise.resolve(onUnbind(target)).finally(() => setUnbinding(false));

@@ -1,10 +1,11 @@
 import * as React from 'react';
 import type { AppState, RepoLabelInfo, SubscriptionConfig } from '@/types';
-import { parseScopeKeyUi, resolveEntryScopeKey } from '@/lib/scope';
+import { isUiWriteLocked, parseScopeKeyUi, resolveEntryScopeKey } from '@/lib/scope';
 import { isControlWritePending, WAVE2_READONLY_HINT } from '@/lib/utils';
 
 export interface UseRoleManagerParams {
   state: AppState | null;
+  stateRef?: React.MutableRefObject<AppState | null>;
   activeScopeKey?: string;
   activeRepo: string;
   activeSubs: SubscriptionConfig[];
@@ -21,6 +22,7 @@ export interface UseRoleManagerParams {
 
 export function useRoleManager({
   state,
+  stateRef,
   activeScopeKey = '',
   activeRepo,
   activeSubs,
@@ -40,6 +42,12 @@ export function useRoleManager({
 
   const setErrorMsgRef = React.useRef(setErrorMsg);
   setErrorMsgRef.current = setErrorMsg;
+  const latestStateRef = React.useRef<AppState | null>(state);
+  latestStateRef.current = state;
+  const isWriteLockedNow = React.useCallback(
+    () => isUiWriteLocked(stateRef?.current ?? latestStateRef.current),
+    [stateRef]
+  );
 
   const detailSub = React.useMemo(() => {
     if (newRoleDraft) return newRoleDraft;
@@ -104,6 +112,7 @@ export function useRoleManager({
 
   const handleSaveSub = React.useCallback(
     async (sub: SubscriptionConfig, opts?: { syncMissingLabels?: boolean }) => {
+      if (isWriteLockedNow()) return;
       setErrorMsgRef.current('');
       const opId = beginBusy('保存角色...');
       try {
@@ -176,7 +185,7 @@ export function useRoleManager({
         endBusy(opId);
       }
     },
-    [state, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [isWriteLockedNow, state, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const loadRepoLabels = React.useCallback(
@@ -212,7 +221,7 @@ export function useRoleManager({
   }, [detailSub?.repo, detailSub?.scopeKey, detailTab, loadRepoLabels]);
 
   const handleSyncFactoryDrift = React.useCallback(async () => {
-    if (!activeRepo) return;
+    if (!activeRepo || isWriteLockedNow()) return;
     setSyncingFactoryDrift(true);
     setErrorMsgRef.current('');
     try {
@@ -251,11 +260,11 @@ export function useRoleManager({
     } finally {
       setSyncingFactoryDrift(false);
     }
-  }, [activeRepo, activeScopeKey, callUiTool, applyNextState, toast, loadRepoLabels]);
+  }, [isWriteLockedNow, activeRepo, activeScopeKey, callUiTool, applyNextState, toast, loadRepoLabels]);
 
   const handleDismissFactoryDrift = React.useCallback(
     async (hash = '') => {
-      if (!activeRepo) return;
+      if (!activeRepo || isWriteLockedNow()) return;
       try {
         const res = await callUiTool('ui_dismiss_factory_drift', {
           repo: activeRepo,
@@ -267,11 +276,12 @@ export function useRoleManager({
         // non-fatal
       }
     },
-    [activeRepo, activeScopeKey, callUiTool, applyNextState]
+    [isWriteLockedNow, activeRepo, activeScopeKey, callUiTool, applyNextState]
   );
 
   const handleDeleteSub = React.useCallback(
     async (subscriptionId: string) => {
+      if (isWriteLockedNow()) return;
       setErrorMsgRef.current('');
       const opId = beginBusy('删除中...');
       try {
@@ -295,7 +305,7 @@ export function useRoleManager({
         endBusy(opId);
       }
     },
-    [beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [isWriteLockedNow, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleReleaseSlot = React.useCallback(
@@ -306,6 +316,7 @@ export function useRoleManager({
       memberId?: string;
       slot?: string;
     }) => {
+      if (isWriteLockedNow()) return;
       setErrorMsgRef.current('');
       const opId = beginBusy('释放中...');
       try {
@@ -337,7 +348,7 @@ export function useRoleManager({
         endBusy(opId);
       }
     },
-    [activeRepo, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [isWriteLockedNow, activeRepo, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleRetryChannelInbox = React.useCallback(
@@ -347,6 +358,7 @@ export function useRoleManager({
       subscriptionIds?: string[];
       repo?: string;
     }) => {
+      if (isWriteLockedNow()) return;
       setErrorMsgRef.current('');
       const opId = beginBusy('重试投递...');
       try {
@@ -413,11 +425,12 @@ export function useRoleManager({
         endBusy(opId);
       }
     },
-    [activeRepo, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [isWriteLockedNow, activeRepo, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleDismissChannelInbox = React.useCallback(
     async (id: number) => {
+      if (isWriteLockedNow()) return;
       setErrorMsgRef.current('');
       try {
         const res = await callUiTool('ui_channel_dismiss_inbox', { id });
@@ -436,7 +449,7 @@ export function useRoleManager({
         toast({ variant: 'destructive', title: '操作失败', description: msg });
       }
     },
-    [callUiTool, applyNextState, toast]
+    [isWriteLockedNow, callUiTool, applyNextState, toast]
   );
 
   return {

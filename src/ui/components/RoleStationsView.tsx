@@ -621,6 +621,7 @@ export function RoleStationsView({
       {showOffice && (
         <TeamOffice
           {...officeActions}
+          readonly={Boolean(readonly || officeActions?.readonly)}
           blocked={blocked}
           agents={agentStates}
           subscriptions={subById}

@@ -579,7 +579,7 @@ export function ControlConnectionTab({
         </div>
       )}
 
-      {(!isThinClient || isOffline) && (
+      {(!isThinClient || isOffline || isRemoteFenced) && (
         <ControlCenterCard
           baseId={baseId}
           open={open}

@@ -248,6 +248,7 @@ export function App() {
 
   const roleMgr = useRoleManager({
     state,
+    stateRef,
     activeScopeKey: effectiveScopeKey,
     activeRepo,
     activeSubs,
@@ -300,6 +301,7 @@ export function App() {
 
   const handshake = useWindowHandshake({
     state,
+    stateRef,
     activeScopeKey: effectiveScopeKey,
     activeRepo,
     thisWindow,
@@ -483,25 +485,16 @@ export function App() {
   }, [taskInspector]);
 
   const bossTodoNav = React.useMemo(
-    () =>
-      activeBossTodoId
-        ? {
-            todos: navigableBossTodos,
-            currentTodoId: activeBossTodoId,
-            onBackToList: handleBackToBossInbox,
-            onSelectTodo: openBossTodo,
-          }
-        : null,
+    () => activeBossTodoId ? { todos: navigableBossTodos, currentTodoId: activeBossTodoId, onBackToList: handleBackToBossInbox, onSelectTodo: openBossTodo } : null,
     [activeBossTodoId, navigableBossTodos, handleBackToBossInbox, openBossTodo]
   );
 
   const isThinClient = state?.controlMode === 'thin-client';
   const centerNodeId = state?.centerNodeId || state?.controlNodeId || '';
   const unbindContext = buildUnbindContextFromState(state);
-  const controlOnline =
-    state?.connectionState !== 'control_offline' &&
-    !state?.readonlySnapshot &&
-    state?.controlOnline !== false;
+  const isReadonlyOffline = Boolean(state?.readonlySnapshot || state?.connectionState === 'control_offline');
+  const isUiReadonly = isReadonlyOffline || isRemoteCenterFenced(state);
+  const controlOnline = state?.connectionState !== 'control_offline' && !state?.readonlySnapshot && state?.controlOnline !== false;
   const officeActions = {
     thisWindow,
     localNodeId: state?.localNodeId || '',
@@ -510,29 +503,25 @@ export function App() {
     centerHostId: state?.centerHostId || '',
     controlOnline,
     isThinClient,
+    readonly: isUiReadonly,
     unbindContext,
     conversationTitles: state?.conversationTitles || {},
     pendingRebinds: activePendingRebinds,
     identifying: Boolean(handshake.identifyWait),
     onOpenTeam: () => setTeamSheetOpen(true),
-    onIdentify: () => void handshake.startIdentifyWindow(),
-    onSwitchRole: handshake.handleSwitchThisWindowRole,
-    onUnbind: handshake.handleUnbind,
-    onOpenHumanChannel: (sub: (typeof activeSubs)[number]) =>
-      openSettings({ tab: 'accounts', channelSubId: sub.id }),
+    onIdentify: () => { if (!isUiReadonly) void handshake.startIdentifyWindow(); },
+    onSwitchRole: (from: BindWindowTarget | null, to: BindWindowTarget) => (isUiReadonly ? Promise.resolve() : handshake.handleSwitchThisWindowRole(from, to)),
+    onUnbind: (target: BindWindowTarget) => (isUiReadonly ? Promise.resolve() : handshake.handleUnbind(target)),
+    onOpenHumanChannel: (sub: (typeof activeSubs)[number]) => openSettings({ tab: 'accounts', channelSubId: sub.id }),
     onOpenRoleDetail: roleMgr.openRoleDetail,
-    onOpenBindDialog: (target: BindWindowTarget) => handshake.openBindDialog(target),
+    onOpenBindDialog: (target: BindWindowTarget) => { if (!isUiReadonly) handshake.openBindDialog(target); },
   };
 
   // Activity alert badge count (only actionable channel inbox issues, not normal occupancies)
   const alertCount = activeInboxItems.filter((item) =>
     ['failed', 'waiting_target', 'blocked_hop_limit', 'unconfirmed'].includes(item.status)
   ).length;
-  const setupProgress = computeSetupProgress(
-    activeSubs,
-    Boolean(state?.config.dispatchEnabled),
-    handshake.bindingWait
-  );
+  const setupProgress = computeSetupProgress(activeSubs, Boolean(state?.config.dispatchEnabled), handshake.bindingWait);
 
   // Initial loading / error screen
   if (!state) {
@@ -572,8 +561,6 @@ export function App() {
     );
   }
 
-  const isReadonlyOffline = Boolean(state.readonlySnapshot || state.connectionState === 'control_offline');
-  const isUiReadonly = isReadonlyOffline || isRemoteCenterFenced(state);
   const showHostIdentityGuide =
     !hasRepos &&
     !isThinClient &&
@@ -692,6 +679,7 @@ export function App() {
           bindingSlow={handshake.bindingSlow}
           thisWindowHasRole={handshake.thisWindowHasRole}
           busy={Boolean(busyMsg) || isUiReadonly}
+          readonly={isUiReadonly}
           onBindRole={(sub) => void handshake.startBindCurrentHandshake(buildRoleBindTarget(sub))}
           onBindMember={(sub, member) =>
             void handshake.startBindCurrentHandshake(buildMemberBindTarget(sub, member))

@@ -787,11 +787,6 @@ test('Slice B (#377): ControlConnectionTab marks remote fenced/pre-offline badge
         if (name === 'ui_check_health') {
           return {
             ok: true,
-            controlMode: 'thin-client',
-            connectionState: 'online',
-            readonlySnapshot: false,
-            clusterRole: tc.clusterRole,
-            fencedReason: tc.fencedReason,
             state: {
               controlMode: 'thin-client',
               connectionState: 'online',
@@ -1035,8 +1030,345 @@ test('Slice B (#377): App.tsx locks every remote write surface with isUiReadonly
   assert.match(appSrc, /disabled=\{isUiReadonly \|\| roleMgr\.syncingFactoryDrift\}/);
   const nextStepBlock = appSrc.match(/<NextStepCard\b[\s\S]*?\/>/)?.[0] || '';
   assert.match(nextStepBlock, /busy=\{Boolean\(busyMsg\) \|\| isUiReadonly\}/);
+  assert.match(nextStepBlock, /readonly=\{isUiReadonly\}/);
+  assert.match(appSrc, /officeActions\s*=\s*\{[\s\S]*?readonly:\s*isUiReadonly/);
   const taskSheetBlock = appSrc.match(/<TaskSheet\b[\s\S]*?\/>/)?.[0] || '';
   assert.match(taskSheetBlock, /busy=\{Boolean\(busyMsg\) \|\| isUiReadonly\}/);
   const settingsDialogBlock = appSrc.match(/<SettingsDialog\b[\s\S]*?<WindowBindDialog\b/)?.[0] || '';
   assert.equal(/\breadonly\s*=/.test(settingsDialogBlock), false, 'App.tsx must not pass readonly to SettingsDialog');
+});
+
+test('Slice B (#377): TeamOffice, NextStepCard, RoleDetailSheet, RoleSettingsForm & useWindowHandshake enforce write lock and block in-flight confirms across dynamic fence transitions', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react';
+     export { TooltipProvider } from '@/components/ui/tooltip';
+     export { RoleStationsView } from '@/components/RoleStationsView';
+     export { TeamOffice } from '@/components/TeamOffice';
+     export { NextStepCard } from '@/components/NextStepCard';
+     export { RoleDetailSheet } from '@/components/RoleDetailSheet';
+     export { RoleSettingsForm } from '@/components/RoleSettingsForm';
+     export { useWindowHandshake } from '@/hooks/useWindowHandshake';`
+  );
+
+  const localNodeId = 'node:local-thin-client';
+  const centerNodeId = 'node:remote-center-host';
+  const controlSub = {
+    id: 'sub:ctrl',
+    repo: 'acme/service',
+    scopeKey: REMOTE_SCOPE,
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    enabled: true,
+    routeMode: 'per-role',
+    conversationId: 'conv-this-win',
+    nodeId: localNodeId,
+    hostId: 'antigravity',
+    boundNodeId: localNodeId,
+    boundHostId: 'antigravity',
+    maxConcurrent: 1,
+    model: 'inherit',
+    fallbackModels: [],
+    playbookPath: '',
+    promptTemplate: '',
+    cooldownSec: 20,
+    rules: { itemKinds: ['issue'], matchAllOpen: false, allLabels: [], anyLabels: [], excludeLabels: [], wakeAgentIds: [], watchMentions: [], allowSelfWakeMarkers: true, respectLeases: true, bestOf2Enabled: false, bestOf2Slots: [], assignees: [], unassignedOnly: false },
+    poolMembers: [],
+  };
+  const plannerSub = {
+    ...controlSub,
+    id: 'sub:planner',
+    name: 'Planner',
+    unit: 'Planner',
+    role: 'planner',
+    conversationId: '',
+    nodeId: '',
+    hostId: '',
+    boundNodeId: '',
+    boundHostId: '',
+  };
+  const subsList = [controlSub, plannerSub];
+  const subsMap = new Map(subsList.map((s) => [s.id, s]));
+  const agents = [
+    {
+      subscriptionId: 'sub:ctrl',
+      repo: 'acme/service',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      routeMode: 'per-role',
+      status: 'idle',
+      conversationId: 'conv-this-win',
+      boundNodeId: localNodeId,
+      boundHostId: 'antigravity',
+      activeTasks: [],
+      pendingTasks: [],
+      pendingInboxCount: 0,
+      claimedInboxCount: 0,
+      memberStates: [],
+    },
+    {
+      subscriptionId: 'sub:planner',
+      repo: 'acme/service',
+      name: 'Planner',
+      unit: 'Planner',
+      role: 'planner',
+      enabled: true,
+      routeMode: 'per-role',
+      status: 'unbound',
+      conversationId: '',
+      activeTasks: [],
+      pendingTasks: [],
+      pendingInboxCount: 0,
+      claimedInboxCount: 0,
+      memberStates: [],
+    },
+  ];
+
+  // 1. RoleStationsView -> TeamOffice: online+fenced (controlOnline: true, readonly: true) locks identify/unbind/bind while keeping details & channel enabled
+  let identifyCalls = 0;
+  let unbindCalls = 0;
+  let switchCalls = 0;
+  let bindDialogCalls = 0;
+  let detailCalls = 0;
+  let channelCalls = 0;
+  const fencedOfficeMount = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleStationsView, p)),
+    {
+      repo: 'acme/service',
+      tasks: [],
+      subscriptions: subsList,
+      agentStates: agents,
+      readonly: true,
+      onInspectTask: () => {},
+      officeActions: {
+        thisWindow: { convId: 'conv-this-win', source: 'host' },
+        localNodeId,
+        localHostId: 'antigravity',
+        centerNodeId,
+        centerHostId: 'codex',
+        controlOnline: true,
+        isThinClient: true,
+        readonly: true,
+        conversationTitles: { 'conv-this-win': 'Current Window' },
+        identifying: false,
+        onIdentify: () => { identifyCalls += 1; },
+        onUnbind: () => { unbindCalls += 1; },
+        onSwitchRole: () => { switchCalls += 1; },
+        onOpenBindDialog: () => { bindDialogCalls += 1; },
+        onOpenRoleDetail: () => { detailCalls += 1; },
+        onOpenHumanChannel: () => { channelCalls += 1; },
+      },
+    }
+  );
+  const reidentifyBtn = findButtonByText(fencedOfficeMount, /^重新识别本窗口$/);
+  const unbindWinBtn = findButtonByText(fencedOfficeMount, /^解除本窗口绑定$/);
+  const switchPlannerBtn = findButtonByText(fencedOfficeMount, /^切换本窗口为 Planner$/);
+  const bindOtherBtn = findButtonByText(fencedOfficeMount, /^绑定其他对话$/);
+  const detailBtns = findButtonsByText(fencedOfficeMount, /^查看角色详情与设置$/);
+  const channelBtn = findButtonByText(fencedOfficeMount, /^外部沟通渠道设置$/);
+  assert.ok(reidentifyBtn && reidentifyBtn.props?.disabled, '重新识别本窗口 must be disabled during fenced readonly');
+  assert.ok(unbindWinBtn && unbindWinBtn.props?.disabled, '解除本窗口绑定 must be disabled during fenced readonly');
+  assert.ok(switchPlannerBtn && switchPlannerBtn.props?.disabled, '切换本窗口为 Planner must be disabled during fenced readonly');
+  assert.ok(bindOtherBtn && bindOtherBtn.props?.disabled, '绑定其他对话 must be disabled during fenced readonly');
+  assert.ok(detailBtns.length > 0 && !detailBtns[0].props?.disabled, '查看角色详情与设置 must remain enabled');
+  assert.ok(channelBtn && !channelBtn.props?.disabled, '外部沟通渠道设置 must remain enabled');
+  fencedOfficeMount.clickElement(reidentifyBtn);
+  fencedOfficeMount.clickElement(unbindWinBtn);
+  fencedOfficeMount.clickElement(switchPlannerBtn);
+  fencedOfficeMount.clickElement(bindOtherBtn);
+  assert.equal(identifyCalls + unbindCalls + switchCalls + bindDialogCalls, 0);
+  fencedOfficeMount.clickElement(detailBtns[0]);
+  fencedOfficeMount.clickElement(channelBtn);
+  assert.equal(detailCalls, 1);
+  assert.equal(channelCalls, 1);
+  fencedOfficeMount.unmount();
+
+  // 2. NextStepCard collapses enable_dispatch prompt when readonly=true
+  const boundControlOnly = [{ ...controlSub }];
+  const nextStepHealthy = ui.__mount((p) => ui.createElement(ui.NextStepCard, p), {
+    subscriptions: boundControlOnly,
+    dispatchEnabled: false,
+    bindingWait: null,
+    thisWindowHasRole: true,
+    busy: false,
+    readonly: false,
+    onBindRole: () => {},
+    onBindMember: () => {},
+    onOpenBindDialog: () => {},
+  });
+  assert.match(nextStepHealthy.textOf(), /打开右上角「自动派发」开关即可开始/);
+  nextStepHealthy.update({
+    subscriptions: boundControlOnly,
+    dispatchEnabled: false,
+    bindingWait: null,
+    thisWindowHasRole: true,
+    busy: true,
+    readonly: true,
+    onBindRole: () => {},
+    onBindMember: () => {},
+    onOpenBindDialog: () => {},
+  });
+  assert.equal(nextStepHealthy.textOf().includes('自动派发'), false, 'NextStepCard must collapse enable_dispatch guidance when readonly');
+  nextStepHealthy.unmount();
+
+  // 3. Dynamic healthy -> fenced -> healthy transition closes/blocks in-flight unbind confirm dialogs and restores afterwards
+  let dynUnbindCalls = 0;
+  const officeProps = {
+    agents: [agents[0]],
+    blocked: new Set(),
+    subscriptions: subsMap,
+    channelAccountAvatars: {},
+    thisWindow: { convId: 'conv-this-win', source: 'host' },
+    localNodeId,
+    localHostId: 'antigravity',
+    centerNodeId,
+    centerHostId: 'codex',
+    controlOnline: true,
+    isThinClient: true,
+    readonly: false,
+    conversationTitles: { 'conv-this-win': 'Current Window' },
+    onInspect: () => {},
+    onQueue: () => {},
+    onUnbind: () => { dynUnbindCalls += 1; },
+    onOpenRoleDetail: () => {},
+    onOpenBindDialog: () => {},
+  };
+  const dynOffice = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamOffice, p)),
+    officeProps
+  );
+  dynOffice.clickElement(findButtonByText(dynOffice, /^解除本窗口绑定$/));
+  assert.ok(findButtonByText(dynOffice, /^确认解除$/), 'Confirm dialog opens while healthy');
+  dynOffice.update({ ...officeProps, readonly: true });
+  assert.equal(findButtonByText(dynOffice, /^确认解除$/), undefined, 'In-flight unbind confirm dialog must close when transitioning to readonly');
+  assert.equal(dynUnbindCalls, 0);
+  dynOffice.update({ ...officeProps, readonly: false });
+  dynOffice.clickElement(findButtonByText(dynOffice, /^解除本窗口绑定$/));
+  dynOffice.clickElement(findButtonByText(dynOffice, /^确认解除$/));
+  assert.equal(dynUnbindCalls, 1, 'Unbind confirm works again after recovery to healthy');
+  dynOffice.unmount();
+
+  let detailUnbindCalls = 0;
+  const detailProps = {
+    sub: controlSub,
+    repos: ['acme/service'],
+    occupancies: [],
+    conversationTitles: { 'conv-this-win': 'Current Window' },
+    bindingWait: null,
+    controlOnline: true,
+    isThinClient: true,
+    readonly: false,
+    thisWindowConvId: 'conv-this-win',
+    activeTab: 'overview',
+    onTabChange: () => {},
+    onClose: () => {},
+    onOpenBindDialog: () => {},
+    onUnbind: () => { detailUnbindCalls += 1; },
+    onOpenHumanChannel: () => {},
+    onSaveSub: async () => {},
+    onDeleteSub: async () => {},
+  };
+  const dynDetail = ui.__mount((p) => ui.createElement(ui.RoleDetailSheet, p), detailProps);
+  dynDetail.clickElement(findButtonByText(dynDetail, /^解除$/));
+  assert.ok(findButtonByText(dynDetail, /^确认解绑$/), 'RoleDetailSheet unbind confirm opens while healthy');
+  dynDetail.update({ ...detailProps, readonly: true });
+  assert.equal(findButtonByText(dynDetail, /^确认解绑$/), undefined, 'RoleDetailSheet unbind confirm must close when transitioning to readonly');
+  assert.equal(detailUnbindCalls, 0);
+  dynDetail.update({ ...detailProps, readonly: false });
+  dynDetail.clickElement(findButtonByText(dynDetail, /^解除$/));
+  dynDetail.clickElement(findButtonByText(dynDetail, /^确认解绑$/));
+  assert.equal(detailUnbindCalls, 1, 'RoleDetailSheet unbind works again after recovery');
+  dynDetail.unmount();
+
+  let deleteCalls = 0;
+  const formProps = {
+    sub: plannerSub,
+    repos: ['acme/service'],
+    readonly: false,
+    onSave: async () => {},
+    onDelete: async () => { deleteCalls += 1; },
+  };
+  const dynForm = ui.__mount((p) => ui.createElement(ui.RoleSettingsForm, p), formProps);
+  dynForm.clickElement(findButtonByText(dynForm, /^删除角色$/));
+  assert.ok(findButtonByText(dynForm, /^确认删除$/), 'RoleSettingsForm delete confirm opens while healthy');
+  dynForm.update({ ...formProps, readonly: true });
+  assert.equal(findButtonByText(dynForm, /^确认删除$/), undefined, 'RoleSettingsForm delete confirm must close when transitioning to readonly');
+  assert.equal(deleteCalls, 0);
+  dynForm.update({ ...formProps, readonly: false });
+  dynForm.clickElement(findButtonByText(dynForm, /^删除角色$/));
+  dynForm.clickElement(findButtonByText(dynForm, /^确认删除$/));
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(deleteCalls, 1, 'RoleSettingsForm delete works again after recovery');
+  dynForm.unmount();
+
+  // 4. useWindowHandshake checks synchronous stateRef at submit/call time
+  const rpcCalls = [];
+  const sentMessages = [];
+  const healthyState = {
+    controlMode: 'thin-client',
+    connectionState: 'online',
+    readonlySnapshot: false,
+    clusterRole: 'center',
+    config: { repos: [], subscriptions: subsList, dispatchEnabled: false },
+  };
+  const fencedState = {
+    ...healthyState,
+    clusterRole: 'fenced_standby',
+    fencedReason: 'HIGHER_EPOCH',
+  };
+  const sharedStateRef = { current: healthyState };
+  let hookHandle = null;
+  const hookMount = ui.__mount(
+    (p) => {
+      hookHandle = ui.useWindowHandshake(p);
+      return null;
+    },
+    {
+      state: healthyState,
+      stateRef: sharedStateRef,
+      activeScopeKey: REMOTE_SCOPE,
+      activeRepo: 'acme/service',
+      thisWindow: { convId: 'conv-this-win', source: 'host' },
+      appRef: {
+        current: {
+          sendMessage: async (msg) => {
+            sentMessages.push(msg);
+            return { isError: false };
+          },
+        },
+      },
+      paneNonceRef: { current: 'nonce-1' },
+      paneIdentifiedConvRef: { current: null },
+      verifiedConvIdRef: { current: 'conv-this-win' },
+      setPaneIdentifiedConv: () => {},
+      setErrorMsg: () => {},
+      setChangingRepo: () => {},
+      onOpenRoleDetailById: () => {},
+      onCloseActivitySheet: () => {},
+      beginBusy: () => 1,
+      endBusy: () => {},
+      callUiTool: async (name, args) => {
+        rpcCalls.push({ name, args });
+        return { ok: true, state: sharedStateRef.current };
+      },
+      applyNextState: () => {},
+      toast: () => {},
+    }
+  );
+  // Synchronous transition of stateRef before React re-render
+  sharedStateRef.current = fencedState;
+  await hookHandle.handleUnbind({ subscriptionId: 'sub:ctrl', memberId: '', label: 'Control', role: 'control', currentConvId: 'conv-this-win', currentMode: 'bound' });
+  await hookHandle.startIdentifyWindow();
+  await hookHandle.handleSwitchThisWindowRole(null, { subscriptionId: 'sub:planner', memberId: '', label: 'Planner', role: 'planner', currentConvId: '', currentMode: 'bound' });
+  assert.equal(rpcCalls.length, 0, 'useWindowHandshake must block all write RPCs when stateRef is fenced');
+  assert.equal(sentMessages.length, 0, 'useWindowHandshake must block app.sendMessage when stateRef is fenced');
+
+  // Recover stateRef -> unbind succeeds
+  sharedStateRef.current = healthyState;
+  await hookHandle.handleUnbind({ subscriptionId: 'sub:ctrl', memberId: '', label: 'Control', role: 'control', currentConvId: 'conv-this-win', currentMode: 'bound' });
+  assert.equal(rpcCalls.some((c) => c.name === 'ui_bind_conversation'), true, 'useWindowHandshake unbind recovers once stateRef returns to center');
+  hookMount.unmount();
 });

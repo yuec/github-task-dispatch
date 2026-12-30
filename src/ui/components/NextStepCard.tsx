@@ -20,6 +20,7 @@ interface NextStepCardProps {
   bindingSlow?: boolean;
   thisWindowHasRole: boolean;
   busy?: boolean;
+  readonly?: boolean;
   onBindRole: (sub: SubscriptionConfig) => void;
   onBindMember: (sub: SubscriptionConfig, member: PoolMemberConfig) => void;
   onOpenBindDialog: (target: BindWindowTarget) => void;
@@ -32,6 +33,7 @@ export function NextStepCard({
   bindingSlow = false,
   thisWindowHasRole,
   busy = false,
+  readonly = false,
   onBindRole,
   onBindMember,
   onOpenBindDialog,
@@ -44,6 +46,7 @@ export function NextStepCard({
   const action = progress.nextAction;
 
   if (action.kind === 'enable_dispatch') {
+    if (readonly) return null;
     return (
       <div className="flex shrink-0 items-center gap-2 border-b border-border bg-emerald-500/[0.06] px-3 py-1.5 text-[11px] text-emerald-800 dark:bg-emerald-500/[0.09] dark:text-emerald-200">
         <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />

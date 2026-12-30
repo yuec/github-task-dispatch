@@ -13,7 +13,7 @@ import {
   isMemberWindowBound,
   type ThisWindowInfo,
 } from '@/lib/status';
-import { resolveEntryScopeKey } from '@/lib/scope';
+import { isUiWriteLocked, resolveEntryScopeKey } from '@/lib/scope';
 import {
   buildUnbindContextFromState,
   formatRoleAlreadyBoundError,
@@ -53,6 +53,7 @@ export {
 
 export interface UseWindowHandshakeParams {
   state: AppState | null;
+  stateRef?: React.MutableRefObject<AppState | null>;
   activeScopeKey?: string;
   activeRepo: string;
   thisWindow: ThisWindowInfo;
@@ -77,6 +78,7 @@ export interface UseWindowHandshakeParams {
 
 export function useWindowHandshake({
   state,
+  stateRef,
   activeScopeKey = '',
   activeRepo,
   thisWindow,
@@ -119,6 +121,12 @@ export function useWindowHandshake({
   const prevWindowConvIdRef = React.useRef<string>(thisWindow.convId);
   const activeScopeKeyRef = React.useRef<string>(activeScopeKey);
   activeScopeKeyRef.current = activeScopeKey;
+  const latestStateRef = React.useRef<AppState | null>(state);
+  latestStateRef.current = state;
+  const isWriteLockedNow = React.useCallback(
+    () => isUiWriteLocked(stateRef?.current ?? latestStateRef.current),
+    [stateRef]
+  );
 
   const applyIdentifiedWindowState = React.useCallback(
     (
@@ -535,8 +543,9 @@ export function useWindowHandshake({
       windowMode: 'ephemeral' | 'bound',
       conversationId = '',
       convTitle = ''
-    ) =>
-      executeSwitchWindowMode({
+    ) => {
+      if (isWriteLockedNow()) return Promise.resolve();
+      return executeSwitchWindowMode({
         target,
         windowMode,
         conversationId,
@@ -549,40 +558,46 @@ export function useWindowHandshake({
           setBindTarget(null);
           setBindPaneUnavailable(false);
         },
-      }),
-    [callUiTool, applyNextState, toast]
+      });
+    },
+    [isWriteLockedNow, callUiTool, applyNextState, toast]
   );
 
   const handleUnbind = React.useCallback(
-    (target: BindWindowTarget) =>
-      executeUnbindWindow({
+    (target: BindWindowTarget) => {
+      if (isWriteLockedNow()) return Promise.resolve();
+      const curState = stateRef?.current ?? latestStateRef.current;
+      return executeUnbindWindow({
         target,
-        unbindContext: buildUnbindContextFromState(state),
+        unbindContext: buildUnbindContextFromState(curState),
         callUiTool,
         applyNextState,
         toast,
         setErrorMsg: setErrorMsgRef.current,
         beginBusy,
         endBusy,
-      }),
-    [state, beginBusy, endBusy, callUiTool, applyNextState, toast]
+      });
+    },
+    [isWriteLockedNow, stateRef, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleResolvePendingRebind = React.useCallback(
-    (record: PendingRebindRecord, action: 'apply' | 'cancel') =>
-      executeResolvePendingRebind({
+    (record: PendingRebindRecord, action: 'apply' | 'cancel') => {
+      if (isWriteLockedNow()) return Promise.resolve();
+      return executeResolvePendingRebind({
         record, action, callUiTool, applyNextState, toast,
         setErrorMsg: setErrorMsgRef.current, beginBusy, endBusy,
-      }),
-    [beginBusy, endBusy, callUiTool, applyNextState, toast]
+      });
+    },
+    [isWriteLockedNow, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleSwitchThisWindowRole = React.useCallback(
     async (_from: BindWindowTarget | null, to: BindWindowTarget) => {
-      if (!thisWindow.convId) return;
+      if (isWriteLockedNow() || !thisWindow.convId) return;
       await handleSwitchWindowMode(to, 'bound', thisWindow.convId).catch(() => {});
     },
-    [thisWindow.convId, handleSwitchWindowMode]
+    [isWriteLockedNow, thisWindow.convId, handleSwitchWindowMode]
   );
 
   const recheckIdentifyWindow = React.useCallback(async () => {
@@ -610,6 +625,7 @@ export function useWindowHandshake({
   }, [pendingIdentifyNonce, recheckingIdentify, probeIdentifyNonce, toast]);
 
   const startIdentifyWindow = React.useCallback(async () => {
+    if (isWriteLockedNow()) return;
     setErrorMsgRef.current('');
     const app = appRef.current;
     if (!app) {
@@ -659,10 +675,11 @@ export function useWindowHandshake({
       title: '无法识别本窗口',
       description: '当前不在活跃对话中，无法识别',
     });
-  }, [thisWindow.convId, probeIdentifyNonce, toast]);
+  }, [isWriteLockedNow, thisWindow.convId, probeIdentifyNonce, toast]);
 
   const startBindCurrentHandshake = React.useCallback(
     async (target: BindWindowTarget) => {
+      if (isWriteLockedNow()) return;
       setErrorMsgRef.current('');
       if ((thisWindow.source === 'host' || thisWindow.source === 'identified') && thisWindow.convId) {
         setIdentifyWait(null);
@@ -721,7 +738,7 @@ export function useWindowHandshake({
       setBindTarget(target);
       toast('当前不在活跃对话中，请从列表选择一个已有对话');
     },
-    [thisWindow, handleSwitchWindowMode, toast]
+    [isWriteLockedNow, thisWindow, handleSwitchWindowMode, toast]
   );
 
   return {

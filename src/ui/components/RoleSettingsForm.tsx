@@ -140,6 +140,9 @@ export function RoleSettingsForm({
   const [saving, setSaving] = React.useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState('');
+  React.useEffect(() => {
+    if (readonly) setDeleteConfirmOpen(false);
+  }, [readonly]);
   const [syncMissingLabels, setSyncMissingLabels] = React.useState(true);
   const [activeLabelField, setActiveLabelField] = React.useState<'all' | 'any' | 'exclude'>('all');
 
@@ -1204,7 +1207,12 @@ export function RoleSettingsForm({
                     <AlertDialogCancel>取消</AlertDialogCancel>
                     <AlertDialogAction
                       variant="destructive"
+                      disabled={readonly || saving}
                       onClick={async () => {
+                        if (readonly) {
+                          setDeleteConfirmOpen(false);
+                          return;
+                        }
                         setDeleteConfirmOpen(false);
                         setSaving(true);
                         setErrorMsg('');

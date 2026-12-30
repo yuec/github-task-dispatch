@@ -209,7 +209,7 @@ export function TaskSheet({
 
   const handleConfirmSend = async () => {
     const clean = replyText.trim();
-    if (!clean) return;
+    if (!clean || busy || isUnloadedPlaceholder) return;
     setLocalError('');
     try {
       const ok = await onPostComment(clean);
@@ -773,7 +773,10 @@ export function TaskSheet({
                             </AlertDialogHeader>
                             <AlertDialogFooter>
                               <AlertDialogCancel>取消</AlertDialogCancel>
-                              <AlertDialogAction onClick={() => void handleConfirmSend()}>
+                              <AlertDialogAction
+                                disabled={busy || isUnloadedPlaceholder}
+                                onClick={() => void handleConfirmSend()}
+                              >
                                 确认发送
                               </AlertDialogAction>
                             </AlertDialogFooter>
