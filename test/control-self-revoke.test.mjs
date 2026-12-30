@@ -532,6 +532,142 @@ test('peer-revoke.mjs exports sanitized collectBoundRolesForNode and control.mjs
   ]) {
     assert.equal(sanitizedJson.includes(forbidden), false, `shared projection leaked: ${forbidden}`);
   }
+
+  // Round 2 boundary: Chinese punctuation, paths with spaces (quoted/parenthesized/unquoted), and normal names
+  const cjkSpaceCfg = {
+    subscriptions: [
+      {
+        id: 'sub:cjk:1',
+        repo: 'acme/alpha',
+        unit: '开发（/Users/demo/Projects/widget）',
+        role: 'worker',
+        routeMode: 'per-role',
+        nodeId: nodeA,
+        conversationId: 'conv-cjk-1',
+      },
+      {
+        id: 'sub:cjk:2',
+        repo: 'acme/alpha',
+        unit: '工作目录：/opt/work/testing',
+        role: 'worker',
+        routeMode: 'per-role',
+        nodeId: nodeA,
+        conversationId: 'conv-cjk-2',
+      },
+      {
+        id: 'sub:cjk:pool',
+        repo: 'acme/alpha',
+        unit: 'Pool',
+        role: 'worker',
+        routeMode: 'pool',
+        nodeId: nodeA,
+        poolMembers: [
+          {
+            memberId: 'm-space-quoted',
+            unit: 'Worker ("/Users/demo/Application Support/Widget")',
+            windowMode: 'bound',
+            conversationId: 'conv-cjk-3',
+          },
+          {
+            memberId: 'm-space-paren',
+            unit: '开发（/Users/demo/Application Support/Widget）',
+            windowMode: 'bound',
+            conversationId: 'conv-cjk-4',
+          },
+          {
+            memberId: 'm-space-win',
+            unit: 'Worker "C:\\Program Files\\Workspace\\Fixture"',
+            windowMode: 'bound',
+            conversationId: 'conv-cjk-5',
+          },
+          {
+            memberId: 'm-space-unquoted',
+            unit: '工作目录：/opt/Files/Workspace/Fixture',
+            windowMode: 'bound',
+            conversationId: 'conv-cjk-6',
+          },
+          {
+            memberId: 'm-space-ambiguous',
+            unit: 'Worker /Users/demo/Application Support/Widget',
+            windowMode: 'bound',
+            conversationId: 'conv-cjk-7',
+          },
+          {
+            memberId: 'm-normal-cjk',
+            unit: '设计 / 验收',
+            windowMode: 'bound',
+            conversationId: 'conv-cjk-8',
+          },
+          {
+            memberId: 'm-normal-sub',
+            unit: 'Worker (dev/qa)',
+            windowMode: 'bound',
+            conversationId: 'conv-cjk-9',
+          },
+        ],
+      },
+    ],
+  };
+  const cjkSpaceRoles = peerRevokeMod.collectBoundRolesForNode(cjkSpaceCfg, nodeA);
+  assert.equal(cjkSpaceRoles.length, 9);
+  assert.deepEqual(cjkSpaceRoles[0], { repo: 'acme/alpha', unit: '开发（[REDACTED_PATH]）', role: 'worker' });
+  assert.deepEqual(cjkSpaceRoles[1], { repo: 'acme/alpha', unit: '工作目录：[REDACTED_PATH]', role: 'worker' });
+  assert.deepEqual(cjkSpaceRoles[2], {
+    repo: 'acme/alpha',
+    unit: 'Worker ("[REDACTED_PATH]")',
+    role: 'worker',
+    memberId: 'm-space-quoted',
+  });
+  assert.deepEqual(cjkSpaceRoles[3], {
+    repo: 'acme/alpha',
+    unit: '开发（[REDACTED_PATH]）',
+    role: 'worker',
+    memberId: 'm-space-paren',
+  });
+  assert.deepEqual(cjkSpaceRoles[4], {
+    repo: 'acme/alpha',
+    unit: 'Worker "[REDACTED_PATH]"',
+    role: 'worker',
+    memberId: 'm-space-win',
+  });
+  assert.deepEqual(cjkSpaceRoles[5], {
+    repo: 'acme/alpha',
+    unit: '工作目录：[REDACTED_PATH]',
+    role: 'worker',
+    memberId: 'm-space-unquoted',
+  });
+  assert.deepEqual(cjkSpaceRoles[6], {
+    repo: 'acme/alpha',
+    unit: '[REDACTED_PATH]',
+    role: 'worker',
+    memberId: 'm-space-ambiguous',
+  });
+  assert.deepEqual(cjkSpaceRoles[7], {
+    repo: 'acme/alpha',
+    unit: '设计 / 验收',
+    role: 'worker',
+    memberId: 'm-normal-cjk',
+  });
+  assert.deepEqual(cjkSpaceRoles[8], {
+    repo: 'acme/alpha',
+    unit: 'Worker (dev/qa)',
+    role: 'worker',
+    memberId: 'm-normal-sub',
+  });
+  const cjkSpaceJson = JSON.stringify(cjkSpaceRoles);
+  for (const forbidden of [
+    '/Users/demo',
+    'Projects/widget',
+    '/opt/work/testing',
+    'work/testing',
+    'Application Support',
+    'Support/Widget',
+    'Program Files',
+    'Files/Workspace/Fixture',
+    'Workspace/Fixture',
+  ]) {
+    assert.equal(cjkSpaceJson.includes(forbidden), false, `shared CJK/space projection leaked: ${forbidden}`);
+  }
 });
 
 test('POST /v1/peers/self-revoke: atomic revoke, salt rotation, dispatch/rebind convergence, peer-only cut, and sanitized allowlist', async (t) => {
@@ -899,6 +1035,10 @@ test('boundary: POST /v1/peers/self-revoke redacts synthetic local paths from af
   });
   const syntheticPerRoleUnit = '/synthetic/center/per-role/secret-worker';
   const syntheticPoolMemberUnit = '/Users/synthetic-center/private/pool-member';
+  const cjkPerRoleUnit = '开发（/Users/demo/Projects/widget）';
+  const cjkColonPerRoleUnit = '工作目录：/opt/work/testing';
+  const spacedPoolQuotedUnit = 'Worker ("/Users/demo/Application Support/Widget")';
+  const spacedPoolWinUnit = 'Worker (C:\\Program Files\\Workspace\\Fixture)';
   const cfgPath = path.join(centerDir, 'config.json');
   const cfg = normalizeConfig({
     version: 1,
@@ -922,6 +1062,32 @@ test('boundary: POST /v1/peers/self-revoke redacts synthetic local paths from af
         enabled: true,
       },
       {
+        id: 'sub:alpha:per-role-cjk',
+        scopeKey: SCOPE_ALPHA,
+        repo: 'acme/alpha',
+        name: 'Per-Role CJK Path',
+        unit: cjkPerRoleUnit,
+        role: 'worker',
+        routeMode: 'per-role',
+        nodeId: peerA.nodeId,
+        hostId: 'codex',
+        conversationId: 'conv-secret-cjk-1',
+        enabled: true,
+      },
+      {
+        id: 'sub:alpha:per-role-colon',
+        scopeKey: SCOPE_ALPHA,
+        repo: 'acme/alpha',
+        name: 'Per-Role CJK Colon Path',
+        unit: cjkColonPerRoleUnit,
+        role: 'worker',
+        routeMode: 'per-role',
+        nodeId: peerA.nodeId,
+        hostId: 'codex',
+        conversationId: 'conv-secret-cjk-2',
+        enabled: true,
+      },
+      {
         id: 'sub:alpha:pool-path',
         scopeKey: SCOPE_ALPHA,
         repo: 'acme/alpha',
@@ -940,6 +1106,33 @@ test('boundary: POST /v1/peers/self-revoke redacts synthetic local paths from af
             nodeId: peerA.nodeId,
             hostId: 'codex',
             conversationId: 'conv-secret-pool-member',
+            enabled: true,
+          },
+          {
+            memberId: 'w-spaced-quoted',
+            unit: spacedPoolQuotedUnit,
+            windowMode: 'bound',
+            nodeId: peerA.nodeId,
+            hostId: 'codex',
+            conversationId: 'conv-secret-pool-spaced-1',
+            enabled: true,
+          },
+          {
+            memberId: 'w-spaced-win',
+            unit: spacedPoolWinUnit,
+            windowMode: 'bound',
+            nodeId: peerA.nodeId,
+            hostId: 'codex',
+            conversationId: 'conv-secret-pool-spaced-2',
+            enabled: true,
+          },
+          {
+            memberId: 'w-normal-cjk',
+            unit: '设计 / 验收',
+            windowMode: 'bound',
+            nodeId: peerA.nodeId,
+            hostId: 'codex',
+            conversationId: 'conv-secret-pool-normal-cjk',
             enabled: true,
           },
         ],
@@ -968,10 +1161,15 @@ test('boundary: POST /v1/peers/self-revoke redacts synthetic local paths from af
   const res = await signedJsonRequest({ srv, center, sender: peerA, reqPath: SELF_REVOKE_PATH, payload: {} });
   assert.equal(res.status, 200);
   assert.deepEqual(Object.keys(res.body).sort(), EXPECTED_RESPONSE_KEYS);
-  assert.equal(res.body.affectedBoundCount, 3);
+  assert.equal(res.body.affectedBoundCount, 8);
   assert.deepEqual(res.body.affectedRoles, [
     { repo: 'acme/alpha', unit: '[REDACTED_PATH]', role: 'worker' },
+    { repo: 'acme/alpha', unit: '开发（[REDACTED_PATH]）', role: 'worker' },
+    { repo: 'acme/alpha', unit: '工作目录：[REDACTED_PATH]', role: 'worker' },
     { repo: 'acme/alpha', unit: '[REDACTED_PATH]', role: 'worker', memberId: 'w-path' },
+    { repo: 'acme/alpha', unit: 'Worker ("[REDACTED_PATH]")', role: 'worker', memberId: 'w-spaced-quoted' },
+    { repo: 'acme/alpha', unit: 'Worker ([REDACTED_PATH])', role: 'worker', memberId: 'w-spaced-win' },
+    { repo: 'acme/alpha', unit: '设计 / 验收', role: 'worker', memberId: 'w-normal-cjk' },
     { repo: 'acme/beta', unit: 'Judge-Normal', role: 'judge' },
   ]);
 
@@ -979,8 +1177,23 @@ test('boundary: POST /v1/peers/self-revoke redacts synthetic local paths from af
   for (const forbidden of [
     syntheticPerRoleUnit,
     syntheticPoolMemberUnit,
+    cjkPerRoleUnit,
+    cjkColonPerRoleUnit,
+    spacedPoolQuotedUnit,
+    spacedPoolWinUnit,
     '/synthetic/center',
     '/Users/synthetic-center',
+    '/Users/demo',
+    'Projects/widget',
+    '/opt/work/testing',
+    'work/testing',
+    'Application Support',
+    'Support/Widget',
+    'Program Files',
+    'Files\\Workspace\\Fixture',
+    'Files/Workspace/Fixture',
+    'Workspace\\Fixture',
+    'Workspace/Fixture',
     cfgPath,
     rootDir,
     'conv-secret-',
@@ -1141,6 +1354,90 @@ test('boundary: defensive post-commit handling (empty/missing/corrupt config, cl
     assert.equal(warnings.filter(isConfigUnavailableWarning).length, 0);
     assert.equal(warnings.filter(isEventCallbackWarning).length, 0);
     assert.equal(warnings.filter(isAutoPromoterWarning).length, 1);
+  }
+
+  // Subcase 6: onPeerRevoked throwing a null-prototype error record ({ code: 'FIXTURE_FAILED' }) still returns 200 and publishes peer_revoked
+  {
+    const { rootDir, centerDir, db, center, peerA, peerB, clusterId } = seedNodes(t, { clusterId: 'cluster-sr-nullproto-err' });
+    const { cfgPath } = writeTestConfig(rootDir, centerDir, { peerA, peerB });
+    const srv = await createControlServer({
+      db, identity: center, clusterId, configPath: cfgPath, port: 0, keepaliveIntervalMs: 120,
+      onPeerRevoked: () => {
+        throw Object.assign(Object.create(null), { code: 'FIXTURE_FAILED' });
+      },
+    });
+    t.after(() => srv.close());
+    assert.equal((await pairViaHttp(db, { srv, clusterId, center, peer: peerA })).res.status, 200);
+    assert.equal((await pairViaHttp(db, { srv, clusterId, center, peer: peerB })).res.status, 200);
+
+    const seqBefore = srv.events.getLatestSeq();
+    const ssePath = `/v1/events?bootId=${encodeURIComponent(srv.instanceBootId)}&mode=sse&sinceSeq=${seqBefore}&saltEpoch=1`;
+    const sseB = await pinnedHttpsStreamRequest({
+      url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: ssePath,
+      envelope: signFor({ method: 'GET', reqPath: ssePath, sender: peerB, center }),
+    });
+    t.after(() => sseB.destroy());
+    const sseBResync = readSseUntil(sseB, ({ frames }) => frames.some((f) => f.event === 'resync'), 2000);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const { result: res, warnings } = await captureWarnings(() =>
+      signedJsonRequest({ srv, center, sender: peerA, reqPath: SELF_REVOKE_PATH, payload: {} })
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, true);
+    assert.equal(res.body.status, 'revoked');
+    assert.equal(res.body.saltEpoch, 2);
+    assert.ok(db.getTrustedPeer(peerA.nodeId)?.revokedAt);
+    assert.equal(db.getClusterState().saltEpoch, 2);
+    const ring = srv.events.getEventsSince({ bootId: srv.instanceBootId, sinceSeq: seqBefore });
+    assert.ok(ring.events.some((e) => e.type === 'peer_revoked' && e.data?.nodeId === peerA.nodeId));
+    assert.equal((await sseBResync).frames.find((f) => f.event === 'resync')?.data?.reason, 'salt_epoch_changed');
+    const evtWarnings = warnings.filter(isEventCallbackWarning);
+    assert.equal(evtWarnings.length, 1);
+    assert.match(evtWarnings[0], /FIXTURE_FAILED/);
+    assert.equal(evtWarnings[0].includes(cfgPath), false);
+    assert.equal(evtWarnings[0].includes('PRIVATE KEY'), false);
+  }
+
+  // Subcase 7: abnormal JSON field localPath: {"toString": null} does not crash prefix collection or return 500
+  {
+    const { rootDir, centerDir, db, center, peerA, peerB, clusterId } = seedNodes(t, { clusterId: 'cluster-sr-bad-localpath' });
+    const { cfgPath, cfg } = writeTestConfig(rootDir, centerDir, { peerA, peerB });
+    const brokenCfg = {
+      ...cfg,
+      repos: [
+        { ...cfg.repos[0], localPath: { toString: null } },
+        cfg.repos[1],
+      ],
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(brokenCfg), 'utf8');
+
+    const srv = await createControlServer({ db, identity: center, clusterId, configPath: cfgPath, port: 0 });
+    t.after(() => srv.close());
+    assert.equal((await pairViaHttp(db, { srv, clusterId, center, peer: peerA })).res.status, 200);
+
+    const seqBefore = srv.events.getLatestSeq();
+    const { result: res, warnings } = await captureWarnings(() =>
+      signedJsonRequest({ srv, center, sender: peerA, reqPath: SELF_REVOKE_PATH, payload: {} })
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, true);
+    assert.equal(res.body.status, 'revoked');
+    assert.equal(res.body.saltEpoch, 2);
+    assert.equal(res.body.affectedBoundCount, 2);
+    assert.ok(db.getTrustedPeer(peerA.nodeId)?.revokedAt);
+    assert.equal(db.getClusterState().saltEpoch, 2);
+    const ring = srv.events.getEventsSince({ bootId: srv.instanceBootId, sinceSeq: seqBefore });
+    assert.ok(ring.events.some((e) => e.type === 'peer_revoked' && e.data?.nodeId === peerA.nodeId));
+    assert.equal(
+      warnings.some((w) => w.includes('[control-peer-routes] config_prefix_unavailable:')),
+      true
+    );
+    for (const w of warnings) {
+      assert.equal(w.includes(cfgPath), false);
+      assert.equal(w.includes(rootDir), false);
+      assert.equal(w.includes('PRIVATE KEY'), false);
+    }
   }
 });
 

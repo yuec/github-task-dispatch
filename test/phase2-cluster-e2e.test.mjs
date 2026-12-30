@@ -358,8 +358,9 @@ test('Phase 2C E2E: sanitized RemoteTaskEnvelope, explicit/unique/0/2+ local sco
   assert.equal(/^\s*gh_account\s*:/im.test(sentPrompts[1].prompt), false);
   assertNoSecretsOrPaths(sentPrompts[1].prompt, [centerRepoPath, centerDir]);
 
-  // Sanity: stop workerLoop so it cannot race the direct claim check, then validate RemoteTaskEnvelope fields
+  // Sanity: stop workerLoop and wait for any in-flight drain tick to settle before direct claim check
   workerLoop.stop();
+  await waitFor(() => !workerLoop.getStatus().draining);
   seedRemoteDispatch(centerDb, { eventKey: 'evt:p2c:envcheck', targetNodeId: worker.nodeId, number: 42, promptPreview: taintedPrompt });
   const claimRes = await makeSignedRequest(srv, center, worker, {
     method: 'POST',
