@@ -127,6 +127,12 @@ export function useWindowHandshake({
     () => isUiWriteLocked(stateRef?.current ?? latestStateRef.current),
     [stateRef]
   );
+  // A precheck or host acknowledgement can outlive both the lock and its recovery.
+  const identifyAttemptRef = React.useRef(0);
+  const writeLocked = isUiWriteLocked(state);
+  React.useEffect(() => {
+    if (writeLocked) identifyAttemptRef.current += 1;
+  }, [writeLocked]);
 
   const applyIdentifiedWindowState = React.useCallback(
     (
@@ -636,16 +642,17 @@ export function useWindowHandshake({
       });
       return;
     }
+    const attempt = ++identifyAttemptRef.current;
+    const isCancelled = () => attempt !== identifyAttemptRef.current || isWriteLockedNow();
     if (!thisWindow.convId && paneNonceRef.current) {
       try {
-        const precheck = await probeIdentifyNonce(paneNonceRef.current);
-        if (precheck.matched) {
-          return;
-        }
+        const precheck = await probeIdentifyNonce(paneNonceRef.current, { isCancelled });
+        if (precheck.matched || isUiWriteLocked(precheck.state)) return;
       } catch {
         // Fall through to sending a handshake message
       }
     }
+    if (isCancelled()) return;
     try {
       const nonce =
         !thisWindow.convId && paneNonceRef.current ? paneNonceRef.current : generatePaneNonce();
@@ -655,6 +662,7 @@ export function useWindowHandshake({
         role: 'user',
         content: [{ type: 'text', text: identifyText }],
       });
+      if (isCancelled()) return;
       if (!sendRes?.isError) {
         if (!thisWindow.convId) {
           setPendingIdentifyNonce(nonce);
@@ -670,6 +678,7 @@ export function useWindowHandshake({
     } catch {
       // Not inside an active conversation pane
     }
+    if (isCancelled()) return;
     toast({
       variant: 'destructive',
       title: '无法识别本窗口',

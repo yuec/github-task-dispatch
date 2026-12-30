@@ -569,6 +569,7 @@ export class App {
     this.ontoolresult = null;
     this.onhostcontextchanged = null;
     this.onerror = null;
+    __mockAppControl.pushToolResult = (result) => this.ontoolresult(result);
   }
   async connect() {}
   getHostContext() { return __mockAppControl.hostContext; }
@@ -1014,6 +1015,99 @@ test('Session isolation 3: MCP server isolates ui_get_state, identifyNonce panes
   } finally {
     await client.close();
     env.cleanup();
+  }
+});
+
+test('Slice B (#377): a remote write lock cancels pending session identification until a fresh click', async (t) => {
+  const env = makeTempEnv('gtd-identify-fence-');
+  const previousWindow = globalThis.window;
+  t.after(() => {
+    globalThis.window = previousWindow;
+    env.cleanup();
+  });
+  globalThis.window = { localStorage: { getItem: () => null, setItem() {} } };
+  const ui = await loadUiHarness(env.dir);
+  const host = ui.__mockAppControl;
+  const healthy = makeBaseAppState({
+    controlMode: 'thin-client', connectionState: 'online', controlOnline: true, clusterRole: 'center',
+  });
+
+  for (const role of ['fenced_standby', 'split_brain_conflict']) {
+    for (const response of ['miss', 'error', 'late recovery', 'delayed ack']) {
+      await t.test(role + ' / ' + response, async (t) => {
+        const probe = Promise.withResolvers();
+        const ack = Promise.withResolvers();
+        const wait = Promise.withResolvers();
+        const calls = [];
+        let nonce = '';
+        let phase = 'init';
+        host.toolHandler = async ({ name, arguments: args }) => {
+          if (name === 'ui_get_state') {
+            if (phase === 'init') return toolJson(healthy);
+            calls.push(name);
+            nonce = args.identifyNonce;
+            return phase === 'pending' ? probe.promise : toolJson(healthy);
+          }
+          if (args.action === 'ui_wait_handshake') {
+            calls.push(args.action);
+            return wait.promise;
+          }
+          return toolJson({});
+        };
+        host.sendMessageHandler = async () => {
+          calls.push('ui/message');
+          return phase === 'pending' && response === 'delayed ack' ? ack.promise : { isError: false };
+        };
+        const view = ui.__mount(() => ui.createElement(ui.ToastProvider, null,
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App))));
+        t.after(() => {
+          view.unmount();
+          wait.resolve(toolJson({ cancelled: true }));
+        });
+        const settle = async () => {
+          await new Promise(setImmediate);
+          view.settle();
+        };
+        const identify = () => view.findAll((n) =>
+          n.tag === 'button' && view.textOf(n).trim() === '识别当前对话'
+        )[0];
+        const push = (state) => {
+          host.pushToolResult(toolJson(state));
+          view.settle();
+        };
+
+        await settle();
+        phase = 'pending';
+        view.clickElement(identify());
+        assert.ok(nonce, 'Click must start a nonce precheck');
+        assert.deepEqual(calls, ['ui_get_state']);
+        if (response === 'delayed ack') {
+          probe.resolve(toolJson(healthy));
+          await settle();
+          assert.deepEqual(calls, ['ui_get_state', 'ui/message']);
+        }
+
+        push({ ...healthy, clusterRole: role });
+        assert.equal(identify().props.disabled, true);
+        assert.match(view.textOf(), /远端 Center/);
+        const beforeRelease = [...calls];
+        if (response === 'late recovery') push(healthy);
+        if (response === 'error') probe.reject(new Error('precheck interrupted'));
+        else if (response === 'delayed ack') ack.resolve({ isError: false });
+        else probe.resolve(toolJson(healthy));
+        await settle();
+        assert.deepEqual(calls, beforeRelease, 'A stale response must not send or start waiting');
+        assert.doesNotMatch(view.textOf(), /已向当前对话发送识别指令|正在识别当前对话/);
+
+        push(healthy);
+        assert.equal(Boolean(identify().props.disabled), false);
+        assert.deepEqual(calls, beforeRelease, 'Recovery must not retry automatically');
+        phase = 'retry';
+        view.clickElement(identify());
+        await settle();
+        assert.deepEqual(calls.slice(beforeRelease.length), ['ui_get_state', 'ui/message', 'ui_wait_handshake']);
+      });
+    }
   }
 });
 

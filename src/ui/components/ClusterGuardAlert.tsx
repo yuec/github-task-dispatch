@@ -68,6 +68,9 @@ export function ClusterGuardAlert({
   );
   const nextClaimEpoch = Math.max(1, observedEpoch) + 1;
   const isThinClient = controlMode === 'thin-client';
+  const guardText = isSplitBrain
+    ? 'text-red-900 dark:text-red-100'
+    : 'text-amber-900 dark:text-amber-100';
   const fencedTimeText =
     typeof fencedAt === 'number' && Number.isFinite(fencedAt) && fencedAt > 0
       ? formatTimeAgo(fencedAt)
@@ -115,7 +118,7 @@ export function ClusterGuardAlert({
           <div className="flex flex-wrap items-center gap-1.5">
             <Badge
               variant={isSplitBrain ? 'destructive' : 'warning'}
-              className="px-1.5 py-0 text-[10px]"
+              className={`px-1.5 py-0 text-[10px] ${guardText}`}
             >
               {isThinClient
                 ? isSplitBrain
@@ -128,7 +131,7 @@ export function ClusterGuardAlert({
             <Badge variant="outline" className="font-mono px-1.5 py-0 text-[10px]">
               {displayReason}
             </Badge>
-            <AlertTitle className="text-[11px] font-semibold">
+            <AlertTitle className={`text-[11px] font-semibold ${guardText}`}>
               {isThinClient
                 ? isSplitBrain
                   ? '检测到同代际双主冲突，远端 Center 写接口已熔断拦截'
@@ -139,9 +142,7 @@ export function ClusterGuardAlert({
             </AlertTitle>
           </div>
           <AlertDescription
-            className={`space-y-0.5 text-[11px] opacity-100 [overflow-wrap:anywhere] ${
-              isSplitBrain ? 'text-red-900 dark:text-red-100' : 'text-amber-900 dark:text-amber-100'
-            }`}
+            className={`space-y-0.5 text-[11px] opacity-100 [overflow-wrap:anywhere] ${guardText}`}
           >
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
               {observedNodeId && (

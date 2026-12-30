@@ -682,6 +682,20 @@ test('Slice B (#377): Thin Client ClusterGuardAlert distinguishes remote Center 
   assert.ok(diagStatus, 'Online fenced Thin Client should still display primaryDiag status strip');
   assert.match(splitThin.textOf(diagStatus), /ONE_WAY_UNREACHABLE/);
 
+  for (const [mount, color] of [[fencedThin, 'amber'], [splitThin, 'red']]) {
+    const [badge, title] = mount.findAll((node) =>
+      (node.tag === 'span' && mount.textOf(node).startsWith('远端 Center')) || node.tag === 'h5'
+    );
+    assert.equal(badge?.tag, 'span');
+    assert.equal(title?.tag, 'h5');
+    for (const node of [badge, title]) {
+      const classes = node.props.className.split(/\s+/);
+      assert.ok(classes.includes('text-' + color + '-900'));
+      assert.ok(classes.includes('dark:text-' + color + '-100'));
+      assert.ok(!classes.includes('text-destructive'), 'Avoid low-contrast text on a tinted background');
+    }
+  }
+
   // 3. Local Center regression guard: keeps local copy and takeover button
   const localFenced = ui.__mount(
     (p) => ui.createElement(ui.ControlStatusBanner, p),
@@ -1025,6 +1039,7 @@ test('Slice B (#377): App.tsx locks every remote write surface with isUiReadonly
   }
   const appHeaderBlock = appSrc.match(/<AppHeader\b[\s\S]*?\/>/)?.[0] || '';
   assert.match(appHeaderBlock, /dispatchToggling=\{repoOps\.dispatchToggling \|\| isUiReadonly\}/);
+  assert.match(appHeaderBlock, /highlightDispatch=\{\s*!isUiReadonly &&[^}]*'enable_dispatch'/);
   assert.match(appHeaderBlock, /onChangeRepo=\{thisWindow\.convId && !isUiReadonly/);
   assert.match(appSrc, /disabled=\{isUiReadonly \|\| Boolean\(handshake\.identifyWait\)\}/);
   assert.match(appSrc, /disabled=\{isUiReadonly \|\| roleMgr\.syncingFactoryDrift\}/);
@@ -1246,6 +1261,7 @@ test('Slice B (#377): TeamOffice, NextStepCard, RoleDetailSheet, RoleSettingsFor
   assert.equal(findButtonByText(dynOffice, /^确认解除$/), undefined, 'In-flight unbind confirm dialog must close when transitioning to readonly');
   assert.equal(dynUnbindCalls, 0);
   dynOffice.update({ ...officeProps, readonly: false });
+  assert.equal(findButtonByText(dynOffice, /^确认解除$/), undefined, 'Recovery must require a fresh unbind request');
   dynOffice.clickElement(findButtonByText(dynOffice, /^解除本窗口绑定$/));
   dynOffice.clickElement(findButtonByText(dynOffice, /^确认解除$/));
   assert.equal(dynUnbindCalls, 1, 'Unbind confirm works again after recovery to healthy');
@@ -1278,6 +1294,7 @@ test('Slice B (#377): TeamOffice, NextStepCard, RoleDetailSheet, RoleSettingsFor
   assert.equal(findButtonByText(dynDetail, /^确认解绑$/), undefined, 'RoleDetailSheet unbind confirm must close when transitioning to readonly');
   assert.equal(detailUnbindCalls, 0);
   dynDetail.update({ ...detailProps, readonly: false });
+  assert.equal(findButtonByText(dynDetail, /^确认解绑$/), undefined, 'Recovery must not reopen the role confirmation');
   dynDetail.clickElement(findButtonByText(dynDetail, /^解除$/));
   dynDetail.clickElement(findButtonByText(dynDetail, /^确认解绑$/));
   assert.equal(detailUnbindCalls, 1, 'RoleDetailSheet unbind works again after recovery');

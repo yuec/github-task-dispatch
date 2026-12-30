@@ -583,6 +583,7 @@ export function App() {
         busyMsg={busyMsg}
         dispatchToggling={repoOps.dispatchToggling || isUiReadonly}
         highlightDispatch={
+          !isUiReadonly &&
           showRepoWorkspace &&
           activeSubs.length > 0 &&
           setupProgress.nextAction?.kind === 'enable_dispatch'
