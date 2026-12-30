@@ -1,15 +1,20 @@
 import { AlertTriangle, RefreshCw, Settings2, WifiOff } from 'lucide-react';
 import type { AppState, ClusterConflictSummary, ClusterDiagnosticItem, ClusterRole, ControlConnectionState } from '@/types';
+import { isControlRevokedOfflineReason } from '@/lib/scope';
 import { formatTimeAgo } from '@/lib/utils';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ClusterGuardAlert } from '@/components/ClusterGuardAlert';
 
+export { isControlRevokedOfflineReason };
+
 export interface ControlStatusBannerProps {
   controlMode?: string;
   connectionState?: ControlConnectionState | string;
   readonlySnapshot?: boolean;
+  scopeResyncing?: boolean;
+  scopeError?: string;
   lastSyncedAt?: number;
   offlineReason?: string;
   clusterRole?: ClusterRole;
@@ -36,20 +41,12 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
   ONE_WAY_UNREACHABLE: '已配对节点单向不可达，请排查 AP 隔离或改用手动 HTTPS 直连',
 };
 
-export function isControlRevokedOfflineReason(offlineReason?: string): boolean {
-  const code = String(offlineReason || '').trim().toUpperCase();
-  return (
-    code === 'PEER_REVOKED' ||
-    code === 'NODE_NOT_PAIRED' ||
-    code === 'FORBIDDEN' ||
-    code === 'SALT_EPOCH_MISMATCH'
-  );
-}
-
 export function ControlStatusBanner({
   controlMode = 'control',
   connectionState = 'online',
   readonlySnapshot = false,
+  scopeResyncing = false,
+  scopeError = '',
   lastSyncedAt = 0,
   offlineReason = '',
   clusterRole = 'center',
@@ -139,7 +136,9 @@ export function ControlStatusBanner({
     );
   }
 
-  if (!hasGuardAlert && !primaryDiag) return null;
+  const showScopeResyncNotice =
+    controlMode === 'thin-client' && !isOffline && Boolean(scopeResyncing) && !String(scopeError || '').trim();
+  if (!hasGuardAlert && !primaryDiag && !showScopeResyncNotice) return null;
 
   const code = String(primaryDiag?.code || 'LAN_DIAG');
   const ifaceSuffix = primaryDiag?.iface ? ` (${primaryDiag.iface})` : '';
@@ -191,6 +190,17 @@ export function ControlStatusBanner({
               <span>排查详情</span>
             </Button>
           )}
+        </Alert>
+      )}
+      {showScopeResyncNotice && (
+        <Alert
+          variant="info"
+          role="status"
+          aria-label="正在重新同步工作区"
+          className="shrink-0 items-center gap-1.5 rounded-none border-x-0 border-t-0 py-1.5 [&>svg]:mt-0"
+        >
+          <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin" />
+          <span className="min-w-0 flex-1 text-[11px] leading-snug">正在重新同步工作区...</span>
         </Alert>
       )}
     </>

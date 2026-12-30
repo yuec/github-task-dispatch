@@ -224,7 +224,9 @@ export function useWorkspacePolling({
           'ui_get_state',
           pollScopeKey ? { scopeKey: pollScopeKey } : {}
         )) as AppState | null;
+        const currentScope = activeScopeKeyRef?.current || '';
         if (cancelled || pollEpoch !== stateEpochRef.current) return;
+        if (pollScopeKey && currentScope && pollScopeKey !== currentScope) return;
         if (next?.config) {
           applyNextState(next, { fromPoll: true });
         }
@@ -239,7 +241,7 @@ export function useWorkspacePolling({
       !pollInFlightRef.current &&
       !connectInFlightRef?.current &&
       stateRef.current?.controlMode === 'thin-client' &&
-      stateRef.current?.scope === null &&
+      (stateRef.current?.scope === null || Boolean(stateRef.current?.scopeResyncing)) &&
       (activeScopeKeyRef?.current || latestScopeKeyRef.current)
     ) {
       void pollOnce();
@@ -311,7 +313,9 @@ export function useWorkspacePolling({
           readonlySnapshot?: boolean;
           state?: AppState;
         } | null;
+        const currentScope = activeScopeKeyRef?.current || '';
         if (cancelled || pollEpoch !== stateEpochRef.current) return;
+        if (probeScopeKey && currentScope && probeScopeKey !== currentScope) return;
         const next = res?.state;
         if (next?.config) {
           const recovered =

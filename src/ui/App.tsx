@@ -602,7 +602,7 @@ export function App() {
         controlMode={state.controlMode} clusterRole={state.clusterRole} centerNodeId={centerNodeId} controlEpoch={state.controlEpoch}
         maxKnownEpoch={state.maxKnownEpoch} fencedReason={state.fencedReason} conflict={state.conflict} fencedAt={state.fencedAt} callUiTool={callUiTool} onStateUpdated={applyNextState}
         connectionState={state.connectionState} readonlySnapshot={state.readonlySnapshot} lastSyncedAt={state.lastSyncedAt}
-        offlineReason={state.offlineReason} diagnostics={clusterDiagnostics} retrying={repoOps.checkingHealth}
+        offlineReason={state.offlineReason} scopeResyncing={Boolean(state.scopeResyncing && !state.scopeError)} diagnostics={clusterDiagnostics} retrying={repoOps.checkingHealth}
         onRetryHealth={hideBannerActions ? undefined : () => void repoOps.handleCheckHealth()}
         onOpenSettings={hideBannerActions ? undefined : () => openSettings({ tab: 'connection' })}
       />

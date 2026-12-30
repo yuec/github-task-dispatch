@@ -871,8 +871,8 @@ export interface AppState {
     hostRuntime?: HostRuntimeStatus;
   };
   syncStates: Record<string, { repo: string; last_poll_at: number; last_error: string }>;
-  tasks: TaskItem[];
-  occupancies: OccupancyItem[];
+  tasks: TaskItem[]; tasksTruncated?: boolean;
+  occupancies: OccupancyItem[]; stageSummary?: Record<string, number>;
   dispatchLogs: DispatchLogItem[];
   pendingPaneCount?: number;
   agentStates?: Record<string, AgentRoleState[]>;
@@ -885,7 +885,7 @@ export interface AppState {
   controlServer?: ControlServerConfig; controlRuntime?: ControlRuntimeSummary | null; pairedPeersCount?: number;
   lastSyncedAt?: number; offlineReason?: string; localNodeId?: string; centerNodeId?: string; centerHostId?: string; controlNodeId?: string; controlEpoch?: number;
   clusterId?: string; clusterRole?: ClusterRole; maxKnownEpoch?: number; fencedReason?: string; conflict?: ClusterConflictSummary | null; fencedAt?: number | null; localRepos?: LocalRepoProjection[];
-  activeScopeKey?: string; scopeKey?: string; scope?: { scopeKey?: string } | null; directoryHash?: string;
+  activeScopeKey?: string; scopeKey?: string; scope?: { scopeKey?: string } | null; scopeResyncing?: boolean; scopeError?: string; directoryHash?: string;
   hostRuntimes?: HostRuntimeItem[]; availableHostAdapters?: HostAdapterInfo[];
   networkDiagnostics?: ClusterDiagnosticItem[]; discoveryDiagnostics?: ClusterDiagnosticItem[];
 }

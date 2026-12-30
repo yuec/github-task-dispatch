@@ -110,8 +110,10 @@ export function resolveActiveScopeKey(
   next: Pick<
     AppState,
     'config' | 'initialFocus' | 'workspaceContext' | 'sessionRepo' | 'sessionScopeKey' | 'currentConversationId'
-  >,
-  currentActiveScopeKey = ''
+  > &
+    Partial<Pick<AppState, 'activeScopeKey' | 'scopeKey'>>,
+  currentActiveScopeKey = '',
+  opts: { fromPoll?: boolean } = {}
 ): string {
   const repos = Array.isArray(next?.config?.repos) ? next.config.repos : [];
   if (repos.length === 0) return '';
@@ -201,8 +203,29 @@ export function resolveActiveScopeKey(
   const sessionCandidate = String(next?.sessionScopeKey || '').trim()
     ? next?.sessionScopeKey
     : next?.sessionRepo;
+  const resolvedFocus = matchCandidate(focusCandidate || '');
+  if (resolvedFocus && byScopeKey.has(resolvedFocus)) {
+    return resolvedFocus;
+  }
+
+  const explicitTarget = String(next?.activeScopeKey || next?.scopeKey || '').trim();
+  const resolvedExplicit = matchCandidate(explicitTarget);
+  const resolvedCurrent = matchCandidate(currentActiveScopeKey || '');
+  const resolvedSession = matchCandidate(sessionCandidate || '');
+  const wsConflictsExplicit = Boolean(resolvedExplicit && wsScope && wsScope !== resolvedExplicit);
+  const explicitConfirmed = Boolean(
+    resolvedExplicit &&
+      byScopeKey.has(resolvedExplicit) &&
+      !wsConflictsExplicit &&
+      (!opts.fromPoll ||
+        !resolvedCurrent ||
+        wsScope === resolvedExplicit ||
+        resolvedSession === resolvedExplicit ||
+        boundSubScope === resolvedExplicit)
+  );
+
   const candidates = [
-    focusCandidate,
+    explicitConfirmed ? resolvedExplicit : '',
     currentActiveScopeKey,
     sessionCandidate,
     boundSubScope,
@@ -587,4 +610,178 @@ export function shouldHideOfflineBannerActions(params: {
       activeSubsCount: params.activeSubsCount,
     }) === 'thin_client_offline'
   );
+}
+
+function normalizeScopeKeyLower(raw = ''): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  return parseScopeKeyUi(s)?.scopeKey || s.toLowerCase();
+}
+
+function resolveInitialFocusScopeKey(next: AppState): string {
+  const focus = next.initialFocus;
+  if (!focus) return '';
+  const explicit = String(focus.scopeKey || '').trim();
+  if (explicit) return normalizeScopeKeyLower(explicit);
+  const rawRepo = String(focus.repo || '').trim();
+  if (!rawRepo) return '';
+  return normalizeScopeKeyLower(resolveStateScopeKey(next, rawRepo));
+}
+
+export function isControlRevokedOfflineReason(offlineReason?: string): boolean {
+  const code = String(offlineReason || '').trim().toUpperCase();
+  return (
+    code === 'PEER_REVOKED' ||
+    code === 'NODE_NOT_PAIRED' ||
+    code === 'FORBIDDEN' ||
+    code === 'SALT_EPOCH_MISMATCH'
+  );
+}
+
+/**
+ * Determine whether an offline/readonly frame may reuse the previous cached
+ * workspace snapshot without crossing revocation, Center node, cluster, or scope boundaries.
+ */
+export function shouldKeepPrevOfflineSnapshot(params: {
+  prevSnapshot: AppState | null | undefined;
+  next: AppState;
+  prevScopeKey: string;
+  currentActiveScopeKey?: string;
+  resetActiveRepo?: boolean;
+}): boolean {
+  const { prevSnapshot, next, prevScopeKey, currentActiveScopeKey = '', resetActiveRepo = false } = params;
+  if (resetActiveRepo || !prevSnapshot) return false;
+  const isOfflineSnapshot =
+    next.connectionState === 'control_offline' || Boolean(next.readonlySnapshot);
+  if (!isOfflineSnapshot || !prevSnapshot.config?.repos?.length) return false;
+  if (
+    isControlRevokedOfflineReason(next.offlineReason) ||
+    isControlRevokedOfflineReason(prevSnapshot.offlineReason) ||
+    Boolean(next.scopeError)
+  ) {
+    return false;
+  }
+  if (prevSnapshot.controlMode && next.controlMode && prevSnapshot.controlMode !== next.controlMode) {
+    return false;
+  }
+  const prevCenter = String(prevSnapshot.centerNodeId || prevSnapshot.controlNodeId || '').trim();
+  const nextCenter = String(next.centerNodeId || next.controlNodeId || '').trim();
+  if (nextCenter && prevCenter !== nextCenter) return false;
+  const prevCluster = String(prevSnapshot.clusterId || '').trim();
+  const nextCluster = String(next.clusterId || '').trim();
+  if (nextCluster && prevCluster !== nextCluster) return false;
+
+  const normPrev = normalizeScopeKeyLower(prevScopeKey);
+  const normNextActive = normalizeScopeKeyLower(next.activeScopeKey || next.scopeKey || '');
+  if (normNextActive && normPrev && normNextActive !== normPrev) return false;
+  const hasFocusTarget = Boolean(
+    String(next.initialFocus?.scopeKey || '').trim() || String(next.initialFocus?.repo || '').trim()
+  );
+  if (hasFocusTarget && normPrev && resolveInitialFocusScopeKey(next) !== normPrev) return false;
+
+  const isBareEmptyOffline = !(next.config?.repos?.length) && !next.lastSyncedAt;
+  const isUnscopedThinOffline =
+    next.controlMode === 'thin-client' &&
+    next.scope === null &&
+    !(next.config?.subscriptions?.length) &&
+    !next.activeScopeKey &&
+    Boolean(prevScopeKey) &&
+    prevScopeKey === currentActiveScopeKey;
+  return isBareEmptyOffline || isUnscopedThinOffline;
+}
+
+/**
+ * Determine whether an online Thin Client `scopeResyncing` frame with `scope: null`
+ * should retain the previous same-scope snapshot instead of falling back to Skeleton.
+ */
+export function shouldRetainScopeResyncSnapshot(params: {
+  prevSnapshot: AppState | null | undefined;
+  next: AppState;
+  prevScopeKey: string;
+  currentActiveScopeKey?: string;
+  resetActiveRepo?: boolean;
+}): boolean {
+  const { prevSnapshot, next, prevScopeKey, currentActiveScopeKey = '', resetActiveRepo = false } = params;
+  if (resetActiveRepo || !prevSnapshot) return false;
+  if (
+    next.connectionState !== 'online' ||
+    Boolean(next.readonlySnapshot) ||
+    next.scopeResyncing !== true ||
+    next.scope !== null ||
+    Boolean(next.scopeError) ||
+    isControlRevokedOfflineReason(prevSnapshot.offlineReason) ||
+    isControlRevokedOfflineReason(next.offlineReason) ||
+    next.controlMode !== 'thin-client' ||
+    prevSnapshot.controlMode !== 'thin-client' ||
+    prevSnapshot.scope == null
+  ) {
+    return false;
+  }
+  if (!next.centerNodeId || next.centerNodeId !== prevSnapshot.centerNodeId) {
+    return false;
+  }
+  if (next.clusterId !== prevSnapshot.clusterId) {
+    return false;
+  }
+  const normalizedPrevScope = normalizeScopeKeyLower(
+    String(prevSnapshot.scope?.scopeKey || '').trim() || prevScopeKey
+  );
+  if (!normalizedPrevScope) return false;
+
+  const hasFocusTarget = Boolean(
+    String(next.initialFocus?.scopeKey || '').trim() || String(next.initialFocus?.repo || '').trim()
+  );
+  if (hasFocusTarget && resolveInitialFocusScopeKey(next) !== normalizedPrevScope) {
+    return false;
+  }
+
+  const nextActiveSk = normalizeScopeKeyLower(next.activeScopeKey || '');
+  const refActiveSk = normalizeScopeKeyLower(currentActiveScopeKey);
+  if (nextActiveSk) {
+    if (nextActiveSk !== normalizedPrevScope || nextActiveSk !== refActiveSk) return false;
+  } else {
+    if (refActiveSk && refActiveSk !== normalizedPrevScope) return false;
+    const repos = Array.isArray(next.config?.repos) ? next.config.repos : [];
+    const stillHasPrevRepo = repos.some(
+      (r) => normalizeScopeKeyLower(resolveEntryScopeKey(r)) === normalizedPrevScope
+    );
+    if (!stillHasPrevRepo) return false;
+  }
+
+  return true;
+}
+
+/**
+ * Overlay fresh directory/connection/guard fields from `next` onto the retained
+ * scoped snapshot fields from `prevSnapshot` during online `scopeResyncing`.
+ */
+export function applyScopeResyncOverlay(prevSnapshot: AppState, next: AppState): AppState {
+  return {
+    ...next,
+    scope: prevSnapshot.scope,
+    lastSyncedAt: prevSnapshot.lastSyncedAt || 0,
+    config: {
+      ...next.config,
+      subscriptions: prevSnapshot.config?.subscriptions || [],
+    },
+    tasks: prevSnapshot.tasks,
+    tasksTruncated: prevSnapshot.tasksTruncated ?? next.tasksTruncated,
+    occupancies: prevSnapshot.occupancies,
+    stageSummary: prevSnapshot.stageSummary ?? next.stageSummary,
+    syncStates: prevSnapshot.syncStates,
+    agentStates: prevSnapshot.agentStates,
+    syncSummary: prevSnapshot.syncSummary,
+    dependencySummary: prevSnapshot.dependencySummary,
+    identityMismatches: prevSnapshot.identityMismatches,
+    dispatchLogs: prevSnapshot.dispatchLogs,
+    channelCursors: prevSnapshot.channelCursors,
+    channelRuntimeStatus: prevSnapshot.channelRuntimeStatus,
+    channelPreview: prevSnapshot.channelPreview,
+    taskChannelThreads: prevSnapshot.taskChannelThreads,
+    pendingQuickReplyThreads: prevSnapshot.pendingQuickReplyThreads,
+    channelInboxItems: prevSnapshot.channelInboxItems,
+    channelInboxSummary: prevSnapshot.channelInboxSummary,
+    factoryConfigDrift: prevSnapshot.factoryConfigDrift,
+    pendingRebinds: prevSnapshot.pendingRebinds,
+  };
 }
