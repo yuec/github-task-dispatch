@@ -245,6 +245,7 @@ export function pinnedHttpsRequest({
   envelope,
   timeoutMs = DEFAULT_PINNED_REQUEST_TIMEOUT_MS,
   headers = {},
+  signal = null,
 } = {}) {
   return new Promise((resolve, reject) => {
     const effectiveTimeout = Number(timeoutMs);
@@ -264,6 +265,7 @@ export function pinnedHttpsRequest({
         envelope,
         headers,
         callerName: 'pinnedHttpsRequest',
+        signal,
       });
     } catch (err) {
       reject(err);
@@ -274,10 +276,15 @@ export function pinnedHttpsRequest({
     let settled = false;
     let req = null;
 
+    const cleanupSignal = () => {
+      signal?.removeEventListener('abort', onExternalAbort);
+    };
+
     const finishReject = (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      cleanupSignal();
       agent.destroy();
       reject(err instanceof Error ? err : new Error(String(err)));
     };
@@ -286,9 +293,22 @@ export function pinnedHttpsRequest({
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      cleanupSignal();
       agent.destroy();
       resolve(result);
     };
+
+    function onExternalAbort() {
+      const reason =
+        signal?.reason instanceof Error ? signal.reason : new Error(String(signal?.reason || 'Request aborted'));
+      internalAc.abort(reason);
+      if (req && !req.destroyed) {
+        req.destroy(reason);
+      }
+      finishReject(reason);
+    }
+
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
 
     const timer = setTimeout(() => {
       const err = new Error(`pinnedHttpsRequest timed out after ${effectiveTimeout}ms`);

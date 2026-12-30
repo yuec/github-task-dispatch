@@ -406,13 +406,14 @@ export function startMcpStdioClient(t, { dataDir, hostId = 'antigravity', extraE
   // Record child-owned Sidecar identity while MCP is still alive so cleanup still succeeds if MCP exits early,
   // while refusing to signal any unverified lock PID once MCP is already dead.
   const captureVerifiedSidecar = () => {
-    if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
+    if (child.exitCode !== null || child.signalCode !== null || !child.pid || !isPidAlive(child.pid)) return;
     const lockPath = path.join(resolvedDataDir, 'sidecar.lock');
     if (!fs.existsSync(lockPath)) return;
     try {
       const lockMeta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
       const lockPid = Number(lockMeta?.pid);
       if (!Number.isInteger(lockPid) || lockPid <= 0 || lockPid === process.pid) return;
+      if (owned.verifiedPids.has(lockPid)) return;
       if (typeof lockMeta.dataDir !== 'string' || !lockMeta.dataDir.trim()) return;
       if (path.resolve(lockMeta.dataDir) !== resolvedDataDir) return;
       const startedAt = Number(lockMeta.startedAt);
@@ -420,6 +421,9 @@ export function startMcpStdioClient(t, { dataDir, hostId = 'antigravity', extraE
       if (!isPidAlive(lockPid)) return;
       const proc = inspectSidecarProcess(lockPid, { daemonScriptPath: DAEMON_SCRIPT_PATH });
       if (!proc.verified) return;
+      // Re-check child liveness after `ps`: if MCP exited concurrently, the detached child
+      // immediately reparents to PID 1 and must not be misclassified as foreign (`blockedPids`).
+      if (child.exitCode !== null || child.signalCode !== null || !isPidAlive(child.pid)) return;
       if (proc.ppid === child.pid) {
         if (
           Number.isFinite(proc.startedAtMs) &&
@@ -484,7 +488,7 @@ export function startMcpStdioClient(t, { dataDir, hostId = 'antigravity', extraE
     if (!closePromise) {
       closePromise = (async () => {
         // Capture child-to-daemon parentship before terminating MCP (detached daemon reparents to PID 1 on MCP exit).
-        captureVerifiedSidecar();
+        if (isPidAlive(child.pid)) captureVerifiedSidecar();
         await new Promise((resolve) => {
           if (child.exitCode !== null || child.signalCode !== null) return resolve();
           const timer = setTimeout(() => {

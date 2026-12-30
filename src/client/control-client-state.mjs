@@ -122,6 +122,7 @@ export function sendSignedClientRequest({
   cleanExpectedFp,
   envelopeEpoch,
   timeoutMs,
+  signal = null,
 }) {
   if (!identity?.nodeId || !identity?.privKeyPem) {
     throw failWithCode('NODE_NOT_PAIRED', 'Missing Thin Client Ed25519 identity');
@@ -148,6 +149,7 @@ export function sendSignedClientRequest({
     body: rawBody.length > 0 ? rawBody : undefined,
     envelope,
     timeoutMs,
+    signal,
   });
 }
 
