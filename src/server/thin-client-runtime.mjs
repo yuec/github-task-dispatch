@@ -245,9 +245,22 @@ export function restoreRemoteWorkerForClient(client, expectedGeneration = null) 
   return Boolean(activeThinClientRemoteWorker.start());
 }
 
-export function detachActiveThinClient({ expectedGeneration = null } = {}) {
+export function detachActiveThinClient({ expectedGeneration = null, expectedPairing = null } = {}) {
   if (expectedGeneration !== null && thinClientGeneration !== expectedGeneration) {
     return Promise.resolve();
+  }
+  if (expectedPairing !== null) {
+    if (activeThinClient) {
+      if (!sameThinClientPairing(activeThinClientPairing, expectedPairing)) {
+        return Promise.resolve();
+      }
+    } else if (activeThinClientStartPromise) {
+      if (!sameThinClientPairing(activeThinClientStartPairing, expectedPairing)) {
+        return Promise.resolve();
+      }
+    } else if (inFlightBootHandles.size === 0) {
+      return Promise.resolve();
+    }
   }
   thinClientGeneration += 1;
   notifyGenerationWaiters();

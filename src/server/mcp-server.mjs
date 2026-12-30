@@ -664,7 +664,14 @@ server.registerTool(
           parsedParams: parsedSave,
           hostAdapter,
           currentConversationId: convId,
-          resolveThinClientState: (nextCfg) => resolveThinClientState(nextCfg, { hostAdapter }),
+          resolveThinClientState: async () => {
+            const latestCfg = loadConfig();
+            if (!isThinClientConfig(latestCfg)) {
+              await detachActiveThinClient();
+              return null;
+            }
+            return await resolveThinClientState(latestCfg, { hostAdapter });
+          },
           detachActiveThinClient,
         });
         if (res.thinClient) return jsonToolResponse({ ok: true, state: res.state });

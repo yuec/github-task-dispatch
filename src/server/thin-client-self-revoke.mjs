@@ -165,6 +165,20 @@ async function buildConcurrentPairingChangeResponse({
   });
 }
 
+function hasSelfRevokePairingConflict({ client, pinnedGeneration, pinnedPairing }) {
+  const latest = loadConfig();
+  const rt = getThinClientRuntimeSnapshot();
+  const conflict =
+    !isThinClientConfig(latest) ||
+    !sameThinClientPairing(latest.controlClient, pinnedPairing) ||
+    rt.generation !== pinnedGeneration ||
+    (client !== null &&
+      (rt.activeClient !== client ||
+        rt.activeGeneration !== pinnedGeneration ||
+        !sameThinClientPairing(rt.activePairing, pinnedPairing)));
+  return { conflict, latest };
+}
+
 /**
  * Disconnect a Thin Client cleanly: pin original generation/pairing snapshot, verify instance
  * and latest disk config before stopping worker or sending signed `POST /v1/peers/self-revoke`,
@@ -233,16 +247,11 @@ export async function handleThinClientSelfRevoke({
     client = waitRes.client;
   }
 
-  const latestBeforePost = loadConfig();
-  const rtBeforePost = getThinClientRuntimeSnapshot();
-  const prePostConflict =
-    !isThinClientConfig(latestBeforePost) ||
-    !sameThinClientPairing(latestBeforePost.controlClient, pinnedPairing) ||
-    rtBeforePost.generation !== pinnedGeneration ||
-    (client !== null &&
-      (rtBeforePost.activeClient !== client ||
-        rtBeforePost.activeGeneration !== pinnedGeneration ||
-        !sameThinClientPairing(rtBeforePost.activePairing, pinnedPairing)));
+  const { conflict: prePostConflict, latest: latestBeforePost } = hasSelfRevokePairingConflict({
+    client,
+    pinnedGeneration,
+    pinnedPairing,
+  });
   if (prePostConflict) {
     return await buildConcurrentPairingChangeResponse({
       latestCfg: latestBeforePost,
@@ -263,7 +272,21 @@ export async function handleThinClientSelfRevoke({
   if (client && clientState?.connectionState === 'online') {
     stopRemoteWorkerForClient(client, pinnedGeneration);
     try {
-      const res = await client.selfRevokePeer({ timeoutMs: SELF_REVOKE_REQUEST_TIMEOUT_MS });
+      const res = await client.selfRevokePeer({
+        timeoutMs: SELF_REVOKE_REQUEST_TIMEOUT_MS,
+        beforeRetryFn: () => {
+          const { conflict } = hasSelfRevokePairingConflict({
+            client,
+            pinnedGeneration,
+            pinnedPairing,
+          });
+          if (conflict) {
+            const conflictErr = new Error('Pairing configuration changed during self-revoke refresh');
+            conflictErr.code = 'PAIRING_CHANGED_CONCURRENTLY';
+            throw conflictErr;
+          }
+        },
+      });
       if (res?.ok !== true) {
         ({ centerRevoked, alreadyRevoked, revokeErrorCode, warning } = classifyOnlineRevokeFailure({
           status: 200,
@@ -276,6 +299,15 @@ export async function handleThinClientSelfRevoke({
         selfRevoke = projectSelfRevokePayload(res);
       }
     } catch (err) {
+      if (err?.code === 'PAIRING_CHANGED_CONCURRENTLY') {
+        return await buildConcurrentPairingChangeResponse({
+          latestCfg: loadConfig(),
+          hostAdapter,
+          stateRuntime,
+          scopedExtra,
+          args,
+        });
+      }
       ({ centerRevoked, alreadyRevoked, revokeErrorCode, warning } = classifyOnlineRevokeFailure(err));
     }
   } else {
@@ -300,11 +332,12 @@ export async function handleThinClientSelfRevoke({
         scopeMappings: Array.isArray(latestCc.scopeMappings) ? latestCc.scopeMappings : [],
       },
     };
-    return saveConfig(applyGlobalConfigPatch(latest, patch, { nowMs: Date.now() }));
+    const saved = saveConfig(applyGlobalConfigPatch(latest, patch, { nowMs: Date.now() }));
+    await detachActiveThinClient({ expectedPairing: pinnedPairing });
+    return saved;
   });
 
   if (clearedLocal) {
-    await detachActiveThinClient({ expectedGeneration: pinnedGeneration });
     const state = await stateRuntime.buildStateForCall(getSharedDb(), latestAfter, scopedExtra);
     return jsonToolResponse({
       ok: true,

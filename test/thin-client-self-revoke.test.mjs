@@ -1665,3 +1665,299 @@ test('MCP stdio regression(#360): strict 200+boolean ok, 403-only PEER_REVOKED, 
     await mcp.close();
   }
 });
+
+test('MCP stdio regression(#360): ui_save_config changing registryUrl during in-flight self-revoke still detaches restarted client (0 SSE, 0 heartbeats)', async (t) => {
+  const dir = makeTmpDir(t, 'gtd-sr-regurl-');
+  loadOrCreateNodeIdentity(dir);
+  let releaseRevoke = null;
+  const revokeArrived = new Promise((resolve) => {
+    releaseRevoke = resolve;
+  });
+  let finishRevoke = null;
+  const revokeGate = new Promise((resolve) => {
+    finishRevoke = resolve;
+  });
+  onCleanup(t, () => finishRevoke());
+
+  const mock = await createMockControlHttps(t, {
+    clusterId: 'cluster-regurl',
+    onSelfRevoke: async (_req, res) => {
+      releaseRevoke();
+      await revokeGate;
+      if (res.writableEnded || res.destroyed) return undefined;
+      return sendJsonRes(res, 500, { ok: false, error: 'boom 500' });
+    },
+  });
+
+  writeThinClientConfig(dir, {
+    manualUrl: mock.url,
+    expectedPubKeyFp: mock.identity.pubKeyFp,
+    discoveryMode: 'manual',
+    registryUrl: 'https://registry-1.example.test',
+    remoteDispatchEnabled: false,
+  });
+
+  const mcp = startMcpStdioClient(t, {
+    dataDir: dir,
+    hostId: 'codex',
+    extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '1' },
+  });
+  await mcp.init();
+  await waitUntil(async () => {
+    const res = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+    return res.body?.connectionState === 'online' ? res.body : null;
+  }, 5000);
+  await waitUntil(
+    () => mock.openStreams.size === 1 && mock.hits('/v1/clients/heartbeat', 'POST').length >= 1,
+    3000
+  );
+
+  const revokePromise = mcp
+    .rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } }, 10_000)
+    .then(parseToolPayload);
+  await revokeArrived;
+
+  const saveOut = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_save_config',
+        params: {
+          controlClient: {
+            discoveryMode: 'manual',
+            manualUrl: mock.url,
+            expectedPubKeyFp: mock.identity.pubKeyFp,
+            registryUrl: 'https://registry-2.example.test',
+            remoteDispatchEnabled: false,
+          },
+        },
+      },
+    })
+  );
+  assert.equal(saveOut.body?.ok, true);
+
+  await waitUntil(
+    () => mock.hits('/v1/events', 'GET').length >= 2 && mock.openStreams.size === 1,
+    5000
+  );
+
+  finishRevoke();
+  const revOut = await revokePromise;
+  assert.equal(revOut.body?.ok, true, `Expected local disconnect, got: ${JSON.stringify(revOut.body)}`);
+  assert.equal(revOut.body?.centerRevoked, false);
+  assert.equal(revOut.body?.revokeErrorCode, 'SELF_REVOKE_FAILED');
+
+  const savedAfter = loadConfig(path.join(dir, 'config.json'));
+  assert.equal(savedAfter.controlClient.manualUrl, '');
+  assert.equal(savedAfter.controlClient.expectedPubKeyFp, '');
+  assert.equal(savedAfter.controlClient.registryUrl, 'https://registry-2.example.test');
+
+  const closedSse = await waitUntil(() => mock.openStreams.size === 0, 2000);
+  assert.equal(closedSse, true, 'restarted Thin Client SSE stream must be closed after local self-revoke cleanup');
+  const sseBeforeWait = mock.hits('/v1/events', 'GET').length;
+  const hbBeforeWait = mock.hits('/v1/clients/heartbeat', 'POST').length;
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(mock.openStreams.size, 0, 'no SSE stream may remain open after disconnect');
+  assert.equal(mock.hits('/v1/events', 'GET').length, sseBeforeWait, 'no new SSE requests after disconnect');
+  assert.equal(mock.hits('/v1/clients/heartbeat', 'POST').length, hbBeforeWait, 'no new heartbeats after disconnect');
+  await mcp.close();
+});
+
+test('MCP stdio regression(#360): HTTP 409 without structured code or with blank code degrades with 1 POST and 0 health refreshes', async (t) => {
+  // 1. Unit checks for missing/blank code on HTTP 409
+  const peerDir = makeTmpDir(t, 'gtd-sr-409-unit-');
+  const peer = loadOrCreateNodeIdentity(peerDir);
+  let unitBody = { ok: false, error: 'conflict' };
+  let unitPosts = 0;
+  let unitSyncs = 0;
+  const unitMock = await createMockControlHttps(t, {
+    onSelfRevoke: (_req, res) => {
+      unitPosts += 1;
+      return sendJsonRes(res, 409, unitBody);
+    },
+  });
+  const unitMutations = createControlClientMutations({
+    identity: peer,
+    cleanCenterNodeId: unitMock.identity.nodeId,
+    cleanExpectedFp: unitMock.identity.pubKeyFp,
+    getEnvelopeEpoch: () => 1,
+    getControlEpoch: () => 1,
+    requireControlTarget: () => unitMock.url,
+    isStopped: () => false,
+    getConnectionState: () => 'online',
+    getLifecycleEpoch: () => 1,
+    resolveHostId: () => 'codex',
+    commitMutationState: () => {},
+    syncHealthFn: async () => {
+      unitSyncs += 1;
+      return { controlEpoch: 2 };
+    },
+  });
+  for (const body of [
+    { ok: false, error: 'conflict' },
+    { ok: false, code: '   ', error: 'conflict' },
+  ]) {
+    unitBody = body;
+    unitPosts = 0;
+    unitSyncs = 0;
+    await assert.rejects(
+      () => unitMutations.selfRevokePeer({ timeoutMs: 2000 }),
+      (err) => err?.status === 409 && err?.code === 'SELF_REVOKE_FAILED'
+    );
+    assert.equal(unitPosts, 1, 'HTTP 409 without explicit STALE_CONTROL_EPOCH must send 1 POST');
+    assert.equal(unitSyncs, 0, 'HTTP 409 without explicit STALE_CONTROL_EPOCH must trigger 0 health refreshes');
+  }
+
+  // 2. Stdio E2E check against HTTPS fixture returning 409 { ok: false, error: "conflict" }
+  const dir = makeTmpDir(t, 'gtd-sr-409-e2e-');
+  loadOrCreateNodeIdentity(dir);
+  const mock = await createMockControlHttps(t, {
+    onSelfRevoke: (_req, res) => sendJsonRes(res, 409, { ok: false, error: 'conflict' }),
+  });
+  writeThinClientConfig(dir, { manualUrl: mock.url, expectedPubKeyFp: mock.identity.pubKeyFp });
+  const mcp = startMcpStdioClient(t, {
+    dataDir: dir,
+    hostId: 'codex',
+    extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '1' },
+  });
+  await mcp.init();
+  await waitUntil(async () => {
+    const res = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+    return res.body?.connectionState === 'online' ? res.body : null;
+  }, 5000);
+
+  const healthHitsBefore = mock.hits('/v1/health', 'GET').length;
+  const out = parseToolPayload(
+    await mcp.rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } })
+  );
+  assert.equal(out.body?.ok, true);
+  assert.equal(out.body?.centerRevoked, false);
+  assert.equal(out.body?.alreadyRevoked, false);
+  assert.equal(out.body?.revokeErrorCode, 'SELF_REVOKE_FAILED');
+  assertSanitizedChineseWarning(out.body?.warning, { extraForbidden: [mock.url] });
+  assert.equal(mock.hits(SELF_REVOKE_PATH, 'POST').length, 1, '409 without code must send exactly 1 POST');
+  assert.equal(mock.hits('/v1/health', 'GET').length, healthHitsBefore, '409 without code must trigger 0 health refreshes');
+  assert.equal(loadConfig(path.join(dir, 'config.json')).controlClient.manualUrl, '');
+  await mcp.close();
+});
+
+test('MCP stdio regression(#360): cross-window re-pair to B while health refresh hangs after 409 STALE_CONTROL_EPOCH aborts retry (1 POST to A, B unrevoked)', async (t) => {
+  const dir = makeTmpDir(t, 'gtd-sr-refresh-repair-');
+  const clientIdentity = loadOrCreateNodeIdentity(dir);
+  let hangNextHealth = false;
+  let markHealthArrived = null;
+  const healthArrived = new Promise((resolve) => {
+    markHealthArrived = resolve;
+  });
+  let releaseHealth = null;
+  const healthGate = new Promise((resolve) => {
+    releaseHealth = resolve;
+  });
+  onCleanup(t, () => releaseHealth());
+
+  let epoch = 1;
+  const centerA = await createMockControlHttps(t, {
+    clusterId: 'cluster-refresh-a',
+    getEpoch: () => epoch,
+    onHealth: async (_req, res) => {
+      if (hangNextHealth) {
+        hangNextHealth = false;
+        markHealthArrived();
+        await healthGate;
+        epoch = 2;
+      }
+      if (res.writableEnded || res.destroyed) return undefined;
+      return sendJsonRes(res, 200, {
+        ok: true,
+        proto: 1,
+        clusterId: 'cluster-refresh-a',
+        centerNodeId: centerA.identity.nodeId,
+        controlEpoch: epoch,
+        saltEpoch: 1,
+        instanceBootId: 'boot-refresh-a',
+      });
+    },
+    onSelfRevoke: (_req, res) => {
+      hangNextHealth = true;
+      return sendJsonRes(res, 409, { ok: false, code: 'STALE_CONTROL_EPOCH', error: 'epoch stale' });
+    },
+  });
+  const centerB = await createRealCenter(t, { clusterId: 'cluster-refresh-b' });
+  const codeB = makeFreshPairingCode(centerB);
+
+  writeThinClientConfig(dir, {
+    manualUrl: centerA.url,
+    expectedPubKeyFp: centerA.identity.pubKeyFp,
+    discoveryMode: 'manual',
+    remoteDispatchEnabled: false,
+  });
+
+  const mcp1 = startMcpStdioClient(t, {
+    dataDir: dir,
+    hostId: 'codex',
+    extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '1' },
+  });
+  const mcp2 = startMcpStdioClient(t, {
+    dataDir: dir,
+    hostId: 'codex',
+    extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '1' },
+  });
+  await mcp1.init();
+  await mcp2.init();
+
+  await waitUntil(async () => {
+    const res = parseToolPayload(await mcp1.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+    return res.body?.connectionState === 'online' ? res.body : null;
+  }, 5000);
+
+  const revokePromise = mcp1
+    .rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } }, 10_000)
+    .then(parseToolPayload);
+  await healthArrived;
+
+  // Window 2 re-pairs disk to Center B while Window 1 is suspended on Center A /v1/health
+  const pairB = parseToolPayload(
+    await mcp2.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_control_pair_accept', params: { pairingCode: codeB } },
+    })
+  );
+  assert.equal(pairB.body?.ok, true);
+  assert.equal(pairB.body?.centerNodeId, centerB.identity.nodeId);
+  const diskWhileHung = loadConfig(path.join(dir, 'config.json'));
+  assert.equal(diskWhileHung.controlClient.manualUrl, centerB.srv.url);
+  assert.equal(diskWhileHung.controlClient.expectedPubKeyFp, centerB.identity.pubKeyFp);
+
+  // Release Center A /v1/health; Window 1 must abort retry and report PAIRING_CHANGED_CONCURRENTLY
+  releaseHealth();
+  const revOut = await revokePromise;
+  assert.equal(revOut.body?.ok, false, `Expected PAIRING_CHANGED_CONCURRENTLY, got: ${JSON.stringify(revOut.body)}`);
+  assert.equal(revOut.body?.code, 'PAIRING_CHANGED_CONCURRENTLY');
+  assert.equal(revOut.body?.centerRevoked, false);
+  assert.equal(revOut.body?.alreadyRevoked, false);
+  assert.equal(
+    centerA.hits(SELF_REVOKE_PATH, 'POST').length,
+    1,
+    'Center A must receive total 1 self-revoke POST (0 retry POST after re-pair to B)'
+  );
+
+  const peerB = centerB.db.conn
+    .prepare('SELECT revoked_at FROM trusted_peers WHERE node_id = ?')
+    .get(clientIdentity.nodeId);
+  assert.equal(peerB?.revoked_at ?? null, null, 'Center B must NOT be revoked');
+
+  const savedAfter = loadConfig(path.join(dir, 'config.json'));
+  assert.equal(savedAfter.controlClient.manualUrl, centerB.srv.url);
+  assert.equal(savedAfter.controlClient.expectedPubKeyFp, centerB.identity.pubKeyFp);
+
+  const stateB2 = await waitUntil(async () => {
+    const res = parseToolPayload(await mcp2.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+    return res.body?.connectionState === 'online' && res.body?.centerNodeId === centerB.identity.nodeId
+      ? res.body
+      : null;
+  }, 5000);
+  assert.equal(stateB2?.centerNodeId, centerB.identity.nodeId, 'Center B must remain online in window 2');
+
+  await mcp1.close();
+  await mcp2.close();
+});
