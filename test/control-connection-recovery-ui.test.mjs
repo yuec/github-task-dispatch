@@ -210,15 +210,19 @@ test('Issue #308 AC-1..AC-3: control_offline / PEER_REVOKED keeps recovery actio
   revokedTab.settle();
   assert.equal(recoveryCalls.some((c) => c.name === 'ui_control_server_toggle' && c.args.enabled === true), true);
 
-  // Clicking 断开并返回单机 -> 确认断开 invokes ui_save_config({ controlClient })
+  // Clicking 断开并返回单机 -> 确认断开 invokes ui_control_self_revoke({}) and never ui_save_config
   revokedTab.clickElement(findButtonByText(revokedTab, /断开并返回单机/));
   assert.match(revokedTab.textOf(), /确认断开并返回单机模式/);
   revokedTab.clickElement(findButtonByText(revokedTab, /确认断开/));
   await new Promise((r) => setTimeout(r, 15));
   revokedTab.settle();
   assert.equal(
-    recoveryCalls.some((c) => c.name === 'ui_save_config' && c.args?.controlClient?.manualUrl === '' && c.args?.controlClient?.expectedPubKeyFp === ''),
+    recoveryCalls.some((c) => c.name === 'ui_control_self_revoke'),
     true
+  );
+  assert.equal(
+    recoveryCalls.some((c) => c.name === 'ui_save_config'),
+    false
   );
 
   // Advanced section allows editing client config in control_offline while locking Control server inputs when thin-client

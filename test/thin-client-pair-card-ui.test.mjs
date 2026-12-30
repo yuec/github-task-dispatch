@@ -594,9 +594,11 @@ test('Issue #343 regression: PEER_REVOKED recovery to online and confirmed disco
       registryUrl: '',
     },
     callUiTool: async (name) => {
-      if (name === 'ui_save_config') {
+      if (name === 'ui_control_self_revoke') {
         return {
           ok: true,
+          centerRevoked: true,
+          alreadyRevoked: false,
           state: {
             controlMode: 'control',
             connectionState: 'online',

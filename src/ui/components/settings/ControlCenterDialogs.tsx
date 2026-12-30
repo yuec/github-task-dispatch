@@ -12,13 +12,9 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { Spinner } from '@/components/ui/spinner';
+import type { AffectedBoundRoleSummary } from './affected-roles';
 
-export interface AffectedBoundRoleSummary {
-  repo: string;
-  unit: string;
-  role: string;
-  memberId?: string;
-}
+export type { AffectedBoundRoleSummary };
 
 export interface ControlCenterDialogsProps {
   thinClientConfirmOpen: boolean;

@@ -11,16 +11,31 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
 import { useToast } from '@/components/ui/toaster';
-import {
-  DISCOVERY_MODES,
-  normalizeExpectedPubKeyFp,
-  normalizeHttpsEndpointUrl,
-} from '../../../shared/cluster/discovery-config.mjs';
+import type { DisconnectNoticeState } from '@/components/DisconnectNoticeBanner';
 import { ControlAdvancedSection } from './ControlAdvancedSection';
 import { ControlCenterCard } from './ControlCenterCard';
 import { ScopeMappingSection } from './ScopeMappingSection';
 import { ThinClientPairCard } from './ThinClientPairCard';
 import { isControlRevokedOfflineReason } from '../ControlStatusBanner';
+import {
+  DIAGNOSTIC_GUIDANCE_MAP,
+  formatControlFailureMessage,
+  formatShortFp,
+  isLoopbackHostUi,
+  sanitizeMessageSecret,
+  validateControlConnectionDraft,
+  validateControlServerDraft,
+} from './control-connection-helpers';
+
+export {
+  DIAGNOSTIC_GUIDANCE_MAP,
+  formatControlFailureMessage,
+  formatShortFp,
+  isLoopbackHostUi,
+  sanitizeMessageSecret,
+  validateControlConnectionDraft,
+  validateControlServerDraft,
+};
 
 export interface ControlConnectionTabProps {
   open: boolean;
@@ -33,6 +48,7 @@ export interface ControlConnectionTabProps {
   lastSyncedAt?: number;
   offlineReason?: string;
   centerNodeId?: string;
+  localNodeId?: string;
   controlEpoch?: number;
   clusterId?: string;
   clusterRole?: ClusterRole;
@@ -47,187 +63,7 @@ export interface ControlConnectionTabProps {
   readonly?: boolean;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onStateUpdated: (next: AppState) => void;
-}
-
-const DIAGNOSTIC_GUIDANCE_MAP: Record<string, string> = {
-  EPERM: 'macOS Sequoia 等系统限制了本地网络广播权限，请在「系统设置 -> 隐私与安全性 -> 本地网络」授权，或下方改填手动 HTTPS Control URL。',
-  EACCES: '局域网 UDP 套接字权限被拒绝，请检查系统防火墙/网络策略，或改用手动 Control HTTPS URL。',
-  ENETUNREACH: '当前网卡或 VPN 路由不可达，请检查局域网接口状态并点击重新检测。',
-  salt_epoch_mismatch: 'Control 集群盐值已轮换（可能节点已被撤销或 Control 重建），需重新使用配对码配对。',
-  ONE_WAY_UNREACHABLE: 'LAN 信标单向不可达，常见于 Wi-Fi AP 客户端隔离或跨子网隔离，建议改用手动 HTTPS URL 直连。',
-};
-
-const FORBIDDEN_HOST_CHAR_RE = /[/?#@\\\s\x00-\x1f\x7f\u00b7]/;
-const FORBIDDEN_DISPLAY_NAME_RE = /[\x00-\x1f\x7f\u00b7]/;
-
-export function formatShortFp(fp?: string): string {
-  const clean = String(fp || '').trim();
-  if (!clean || clean.length <= 16) return clean;
-  return `${clean.slice(0, 8)}...${clean.slice(-6)}`;
-}
-
-export function isLoopbackHostUi(host: string): boolean {
-  const bare = String(host || '')
-    .trim()
-    .replace(/^\[|\]$/g, '')
-    .split('%')[0]
-    .toLowerCase();
-  if (!bare) return false;
-  return bare === 'localhost' || bare === '::1' || bare.startsWith('127.') || bare.startsWith('::ffff:127.');
-}
-
-export function validateControlServerDraft({
-  host,
-  port,
-  displayName,
-}: {
-  host: string;
-  port: string;
-  displayName: string;
-}):
-  | { ok: true; parsed: { host: string; port: number; displayName: string } }
-  | { ok: false; field: 'host' | 'port' | 'displayName'; error: string } {
-  const cleanHost = String(host || '').trim();
-  if (cleanHost && (cleanHost.includes('://') || FORBIDDEN_HOST_CHAR_RE.test(cleanHost))) {
-    return {
-      ok: false,
-      field: 'host',
-      error: '监听 Host 格式无效：禁止包含协议头、路径、空白或控制字符',
-    };
-  }
-  const rawPort = String(port ?? '').trim();
-  let parsedPort = 0;
-  if (rawPort) {
-    if (!/^\d+$/.test(rawPort)) {
-      return { ok: false, field: 'port', error: '监听端口必须为 0..65535 的整数' };
-    }
-    parsedPort = Number(rawPort);
-    if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
-      return { ok: false, field: 'port', error: '监听端口必须为 0..65535 的整数' };
-    }
-  }
-  const rawName = String(displayName ?? '');
-  if (rawName.length > 128) {
-    return { ok: false, field: 'displayName', error: 'Control 显示名称不能超过 128 个字符' };
-  }
-  if (FORBIDDEN_DISPLAY_NAME_RE.test(rawName)) {
-    return { ok: false, field: 'displayName', error: 'Control 显示名称包含非法控制字符或中点符号' };
-  }
-  return {
-    ok: true,
-    parsed: { host: cleanHost, port: parsedPort, displayName: rawName.trim() },
-  };
-}
-
-export function validateControlConnectionDraft({
-  discoveryMode,
-  manualUrl,
-  expectedPubKeyFp,
-  registryUrl,
-}: {
-  discoveryMode: string;
-  manualUrl: string;
-  expectedPubKeyFp: string;
-  registryUrl?: string;
-}):
-  | {
-      ok: true;
-      parsed: {
-        discoveryMode: string;
-        manualUrl: string;
-        expectedPubKeyFp: string;
-        registryUrl?: string;
-      };
-    }
-  | {
-      ok: false;
-      field: 'discoveryMode' | 'manualUrl' | 'expectedPubKeyFp' | 'registryUrl';
-      error: string;
-    } {
-  const mode = String(discoveryMode || 'lan').trim();
-  if (!DISCOVERY_MODES.includes(mode)) {
-    return { ok: false, field: 'discoveryMode', error: `不支持的发现模式: ${mode}` };
-  }
-  let cleanUrl = '';
-  try {
-    cleanUrl = normalizeHttpsEndpointUrl(manualUrl, 'manualUrl');
-  } catch (err: any) {
-    return {
-      ok: false,
-      field: 'manualUrl',
-      error: err?.message || 'Control URL 必须使用合法的 https:// 地址',
-    };
-  }
-  if (mode === 'manual' && !cleanUrl) {
-    return {
-      ok: false,
-      field: 'manualUrl',
-      error: '手动直连模式下必须填写以 https:// 开头的 Control URL',
-    };
-  }
-  let cleanFp = '';
-  try {
-    cleanFp = normalizeExpectedPubKeyFp(expectedPubKeyFp, 'expectedPubKeyFp');
-  } catch (err: any) {
-    return {
-      ok: false,
-      field: 'expectedPubKeyFp',
-      error: err?.message || 'expectedPubKeyFp 必须为 64 位小写十六进制 SHA-256 指纹',
-    };
-  }
-  let cleanRegistryUrl: string | undefined;
-  if (registryUrl !== undefined) {
-    try {
-      cleanRegistryUrl = normalizeHttpsEndpointUrl(registryUrl, 'registryUrl');
-    } catch (err: any) {
-      return {
-        ok: false,
-        field: 'registryUrl',
-        error: err?.message || 'Registry URL 必须使用合法的 https:// 地址',
-      };
-    }
-  }
-  return {
-    ok: true,
-    parsed: {
-      discoveryMode: mode,
-      manualUrl: cleanUrl,
-      expectedPubKeyFp: cleanFp,
-      ...(cleanRegistryUrl !== undefined ? { registryUrl: cleanRegistryUrl } : {}),
-    },
-  };
-}
-
-export function sanitizeMessageSecret(msg: string, secret: string): string {
-  const raw = String(msg || '');
-  const cleanSecret = String(secret || '').trim();
-  const redacted = cleanSecret ? raw.replaceAll(cleanSecret, '[REDACTED]') : raw;
-  return redacted.replace(/gtd-pair:\/\/v1\/[A-Za-z0-9_-]{8,}/gi, '[REDACTED]');
-}
-
-function formatControlFailureMessage(res: any, fallback: string): string {
-  const code = String(res?.code || '').trim();
-  const detail = String(res?.error || res?.hint || '').trim();
-  const savedPrefix = res?.configSaved ? '配置已保存，但操作未完全生效：' : '';
-  if (code === 'STANDALONE_CONTROL_ACTIVE') {
-    return `${savedPrefix}检测到独立 Control 守护进程（standalone-control）正在运行，请先执行 "dispatch control daemon stop"。${detail ? ` (${detail})` : ''}`;
-  }
-  if (code === 'SIDECAR_NOT_RUNNING') {
-    return `${savedPrefix}宿主 Sidecar 当前未运行，请启动或重载宿主后重试。${detail ? ` (${detail})` : ''}`;
-  }
-  if (code === 'CONTROL_START_FAILED') {
-    return `${savedPrefix}Control 服务启动失败${detail ? `：${detail}` : '，请检查端口或监听地址。'}`;
-  }
-  if (code === 'CONTROL_STOP_TIMEOUT') {
-    return `${savedPrefix}等待 Control 服务停止超时${detail ? `：${detail}` : '，请稍后点击重新检测。'}`;
-  }
-  if (code === 'NO_LAN_CANDIDATE_URL') {
-    return '未检测到可用的局域网 IPv4 地址（NO_LAN_CANDIDATE_URL），请切换为仅本机 (local) 模式或在高级配置中指定显式地址。';
-  }
-  if (detail) {
-    return `${savedPrefix}${detail}${code ? ` [${code}]` : ''}`;
-  }
-  return `${savedPrefix}${code || fallback}`;
+  onDisconnectNotice?: (notice: DisconnectNoticeState | null) => void;
 }
 
 export function ControlConnectionTab({
@@ -241,6 +77,7 @@ export function ControlConnectionTab({
   lastSyncedAt = 0,
   offlineReason = '',
   centerNodeId = '',
+  localNodeId = '',
   controlEpoch = 0,
   clusterId = '',
   clusterRole = 'center',
@@ -253,6 +90,7 @@ export function ControlConnectionTab({
   readonly = false,
   callUiTool,
   onStateUpdated,
+  onDisconnectNotice,
 }: ControlConnectionTabProps) {
   const { toast } = useToast();
   const baseId = React.useId();
@@ -441,6 +279,7 @@ export function ControlConnectionTab({
       clientDirtyRef.current = false;
       serverDirtyRef.current = false;
       setPostPairRefreshWarning('');
+      onDisconnectNotice?.(null);
       if (res?.standaloneControlActive === true) {
         setStandaloneControlAlert(
           String(res.hint || '本机仍有 standalone-control 守护进程正在运行，如需停止可执行 "dispatch control daemon stop"。')
@@ -478,7 +317,7 @@ export function ControlConnectionTab({
         }
       }
     },
-    [callUiTool, onStateUpdated, toast]
+    [callUiTool, onDisconnectNotice, onStateUpdated, toast]
   );
 
   const handleDisconnectSuccess = React.useCallback(() => {
@@ -713,6 +552,8 @@ export function ControlConnectionTab({
           isCenterRunning={isCenterRunning}
           localCenterStartedSeq={localCenterStartedSeq}
           centerNodeId={centerNodeId}
+          localNodeId={localNodeId}
+          subscriptions={subscriptions}
           expectedPubKeyFp={controlClient?.expectedPubKeyFp}
           offlineReason={offlineReason}
           inFlightRef={inFlightRef}
@@ -721,6 +562,7 @@ export function ControlConnectionTab({
           onStateUpdated={onStateUpdated}
           onPairSuccess={handlePairSuccess}
           onDisconnectSuccess={handleDisconnectSuccess}
+          onDisconnectNotice={onDisconnectNotice}
           formatControlFailureMessage={formatControlFailureMessage}
           sanitizeMessageSecret={sanitizeMessageSecret}
           formatShortFp={formatShortFp}

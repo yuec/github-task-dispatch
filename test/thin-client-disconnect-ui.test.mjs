@@ -853,7 +853,10 @@ test('Slice C App e2e: DisconnectNoticeBanner survives closeSettings() with 0 re
   const pairInput = mB.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0];
   assert.ok(pairInput, 'Expected pairing code input after disconnecting to standalone');
   mB.changeValue(pairInput, FAKE_PAIR_CODE);
-  mB.submitForm(mB.findAll((n) => n.tag === 'form')[0]);
+  const pairForm =
+    mB.findAll((n) => n.tag === 'form').find((f) => /-pairing-code/.test(JSON.stringify(f))) ||
+    mB.findAll((n) => n.tag === 'form')[0];
+  mB.submitForm(pairForm);
   await flushUiTicks(mB, 40);
   assert.equal(
     /CONTROL_FENCED/.test(mB.textOf()),
