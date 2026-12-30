@@ -1678,3 +1678,208 @@ test('Slice C Judge Round 2 regression: intercepts stale receipts over offline C
     m.unmount();
   }
 });
+
+test('Slice C Judge Round 3 regression: SheetContent close focus restoration suppresses Settings tooltip popup and preserves one-click banner dismiss & keyboard navigation', async (t) => {
+  // 1. Verify SheetContent + TooltipTrigger + TooltipContent + TooltipProvider contract
+  const sheetSrc = readSrc('src/ui/components/ui/sheet.tsx');
+  assert.match(sheetSrc, /data-suppress-tooltip-focus/);
+  const tooltipSrc = readSrc('src/ui/components/ui/tooltip.tsx');
+  assert.match(tooltipSrc, /data-suppress-tooltip-focus/);
+  assert.match(tooltipSrc, /disableHoverableContent\s*=\s*true/);
+  assert.match(tooltipSrc, /pointer-events-none/);
+
+  const uiMods = await bundleUiModule(
+    t,
+    `export { TooltipProvider, Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip';
+     export { Sheet, SheetContent } from '@/components/ui/sheet';
+     export { __mount, createElement } from 'react';`
+  );
+
+  // Verify TooltipProvider defaults disableHoverableContent=true and TooltipContent carries pointer-events-none
+  const providerTree = uiMods.TooltipProvider({ children: uiMods.createElement('span', null, 'child') });
+  assert.equal(providerTree.props.disableHoverableContent, true);
+  const contentEl = uiMods.TooltipContent({ children: '设置' });
+  assert.match(String(contentEl.props?.children?.props?.className || ''), /pointer-events-none/);
+
+  // Verify TooltipTrigger suppresses tooltip on focus ONLY when data-suppress-tooltip-focus is present
+  let userFocusCalls = 0;
+  const triggerNode = uiMods.TooltipTrigger({
+    asChild: true,
+    onFocus: () => {
+      userFocusCalls += 1;
+    },
+    children: uiMods.createElement('button', { type: 'button', 'aria-label': '设置' }),
+  });
+  const suppressedEvent = {
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    currentTarget: {
+      hasAttribute: (name) => name === 'data-suppress-tooltip-focus',
+    },
+  };
+  triggerNode.props.onFocus(suppressedEvent);
+  assert.equal(userFocusCalls, 1);
+  assert.equal(suppressedEvent.defaultPrevented, true, 'Dialog-close focus restoration must suppress tooltip open');
+
+  const normalTabEvent = {
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    currentTarget: {
+      hasAttribute: () => false,
+    },
+  };
+  triggerNode.props.onFocus(normalTabEvent);
+  assert.equal(userFocusCalls, 2);
+  assert.equal(normalTabEvent.defaultPrevented, false, 'Normal keyboard Tab focus must preserve tooltip open');
+
+  // Verify TooltipTrigger renders inside TooltipProvider and preserves Tab focus while suppressing dialog-close focus
+  const prevDoc = globalThis.document;
+  const prevHTMLElement = globalThis.HTMLElement;
+  class FakeHTMLElement {}
+  const attrs = new Map([['data-suppress-tooltip-focus', '1']]);
+  const fakeButton = {
+    tagName: 'BUTTON',
+    hasAttribute: (k) => attrs.has(k),
+    getAttribute: (k) => attrs.get(k) ?? null,
+    setAttribute: (k, v) => attrs.set(k, v),
+    removeAttribute: (k) => attrs.delete(k),
+  };
+  Object.setPrototypeOf(fakeButton, FakeHTMLElement.prototype);
+  globalThis.HTMLElement = FakeHTMLElement;
+  globalThis.document = { activeElement: fakeButton, body: {} };
+  try {
+    const mountedTooltip = uiMods.__mount(
+      () =>
+        uiMods.createElement(
+          uiMods.TooltipProvider,
+          null,
+          uiMods.createElement(
+            uiMods.Tooltip,
+            null,
+            uiMods.createElement(
+              uiMods.TooltipTrigger,
+              { asChild: true },
+              uiMods.createElement('button', { type: 'button', 'aria-label': '设置' })
+            ),
+            uiMods.createElement(uiMods.TooltipContent, null, '设置')
+          )
+        ),
+      {}
+    );
+    t.after(() => mountedTooltip.unmount());
+    const btn = mountedTooltip.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '设置')[0];
+    assert.ok(btn, 'Expected Settings TooltipTrigger button');
+    assert.equal(typeof btn.props?.onFocus, 'function');
+    const suppressedEv = {
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      currentTarget: fakeButton,
+    };
+    btn.props.onFocus(suppressedEv);
+    assert.equal(suppressedEv.defaultPrevented, true);
+    attrs.delete('data-suppress-tooltip-focus');
+    const tabEv = {
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      currentTarget: fakeButton,
+    };
+    btn.props.onFocus(tabEv);
+    assert.equal(tabEv.defaultPrevented, false);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.HTMLElement = prevHTMLElement;
+  }
+
+  // 2. Verify App post-revoke PAIRING_CHANGED_CONCURRENTLY dismiss button works cleanly in one click while preserving Center B
+  const ui = await bundleThinClientUiHarness(t);
+  const betaScope = 'github.com|default|acme/beta';
+  const repoBState = makeThinClientAppState({
+    centerNodeId: 'node:newcenter88887777',
+    activeScopeKey: betaScope,
+    sessionRepo: 'acme/beta',
+    sessionScopeKey: betaScope,
+    repos: [makeRepo('acme/beta', betaScope)],
+    subscriptions: [
+      {
+        ...makeSub({
+          id: 'sub:beta:worker',
+          repo: 'acme/beta',
+          unit: 'Worker-B',
+          role: 'worker',
+          routeMode: 'per-role',
+          boundNodeId: LOCAL_NODE_ID,
+          nodeId: LOCAL_NODE_ID,
+        }),
+        scopeKey: betaScope,
+      },
+    ],
+    controlClient: {
+      discoveryMode: 'manual',
+      manualUrl: 'https://192.168.1.99:49889',
+      expectedPubKeyFp: 'e'.repeat(64),
+      registryUrl: '',
+    },
+  });
+  let currentState = makeThinClientAppState();
+  ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+    if (name === 'ui_get_state') return toolJson(currentState);
+    if (name === 'ui_action' && args?.action === 'ui_control_self_revoke') {
+      currentState = repoBState;
+      return toolJson({
+        ok: false,
+        code: 'PAIRING_CHANGED_CONCURRENTLY',
+        centerRevoked: true,
+        alreadyRevoked: false,
+        error: '配对配置在断开期间已并发变更，已保留新配置。',
+        selfRevoke: {
+          status: 'revoked',
+          nodeId: LOCAL_NODE_ID,
+          revokedAt: Date.now(),
+          saltEpoch: 21,
+          affectedBoundCount: 2,
+          affectedRoles: [
+            { repo: 'acme/alpha', unit: 'Judge', role: 'judge' },
+            { repo: 'acme/beta', unit: 'Worker-A', role: 'worker', memberId: 'w-a' },
+          ],
+        },
+        state: repoBState,
+      });
+    }
+    return toolJson({ ok: true });
+  };
+
+  const m = ui.__mount(
+    () =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+      ),
+    {}
+  );
+  t.after(() => m.unmount());
+
+  await waitForAppText(m, /acme\/alpha/);
+  m.clickElement(m.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '设置')[0]);
+  await waitForAppText(m, /连接与诊断/);
+  m.clickElement(findButtonByText(m, /连接与诊断/));
+  await flushUiTicks(m);
+  m.clickElement(findButtonByAriaLabel(m, '断开 Thin Client'));
+  m.clickElement(findButtonByText(m, /^确认断开$/));
+  await waitForAppText(m, /原 Center 侧仍有 2 个固定绑窗角色受影响/);
+
+  const dismissBtn = findButtonByAriaLabel(m, '关闭断开提示');
+  assert.ok(dismissBtn, 'Expected dismiss button on DisconnectNoticeBanner');
+  m.clickElement(dismissBtn);
+  await flushUiTicks(m);
+  assert.equal(findButtonByAriaLabel(m, '关闭断开提示'), undefined, 'Single click on dismiss button must remove DisconnectNoticeBanner');
+  assert.match(m.textOf(), /acme\/beta/, 'Center B must remain preserved after dismissing banner');
+});

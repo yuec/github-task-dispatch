@@ -4,13 +4,36 @@ import { cn } from '@/lib/utils';
 
 export function TooltipProvider({
   delayDuration = 300,
+  disableHoverableContent = true,
   ...props
 }: React.ComponentPropsWithoutRef<typeof TooltipPrimitive.Provider>) {
-  return <TooltipPrimitive.Provider delayDuration={delayDuration} {...props} />;
+  return (
+    <TooltipPrimitive.Provider
+      delayDuration={delayDuration}
+      disableHoverableContent={disableHoverableContent}
+      {...props}
+    />
+  );
 }
 
 export const Tooltip = TooltipPrimitive.Root;
-export const TooltipTrigger = TooltipPrimitive.Trigger;
+
+export const TooltipTrigger = React.forwardRef<
+  React.ComponentRef<typeof TooltipPrimitive.Trigger>,
+  React.ComponentPropsWithoutRef<typeof TooltipPrimitive.Trigger>
+>(({ onFocus, ...props }, ref) => (
+  <TooltipPrimitive.Trigger
+    ref={ref}
+    onFocus={(event) => {
+      onFocus?.(event);
+      if (!event.defaultPrevented && event.currentTarget.hasAttribute('data-suppress-tooltip-focus')) {
+        event.preventDefault();
+      }
+    }}
+    {...props}
+  />
+));
+TooltipTrigger.displayName = TooltipPrimitive.Trigger.displayName;
 
 export const TooltipContent = React.forwardRef<
   React.ComponentRef<typeof TooltipPrimitive.Content>,
@@ -21,7 +44,7 @@ export const TooltipContent = React.forwardRef<
       ref={ref}
       sideOffset={sideOffset}
       className={cn(
-        'z-[60] max-w-[260px] rounded-md border border-border bg-popover px-2.5 py-1 text-[11px] text-popover-foreground shadow-md',
+        'pointer-events-none z-[60] max-w-[260px] rounded-md border border-border bg-popover px-2.5 py-1 text-[11px] text-popover-foreground shadow-md',
         className
       )}
       {...props}
