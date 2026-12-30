@@ -723,6 +723,7 @@ test('Slice A (#376) E2E: real Center projects 5 guard fields through Thin Clien
   dbB.conn.prepare('UPDATE cluster_state SET control_epoch = 6, max_known_epoch = 6 WHERE id = 1').run();
 
   pairNode(dbA, CLUSTER_ID, idA, peer, 'Thin-376');
+  pairNode(dbA, CLUSTER_ID, idA, idB, 'Center-B');
 
   const cfgA = createDefaultConfig();
   cfgA.repos = [{ id: `repo:${REMOTE_SCOPE}`, scopeKey: REMOTE_SCOPE, repo: 'acme/service', enabled: true }];

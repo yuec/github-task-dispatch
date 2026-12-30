@@ -5,15 +5,23 @@ import { DEFAULT_EPHEMERAL_SESSION_CLEANUP, resolveEphemeralSessionCleanup } fro
 import { parseScopeKey } from '../shared/scope-key.mjs';
 import {
   applyValidatedStateHeader,
+  commitValidatedStateHeader,
   createInitialClientState,
+  executeResyncWithFenceBackoff,
   failWithCode,
+  isFencedResyncReason,
+  runFencedBackoffLoop,
   validateHealthPayload,
   validateStateHeaderPayload,
 } from './control-client-headers.mjs';
 export {
   applyValidatedStateHeader,
+  commitValidatedStateHeader,
   createInitialClientState,
+  executeResyncWithFenceBackoff,
   failWithCode,
+  isFencedResyncReason,
+  runFencedBackoffLoop,
   validateHealthPayload,
   validateStateHeaderPayload,
 };
@@ -298,6 +306,7 @@ export function parseSseBlock(blockText) {
 export async function consumeSseStream({ handle, getControlEpoch, isAlive, onSeq, onEvent }) {
   let buffer = '';
   let needsResync = false;
+  let resyncData = null;
   await new Promise((resolve, reject) => {
     let settled = false;
     const done = (fn, arg) => {
@@ -327,6 +336,7 @@ export async function consumeSseStream({ handle, getControlEpoch, isAlive, onSeq
           const nextLatestSeq = parseNonNegativeSeq(parsed.data?.latestSeq);
           if (nextLatestSeq !== null) onSeq(nextLatestSeq, { force: true });
           needsResync = true;
+          resyncData = parsed.data ?? null;
           handle.destroy();
           return;
         }
@@ -363,7 +373,7 @@ export async function consumeSseStream({ handle, getControlEpoch, isAlive, onSeq
     handle.stream.on('close', onEnd);
     handle.stream.on('error', onError);
   });
-  return { needsResync };
+  return { needsResync, resyncData };
 }
 
 /**
@@ -697,6 +707,7 @@ export function buildClientSnapshotState({
   };
   return {
     ...state,
+    conflict: state.conflict ? { ...state.conflict } : null,
     localNodeId: String(localNodeId || ''),
     activeScopeKey: String(activeScopeKey || ''),
     scopeKey: String(activeScopeKey || ''),

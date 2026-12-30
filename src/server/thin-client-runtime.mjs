@@ -389,8 +389,19 @@ function buildOfflineCachedScopeState(baseState, targetScopeKey, errCode = '') {
   if (!cached) {
     return buildEmptyScopedState(baseState, targetScopeKey, { offline: true, offlineReason: reason });
   }
+  const hasBaseGuard = baseState && typeof baseState === 'object' && baseState.clusterRole !== undefined;
   return {
     ...cached,
+    ...(hasBaseGuard
+      ? {
+          ...(baseState.controlEpoch !== undefined ? { controlEpoch: baseState.controlEpoch } : {}),
+          clusterRole: baseState.clusterRole,
+          maxKnownEpoch: baseState.maxKnownEpoch,
+          fencedReason: baseState.fencedReason,
+          conflict: baseState.conflict ? { ...baseState.conflict } : null,
+          fencedAt: baseState.fencedAt,
+        }
+      : {}),
     connectionState: 'control_offline',
     readonlySnapshot: true,
     offlineReason: reason,
