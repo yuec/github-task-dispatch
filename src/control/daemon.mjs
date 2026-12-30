@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isThinClientConfig } from '../shared/cluster/discovery-config.mjs';
 import { loadConfig } from '../shared/config.mjs';
 import { DispatchDb } from '../shared/db.mjs';
 import { acquireManagedSidecarLock, releaseManagedSidecarLock } from '../shared/hosts/sidecar-launcher.mjs';
@@ -80,8 +81,17 @@ export async function startControlDaemon({
   const validatedHost = parseExplicitControlHost(host, 'host');
   const validatedPort = parseExplicitControlPort(port, 'port');
   const resolvedDataDir = dataDir ? path.resolve(dataDir) : getDataDir({ env });
-  fs.mkdirSync(resolvedDataDir, { recursive: true, mode: 0o700 });
   const resolvedConfigPath = configPath ? path.resolve(configPath) : path.join(resolvedDataDir, 'config.json');
+  const effectiveLoadConfigFn =
+    typeof loadConfigFn === 'function' ? loadConfigFn : () => loadConfig(resolvedConfigPath);
+  if (isThinClientConfig(effectiveLoadConfigFn())) {
+    return {
+      started: false,
+      reason: 'thin_client_mode',
+      code: 'THIN_CLIENT_MODE',
+    };
+  }
+  fs.mkdirSync(resolvedDataDir, { recursive: true, mode: 0o700 });
   const resolvedSecretsPath = secretsPath ? path.resolve(secretsPath) : path.join(resolvedDataDir, 'channel-secrets.json');
   const lockPath = path.join(resolvedDataDir, 'sidecar.lock');
 
@@ -124,9 +134,6 @@ export async function startControlDaemon({
     }
   };
 
-  const effectiveLoadConfigFn =
-    typeof loadConfigFn === 'function' ? loadConfigFn : () => loadConfig(resolvedConfigPath);
-
   const controlHost = createControlHost({
     getDbFn: effectiveGetDbFn,
     getDataDirFn: () => resolvedDataDir,
@@ -139,9 +146,56 @@ export async function startControlDaemon({
     port: validatedPort,
   });
 
+  let stopPromise = null;
+  let runner = null;
+  let onSigint = null;
+  let onSigterm = null;
+  const handleSignal = (signal) => {
+    stop(signal)
+      .then(() => {
+        processObj.exit(0);
+      })
+      .catch((err) => {
+        console.error(`[control-daemon] shutdown on ${signal} failed:`, err?.message || err);
+        processObj.exit(1);
+      });
+  };
+
+  async function stop(signal = 'SIGTERM') {
+    if (stopPromise) {
+      return stopPromise;
+    }
+    stopPromise = (async () => {
+      if (onSigint) processObj.off?.('SIGINT', onSigint);
+      if (onSigterm) processObj.off?.('SIGTERM', onSigterm);
+      try {
+        await controlHost.stop();
+      } finally {
+        try {
+          if (runner) {
+            await runner.stop({
+              closeDb: false,
+              writeStoppedHeartbeat: true,
+              stoppedReason: signal,
+            });
+          }
+        } finally {
+          try {
+            effectiveGetDbFn()?.setDispatchQueuedListener?.(null);
+          } catch (cleanupErr) {
+            console.error('[control-daemon] failed clearing dispatchQueuedListener on stop:', cleanupErr?.message || cleanupErr);
+          }
+          effectiveCloseDbFn();
+          releaseLockFn(daemonLock);
+        }
+      }
+    })();
+    return stopPromise;
+  }
+
   try {
     const hostRes = await controlHost.start();
-    const runner = createRunnerFn({
+    runner = createRunnerFn({
       loadConfigFn: effectiveLoadConfigFn,
       getDbFn: effectiveGetDbFn,
       closeDbFn: () => {},
@@ -149,6 +203,7 @@ export async function startControlDaemon({
       secretsPath: resolvedSecretsPath,
       unrefTimers,
       controlHost,
+      onThinClientMode: () => void handleSignal('thin_client_mode'),
     });
 
     const daemonFence = createEpochFence({
@@ -183,50 +238,8 @@ export async function startControlDaemon({
       );
     }
 
-    let stopPromise = null;
-    const handleSignal = (signal) => {
-      stop(signal)
-        .then(() => {
-          processObj.exit(0);
-        })
-        .catch((err) => {
-          console.error(`[control-daemon] shutdown on ${signal} failed:`, err?.message || err);
-          processObj.exit(1);
-        });
-    };
-    const onSigint = () => handleSignal('SIGINT');
-    const onSigterm = () => handleSignal('SIGTERM');
-
-    async function stop(signal = 'SIGTERM') {
-      if (stopPromise) {
-        return stopPromise;
-      }
-      stopPromise = (async () => {
-        processObj.off?.('SIGINT', onSigint);
-        processObj.off?.('SIGTERM', onSigterm);
-        try {
-          await controlHost.stop();
-        } finally {
-          try {
-            await runner.stop({
-              closeDb: false,
-              writeStoppedHeartbeat: true,
-              stoppedReason: signal,
-            });
-          } finally {
-            try {
-              effectiveGetDbFn()?.setDispatchQueuedListener?.(null);
-            } catch (cleanupErr) {
-              console.error('[control-daemon] failed clearing dispatchQueuedListener on stop:', cleanupErr?.message || cleanupErr);
-            }
-            effectiveCloseDbFn();
-            releaseLockFn(daemonLock);
-          }
-        }
-      })();
-      return stopPromise;
-    }
-
+    onSigint = () => handleSignal('SIGINT');
+    onSigterm = () => handleSignal('SIGTERM');
     processObj.on?.('SIGINT', onSigint);
     processObj.on?.('SIGTERM', onSigterm);
 
@@ -265,13 +278,22 @@ if (isMainModule) {
     .then((cliOpts) => startControlDaemon(cliOpts))
     .then((res) => {
       if (!res.started) {
+        const code = res.code || 'CONTROL_ALREADY_RUNNING';
+        const hasHolderInfo = res.pid !== undefined || Boolean(res.mode);
+        const error =
+          code === 'THIN_CLIENT_MODE'
+            ? 'THIN_CLIENT_MODE: standalone-control daemon cannot start while configured as a Thin Client'
+            : hasHolderInfo
+              ? `${code} (pid=${res.pid ?? 'unknown'}, mode=${res.mode || 'unknown'})`
+              : code;
         process.stderr.write(
           `${JSON.stringify({
             ok: false,
-            code: res.code || 'CONTROL_ALREADY_RUNNING',
+            code,
+            ...(res.reason ? { reason: res.reason } : {}),
             pid: res.pid ?? null,
             mode: res.mode || '',
-            error: `${res.code || 'CONTROL_ALREADY_RUNNING'} (pid=${res.pid ?? 'unknown'}, mode=${res.mode || 'unknown'})`,
+            error,
           })}\n`
         );
         process.exit(1);

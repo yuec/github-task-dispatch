@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadConfigAtDataDir, shouldBlockSidecarStart } from '../../sidecar/thin-client-guard.mjs';
 import {
   ensureManagedSidecarRunning,
   getHostAdapter,
@@ -126,12 +127,24 @@ export async function runSidecarCtl({
   setPausedFn = setSidecarPaused,
   isPausedFn = sidecarPaused,
   isLifecyclePausedFn = sidecarLifecyclePaused,
+  loadConfigFn = loadConfigAtDataDir,
 } = {}) {
   const adapter = resolveManagedSidecarAdapter(hostId, { registry });
   const resolvedDataDir = resolveSidecarDataDir(adapter, { dataDir, env, homeDir });
   const lockPath = path.join(resolvedDataDir, 'sidecar.lock');
 
   if (command === 'start') {
+    const cfg = loadConfigFn(resolvedDataDir);
+    if (shouldBlockSidecarStart(cfg)) {
+      return {
+        ok: false,
+        action: 'start',
+        started: false,
+        reason: 'thin_client_mode',
+        code: 'THIN_CLIENT_MODE',
+        dataDir: resolvedDataDir,
+      };
+    }
     setPausedFn(resolvedDataDir, false);
     const res = await ensureRunningFn({
       dataDir: resolvedDataDir,
@@ -180,6 +193,7 @@ export async function runSidecarCtlCli({
   homeDir = os.homedir(),
   registry = null,
   stdout = console.log,
+  processObj = process,
 } = {}) {
   const parsed = parseSidecarCtlArgs(argv, { hostId, env, homeDir, registry });
   const result = await runSidecarCtl({
@@ -192,5 +206,8 @@ export async function runSidecarCtlCli({
     registry,
   });
   stdout(JSON.stringify(result));
+  if (result?.ok === false && processObj) {
+    processObj.exitCode = 1;
+  }
   return result;
 }

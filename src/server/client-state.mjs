@@ -1,7 +1,7 @@
 import { getPluginVersion, buildHostInfo } from '../shared/operations.mjs';
 import { getToolchainStatus } from '../shared/paths.mjs';
 import { getDefaultHostRegistry, listHostAdapters } from '../shared/hosts/index.mjs';
-import { normalizeScopeMappingEntry } from '../shared/cluster/discovery-config.mjs';
+import { isThinClientConfig, normalizeScopeMappingEntry } from '../shared/cluster/discovery-config.mjs';
 import { parseScopeKey, resolveScopeComponents } from '../shared/scope-key.mjs';
 import { applyGlobalConfigPatch, loadConfig, resolveEphemeralSessionCleanup, saveConfig, withConfigLock } from '../shared/config.mjs';
 import { listChannelProviders } from '../shared/channels/index.mjs';
@@ -117,19 +117,7 @@ function projectSanitizedLocalRepos(rawRepos) {
   return out;
 }
 
-/**
- * Determine whether a normalized config runs this host in Thin Client mode.
- */
-export function isThinClientConfig(cfg) {
-  if (!cfg || typeof cfg !== 'object') return false;
-  if (cfg.controlServer?.enabled === true) return false;
-  const cc = cfg.controlClient;
-  if (!cc || typeof cc !== 'object') return false;
-  return Boolean(
-    String(cc.manualUrl || '').trim() ||
-      String(cc.expectedPubKeyFp || '').trim()
-  );
-}
+export { isThinClientConfig };
 
 /**
  * Project Thin Client runtime state into the UI state payload using Center's authoritative
