@@ -425,6 +425,113 @@ test('peer-revoke.mjs exports sanitized collectBoundRolesForNode and control.mjs
   const controlActionsSrc = fs.readFileSync(CONTROL_ACTIONS_PATH, 'utf8');
   assert.match(controlActionsSrc, /import\s*\{[^}]*\bcollectBoundRolesForNode\b[^}]*\}\s*from\s*['"]\.\.\/\.\.\/shared\/cluster\/peer-revoke\.mjs['"]/);
   assert.doesNotMatch(controlActionsSrc, /function\s+collectBoundRolesForNode\s*\(/);
+
+  // Synthetic absolute paths, embedded paths, and secrets must be redacted while preserving normal values and counts
+  const syntheticPosixPerRole = '/synthetic/center/local/per-role-unit';
+  const syntheticUsersPool = '/Users/synthetic-admin/private/pool-unit';
+  const syntheticEmbedded = 'Worker /synthetic/embedded/abs-path';
+  const syntheticWin = 'C:\\Users\\synthetic\\secret-member';
+  const syntheticFileUri = 'file:///var/run/secret-unit';
+  const syntheticToken = 'ghp_abcdefghijklmnopqrstuvwxyz123456';
+  const dirtyCfg = {
+    repos: [{ localPath: '/synthetic/repo/workspace-root' }],
+    subscriptions: [
+      {
+        id: 'sub:dirty:per-role',
+        repo: 'acme/alpha',
+        unit: syntheticPosixPerRole,
+        role: 'worker',
+        routeMode: 'per-role',
+        nodeId: nodeA,
+        conversationId: 'conv-dirty-1',
+      },
+      {
+        id: 'sub:dirty:pool',
+        repo: 'acme/alpha',
+        unit: 'Pool',
+        role: 'worker',
+        routeMode: 'pool',
+        nodeId: nodeA,
+        poolMembers: [
+          {
+            memberId: 'm-users-path',
+            unit: syntheticUsersPool,
+            windowMode: 'bound',
+            conversationId: 'conv-dirty-2',
+          },
+          {
+            memberId: syntheticWin,
+            unit: syntheticEmbedded,
+            windowMode: 'bound',
+            conversationId: 'conv-dirty-3',
+          },
+          {
+            memberId: 'm-token',
+            unit: `${syntheticFileUri} ${syntheticToken}`,
+            windowMode: 'bound',
+            conversationId: 'conv-dirty-4',
+          },
+          {
+            memberId: 'm-embedded-file-uri',
+            unit: `Worker ${syntheticFileUri}`,
+            windowMode: 'bound',
+            conversationId: 'conv-dirty-4b',
+          },
+        ],
+      },
+      {
+        id: 'sub:dirty:normal',
+        repo: 'acme/beta',
+        unit: 'Judge-Normal',
+        role: 'judge',
+        routeMode: 'per-role',
+        nodeId: nodeA,
+        conversationId: 'conv-dirty-5',
+      },
+    ],
+  };
+
+  const sanitizedRoles = peerRevokeMod.collectBoundRolesForNode(dirtyCfg, nodeA);
+  assert.equal(sanitizedRoles.length, 6);
+  assert.deepEqual(sanitizedRoles[0], { repo: 'acme/alpha', unit: '[REDACTED_PATH]', role: 'worker' });
+  assert.deepEqual(sanitizedRoles[1], {
+    repo: 'acme/alpha',
+    unit: '[REDACTED_PATH]',
+    role: 'worker',
+    memberId: 'm-users-path',
+  });
+  assert.deepEqual(sanitizedRoles[2], {
+    repo: 'acme/alpha',
+    unit: 'Worker [REDACTED_PATH]',
+    role: 'worker',
+    memberId: '[REDACTED_PATH]',
+  });
+  assert.deepEqual(sanitizedRoles[3], {
+    repo: 'acme/alpha',
+    unit: '[REDACTED_PATH]',
+    role: 'worker',
+    memberId: 'm-token',
+  });
+  assert.deepEqual(sanitizedRoles[4], {
+    repo: 'acme/alpha',
+    unit: 'Worker [REDACTED_PATH]',
+    role: 'worker',
+    memberId: 'm-embedded-file-uri',
+  });
+  assert.deepEqual(sanitizedRoles[5], { repo: 'acme/beta', unit: 'Judge-Normal', role: 'judge' });
+  const sanitizedJson = JSON.stringify(sanitizedRoles);
+  for (const forbidden of [
+    syntheticPosixPerRole,
+    syntheticUsersPool,
+    '/synthetic/embedded/abs-path',
+    'secret-member',
+    'secret-unit',
+    syntheticToken,
+    'conv-dirty',
+    nodeA,
+  ]) {
+    assert.equal(sanitizedJson.includes(forbidden), false, `shared projection leaked: ${forbidden}`);
+  }
 });
 
 test('POST /v1/peers/self-revoke: atomic revoke, salt rotation, dispatch/rebind convergence, peer-only cut, and sanitized allowlist', async (t) => {
@@ -768,28 +875,203 @@ test('boundary: pairing.mjs active hard-reject (409) preserved and full revoke -
   assert.equal(restored.body.saltEpoch, 2);
 });
 
+async function captureWarnings(fn) {
+  const origWarn = console.warn;
+  const warnings = [];
+  console.warn = (...args) => {
+    warnings.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+  };
+  try {
+    const result = await fn();
+    return { result, warnings };
+  } finally {
+    console.warn = origWarn;
+  }
+}
+
+const isConfigUnavailableWarning = (line) => line.includes('[control-peer-routes] config_unavailable:');
+const isEventCallbackWarning = (line) => line.includes('[control-peer-routes] event_callback_failed:');
+const isAutoPromoterWarning = (line) => line.includes('[control-peer-routes] autoPromoter failed after self-revoke:');
+
+test('boundary: POST /v1/peers/self-revoke redacts synthetic local paths from affectedRoles on per-role and pool members', async (t) => {
+  const { rootDir, centerDir, db, center, peerA, clusterId } = seedNodes(t, {
+    clusterId: 'cluster-sr-sanitize-http',
+  });
+  const syntheticPerRoleUnit = '/synthetic/center/per-role/secret-worker';
+  const syntheticPoolMemberUnit = '/Users/synthetic-center/private/pool-member';
+  const cfgPath = path.join(centerDir, 'config.json');
+  const cfg = normalizeConfig({
+    version: 1,
+    dispatchEnabled: true,
+    repos: [
+      { id: `repo:${SCOPE_ALPHA}`, scopeKey: SCOPE_ALPHA, repo: 'acme/alpha', localPath: path.join(rootDir, 'repos/alpha'), enabled: true },
+      { id: `repo:${SCOPE_BETA}`, scopeKey: SCOPE_BETA, repo: 'acme/beta', localPath: path.join(rootDir, 'repos/beta'), enabled: true },
+    ],
+    subscriptions: [
+      {
+        id: 'sub:alpha:per-role-path',
+        scopeKey: SCOPE_ALPHA,
+        repo: 'acme/alpha',
+        name: 'Per-Role Path',
+        unit: syntheticPerRoleUnit,
+        role: 'worker',
+        routeMode: 'per-role',
+        nodeId: peerA.nodeId,
+        hostId: 'codex',
+        conversationId: 'conv-secret-per-role',
+        enabled: true,
+      },
+      {
+        id: 'sub:alpha:pool-path',
+        scopeKey: SCOPE_ALPHA,
+        repo: 'acme/alpha',
+        name: 'Pool Path',
+        unit: 'Pool-Parent',
+        role: 'worker',
+        routeMode: 'pool',
+        nodeId: peerA.nodeId,
+        hostId: 'codex',
+        enabled: true,
+        poolMembers: [
+          {
+            memberId: 'w-path',
+            unit: syntheticPoolMemberUnit,
+            windowMode: 'bound',
+            nodeId: peerA.nodeId,
+            hostId: 'codex',
+            conversationId: 'conv-secret-pool-member',
+            enabled: true,
+          },
+        ],
+      },
+      {
+        id: 'sub:beta:normal',
+        scopeKey: SCOPE_BETA,
+        repo: 'acme/beta',
+        name: 'Normal Judge',
+        unit: 'Judge-Normal',
+        role: 'judge',
+        routeMode: 'per-role',
+        nodeId: peerA.nodeId,
+        hostId: 'codex',
+        conversationId: 'conv-secret-normal',
+        enabled: true,
+      },
+    ],
+  });
+  saveConfig(cfg, cfgPath);
+
+  const srv = await createControlServer({ db, identity: center, clusterId, configPath: cfgPath, port: 0 });
+  t.after(() => srv.close());
+  assert.equal((await pairViaHttp(db, { srv, clusterId, center, peer: peerA })).res.status, 200);
+
+  const res = await signedJsonRequest({ srv, center, sender: peerA, reqPath: SELF_REVOKE_PATH, payload: {} });
+  assert.equal(res.status, 200);
+  assert.deepEqual(Object.keys(res.body).sort(), EXPECTED_RESPONSE_KEYS);
+  assert.equal(res.body.affectedBoundCount, 3);
+  assert.deepEqual(res.body.affectedRoles, [
+    { repo: 'acme/alpha', unit: '[REDACTED_PATH]', role: 'worker' },
+    { repo: 'acme/alpha', unit: '[REDACTED_PATH]', role: 'worker', memberId: 'w-path' },
+    { repo: 'acme/beta', unit: 'Judge-Normal', role: 'judge' },
+  ]);
+
+  const serialized = JSON.stringify(res.body);
+  for (const forbidden of [
+    syntheticPerRoleUnit,
+    syntheticPoolMemberUnit,
+    '/synthetic/center',
+    '/Users/synthetic-center',
+    cfgPath,
+    rootDir,
+    'conv-secret-',
+  ]) {
+    assert.equal(serialized.includes(forbidden), false, `HTTP response leaked forbidden text: ${forbidden}`);
+  }
+});
+
 test('boundary: defensive post-commit handling (empty/missing/corrupt config, closePeer throw, autoPromoter throw)', async (t) => {
-  // Subcase 1: empty configPath
+  // Subcase 1: empty configPath emits recognizable config warning with zero paths/credentials
   {
-    const { db, center, peerA, clusterId } = seedNodes(t, { clusterId: 'cluster-sr-empty-cfg' });
+    const { rootDir, db, center, peerA, clusterId } = seedNodes(t, { clusterId: 'cluster-sr-empty-cfg' });
     const srv = await createControlServer({ db, identity: center, clusterId, configPath: '', port: 0 });
     t.after(() => srv.close());
     assert.equal((await pairViaHttp(db, { srv, clusterId, center, peer: peerA })).res.status, 200);
-    const res = await signedJsonRequest({ srv, center, sender: peerA, reqPath: SELF_REVOKE_PATH, payload: {} });
+    const { result: res, warnings } = await captureWarnings(() =>
+      signedJsonRequest({ srv, center, sender: peerA, reqPath: SELF_REVOKE_PATH, payload: {} })
+    );
     assert.equal(res.status, 200);
     assert.equal(res.body.affectedBoundCount, 0);
     assert.deepEqual(res.body.affectedRoles, []);
     assert.equal(res.body.promotedRebindCount, 0);
     assert.equal(db.getClusterState().saltEpoch, 2);
+    const cfgWarnings = warnings.filter(isConfigUnavailableWarning);
+    const evtWarnings = warnings.filter(isEventCallbackWarning);
+    assert.equal(cfgWarnings.length, 1);
+    assert.equal(evtWarnings.length, 0);
+    assert.match(cfgWarnings[0], /empty configPath/i);
+    assert.equal(cfgWarnings[0].includes(rootDir), false);
+    assert.equal(cfgWarnings[0].includes('PRIVATE KEY'), false);
   }
 
-  // Subcase 2: missing configPath & closePeer throwing via onPeerRevoked still publishes peer_revoked
+  // Subcase 2: missing configPath (ENOENT) emits recognizable config warning without leaking path or credentials
   {
-    const { rootDir, db, center, peerA, peerB, clusterId } = seedNodes(t, { clusterId: 'cluster-sr-close-err' });
+    const { rootDir, db, center, peerA, clusterId } = seedNodes(t, { clusterId: 'cluster-sr-missing-cfg' });
     const missingCfg = path.join(rootDir, 'does-not-exist.json');
+    const srv = await createControlServer({ db, identity: center, clusterId, configPath: missingCfg, port: 0 });
+    t.after(() => srv.close());
+    assert.equal((await pairViaHttp(db, { srv, clusterId, center, peer: peerA })).res.status, 200);
+    const { result: res, warnings } = await captureWarnings(() =>
+      signedJsonRequest({ srv, center, sender: peerA, reqPath: SELF_REVOKE_PATH, payload: {} })
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.body.affectedBoundCount, 0);
+    assert.deepEqual(res.body.affectedRoles, []);
+    assert.equal(res.body.promotedRebindCount, 0);
+    assert.equal(db.getClusterState().saltEpoch, 2);
+    const cfgWarnings = warnings.filter(isConfigUnavailableWarning);
+    const evtWarnings = warnings.filter(isEventCallbackWarning);
+    assert.equal(cfgWarnings.length, 1);
+    assert.equal(evtWarnings.length, 0);
+    assert.match(cfgWarnings[0], /missing/i);
+    assert.equal(cfgWarnings[0].includes(missingCfg), false);
+    assert.equal(cfgWarnings[0].includes(rootDir), false);
+    assert.equal(cfgWarnings[0].includes('PRIVATE KEY'), false);
+  }
+
+  // Subcase 3: corrupt JSON configPath degrades cleanly to 200 and emits 1 config warning without leaking path
+  {
+    const { centerDir, db, center, peerA, clusterId } = seedNodes(t, { clusterId: 'cluster-sr-corrupt-cfg' });
+    const badCfg = path.join(centerDir, 'corrupt-config.json');
+    fs.writeFileSync(badCfg, '{invalid-json', 'utf8');
+    const srv = await createControlServer({ db, identity: center, clusterId, configPath: badCfg, port: 0 });
+    t.after(() => srv.close());
+    assert.equal((await pairViaHttp(db, { srv, clusterId, center, peer: peerA })).res.status, 200);
+    const { result: res, warnings } = await captureWarnings(() =>
+      signedJsonRequest({ srv, center, sender: peerA, reqPath: SELF_REVOKE_PATH, payload: {} })
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.body.affectedBoundCount, 0);
+    assert.deepEqual(res.body.affectedRoles, []);
+    assert.equal(res.body.promotedRebindCount, 0);
+    assert.equal(db.getClusterState().saltEpoch, 2);
+    assert.ok(db.getTrustedPeer(peerA.nodeId)?.revokedAt);
+    const cfgWarnings = warnings.filter(isConfigUnavailableWarning);
+    const evtWarnings = warnings.filter(isEventCallbackWarning);
+    assert.equal(cfgWarnings.length, 1);
+    assert.equal(evtWarnings.length, 0);
+    assert.match(cfgWarnings[0], /readControlConfig failed/i);
+    assert.equal(cfgWarnings[0].includes(badCfg), false);
+    assert.equal(cfgWarnings[0].includes(centerDir), false);
+    assert.equal(cfgWarnings[0].includes('PRIVATE KEY'), false);
+  }
+
+  // Subcase 4: closePeer throwing via onPeerRevoked logs event callback warning (distinct from config warning) and still publishes peer_revoked
+  {
+    const { rootDir, centerDir, db, center, peerA, peerB, clusterId } = seedNodes(t, { clusterId: 'cluster-sr-close-err' });
+    const { cfgPath } = writeTestConfig(rootDir, centerDir, { peerA, peerB });
     const srv = await createControlServer({
-      db, identity: center, clusterId, configPath: missingCfg, port: 0, keepaliveIntervalMs: 120,
-      onPeerRevoked: () => { throw new Error('boom-on-peer-revoked'); },
+      db, identity: center, clusterId, configPath: cfgPath, port: 0, keepaliveIntervalMs: 120,
+      onPeerRevoked: () => { throw new Error(`boom-on-peer-revoked at ${cfgPath} token=ghp_12345678`); },
     });
     t.after(() => srv.close());
     assert.equal((await pairViaHttp(db, { srv, clusterId, center, peer: peerA })).res.status, 200);
@@ -805,31 +1087,24 @@ test('boundary: defensive post-commit handling (empty/missing/corrupt config, cl
     const sseBResync = readSseUntil(sseB, ({ frames }) => frames.some((f) => f.event === 'resync'), 2000);
     await new Promise((r) => setTimeout(r, 40));
 
-    const res = await signedJsonRequest({ srv, center, sender: peerA, reqPath: SELF_REVOKE_PATH, payload: {} });
+    const { result: res, warnings } = await captureWarnings(() =>
+      signedJsonRequest({ srv, center, sender: peerA, reqPath: SELF_REVOKE_PATH, payload: {} })
+    );
     assert.equal(res.status, 200);
-    assert.equal(res.body.affectedBoundCount, 0);
+    assert.equal(res.body.affectedBoundCount, 2);
+    assert.equal(db.getClusterState().saltEpoch, 2);
     const ring = srv.events.getEventsSince({ bootId: srv.instanceBootId, sinceSeq: seqBefore });
     assert.ok(ring.events.some((e) => e.type === 'peer_revoked' && e.data?.nodeId === peerA.nodeId));
     assert.equal((await sseBResync).frames.find((f) => f.event === 'resync')?.data?.reason, 'salt_epoch_changed');
+    const cfgWarnings = warnings.filter(isConfigUnavailableWarning);
+    const evtWarnings = warnings.filter(isEventCallbackWarning);
+    assert.equal(cfgWarnings.length, 0);
+    assert.equal(evtWarnings.length, 1);
+    assert.equal(evtWarnings[0].includes(cfgPath), false);
+    assert.equal(evtWarnings[0].includes('ghp_12345678'), false);
   }
 
-  // Subcase 3: corrupt JSON configPath degrades cleanly to 200
-  {
-    const { centerDir, db, center, peerA, clusterId } = seedNodes(t, { clusterId: 'cluster-sr-corrupt-cfg' });
-    const badCfg = path.join(centerDir, 'corrupt-config.json');
-    fs.writeFileSync(badCfg, '{invalid-json', 'utf8');
-    const srv = await createControlServer({ db, identity: center, clusterId, configPath: badCfg, port: 0 });
-    t.after(() => srv.close());
-    assert.equal((await pairViaHttp(db, { srv, clusterId, center, peer: peerA })).res.status, 200);
-    const res = await signedJsonRequest({ srv, center, sender: peerA, reqPath: SELF_REVOKE_PATH, payload: {} });
-    assert.equal(res.status, 200);
-    assert.equal(res.body.affectedBoundCount, 0);
-    assert.deepEqual(res.body.affectedRoles, []);
-    assert.equal(res.body.promotedRebindCount, 0);
-    assert.ok(db.getTrustedPeer(peerA.nodeId)?.revokedAt);
-  }
-
-  // Subcase 4: autoPromoter.promote() throwing (via failing live sessionLiveness.getSnapshot) still returns 200
+  // Subcase 5: autoPromoter.promote() throwing (via failing live sessionLiveness.getSnapshot) still returns 200
   {
     const { rootDir, centerDir, db, center, peerA, peerB, clusterId } = seedNodes(t, { clusterId: 'cluster-sr-promo-err' });
     const { cfgPath } = writeTestConfig(rootDir, centerDir, { peerA, peerB });
@@ -856,11 +1131,16 @@ test('boundary: defensive post-commit handling (empty/missing/corrupt config, cl
     });
     t.after(() => srv.close());
     assert.equal((await pairViaHttp(db, { srv, clusterId, center, peer: peerA })).res.status, 200);
-    const res = await signedJsonRequest({ srv, center, sender: peerA, reqPath: SELF_REVOKE_PATH, payload: {} });
+    const { result: res, warnings } = await captureWarnings(() =>
+      signedJsonRequest({ srv, center, sender: peerA, reqPath: SELF_REVOKE_PATH, payload: {} })
+    );
     assert.equal(res.status, 200);
     assert.equal(res.body.promotedRebindCount, 0);
     assert.ok(db.getTrustedPeer(peerA.nodeId)?.revokedAt);
     assert.equal(db.getClusterState().saltEpoch, 2);
+    assert.equal(warnings.filter(isConfigUnavailableWarning).length, 0);
+    assert.equal(warnings.filter(isEventCallbackWarning).length, 0);
+    assert.equal(warnings.filter(isAutoPromoterWarning).length, 1);
   }
 });
 

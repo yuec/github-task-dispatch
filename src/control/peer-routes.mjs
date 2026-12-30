@@ -4,7 +4,7 @@ import { revokePeerAndRotateSalt } from '../shared/db/cluster-state.mjs';
 import { checkBodyNodeId } from '../shared/dispatch-routing.mjs';
 import { getPendingRebindsMap } from '../shared/pending-rebinds-store.mjs';
 import { isPlainObject } from './mutation-helpers.mjs';
-import { readControlConfig } from './state-projection.mjs';
+import { collectProjectionPathPrefixes, readControlConfig, sanitizeProjectionText } from './state-projection.mjs';
 
 function isPendingRebindAffectedForNode(entry, subById, nodeId) {
   if (!entry || typeof entry !== 'object') return false;
@@ -82,10 +82,18 @@ export function registerControlPeerRoutes(
         };
       }
 
+      const sanitizeWarn = (err, currentCfg = null) =>
+        sanitizeProjectionText(String(err?.message || err || 'unknown error'), {
+          extraPrefixes: collectProjectionPathPrefixes(conn, cleanConfigPath, currentCfg),
+        });
+
       try {
         events?.closePeer?.(senderNodeId, 'PEER_REVOKED');
       } catch (err) {
-        console.warn('[control-peer-routes] closePeer failed after self-revoke:', err?.message || err);
+        console.warn(
+          '[control-peer-routes] event_callback_failed: closePeer failed after self-revoke:',
+          sanitizeWarn(err)
+        );
       }
 
       try {
@@ -94,15 +102,30 @@ export function registerControlPeerRoutes(
           data: { nodeId: senderNodeId, saltEpoch: res.saltEpoch },
         });
       } catch (err) {
-        console.warn('[control-peer-routes] publish peer_revoked failed after self-revoke:', err?.message || err);
+        console.warn(
+          '[control-peer-routes] event_publish_failed: publish peer_revoked failed after self-revoke:',
+          sanitizeWarn(err)
+        );
       }
 
       let cfg = null;
-      if (cleanConfigPath) {
+      if (!cleanConfigPath) {
+        console.warn(
+          '[control-peer-routes] config_unavailable: empty configPath after self-revoke; returning empty affectedRoles'
+        );
+      } else {
         try {
           cfg = readControlConfig(cleanConfigPath);
+          if (!cfg) {
+            console.warn(
+              '[control-peer-routes] config_unavailable: config file missing after self-revoke; returning empty affectedRoles'
+            );
+          }
         } catch (err) {
-          console.warn('[control-peer-routes] readControlConfig failed after self-revoke:', err?.message || err);
+          console.warn(
+            '[control-peer-routes] config_unavailable: readControlConfig failed after self-revoke:',
+            sanitizeWarn(err, cfg)
+          );
           cfg = null;
         }
       }
@@ -110,9 +133,13 @@ export function registerControlPeerRoutes(
       let affectedRoles = [];
       if (cfg) {
         try {
-          affectedRoles = collectBoundRolesForNode(cfg, senderNodeId);
+          const extraPrefixes = collectProjectionPathPrefixes(conn, cleanConfigPath, cfg);
+          affectedRoles = collectBoundRolesForNode(cfg, senderNodeId, { extraPrefixes });
         } catch (err) {
-          console.warn('[control-peer-routes] collectBoundRolesForNode failed after self-revoke:', err?.message || err);
+          console.warn(
+            '[control-peer-routes] collectBoundRolesForNode failed after self-revoke:',
+            sanitizeWarn(err, cfg)
+          );
           affectedRoles = [];
         }
       }
@@ -144,7 +171,7 @@ export function registerControlPeerRoutes(
             }
           }
         } catch (err) {
-          console.warn('[control-peer-routes] autoPromoter failed after self-revoke:', err?.message || err);
+          console.warn('[control-peer-routes] autoPromoter failed after self-revoke:', sanitizeWarn(err, cfg));
           promotedRebindCount = 0;
         }
       }
