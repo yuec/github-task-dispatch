@@ -164,7 +164,7 @@ export async function promotePendingRebind({
       existingSub.enabled === false ||
       (existingSub.routeMode === 'pool' && (!existingMember || existingMember.enabled === false))
     ) {
-      deletePendingRebind(dbTarget, {
+      const del = deletePendingRebind(dbTarget, {
         subscriptionId: cleanSubId,
         memberId: cleanMemberId,
         expectedRevision: pendingRebind.revision,
@@ -174,6 +174,7 @@ export async function promotePendingRebind({
         promoted: false,
         deferred: false,
         pruned: true,
+        deleted: del.deleted,
         reason: 'target_missing_or_disabled',
         subscriptionId: cleanSubId,
         memberId: cleanMemberId,
@@ -264,7 +265,7 @@ export async function promotePendingRebind({
       }
     }
     if (blockedByPerRoleGuard) {
-      deletePendingRebind(dbTarget, {
+      const del = deletePendingRebind(dbTarget, {
         subscriptionId: existingSub.id,
         memberId: resolvedMemberId,
         expectedRevision: pendingRebind.revision,
@@ -274,6 +275,7 @@ export async function promotePendingRebind({
         promoted: false,
         deferred: false,
         pruned: true,
+        deleted: del.deleted,
         reason: 'role_already_bound',
         subscriptionId: existingSub.id,
         memberId: resolvedMemberId,
@@ -469,7 +471,7 @@ export async function promotePendingRebind({
       displaced: lockRes.nextBound.displaced || [],
       subScopeById: lockRes.subScopeById,
     });
-  } else if (lockRes.pruned && lockRes.scopeKey) {
+  } else if (lockRes.pruned && lockRes.deleted !== false && lockRes.scopeKey) {
     emitPrunedPendingRebindEvent({ kvTarget, events, lockRes });
   }
 
@@ -597,7 +599,7 @@ export async function promoteReadyPendingRebinds({
           role: 'control',
         });
       }
-    } else if (res?.pruned) {
+    } else if (res?.pruned && res?.deleted !== false) {
       pruned.push(res);
       if (res.role === 'control') {
         settledControlEvents.push({

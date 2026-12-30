@@ -601,10 +601,18 @@ export function createControlClient({
   async function runPollOnce(targetUrl, myEpoch, myConnEpoch) {
     const reqPath = buildEventsPath('poll');
     const envelope = buildSignedHeaders({ method: 'GET', path: reqPath, rawBody: Buffer.alloc(0) });
-    const res = await pinnedHttpsRequest({
-      url: targetUrl, expectedPubKeyFp: cleanExpectedFp, method: 'GET', path: reqPath,
-      envelope, timeoutMs: Math.max(effectiveRequestTimeoutMs, effectivePollTimeoutMs + 5000),
-    });
+    const pollAc = new AbortController();
+    activeStreamCtrl = pollAc;
+    let res;
+    try {
+      res = await pinnedHttpsRequest({
+        url: targetUrl, expectedPubKeyFp: cleanExpectedFp, method: 'GET', path: reqPath,
+        envelope, timeoutMs: Math.max(effectiveRequestTimeoutMs, effectivePollTimeoutMs + 5000),
+        signal: pollAc.signal,
+      });
+    } finally {
+      if (activeStreamCtrl === pollAc) activeStreamCtrl = null;
+    }
     if (!isConnAlive(myEpoch, myConnEpoch)) return;
     if (res.status !== 200 || !res.body?.ok) {
       const code = res.body?.code || `POLL_HTTP_${res.status}`;

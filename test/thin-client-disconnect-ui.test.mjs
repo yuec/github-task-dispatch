@@ -1886,10 +1886,22 @@ test('Slice C Judge Round 3 regression: SheetContent close focus restoration sup
 
 test('Issue #368: ThinClientDisconnectDialog & alert-dialog layout invariants place Alert outside AlertDialogHeader with shrink-0 and wrap guards', async (t) => {
   const alertDialogSrc = readSrc('src/ui/components/ui/alert-dialog.tsx');
-  assert.match(alertDialogSrc, /AlertDialogHeader[\s\S]*?shrink-0/);
-  assert.match(alertDialogSrc, /AlertDialogFooter[\s\S]*?shrink-0/);
-  assert.match(alertDialogSrc, /AlertDialogTitle[\s\S]*?shrink-0[\s\S]*?\[overflow-wrap:anywhere\]/);
-  assert.match(alertDialogSrc, /AlertDialogDescription[\s\S]*?shrink-0[\s\S]*?\[overflow-wrap:anywhere\]/);
+  const extractAlertDialogBlock = (exportDecl) => {
+    const start = alertDialogSrc.indexOf(exportDecl);
+    assert.notEqual(start, -1, `Missing ${exportDecl} in alert-dialog.tsx`);
+    const nextExport = alertDialogSrc.indexOf('\nexport ', start + exportDecl.length);
+    return nextExport === -1 ? alertDialogSrc.slice(start) : alertDialogSrc.slice(start, nextExport);
+  };
+  const headerSrc = extractAlertDialogBlock('export function AlertDialogHeader');
+  const footerSrc = extractAlertDialogBlock('export function AlertDialogFooter');
+  const titleSrc = extractAlertDialogBlock('export const AlertDialogTitle');
+  const descSrc = extractAlertDialogBlock('export const AlertDialogDescription');
+  assert.match(headerSrc, /\bshrink-0\b/);
+  assert.match(footerSrc, /\bshrink-0\b/);
+  assert.match(titleSrc, /\bshrink-0\b/);
+  assert.match(titleSrc, /\[overflow-wrap:anywhere\]/);
+  assert.match(descSrc, /\bshrink-0\b/);
+  assert.match(descSrc, /\[overflow-wrap:anywhere\]/);
 
   const ui = await bundleUiModule(
     t,
@@ -1922,11 +1934,17 @@ test('Issue #368: ThinClientDisconnectDialog & alert-dialog layout invariants pl
 
   const [headerNode, bodyAlertNode, footerNode] = directChildren;
   assert.match(String(headerNode.props?.className || ''), /\bshrink-0\b/);
+  const headerChildren = (headerNode.children || []).filter((c) => c && typeof c === 'object');
   assert.equal(
-    (headerNode.children || []).filter((c) => c && typeof c === 'object').map((c) => c.tag).join(','),
+    headerChildren.map((c) => c.tag).join(','),
     'h2,p',
     'AlertDialogHeader must contain only Title (h2) and Description (p)'
   );
+  const [titleNode, descNode] = headerChildren;
+  assert.match(String(titleNode.props?.className || ''), /\bshrink-0\b/);
+  assert.match(String(titleNode.props?.className || ''), /\[overflow-wrap:anywhere\]/);
+  assert.match(String(descNode.props?.className || ''), /\bshrink-0\b/);
+  assert.match(String(descNode.props?.className || ''), /\[overflow-wrap:anywhere\]/);
   assert.equal(
     m.findAll((n) => n === bodyAlertNode || (n.props?.role === 'alert' && headerNode.children?.includes(n))).length > 0 &&
       headerNode.children?.includes(bodyAlertNode),

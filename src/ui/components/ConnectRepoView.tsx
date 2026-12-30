@@ -189,7 +189,11 @@ export function ConnectRepoView({
     : filtered;
   const manualInList =
     isManualSlug &&
-    (availableGhRepos.some((r) => r.nameWithOwner.toLowerCase() === trimmedQuery.toLowerCase()) ||
+    (availableGhRepos.some((r) => {
+      if (r.nameWithOwner.toLowerCase() !== trimmedQuery.toLowerCase()) return false;
+      const candidateScopeKey = resolveGithubRepoScopeKey(r);
+      return !manualTargetScopeKey || !candidateScopeKey || candidateScopeKey === manualTargetScopeKey;
+    }) ||
       Boolean(workspaceSlugLower && trimmedQuery.toLowerCase() === workspaceSlugLower));
   const showManualRow = isManualSlug && !manualInList && (!manualAlready || Boolean(onLinkExistingRepo));
 

@@ -691,9 +691,10 @@ test('control-client fail-closed offline transitions: stop, pubKeyFp mismatch, c
   // Flush reconnect ticks and verify 1s -> 2s -> 5s -> 15s -> 15s (jitter band around each base).
   for (let i = 0; i < 4; i += 1) {
     jitterRoll = i % 2 === 0 ? 0.2 : 0.8;
+    const prevCount = scheduler.delays().length;
     const flushed = await scheduler.flushNext();
     if (!flushed) break;
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForCondition(() => scheduler.delays().length > prevCount, 2000, 10);
   }
   const reconnectDelays = scheduler.delays().filter((d) => d > 0 && d <= 20_000);
   assert.ok(reconnectDelays.length >= 4, `expected >= 4 backoff delays, got ${JSON.stringify(reconnectDelays)}`);
@@ -2910,6 +2911,7 @@ test('regression(#265-r4): late in-flight bare/resync responses after offline or
   let holdNextScopeAFlag = false;
   let holdNextScopeAResolve = null;
   let seqCounter = 1;
+  let activeEventPolls = 0;
   const pendingEvents = [];
 
   const buildPayload = (sk) => ({
@@ -2953,13 +2955,26 @@ test('regression(#265-r4): late in-flight bare/resync responses after offline or
     if (url.pathname === '/v1/events') {
       const evts = pendingEvents.splice(0, pendingEvents.length);
       if (evts.length === 0) {
+        activeEventPolls += 1;
+        let closed = false;
+        const cleanupWaiter = () => {
+          if (closed) return;
+          closed = true;
+          activeEventPolls = Math.max(0, activeEventPolls - 1);
+          clearTimeout(timer);
+        };
         const timer = setTimeout(() => {
-          if (res.writableEnded) return;
+          if (closed || res.writableEnded || res.destroyed || req.destroyed) {
+            cleanupWaiter();
+            return;
+          }
+          cleanupWaiter();
           const late = pendingEvents.splice(0, pendingEvents.length);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, proto: 1, resync: false, latestSeq: seqCounter, events: late }));
         }, 25);
-        res.on('close', () => clearTimeout(timer));
+        req.on('close', cleanupWaiter);
+        res.on('close', cleanupWaiter);
         return;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -3047,6 +3062,7 @@ test('regression(#265-r4): late in-flight bare/resync responses after offline or
   assert.equal(offlineAfterBare.lastSyncedAt, offlineBeforeBare.lastSyncedAt);
   assert.equal(offlineAfterBare.hostRuntimes.some((h) => h.nodeId === 'node:late-bare'), false);
   cc1.stop();
+  await waitForCondition(() => activeEventPolls === 0, 1000, 10);
 
   // 2. PROBE_2_STOP_THEN_LATE_BARE: stop() before held bare resolves must NOT mutate directoryHash or lastSyncedAt.
   failHeartbeats = false;
@@ -3090,6 +3106,7 @@ test('regression(#265-r4): late in-flight bare/resync responses after offline or
   assert.equal(afterStopBare.directoryHash, 'hash-v1');
   assert.equal(afterStopBare.lastSyncedAt, beforeStop.lastSyncedAt);
   assert.equal(afterStopBare.controlEpoch, beforeStop.controlEpoch);
+  await waitForCondition(() => activeEventPolls === 0, 1000, 10);
 
   // 3. PROBE_3_OFFLINE_THEN_LATE_RESYNC_PULL: resync -> pullState in-flight, heartbeat fails -> control_offline; late pullState must NOT flip back to online.
   serverEpoch = 2;

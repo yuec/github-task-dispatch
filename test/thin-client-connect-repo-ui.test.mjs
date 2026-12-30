@@ -1535,4 +1535,35 @@ test('issue #338 rework: ConnectRepoView keeps bare default same-slug repo visib
   assert.ok(wsSection && availSection2);
   assert.equal(mounted.textOf(wsSection).includes('含 Factory v3'), true);
   assert.equal(mounted.textOf(availSection2).includes('含 Factory v3'), false);
+
+  // 3. manualInList multi-account boundary: ghRepos holding only acct-b|acme/foo must NOT suppress manual default acme/foo connect row
+  mounted.update({
+    isThinClient: true,
+    repos: [],
+    workspaceContext: null,
+    ghRepos: [
+      {
+        nameWithOwner: 'acme/foo',
+        scopeKey: 'github.com|acct-b|acme/foo',
+        description: 'Acct-B foo from Center',
+        isPrivate: false,
+        updatedAt: '',
+      },
+    ],
+    ghReposLoading: false,
+    ghReposError: '',
+    errorMsg: '',
+    connectingRepo: '',
+    readonly: false,
+    sessionIsolated: true,
+    onRefreshGithubRepos: () => {},
+    onConnectRepo: (...args) => connectCalls.push(args),
+    onLinkExistingRepo: () => {},
+  });
+  const search3 = mounted.findAll((el) => el.tag === 'input')[0];
+  mounted.changeValue(search3, 'acme/foo');
+  const manualConnectBtn = mounted.findAll(
+    (el) => el.tag === 'button' && mounted.textOf(el).trim() === '接入 acme/foo'
+  )[0];
+  assert.ok(manualConnectBtn, 'Manual default acme/foo connect row must remain visible when ghRepos only holds acct-b|acme/foo');
 });
