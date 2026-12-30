@@ -19,6 +19,9 @@ import { createDefaultConfig, saveConfig, upsertChannelAccount } from '../src/sh
 import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import { createUiTestHarness } from './helpers/ui-harness.mjs';
 import { pairNode } from './helpers/thin-client-ui-harness.mjs';
+import { buildIsolatedEnv, installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -137,30 +140,11 @@ function startMcpStdioClient({ dataDir, preloadPath = '', env = {} }) {
   const nodeArgs = preloadPath
     ? ['--import', pathToFileURL(preloadPath).href, serverPath]
     : [serverPath];
-  const childEnv = {
-    ...process.env,
+  const childEnv = buildIsolatedEnv({
     GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
     GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
     ...env,
-  };
-  for (const key of [
-    'ANTIGRAVITY_CONVERSATION_ID',
-    'ANTIGRAVITY_PROJECT_ID',
-    'CLAUDE_CODE_SESSION_ID',
-    'CODEX_THREAD_ID',
-    'GTD_CONVERSATION_ID',
-    'MCP_CONVERSATION_ID',
-  ]) {
-    if (!Object.prototype.hasOwnProperty.call(env, key)) {
-      delete childEnv[key];
-    }
-  }
-  if (!Object.prototype.hasOwnProperty.call(env, 'GTD_HOST_ID')) {
-    delete childEnv.GTD_HOST_ID;
-  }
-  if (!Object.prototype.hasOwnProperty.call(env, 'GTD_HOST')) {
-    delete childEnv.GTD_HOST;
-  }
+  });
   const child = spawn(process.execPath, nodeArgs, {
     env: childEnv,
     stdio: ['pipe', 'pipe', 'pipe'],

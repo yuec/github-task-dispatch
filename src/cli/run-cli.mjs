@@ -281,6 +281,7 @@ export async function runCli(
         repo: getOptionalRepoFlag(flags),
         scopeKey: getStrFlag(flags, 'scope-key') || '',
         secretsPath,
+        env,
         ...(execFn ? { execFn } : {}),
       });
       break;

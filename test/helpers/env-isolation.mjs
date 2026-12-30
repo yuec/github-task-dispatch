@@ -48,10 +48,17 @@ export function buildIsolatedEnv(
   if (codexHome && !Object.prototype.hasOwnProperty.call(overrides, 'CODEX_HOME')) {
     clean.CODEX_HOME = codexHome;
   }
-  if (codexBin && !Object.prototype.hasOwnProperty.call(overrides, 'GITHUB_TASK_DISPATCH_CODEX_BIN')) {
-    clean.GITHUB_TASK_DISPATCH_CODEX_BIN = codexBin;
+  if (!Object.prototype.hasOwnProperty.call(overrides, 'GITHUB_TASK_DISPATCH_CODEX_BIN') && codexBin !== null) {
+    clean.GITHUB_TASK_DISPATCH_CODEX_BIN = codexBin || '/nonexistent/codex';
   }
-  return { ...clean, ...overrides };
+  for (const [k, v] of Object.entries(overrides)) {
+    if (v === undefined) {
+      delete clean[k];
+    } else {
+      clean[k] = v;
+    }
+  }
+  return clean;
 }
 
 /**
@@ -127,6 +134,8 @@ export function createMockHostAdapter({
   id = 'antigravity',
   name = 'Mock Antigravity',
   execFn = null,
+  listSessions = null,
+  capabilities = null,
 } = {}) {
   const defaultExec =
     typeof execFn === 'function'
@@ -137,12 +146,18 @@ export function createMockHostAdapter({
           }
           return { stdout: 'mock-sent', stderr: '' };
         };
+  const resolvedListSessions =
+    typeof listSessions === 'function'
+      ? listSessions
+      : async () => ({ available: false, sessions: [] });
   return Object.freeze({
     ...antigravityAdapter,
     id,
     name,
+    ...(capabilities ? { capabilities: Object.freeze({ ...antigravityAdapter.capabilities, ...capabilities }) } : {}),
     isActiveInEnv: () => true,
     getRuntimeStatus: () => ({ id, label: 'mock-cli', bin: '/mock/host-cli', found: true, source: 'mock' }),
+    listSessions: resolvedListSessions,
     createSession: (opts = {}) =>
       antigravityAdapter.createSession({
         ...opts,

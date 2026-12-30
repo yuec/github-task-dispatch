@@ -33,6 +33,9 @@ import {
   startMcpStdioClient,
   stopSidecarFromLock,
 } from './helpers/sidecar-cleanup.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const CONTROL_ACTIONS = [
   'ui_control_server_toggle',

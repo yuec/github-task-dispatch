@@ -182,6 +182,8 @@ export async function opStatus(
     dataDir = '',
     secretsPath = '',
     execFn = null,
+    hostAdapter = null,
+    env = process.env,
   } = {}
 ) {
   const hasScopeFilter = Boolean(String(repo || '').trim() || String(scopeKey || '').trim());
@@ -189,8 +191,8 @@ export async function opStatus(
   const nowMs = Date.now();
   db.reapExpiredOccupancy(nowMs);
 
-  const hostAdapter = resolveActiveHostAdapter(process.env);
-  const hostInfo = buildHostInfo(hostAdapter);
+  const resolvedHostAdapter = hostAdapter || resolveActiveHostAdapter(env);
+  const hostInfo = buildHostInfo(resolvedHostAdapter);
   const schemaVersion = readSchemaVersion(db);
   const sidecarPause = readSidecarPauseState(db, dataDir);
 
@@ -222,7 +224,7 @@ export async function opStatus(
       unconfirmedDeliveries: readUnconfirmedDeliveries(db),
       auth,
       hostInfo,
-      toolchain: getToolchainStatus(),
+      toolchain: getToolchainStatus({ env }),
       reposCount: cfg.repos.length,
       subscriptionsCount: cfg.subscriptions.length,
       activeOccupancies,
@@ -415,11 +417,11 @@ export async function opStatus(
   let resolvedConversations = Array.isArray(localConversations) ? localConversations : [];
   if (
     !Array.isArray(localConversations) &&
-    hostAdapter.capabilities.livenessProbe === 'api' &&
-    typeof hostAdapter.listSessions === 'function'
+    resolvedHostAdapter.capabilities.livenessProbe === 'api' &&
+    typeof resolvedHostAdapter.listSessions === 'function'
   ) {
     try {
-      const sRes = await hostAdapter.listSessions({ pageSize: 50, timeoutMs: 800, env: process.env });
+      const sRes = await resolvedHostAdapter.listSessions({ pageSize: 50, timeoutMs: 800, env });
       if (sRes?.available && Array.isArray(sRes.sessions)) {
         resolvedConversations = sRes.sessions;
       }
@@ -478,7 +480,7 @@ export async function opStatus(
     ...(scopedAccounts.length > 0 ? { scopedAccounts } : {}),
     ...(repoIdentityMismatches.length > 0 ? { identityMismatches: repoIdentityMismatches } : {}),
     hostInfo,
-    toolchain: getToolchainStatus(),
+    toolchain: getToolchainStatus({ env }),
     reposCount: matchedRepos.length,
     subscriptionsCount: matchedSubs.length,
     activeOccupancies,

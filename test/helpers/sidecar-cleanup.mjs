@@ -7,6 +7,7 @@ import {
   resolveExecutedSidecarEntry,
   resolvePosixProcessCwd,
 } from '../../src/shared/hosts/sidecar-process-inspect.mjs';
+import { buildIsolatedEnv } from './env-isolation.mjs';
 
 export const WORKTREE_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
 export const MCP_SERVER_PATH = path.join(WORKTREE_ROOT, 'src/server/mcp-server.mjs');
@@ -373,15 +374,14 @@ export function startMcpStdioClient(t, { dataDir, hostId = 'antigravity', extraE
 
   const child = spawn(process.execPath, [MCP_SERVER_PATH], {
     cwd: WORKTREE_ROOT,
-    env: {
-      ...process.env,
+    env: buildIsolatedEnv({
       GTD_HOST_ID: hostId,
       GITHUB_TASK_DISPATCH_DATA_DIR: resolvedDataDir,
       GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
       GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT: '1',
       GTD_NO_SIDECAR_AUTOSTART: '1',
       ...extraEnv,
-    },
+    }),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   owned.mcpAliveCheck = () => child.exitCode === null && child.signalCode === null;

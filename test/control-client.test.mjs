@@ -16,6 +16,9 @@ import {
   getHostAdapter,
   listHostAdapters,
 } from '../src/shared/hosts/index.mjs';
+import { buildIsolatedEnv, installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const WORKTREE_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const urlFor = (rel) => pathToFileURL(path.join(WORKTREE_ROOT, rel)).href;
@@ -237,14 +240,13 @@ async function seedPairedServer(t, mods, { clusterId = 'cluster-client-01', epoc
 function startMcpStdioClient(t, { dataDir, extraEnv = {}, nodeArgs = [] }) {
   const child = spawn(process.execPath, [...nodeArgs, MCP_SERVER_PATH], {
     cwd: WORKTREE_ROOT,
-    env: {
-      ...process.env,
+    env: buildIsolatedEnv({
       GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
       GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
       GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT: '1',
       GTD_NO_SIDECAR_AUTOSTART: '1',
       ...extraEnv,
-    },
+    }),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 

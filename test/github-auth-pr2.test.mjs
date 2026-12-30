@@ -43,6 +43,13 @@ import {
 } from '../src/shared/operations.mjs';
 import { processDueRetries, runTickOnce } from '../src/shared/orchestrator.mjs';
 import { buildDispatchPrompt } from '../src/shared/prompt-builder.mjs';
+import {
+  buildIsolatedEnv,
+  createMockHostAdapter,
+  installHostEnvIsolationHooks,
+} from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 const execFileAsync = promisify(execFile);
 const CLI_ENTRY = path.resolve('bin/dispatch.mjs');
@@ -310,6 +317,7 @@ test('full-chain scoped resolution routes sidecar, operations, and actions to bo
     const tick = await runTickOnce(env.db, cfg, {
       nowMs,
       execFn: mockExec,
+      env: buildIsolatedEnv(),
       includeChannels: false,
       skipProjectSync: true,
       secretsPath: env.secretsPath,
@@ -364,6 +372,8 @@ test('full-chain scoped resolution routes sidecar, operations, and actions to bo
       repo: 'acme/app',
       secretsPath: env.secretsPath,
       execFn: mockExec,
+      hostAdapter: createMockHostAdapter({ execFn: mockExec }),
+      env: buildIsolatedEnv(),
     });
     assert.equal(statusRes.auth.ok, true);
     assert.equal(statusRes.auth.login, 'repo-bot');
@@ -429,6 +439,7 @@ test('fail-closed on missing or expired scoped account never falls back to authe
     const tick = await runTickOnce(env.db, cfg, {
       nowMs,
       execFn: mockExec,
+      env: buildIsolatedEnv(),
       includeChannels: false,
       skipProjectSync: true,
       secretsPath: env.secretsPath,
@@ -449,6 +460,7 @@ test('fail-closed on missing or expired scoped account never falls back to authe
     const tick2 = await runTickOnce(env.db, cfgMissingSub, {
       nowMs: nowMs + 1000,
       execFn: mockExec,
+      env: buildIsolatedEnv(),
       includeChannels: false,
       skipSync: true,
       skipProjectSync: true,
@@ -824,6 +836,7 @@ test('identity readback hard assertion blocks PR author, Judge review, and facto
     const tick = await runTickOnce(env.db, cfg, {
       nowMs,
       execFn: mockExec,
+      env: buildIsolatedEnv(),
       includeChannels: false,
       skipSync: true,
       skipProjectSync: true,
@@ -934,6 +947,7 @@ test('identity readback hard assertion blocks PR author, Judge review, and facto
       const tickUnbound = await runTickOnce(unboundEnv.db, unboundCfg, {
         nowMs,
         execFn: mockExec,
+        env: buildIsolatedEnv(),
         includeChannels: false,
         skipSync: true,
         skipProjectSync: true,
@@ -1122,6 +1136,7 @@ test('rework regressions: syncRepo reconcile auth failure, factory fail-closed, 
     const retryResults = await processDueRetries(env.db, cfg, {
       nowMs,
       execFn: retryExec,
+      env: buildIsolatedEnv(),
       notifyFn: async (title, text) => {
         retryAlerts.push({ title, text });
       },
@@ -1148,6 +1163,7 @@ test('rework regressions: syncRepo reconcile auth failure, factory fail-closed, 
     await runTickOnce(env.db, seedImportedCfg, {
       nowMs: nowMs + 60_000,
       execFn: retryExec,
+      env: buildIsolatedEnv(),
       includeChannels: false,
       skipSync: true,
       skipProjectSync: true,
@@ -1170,11 +1186,10 @@ process.stdout.write('STDIN:' + input);
         process.execPath,
         [CLI_ENTRY, 'github', 'exec', '--account', 'ghacct:worker', '--', 'gh', 'pr', 'create', '--body-file', '-'],
         {
-          env: {
-            ...process.env,
+          env: buildIsolatedEnv({
             GITHUB_TASK_DISPATCH_DATA_DIR: env.dir,
             GITHUB_TASK_DISPATCH_GH_BIN: stdinBin,
-          },
+          }),
           stdio: ['pipe', 'pipe', 'pipe'],
         }
       );
@@ -1252,11 +1267,10 @@ exit 0
         process.execPath,
         [CLI_ENTRY, 'github', 'exec', '--account', 'ghacct:worker', '--', 'gh', 'issue', 'view', '1'],
         {
-          env: {
-            ...process.env,
+          env: buildIsolatedEnv({
             GITHUB_TASK_DISPATCH_DATA_DIR: env.dir,
             GITHUB_TASK_DISPATCH_GH_BIN: path.join(fakeBinDir, 'gh'),
-          },
+          }),
           stdio: ['pipe', 'pipe', 'pipe'],
         }
       );

@@ -20,6 +20,13 @@ import { importFactoryConfig } from '../src/shared/workspace.mjs';
 import { z } from 'zod';
 import { registerTaskActions } from '../src/server/actions/task.mjs';
 import { runTaskSyncSpec } from '../src/cli/spec-sync.mjs';
+import {
+  buildIsolatedEnv,
+  createMockHostAdapter,
+  installHostEnvIsolationHooks,
+} from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
 
 function makeTmpDir(prefix = 'gtd-mig-v8-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -788,6 +795,7 @@ test('Schema v8 concurrent DispatchDb opens serialize cleanly across processes w
     const runChild = () =>
       new Promise((resolve, reject) => {
         const child = spawn(process.execPath, ['--input-type=module', '-e', childCode, dbPath, cfgPath], {
+          env: buildIsolatedEnv(),
           stdio: ['ignore', 'pipe', 'pipe'],
         });
         let stdout = '';
@@ -842,7 +850,14 @@ test('Operations, CLI, and server helpers isolate scopes and fail closed on ambi
     singleCfg.subscriptions = [{ id: 'sub:a', scopeKey: scopeA, repo: 'acme/app', unit: 'Worker-A', role: 'worker', enabled: true }];
 
     const execOk = async () => ({ stdout: 'alice-a\n', stderr: '' });
-    const globalStatus = await opStatus(db, singleCfg, { secretsPath, execFn: execOk });
+    const mockHostAdapter = createMockHostAdapter({ execFn: execOk });
+    const statusEnv = buildIsolatedEnv();
+    const globalStatus = await opStatus(db, singleCfg, {
+      secretsPath,
+      execFn: execOk,
+      hostAdapter: mockHostAdapter,
+      env: statusEnv,
+    });
     assert.deepEqual(globalStatus.activeOccupancies.map((o) => o.scope_key), [scopeA]);
     assert.deepEqual(globalStatus.recentDispatches.map((l) => l.scope_key), [scopeA]);
 
@@ -858,8 +873,8 @@ test('Operations, CLI, and server helpers isolate scopes and fail closed on ambi
       { id: 'sub:b', scopeKey: scopeB, repo: 'acme/app', unit: 'Worker-B', role: 'worker', enabled: true },
     ];
 
-    await assert.rejects(() => opStatus(db, dualCfg, { repo: 'acme/app', secretsPath, execFn: execOk }), /Ambiguous repository/i);
-    const statusB = await opStatus(db, dualCfg, { repo: 'acme/app', scopeKey: scopeB, secretsPath, execFn: execOk });
+    await assert.rejects(() => opStatus(db, dualCfg, { repo: 'acme/app', secretsPath, execFn: execOk, hostAdapter: mockHostAdapter, env: statusEnv }), /Ambiguous repository/i);
+    const statusB = await opStatus(db, dualCfg, { repo: 'acme/app', scopeKey: scopeB, secretsPath, execFn: execOk, hostAdapter: mockHostAdapter, env: statusEnv });
     assert.equal(statusB.scopeKey, scopeB);
     assert.equal(statusB.syncState.etag, '"b"');
     assert.deepEqual(statusB.activeOccupancies.map((o) => o.scope_key), [scopeB]);
@@ -966,7 +981,7 @@ test('Operations, CLI, and server helpers isolate scopes and fail closed on ambi
       db.updateDispatchStatus(k, 'queued_busy', {}, now - 5000 + i);
     }
     assert.equal(db.listQueuedBusyDispatches('', 200, scopeB).length, 1);
-    const statusBAfterManyLogs = await opStatus(db, dualCfg, { scopeKey: scopeB, secretsPath, execFn: execOk });
+    const statusBAfterManyLogs = await opStatus(db, dualCfg, { scopeKey: scopeB, secretsPath, execFn: execOk, hostAdapter: mockHostAdapter, env: statusEnv });
     const pendingB2 = statusBAfterManyLogs.agentStates[0]?.pendingTasks?.find((t) => t.number === 2);
     assert.equal(pendingB2?.queuedBusy, true, 'opStatus must preserve queuedBusy: true past 120 dispatch logs');
 
