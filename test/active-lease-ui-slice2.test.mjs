@@ -139,6 +139,7 @@ const loadSlice2Bundle = (harness) => harness.loadBundle({
     `export { ActivityView } from '@/components/ActivityView';`,
     `export { RoleDetailSheet } from '@/components/RoleDetailSheet';`,
     `export { RoleStationsView } from '@/components/RoleStationsView';`,
+    `export { TasksView } from '@/components/TasksView';`,
     `export { TeamOffice, getOfficeDesks } from '@/components/TeamOffice';`,
     `export { TooltipProvider } from '@/components/ui/tooltip';`,
   ],
@@ -524,4 +525,272 @@ test('RoleStationsView: filters pending and unmatched tasks strictly via hasActi
   for (const hiddenNum of [701, 702, 703, 705]) {
     assert.equal(text.includes(`#${hiddenNum}`), false, `Task #${hiddenNum} must be filtered out`);
   }
+});
+
+test('RoleStationsView & TasksView: activeTasks with local occupancy and expired/invalid leases never bypass strict hasActiveLease under 进行中 filter', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-s2-rework-filter-' });
+  const ui = await loadSlice2Bundle(harness);
+  const poolSub = makeWorkerSub(2);
+  const past1sIso = new Date(NOW - 1000).toISOString();
+  const futureIso = new Date(NOW + 600_000).toISOString();
+  const numericFuture = String(NOW + 600_000);
+
+  const realNow = Date.now;
+  Date.now = () => NOW;
+  try {
+    // Unit-level matchesFilter check on activeTasks holding local occupancy slots
+    const unitTasks = [
+      makeTaskItem({ number: 101, stage: '', labels: [], active_leases: { default: { status: 'active', expiresAt: past1sIso } } }),
+      makeTaskItem({ number: 102, stage: '', labels: [], active_leases: { default: { status: 'released', expiresAt: futureIso } } }),
+      makeTaskItem({ number: 103, stage: '', labels: [], active_leases: {} }),
+      makeTaskItem({ number: 104, stage: '', labels: [], active_leases: { default: { status: 'active', expiresAt: numericFuture } } }),
+      makeTaskItem({ number: 105, stage: '', labels: [], active_leases: { default: { status: 'active', expiresAt: futureIso } } }),
+    ];
+    const baseAgent = makeAgent(poolSub);
+    const unitActiveTasks = [101, 102, 103, 104, 105].map((num, idx) =>
+      makeActiveTask({
+        number: num,
+        stage: '',
+        slot: `s${idx}`,
+        unit: 'Worker-A',
+        memberId: 'm-a',
+        source: 'occupancy',
+        progress: makeProgress('', 3, '无阶段'),
+      })
+    );
+    const seenActive = new Map();
+    const stationsMounted = await harness.mount(
+      (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleStationsView, p)),
+      {
+        repo: REPO,
+        tasks: unitTasks,
+        subscriptions: [poolSub],
+        agentStates: [
+          makeAgent(poolSub, {
+            status: 'busy',
+            activeTasks: unitActiveTasks,
+            memberStates: [
+              { ...baseAgent.memberStates[0], status: 'busy', activeTasks: unitActiveTasks },
+              baseAgent.memberStates[1],
+            ],
+          }),
+        ],
+        hasActiveFilter: true,
+        matchesFilter: (c) => {
+          seenActive.set(c.number, { hasLeases: Boolean(c.hasLeases), stage: c.stage });
+          return Boolean(c.stage) || Boolean(c.hasLeases);
+        },
+        onInspectTask: () => {},
+      },
+      { ui }
+    );
+    for (const invalidNum of [101, 102, 103, 104]) {
+      assert.equal(seenActive.get(invalidNum)?.hasLeases, false, `activeTask #${invalidNum} with local slot must pass hasLeases=false`);
+      assert.equal(stationsMounted.textOf().includes(`#${invalidNum}`), false, `activeTask #${invalidNum} must be filtered out`);
+    }
+    assert.equal(seenActive.get(105)?.hasLeases, true, 'activeTask #105 with valid lease must pass hasLeases=true');
+    assert.ok(stationsMounted.textOf().includes('#105'), 'Valid lease task #105 must remain visible');
+    stationsMounted.unmount();
+
+    // Integrated TasksView test: 阶段列表 -> 进行中 -> 角色工位 keeps count = 3 and excludes #101
+    const viewTasks = [
+      makeTaskItem({ number: 101, stage: '', labels: [], title: 'Expired Local 101', active_leases: { default: { status: 'active', expiresAt: past1sIso } } }),
+      makeTaskItem({ number: 201, stage: 'stage:work', labels: ['stage:work'], title: 'Staged Work 201' }),
+      makeTaskItem({ number: 202, stage: 'stage:work', labels: ['stage:work'], title: 'Staged Work 202' }),
+      makeTaskItem({ number: 203, stage: '', labels: [], title: 'Valid Lease 203', active_leases: { default: { status: 'active', expiresAt: futureIso, unit: 'Worker-B' } } }),
+    ];
+    const viewMounted = await harness.mount(
+      (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TasksView, p)),
+      {
+        repo: REPO,
+        tasks: viewTasks,
+        subscriptions: [poolSub],
+        occupancies: [makeOccupancy({ number: 101, member_id: 'm-a', unit: 'Worker-A', expires_at: NOW + 600_000 })],
+        onInspectTask: () => {},
+      },
+      { ui }
+    );
+
+    const clickTab = (label) => {
+      const btn = viewMounted.findAll((el) => el.tag === 'button' && viewMounted.textOf(el).includes(label))[0];
+      assert.ok(btn, `Expected tab/button containing "${label}"`);
+      viewMounted.clickElement(btn);
+    };
+
+    clickTab('阶段列表');
+    clickTab('进行中 3');
+    const stagesText = viewMounted.textOf();
+    assert.equal(stagesText.includes('Expired Local 101'), false, '阶段列表 进行中 must exclude #101');
+    assert.ok(stagesText.includes('Valid Lease 203'), '阶段列表 进行中 must include valid lease #203');
+
+    clickTab('角色工位');
+    const stationsText = viewMounted.textOf();
+    assert.ok(stationsText.includes('进行中 3'), 'Switching to 角色工位 must preserve 进行中 3');
+    assert.equal(stationsText.includes('Expired Local 101'), false, '角色工位 进行中 must also exclude #101');
+    assert.ok(stationsText.includes('Staged Work 201') && stationsText.includes('Staged Work 202') && stationsText.includes('Valid Lease 203'));
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('ActivityView: formats sub-minute and boundary lease expirations without premature 已过期', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-s2-rework-expiry-' });
+  const ui = await loadSlice2Bundle(harness);
+  const judgeSub = makeJudgeSub();
+  const workerSub = makeWorkerSub(2);
+  const realNow = Date.now;
+  Date.now = () => NOW;
+  try {
+    const rowByTaskNum = (mounted, num) =>
+      mounted.findAll((el) => {
+        const cls = String(el.props?.className || '');
+        return el.tag === 'div' && cls.includes('flex-1') && mounted.textOf(el).includes(`#${num}`);
+      })[0];
+
+    const mounted = await harness.mount(
+      (p) => ui.createElement(ui.ActivityView, p),
+      {
+        repo: REPO,
+        channelInboxItems: [],
+        occupancies: [
+          makeOccupancy({ number: 101, member_id: 'm-a', unit: 'Worker-A', expires_at: NOW + 20_000 }),
+          makeOccupancy({ number: 102, member_id: 'm-b', unit: 'Worker-B', expires_at: NOW }),
+        ],
+        dispatchLogs: [],
+        agentStates: [
+          makeAgent(workerSub, {
+            status: 'busy',
+            activeTasks: [
+              makeActiveTask({ number: 202, slot: 'a', unit: 'Worker-A', source: 'github_lease', expiresAt: NOW + 20_000 }),
+              makeActiveTask({ number: 203, slot: 'b', unit: 'Worker-B', source: 'github_lease', expiresAt: NOW + 1 }),
+              makeActiveTask({ number: 204, slot: 'c', unit: 'Worker-A', source: 'github_lease', expiresAt: NOW }),
+              makeActiveTask({ number: 205, slot: 'd', unit: 'Worker-B', source: 'github_lease', expiresAt: NOW - 1 }),
+            ],
+          }),
+          makeAgent(judgeSub, {
+            status: 'busy',
+            activeTasks: [
+              makeActiveTask({ number: 306, slot: 'default', unit: 'Judge', source: 'github_lease', expiresAt: NOW + 5 * 60_000 }),
+            ],
+          }),
+        ],
+        onReleaseSlot: () => {},
+      },
+      { ui }
+    );
+
+    const text101 = mounted.textOf(rowByTaskNum(mounted, 101));
+    const text102 = mounted.textOf(rowByTaskNum(mounted, 102));
+    const text202 = mounted.textOf(rowByTaskNum(mounted, 202));
+    const text203 = mounted.textOf(rowByTaskNum(mounted, 203));
+    const text204 = mounted.textOf(rowByTaskNum(mounted, 204));
+    const text205 = mounted.textOf(rowByTaskNum(mounted, 205));
+    const text306 = mounted.textOf(rowByTaskNum(mounted, 306));
+
+    assert.ok(text101.includes('不足 1 分钟') && !text101.includes('已过期'), `20s occupancy must not expire early: ${text101}`);
+    assert.ok(text102.includes('已过期'), `exact-expiry occupancy must be 已过期: ${text102}`);
+    assert.ok(text202.includes('不足 1 分钟') && !text202.includes('已过期'), `20s lease #202 must not expire early: ${text202}`);
+    assert.ok(text203.includes('不足 1 分钟') && !text203.includes('已过期'), `1ms-remaining lease #203 must not expire early: ${text203}`);
+    assert.ok(text204.includes('已过期'), `exact-expiry lease #204 must be 已过期: ${text204}`);
+    assert.ok(text205.includes('已过期'), `expired lease #205 must be 已过期: ${text205}`);
+    assert.ok(text306.includes('剩余 5m') && !text306.includes('已过期'), `5m lease #306 must show 剩余 5m: ${text306}`);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('TeamOffice: ActiveBubble protects #number and 租约 badge from shrinking while allowing stage summary to truncate', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-s2-rework-bubble-shrink-' });
+  const ui = await loadSlice2Bundle(harness);
+  const workerSub = makeWorkerSub(2);
+  const judgeSub = makeJudgeSub();
+  const baseWorker = makeAgent(workerSub);
+  const lease202 = withSecrets(makeActiveTask({ number: 202, slot: 'b', unit: 'Worker-A', memberId: 'm-a', source: 'github_lease' }));
+  const lease377 = withSecrets(makeActiveTask({ number: 377, slot: 'default', unit: 'Judge', stage: 'stage:judge', source: 'github_lease', progress: makeProgress('stage:judge', 4, '验收中') }));
+  const agents = [
+    makeAgent(workerSub, {
+      status: 'busy',
+      activeTasks: [lease202],
+      memberStates: [
+        { ...baseWorker.memberStates[0], status: 'busy', activeTasks: [lease202] },
+        baseWorker.memberStates[1],
+      ],
+    }),
+    makeAgent(judgeSub, { status: 'busy', activeTasks: [lease377] }),
+  ];
+  const subscriptions = new Map([[workerSub.id, workerSub], [judgeSub.id, judgeSub]]);
+
+  const mounted = await harness.mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamOffice, p)),
+    { agents, blocked: new Set(), subscriptions, channelAccountAvatars: {}, onInspect: () => {}, onQueue: () => {} },
+    { ui }
+  );
+
+  for (const num of [202, 377]) {
+    const btn = mounted.findAll((el) => el.tag === 'button' && el.props?.['data-job'] === num)[0];
+    assert.ok(btn, `Expected ActiveBubble for #${num}`);
+    const head = mounted.findAll((el) => el.tag === 'span' && String(el.props?.className || '').includes('gtd-job-head'), btn)[0];
+    assert.ok(head, `Expected gtd-job-head for #${num}`);
+    const idGroup = head.children?.[0];
+    const stageSpan = head.children?.[1];
+    assert.ok(String(idGroup?.props?.className || '').includes('shrink-0'), `#${num} id+lease wrapper must use shrink-0`);
+    assert.equal(String(idGroup?.props?.className || '').includes('truncate'), false, `#${num} id+lease wrapper must not truncate`);
+    assert.ok(String(stageSpan?.props?.className || '').includes('min-w-0') && String(stageSpan?.props?.className || '').includes('truncate'), `#${num} stage summary must allow min-w-0 truncate`);
+  }
+});
+
+test('RoleDetailSheet: separates busy status and capacity for partially occupied maxConcurrent > 1 members and preserves fallback', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-s2-rework-capacity-' });
+  const ui = await loadSlice2Bundle(harness);
+  const poolSub = makeSub({
+    poolMembers: [
+      { memberId: 'm-a', unit: 'Worker-A', windowMode: 'ephemeral', maxConcurrent: 2, enabled: true },
+      { memberId: 'm-b', unit: 'Worker-B', windowMode: 'ephemeral', maxConcurrent: 2, enabled: true },
+    ],
+  });
+  const base = makeAgent(poolSub);
+  const lease202 = withSecrets(makeActiveTask({ number: 202, slot: 'b', unit: 'Worker-A', memberId: 'm-a', source: 'github_lease' }));
+  const poolAgent = makeAgent(poolSub, {
+    status: 'busy',
+    activeTasks: [lease202],
+    memberStates: [
+      { ...base.memberStates[0], status: 'busy', activeTasks: [lease202] },
+      base.memberStates[1],
+    ],
+  });
+
+  const mounted = await harness.mount(
+    (p) => ui.createElement(ui.RoleDetailSheet, p),
+    { ...DETAIL_BASE_PROPS, sub: poolSub, occupancies: [], agentStates: [poolAgent] },
+    { ui }
+  );
+  const rowOf = (mInst, unit) => mInst.findAll(
+    (el) => el.tag === 'div' && String(el.props?.className || '').includes('flex-wrap') &&
+      mInst.findAll((c) => c.tag === 'span' && mInst.textOf(c).trim() === unit, el).length > 0
+  )[0];
+  const rowA = rowOf(mounted, 'Worker-A');
+  const textA = mounted.textOf(rowA);
+  const textB = mounted.textOf(rowOf(mounted, 'Worker-B'));
+
+  assert.ok(textA.includes('忙碌 (#202)'), `Worker-A must show 忙碌 (#202), got: ${textA}`);
+  assert.ok(textA.includes('并发 1/2'), `Worker-A must show capacity 并发 1/2, got: ${textA}`);
+  assert.equal(textA.includes('空闲'), false, `Worker-A holding #202 must never show 空闲: ${textA}`);
+  assert.equal(
+    mounted.findAll((el) => String(el.props?.className || '').includes('bg-emerald-500/15'), rowA).length,
+    0,
+    'Worker-A holding #202 must not render green success badge'
+  );
+  assert.ok(textB.includes('空闲 0/2'), `Idle Worker-B must show 空闲 0/2, got: ${textB}`);
+  mounted.unmount();
+
+  // Omitted agentStates fallback with maxConcurrent = 2 and 1 local occupancy
+  const fbMounted = await harness.mount(
+    (p) => ui.createElement(ui.RoleDetailSheet, p),
+    { ...DETAIL_BASE_PROPS, sub: poolSub, occupancies: [makeOccupancy({ number: 102, member_id: 'm-a', unit: 'Worker-A' })] },
+    { ui }
+  );
+  const fbTextA = fbMounted.textOf(rowOf(fbMounted, 'Worker-A'));
+  const fbTextB = fbMounted.textOf(rowOf(fbMounted, 'Worker-B'));
+  assert.ok(fbTextA.includes('忙碌 (#102)') && fbTextA.includes('并发 1/2') && !fbTextA.includes('空闲'));
+  assert.ok(fbTextB.includes('空闲 0/2'));
 });

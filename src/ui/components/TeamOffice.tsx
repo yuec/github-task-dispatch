@@ -323,15 +323,15 @@ function ActiveBubble({ task, name, office }: {
       {() => (
         <>
           <span className="gtd-job-head font-semibold tabular-nums">
-            <span className="inline-flex min-w-0 items-center gap-1 truncate">
-              <span className="shrink-0">#{task.number}</span>
+            <span className="inline-flex shrink-0 items-center gap-1">
+              <span>#{task.number}</span>
               {isLease && (
                 <span className="shrink-0 rounded bg-primary/12 px-1 py-0 text-[9px] font-medium leading-[1.35] text-primary">
                   租约
                 </span>
               )}
             </span>
-            <span className="truncate">{stage}</span>
+            <span className="min-w-0 truncate">{stage}</span>
           </span>
           <span className="gtd-job-copy">
             <span className="gtd-job-scroll">

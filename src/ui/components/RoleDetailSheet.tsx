@@ -385,13 +385,28 @@ export function RoleDetailSheet({
                                   </Badge>
                                 ) : null}
                                 <Badge
-                                  variant={disabled ? 'secondary' : memberTasks.length >= m.maxConcurrent ? 'warning' : 'success'}
+                                  variant={
+                                    disabled
+                                      ? 'secondary'
+                                      : memberTasks.length === 0
+                                        ? 'success'
+                                        : memberTasks.length >= m.maxConcurrent
+                                          ? 'warning'
+                                          : 'info'
+                                  }
                                   className="shrink-0"
                                 >
-                                  {disabled ? '已停用' : memberTasks.length >= m.maxConcurrent
-                                    ? `忙碌 (${memberTasks.map((t) => `#${t.number}`).join(',')})`
-                                    : `空闲 ${memberTasks.length}/${m.maxConcurrent}`}
+                                  {disabled
+                                    ? '已停用'
+                                    : memberTasks.length === 0
+                                      ? `空闲 0/${m.maxConcurrent}`
+                                      : `忙碌 (${memberTasks.map((t) => `#${t.number}`).join(',')})`}
                                 </Badge>
+                                {!disabled && memberTasks.length > 0 && m.maxConcurrent > 1 && (
+                                  <Badge variant="outline" className="shrink-0 tabular-nums">
+                                    并发 {memberTasks.length}/{m.maxConcurrent}
+                                  </Badge>
+                                )}
                                 <RoleBindingBadge display={memberDisplay} />
                               </ItemTitle>
                               {roleAgentState && renderTaskSourceBadges(memberTasks)}

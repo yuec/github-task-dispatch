@@ -446,9 +446,7 @@ export function RoleStationsView({
     (t: AgentActiveTask | AgentPendingTask) => {
       if (!matchesFilter) return true;
       const matched = taskByNumber.get(Number(t.number));
-      const hasTaskLeases =
-        Boolean((t as AgentActiveTask).slot) ||
-        hasActiveLease(matched?.active_leases);
+      const hasTaskLeases = hasActiveLease(matched?.active_leases);
       return matchesFilter({
         number: Number(t.number),
         kind: t.kind,

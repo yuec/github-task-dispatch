@@ -53,6 +53,13 @@ interface ActivityViewProps {
   onBindSubscription?: (subscriptionId: string) => void;
 }
 
+function formatRemainingLeaseTime(expiresAtMs: number, nowMs: number): string {
+  const diffMs = expiresAtMs - nowMs;
+  if (!Number.isFinite(diffMs) || diffMs <= 0) return '已过期';
+  if (diffMs < 60_000) return '不足 1 分钟';
+  return `剩余 ${Math.floor(diffMs / 60_000)}m`;
+}
+
 export function ActivityView({
   repo = '',
   channelInboxItems = [],
@@ -67,6 +74,7 @@ export function ActivityView({
 }: ActivityViewProps) {
   const [expandedLogId, setExpandedLogId] = React.useState<number | null>(null);
   const [visibleCount, setVisibleCount] = React.useState(20);
+  const nowMs = Date.now();
 
   const githubLeaseTasks = React.useMemo(() => {
     if (!Array.isArray(agentStates) || agentStates.length === 0) return [];
@@ -271,10 +279,7 @@ export function ActivityView({
                     </span>
                   </ItemTitle>
                   <ItemDescription>
-                    {(() => {
-                      const diffMin = Math.round((occ.expires_at - Date.now()) / 60_000);
-                      return diffMin > 0 ? `剩余 ${diffMin}m` : '已过期';
-                    })()}
+                    {formatRemainingLeaseTime(occ.expires_at, nowMs)}
                   </ItemDescription>
                 </ItemContent>
                 <ItemActions>
@@ -332,7 +337,6 @@ export function ActivityView({
             {githubLeaseTasks.map(({ key, unit, task }) => {
               const slotLabel = String(task.slot || 'default').trim() || 'default';
               const stageLabel = task.progress?.stageLabel || task.stage;
-              const diffMin = task.expiresAt > 0 ? Math.round((task.expiresAt - Date.now()) / 60_000) : 0;
               return (
                 <Item key={key}>
                   <ItemMedia>
@@ -357,9 +361,7 @@ export function ActivityView({
                     </ItemTitle>
                     <ItemDescription>
                       {task.expiresAt > 0
-                        ? diffMin > 0
-                          ? `剩余 ${diffMin}m`
-                          : '已过期'
+                        ? formatRemainingLeaseTime(task.expiresAt, nowMs)
                         : 'GitHub 评论租约'}
                     </ItemDescription>
                   </ItemContent>
