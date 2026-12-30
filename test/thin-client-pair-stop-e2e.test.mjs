@@ -1,0 +1,1031 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { z } from 'zod';
+import { createControlServer } from '../src/control/server.mjs';
+import { registerControlActions } from '../src/server/actions/control.mjs';
+import { registerSidecarActions } from '../src/server/actions/sidecar.mjs';
+import { watchManagedSidecar } from '../src/server/managed-sidecar.mjs';
+import { createManagedSidecarLifecycle } from '../src/server/sidecar-lifecycle.mjs';
+import { createStateRuntime } from '../src/server/state.mjs';
+import { handleThinClientSelfRevoke } from '../src/server/thin-client-self-revoke.mjs';
+import { loadOrCreateNodeIdentity } from '../src/shared/cluster/identity.mjs';
+import { loadConfig, saveConfig } from '../src/shared/config.mjs';
+import { DispatchDb, closeSharedDb, getSharedDb } from '../src/shared/db.mjs';
+import { getHostAdapter } from '../src/shared/hosts/index.mjs';
+import {
+  acquireManagedSidecarLock,
+  releaseManagedSidecarLock,
+  setSidecarPaused,
+  sidecarPaused,
+  stopManagedSidecarWithWait,
+} from '../src/shared/hosts/sidecar-launcher.mjs';
+import { buildIsolatedEnv, installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+import {
+  DAEMON_SCRIPT_PATH,
+  WORKTREE_ROOT,
+  isPidAlive,
+  makeTmpDir,
+  onCleanup,
+  registerOwnedSidecar,
+  startMcpStdioClient,
+} from './helpers/sidecar-cleanup.mjs';
+
+installHostEnvIsolationHooks(test);
+
+const MIDDLE_DOT = '\u00b7';
+const TEST_REGISTRY_URL = 'https://registry.example.test';
+const TEST_FP = 'c'.repeat(64);
+const TEST_UNREACHABLE_URL = 'https://127.0.0.1:1';
+const TEST_REPO_SHARED = 'org/shared-repo';
+const TEST_SCOPE_SHARED = 'github.com|default|org/shared-repo';
+const TEST_SCOPE_MAPPINGS = [
+  {
+    clusterId: 'cluster-slice3',
+    remoteScopeKey: TEST_SCOPE_SHARED,
+    localScopeKey: 'github.com|acct-b|org/shared-repo',
+  },
+];
+const TARGET_SOURCE_FILES = [
+  'src/server/actions/control.mjs',
+  'src/server/actions/sidecar.mjs',
+  'src/server/managed-sidecar.mjs',
+  'src/server/sidecar-lifecycle.mjs',
+  'src/server/mcp-server.mjs',
+];
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(pred, { timeoutMs = 8000, intervalMs = 25, message = 'condition timed out' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await pred();
+    if (val) return val;
+    await sleep(intervalMs);
+  }
+  const finalVal = await pred();
+  assert.ok(finalVal, message);
+  return finalVal;
+}
+
+function parseToolPayload(rpcResponse) {
+  assert.ok(rpcResponse && typeof rpcResponse === 'object', 'Expected RPC response');
+  const result = rpcResponse.result ?? rpcResponse;
+  const text = result?.content?.[0]?.text || '';
+  let body = result?.structuredContent ?? null;
+  if (!body && text) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = null;
+    }
+  }
+  return { raw: result, text, body };
+}
+
+function countLines(text) {
+  return text ? text.replace(/\r?\n$/, '').split(/\r?\n/).length : 0;
+}
+
+function useDataDir(t, dataDir) {
+  closeSharedDb();
+  const prev = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dataDir;
+  onCleanup(t, () => {
+    closeSharedDb();
+    if (prev === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prev;
+  });
+}
+
+function createActionHarness(
+  t,
+  {
+    dataDir,
+    hostId = 'codex',
+    sidecarWatch = null,
+    startManagedSidecar = undefined,
+    detachThinClient = undefined,
+    listInterfacesFn = undefined,
+  }
+) {
+  useDataDir(t, dataDir);
+  const hostAdapter = getHostAdapter(hostId);
+  const effectiveWatch = sidecarWatch || {
+    health: (_db, _cfg, cur) => cur,
+    check: async () => {},
+    begin: () => {},
+    close: () => {},
+  };
+  const stateRuntime = createStateRuntime({
+    hostAdapter,
+    sidecarWatch: effectiveWatch,
+    slackOAuthManager: { getStatus: () => ({ status: 'idle' }) },
+  });
+  const handlers = new Map();
+  const register = (name, meta, handler) => handlers.set(name, { meta, handler });
+  registerControlActions(register, {
+    hostAdapter,
+    startManagedSidecar,
+    stateRuntime,
+    detachThinClient,
+    listInterfacesFn,
+  });
+  registerSidecarActions(register, {
+    hostAdapter,
+    sidecarWatch: effectiveWatch,
+    startManagedSidecar,
+    stateRuntime,
+  });
+  const callAction = async (name, params = {}, extraArgs = undefined) => {
+    const entry = handlers.get(name);
+    assert.ok(entry, `Missing registered action: ${name}`);
+    const parsed = z.object(entry.meta.inputSchema || {}).parse(params);
+    return parseToolPayload(await entry.handler(parsed, {}, extraArgs));
+  };
+  return { handlers, callAction, stateRuntime, hostAdapter, sidecarWatch: effectiveWatch };
+}
+
+async function expectActionRejected(fn, pattern, label) {
+  let resolved = null;
+  let threw = null;
+  try {
+    resolved = await fn();
+  } catch (err) {
+    threw = err;
+  }
+  if (threw) {
+    if (pattern) assert.match(String(threw?.message || threw), pattern, `${label}: unexpected error`);
+    return { threw, resolved: null };
+  }
+  const rejected = resolved?.raw?.isError === true || resolved?.body?.ok === false;
+  assert.equal(rejected, true, `${label}: expected rejection or ok=false, got ${JSON.stringify(resolved?.body)}`);
+  if (pattern) {
+    const detail = `${resolved?.body?.code || ''} ${resolved?.body?.error || ''} ${resolved?.body?.hint || ''} ${resolved?.text || ''}`;
+    assert.match(detail, pattern, `${label}: unexpected rejection message`);
+  }
+  return { threw: null, resolved };
+}
+
+async function createCenterServer(t, { repos = [], clusterId = 'cluster-slice3', epoch = 1 } = {}) {
+  const centerDir = makeTmpDir(t, 'gtd-s3-center-');
+  const db = new DispatchDb(path.join(centerDir, 'dispatch.db'));
+  onCleanup(t, () => db.close());
+  const center = loadOrCreateNodeIdentity(centerDir);
+  db.initOrGetClusterState({ clusterId, centerNodeId: center.nodeId, nowMs: Date.now() });
+  if (epoch > 1) {
+    db.conn.prepare('UPDATE cluster_state SET control_epoch = ? WHERE id = 1').run(epoch);
+  }
+  const configPath = path.join(centerDir, 'config.json');
+  saveConfig({ version: 1, repos, subscriptions: [] }, configPath);
+  const srv = await createControlServer({
+    db,
+    identity: center,
+    clusterId,
+    host: '127.0.0.1',
+    port: 0,
+    configPath,
+  });
+  onCleanup(t, () => srv.close());
+
+  const createPairingCode = async () => {
+    const prev = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    closeSharedDb();
+    process.env.GITHUB_TASK_DISPATCH_DATA_DIR = centerDir;
+    try {
+      const hostAdapter = getHostAdapter('codex');
+      const stateRuntime = createStateRuntime({
+        hostAdapter,
+        sidecarWatch: { health: (_d, _c, cur) => cur, check: async () => {}, begin: () => {}, close: () => {} },
+        slackOAuthManager: { getStatus: () => ({ status: 'idle' }) },
+      });
+      const handlers = new Map();
+      registerControlActions(
+        (name, meta, handler) => handlers.set(name, { meta, handler }),
+        { hostAdapter, stateRuntime }
+      );
+      db.setKv('control_runtime', {
+        listening: true,
+        url: srv.url,
+        host: '127.0.0.1',
+        port: srv.port,
+        displayName: 'Slice3 Center',
+        updatedAt: Date.now(),
+      });
+      const entry = handlers.get('ui_control_pair_create');
+      const parsed = z.object(entry.meta.inputSchema || {}).parse({});
+      const res = parseToolPayload(await entry.handler(parsed, {}));
+      assert.equal(res.body?.ok, true, `Failed creating pairing code: ${res.text}`);
+      return res.body;
+    } finally {
+      closeSharedDb();
+      if (prev === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+      else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prev;
+    }
+  };
+
+  return { centerDir, db, center, configPath, srv, createPairingCode };
+}
+
+function readHeartbeat(dataDir) {
+  const dbPath = path.join(dataDir, 'dispatch.db');
+  if (!fs.existsSync(dbPath)) return null;
+  const db = new DispatchDb(dbPath);
+  try {
+    return db.getKv('sidecar_heartbeat', null);
+  } finally {
+    db.close();
+  }
+}
+
+async function startRealHostManagedDaemon(t, dataDir, { nodeArgs = [], hostId = 'codex' } = {}) {
+  const child = spawn(process.execPath, [...nodeArgs, DAEMON_SCRIPT_PATH, '--data-dir', dataDir], {
+    cwd: WORKTREE_ROOT,
+    env: buildIsolatedEnv({
+      GTD_HOST_ID: hostId,
+      GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
+      GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
+      GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT: '1',
+    }),
+    stdio: 'ignore',
+  });
+  registerOwnedSidecar(t, { dataDir, pid: child.pid });
+  onCleanup(t, async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      child.kill('SIGTERM');
+    } catch (err) {
+      if (err?.code !== 'ESRCH') throw err;
+    }
+    const exited = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), 1500);
+      child.once('exit', () => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
+    if (!exited && child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGKILL');
+      } catch (err) {
+        if (err?.code !== 'ESRCH') throw err;
+      }
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1000);
+        child.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  });
+  const lockPath = path.join(dataDir, 'sidecar.lock');
+  await waitFor(
+    () => {
+      if (!fs.existsSync(lockPath)) return false;
+      const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      const hb = readHeartbeat(dataDir);
+      return (
+        Number(meta?.pid) === child.pid &&
+        meta?.mode === 'host-managed' &&
+        hb?.running === true &&
+        Number(hb?.pid) === child.pid &&
+        Number(hb?.lastTickAt || 0) > 0
+      );
+    },
+    { timeoutMs: 8000, message: `host-managed daemon ${child.pid} did not acquire lock and heartbeat` }
+  );
+  return { child, pid: child.pid, lockPath };
+}
+
+async function startStandaloneTrapProcess(t, dataDir) {
+  const signalLog = path.join(dataDir, 'standalone-signals.log');
+  const script = `
+    const fs = require('node:fs');
+    const logPath = process.argv[1];
+    for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGUSR1', 'SIGUSR2']) {
+      process.on(sig, () => fs.appendFileSync(logPath, sig + '\\n'));
+    }
+    setInterval(() => {}, 1000);
+  `;
+  const child = spawn(process.execPath, ['-e', script, signalLog], { stdio: 'ignore' });
+  onCleanup(t, async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      process.kill(child.pid, 'SIGKILL');
+    } catch (err) {
+      if (err?.code !== 'ESRCH') throw err;
+    }
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 1000);
+      child.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  });
+  const lockPath = path.join(dataDir, 'sidecar.lock');
+  const lockHandle = acquireManagedSidecarLock(lockPath, {
+    pid: child.pid,
+    dataDir,
+    startedAt: Date.now(),
+    mode: 'standalone-control',
+  });
+  onCleanup(t, () => releaseManagedSidecarLock(lockHandle));
+  const readSignals = () =>
+    fs.existsSync(signalLog) ? fs.readFileSync(signalLog, 'utf8').trim().split('\n').filter(Boolean) : [];
+  return { child, pid: child.pid, lockPath, signalLog, readSignals };
+}
+
+test('AC-Pos-1: ui_control_pair_accept atomically disables local dispatch, preserves registryUrl, awaits detach before stopping host-managed Sidecar, and avoids sidecar.paused', async (t) => {
+  const center = await createCenterServer(t, {
+    repos: [{ repo: TEST_REPO_SHARED, scopeKey: TEST_SCOPE_SHARED, enabled: true }],
+  });
+  const clientDir = makeTmpDir(t, 'gtd-s3-pair-stop-');
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: true,
+      pollIntervalSec: 300,
+      controlServer: { enabled: true, host: '127.0.0.1', port: 0, displayName: 'Old Local' },
+      controlClient: {
+        discoveryMode: 'manual',
+        manualUrl: '',
+        expectedPubKeyFp: '',
+        registryUrl: TEST_REGISTRY_URL,
+        remoteDispatchEnabled: false,
+        scopeMappings: TEST_SCOPE_MAPPINGS,
+      },
+      repos: [{ repo: TEST_REPO_SHARED, enabled: true }],
+      subscriptions: [],
+    },
+    path.join(clientDir, 'config.json')
+  );
+
+  const daemon = await startRealHostManagedDaemon(t, clientDir);
+  const voucher = await center.createPairingCode();
+
+  let detachCalls = 0;
+  let daemonAliveDuringDetach = false;
+  let cfgDuringDetach = null;
+  const { callAction } = createActionHarness(t, {
+    dataDir: clientDir,
+    hostId: 'codex',
+    detachThinClient: async () => {
+      detachCalls += 1;
+      daemonAliveDuringDetach = isPidAlive(daemon.pid);
+      cfgDuringDetach = loadConfig(path.join(clientDir, 'config.json'));
+    },
+  });
+
+  const pairRes = await callAction('ui_control_pair_accept', { pairingCode: voucher.pairingCode });
+  assert.equal(pairRes.body?.ok, true, pairRes.text);
+  assert.equal(detachCalls, 1, 'detachThinClient must be awaited after config lock exit');
+  assert.equal(cfgDuringDetach?.dispatchEnabled, false, 'config.json must already disable dispatchEnabled before detach');
+  assert.equal(cfgDuringDetach?.controlServer?.enabled, false, 'config.json must disable controlServer before detach');
+  assert.equal(cfgDuringDetach?.controlClient?.manualUrl, center.srv.url);
+  assert.equal(daemonAliveDuringDetach, true, 'detachThinClient must run before stopManagedSidecarWithWait');
+
+  assert.equal(pairRes.body?.localDispatchDisabled, true);
+  assert.deepEqual(
+    {
+      attempted: pairRes.body?.localSidecarStop?.attempted,
+      stopped: pairRes.body?.localSidecarStop?.stopped,
+      reason: pairRes.body?.localSidecarStop?.reason,
+      pid: pairRes.body?.localSidecarStop?.pid,
+    },
+    { attempted: true, stopped: true, reason: 'stopped', pid: daemon.pid }
+  );
+
+  const savedCfg = loadConfig(path.join(clientDir, 'config.json'));
+  assert.equal(savedCfg.dispatchEnabled, false);
+  assert.equal(savedCfg.controlServer.enabled, false);
+  assert.equal(savedCfg.controlClient.discoveryMode, 'manual');
+  assert.equal(savedCfg.controlClient.manualUrl, center.srv.url);
+  assert.equal(savedCfg.controlClient.expectedPubKeyFp, center.center.pubKeyFp);
+  assert.equal(savedCfg.controlClient.registryUrl, TEST_REGISTRY_URL);
+  assert.equal(savedCfg.controlClient.remoteDispatchEnabled, false);
+  assert.deepEqual(savedCfg.controlClient.scopeMappings, TEST_SCOPE_MAPPINGS);
+  assert.equal(sidecarPaused(clientDir), false, 'pairing must not write sidecar.paused');
+  assert.equal(isPidAlive(daemon.pid), false, 'host-managed Sidecar must exit after pair accept');
+  assert.equal(fs.existsSync(daemon.lockPath), false, 'sidecar.lock must be gone after exit');
+
+  const hbAfterStop = readHeartbeat(clientDir);
+  await sleep(250);
+  const hbLater = readHeartbeat(clientDir);
+  assert.equal(hbLater?.running, false);
+  assert.equal(hbLater?.updatedAt, hbAfterStop?.updatedAt, 'stopped Sidecar must not emit further heartbeats');
+
+  // Re-pairing when dispatchEnabled is already false reports localDispatchDisabled=false and no_lock stop receipt.
+  const voucher2 = await center.createPairingCode();
+  const rePairRes = await callAction('ui_control_pair_accept', { pairingCode: voucher2.pairingCode });
+  assert.equal(rePairRes.body?.ok, true, rePairRes.text);
+  assert.equal(rePairRes.body?.localDispatchDisabled, false);
+  assert.equal(rePairRes.body?.localSidecarStop?.attempted, false);
+  assert.equal(rePairRes.body?.localSidecarStop?.stopped, false);
+  assert.equal(rePairRes.body?.localSidecarStop?.reason, 'no_lock');
+  assert.equal(rePairRes.body?.localSidecarStop?.pid, undefined);
+});
+
+test('AC-Pos-2: Thin Client MCP Server restart asynchronously stops orphaned host-managed Sidecar via SIGTERM without blocking initialize or writing sidecar.paused', async (t) => {
+  // 2a: Real daemon.mjs stopped via SIGTERM (not its own 3s thin_client_mode watcher).
+  const dirReal = makeTmpDir(t, 'gtd-s3-orphan-real-');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
+    path.join(dirReal, 'config.json')
+  );
+  const realDaemon = await startRealHostManagedDaemon(t, dirReal);
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: false,
+      repos: [],
+      subscriptions: [],
+      controlClient: { discoveryMode: 'manual', manualUrl: TEST_UNREACHABLE_URL, expectedPubKeyFp: TEST_FP },
+    },
+    path.join(dirReal, 'config.json')
+  );
+  const mcpReal = startMcpStdioClient(t, { dataDir: dirReal, hostId: 'codex' });
+  const initStart = Date.now();
+  await mcpReal.init();
+  assert.ok(Date.now() - initStart < 3000, 'Thin Client MCP initialize must stay responsive');
+  await waitFor(() => !isPidAlive(realDaemon.pid), {
+    timeoutMs: 2500,
+    message: 'Thin Client MCP Server must stop orphaned host-managed Sidecar before daemon 3s watcher',
+  });
+  const stoppedHb = readHeartbeat(dirReal);
+  assert.equal(stoppedHb?.running, false);
+  assert.equal(stoppedHb?.stoppedReason, 'SIGTERM', 'orphan must be stopped by MCP SIGTERM, not thin_client_mode watcher');
+  assert.equal(sidecarPaused(dirReal), false, 'orphan cleanup must not write sidecar.paused');
+  await mcpReal.close();
+
+  // 2b: Preloaded daemon delays SIGTERM exit by 1500ms to prove initialize does not block on cleanup.
+  const dirSlow = makeTmpDir(t, 'gtd-s3-orphan-slow-');
+  const sigtermMarker = path.join(dirSlow, 'sigterm-seen.txt');
+  const preloadPath = path.join(dirSlow, 'delay-sigterm.mjs');
+  fs.writeFileSync(
+    preloadPath,
+    [
+      `import fs from 'node:fs';`,
+      `const marker = ${JSON.stringify(sigtermMarker)};`,
+      `const origOn = process.on.bind(process);`,
+      `process.on = (ev, handler) => {`,
+      `  if (ev === 'SIGTERM') {`,
+      `    return origOn(ev, () => {`,
+      `      fs.writeFileSync(marker, String(Date.now()));`,
+      `      setTimeout(() => handler('SIGTERM'), 1500);`,
+      `    });`,
+      `  }`,
+      `  return origOn(ev, handler);`,
+      `};`,
+    ].join('\n'),
+    'utf8'
+  );
+  saveConfig(
+    { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
+    path.join(dirSlow, 'config.json')
+  );
+  const slowDaemon = await startRealHostManagedDaemon(t, dirSlow, { nodeArgs: ['--import', preloadPath] });
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: false,
+      repos: [],
+      subscriptions: [],
+      controlClient: { discoveryMode: 'manual', manualUrl: TEST_UNREACHABLE_URL, expectedPubKeyFp: TEST_FP },
+    },
+    path.join(dirSlow, 'config.json')
+  );
+  const mcpSlow = startMcpStdioClient(t, { dataDir: dirSlow, hostId: 'codex' });
+  const slowInitStart = Date.now();
+  await mcpSlow.init();
+  const slowInitElapsed = Date.now() - slowInitStart;
+  assert.ok(slowInitElapsed < 1200, `Thin Client initialize must not wait for slow Sidecar stop (${slowInitElapsed}ms)`);
+  assert.equal(isPidAlive(slowDaemon.pid), true, 'slow orphaned Sidecar should still be exiting when initialize returns');
+  await waitFor(() => fs.existsSync(sigtermMarker) && !isPidAlive(slowDaemon.pid), {
+    timeoutMs: 6000,
+    message: 'slow orphaned Sidecar must receive SIGTERM and exit asynchronously in background',
+  });
+  assert.equal(sidecarPaused(dirSlow), false);
+  await mcpSlow.close();
+});
+
+test('AC-Pos-3 & AC-Bnd-2: sidecarWatch stops launching after peer window pairs, blocks post-lock race, and health() never reports starting/retrying in Thin Client mode', async (t) => {
+  const center = await createCenterServer(t, { repos: [] });
+  const dataDir = makeTmpDir(t, 'gtd-s3-watch-');
+  const prevNoAuto = process.env.GTD_NO_SIDECAR_AUTOSTART;
+  delete process.env.GTD_NO_SIDECAR_AUTOSTART;
+  onCleanup(t, () => {
+    if (prevNoAuto === undefined) delete process.env.GTD_NO_SIDECAR_AUTOSTART;
+    else process.env.GTD_NO_SIDECAR_AUTOSTART = prevNoAuto;
+  });
+
+  saveConfig(
+    { version: 1, dispatchEnabled: true, controlServer: { enabled: false }, repos: [], subscriptions: [] },
+    path.join(dataDir, 'config.json')
+  );
+  const { callAction } = createActionHarness(t, { dataDir, hostId: 'codex' });
+  const db = getSharedDb();
+  let startCount = 0;
+  const watch = watchManagedSidecar(getHostAdapter('codex'), async () => {
+    startCount += 1;
+  });
+  onCleanup(t, () => watch.close());
+
+  // Window B completes pairing.
+  const voucher = await center.createPairingCode();
+  const pairRes = await callAction('ui_control_pair_accept', { pairingCode: voucher.pairingCode });
+  assert.equal(pairRes.body?.ok, true, pairRes.text);
+
+  // Window A polls after Window B paired.
+  await watch.check();
+  assert.equal(startCount, 0, 'sidecarWatch must not start local Sidecar after pairing');
+
+  // External hot-edit flips dispatchEnabled back to true while pairing remains intact.
+  const hotCfg = {
+    ...loadConfig(path.join(dataDir, 'config.json')),
+    dispatchEnabled: true,
+  };
+  saveConfig(hotCfg, path.join(dataDir, 'config.json'));
+  db.setKv('codex_sidecar_attempt', { at: Date.now() - 6000, failures: 1, retryAt: Date.now() + 20_000 });
+  await watch.check();
+  assert.equal(startCount, 0, 'sidecarWatch must fail closed even when dispatchEnabled is hot-edited true on Thin Client');
+
+  const currentHealth = { running: false, status: 'not_started' };
+  const reportedHealth = watch.health(db, hotCfg, currentHealth);
+  assert.deepEqual(reportedHealth, currentHealth, 'health() must return current unchanged in Thin Client mode');
+
+  // Post-lock race: config transitions to Thin Client between pre-lock check and post-lock check inside tryAcquireLock.
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: true,
+      controlServer: { enabled: false },
+      controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '' },
+      repos: [],
+      subscriptions: [],
+    },
+    path.join(dataDir, 'config.json')
+  );
+  db.setKv('codex_sidecar_attempt', null);
+  const origTryAcquire = db.tryAcquireLock.bind(db);
+  db.tryAcquireLock = (...lockArgs) => {
+    const acquired = origTryAcquire(...lockArgs);
+    if (acquired) {
+      saveConfig(hotCfg, path.join(dataDir, 'config.json'));
+    }
+    return acquired;
+  };
+  try {
+    await watch.check();
+  } finally {
+    db.tryAcquireLock = origTryAcquire;
+  }
+  assert.equal(startCount, 0, 'post-lock recheck inside sidecarWatch.check() must block Thin Client launch');
+});
+
+test('AC-Neg-1: standalone-control lock receives 0 signals from pair_accept, orphan cleanup, and Thin Client MCP boot', async (t) => {
+  const center = await createCenterServer(t, { repos: [] });
+  const dataDir = makeTmpDir(t, 'gtd-s3-standalone-');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, repos: [], subscriptions: [] },
+    path.join(dataDir, 'config.json')
+  );
+  const trap = await startStandaloneTrapProcess(t, dataDir);
+  const voucher = await center.createPairingCode();
+  const { callAction } = createActionHarness(t, { dataDir, hostId: 'codex' });
+
+  const pairRes = await callAction('ui_control_pair_accept', { pairingCode: voucher.pairingCode });
+  assert.equal(pairRes.body?.ok, true, pairRes.text);
+  assert.equal(pairRes.body?.standaloneControlActive, true);
+  assert.ok(String(pairRes.body?.hint || '').trim().length > 0, 'standaloneControlActive must include hint');
+  assert.equal(pairRes.body?.localSidecarStop?.attempted, false);
+  assert.equal(pairRes.body?.localSidecarStop?.stopped, false);
+  assert.equal(pairRes.body?.localSidecarStop?.reason, 'mode_skipped');
+  assert.equal(pairRes.body?.localSidecarStop?.pid, trap.pid);
+  assert.equal(isPidAlive(trap.pid), true);
+  assert.deepEqual(trap.readSignals(), [], 'ui_control_pair_accept must send 0 signals to standalone-control');
+
+  const lifecycle = createManagedSidecarLifecycle({
+    hostAdapter: getHostAdapter('codex'),
+    pluginRoot: WORKTREE_ROOT,
+  });
+  assert.equal(typeof lifecycle.stopOrphanedManagedSidecarOnThinClient, 'function');
+  await lifecycle.stopOrphanedManagedSidecarOnThinClient();
+  assert.equal(isPidAlive(trap.pid), true);
+  assert.deepEqual(trap.readSignals(), [], 'stopOrphanedManagedSidecarOnThinClient must send 0 signals to standalone-control');
+  assert.equal(sidecarPaused(dataDir), false);
+
+  const mcp = startMcpStdioClient(t, { dataDir, hostId: 'codex' });
+  await mcp.init();
+  await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} });
+  await sleep(300);
+  assert.equal(isPidAlive(trap.pid), true);
+  assert.deepEqual(trap.readSignals(), [], 'Thin Client MCP boot must send 0 signals to standalone-control');
+  assert.equal(sidecarPaused(dataDir), false);
+  await mcp.close();
+});
+
+test('AC-Neg-2 & AC-Neg-5: MISSING_REPOS_ON_CENTER keeps Sidecar and dispatchEnabled untouched; confirmMissingRepos stops Sidecar; 0-repo client creates no dispatch.db', async (t) => {
+  const center = await createCenterServer(t, {
+    repos: [{ repo: TEST_REPO_SHARED, scopeKey: TEST_SCOPE_SHARED, enabled: true }],
+    epoch: 2,
+  });
+
+  // Neg-2: MISSING_REPOS_ON_CENTER early return keeps daemon alive and config untouched.
+  const missDir = makeTmpDir(t, 'gtd-s3-missing-');
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: true,
+      pollIntervalSec: 300,
+      controlClient: { discoveryMode: 'manual', manualUrl: '', expectedPubKeyFp: '', registryUrl: TEST_REGISTRY_URL },
+      repos: [
+        { repo: TEST_REPO_SHARED, enabled: true },
+        { repo: 'org/only-local-repo', enabled: true },
+      ],
+      subscriptions: [],
+    },
+    path.join(missDir, 'config.json')
+  );
+  const daemon = await startRealHostManagedDaemon(t, missDir);
+  const voucher = await center.createPairingCode();
+  const { callAction } = createActionHarness(t, { dataDir: missDir, hostId: 'codex' });
+
+  const step1 = await callAction('ui_control_pair_accept', { pairingCode: voucher.pairingCode });
+  assert.equal(step1.body?.ok, false);
+  assert.equal(step1.body?.code, 'MISSING_REPOS_ON_CENTER');
+  assert.equal(step1.body?.pairingAccepted, true);
+  assert.equal(isPidAlive(daemon.pid), true, 'MISSING_REPOS_ON_CENTER must not stop running Sidecar');
+  const midCfg = loadConfig(path.join(missDir, 'config.json'));
+  assert.equal(midCfg.dispatchEnabled, true, 'MISSING_REPOS_ON_CENTER must not rewrite dispatchEnabled');
+  assert.equal(midCfg.controlClient.manualUrl, '');
+  assert.equal(sidecarPaused(missDir), false);
+
+  // Confirm step disables dispatch and stops daemon cleanly.
+  const step2 = await callAction('ui_control_pair_accept', {
+    url: step1.body.url,
+    pubKeyFp: step1.body.pubKeyFp,
+    confirmMissingRepos: true,
+    controlEpoch: step1.body.controlEpoch,
+  });
+  assert.equal(step2.body?.ok, true, step2.text);
+  assert.equal(step2.body?.localDispatchDisabled, true);
+  assert.equal(step2.body?.localSidecarStop?.stopped, true);
+  assert.equal(isPidAlive(daemon.pid), false);
+  assert.equal(loadConfig(path.join(missDir, 'config.json')).dispatchEnabled, false);
+  assert.equal(loadConfig(path.join(missDir, 'config.json')).controlClient.registryUrl, TEST_REGISTRY_URL);
+  assert.equal(sidecarPaused(missDir), false);
+
+  // resumeAfterPair contract stays intact when Center later configures the missing repo.
+  const resumeDir = makeTmpDir(t, 'gtd-s3-resume-');
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: true,
+      pollIntervalSec: 300,
+      repos: [
+        { repo: TEST_REPO_SHARED, enabled: true },
+        { repo: 'org/added-later', enabled: true },
+      ],
+      subscriptions: [],
+    },
+    path.join(resumeDir, 'config.json')
+  );
+  const resumeDaemon = await startRealHostManagedDaemon(t, resumeDir);
+  const resumeVoucher = await center.createPairingCode();
+  const resumeHarness = createActionHarness(t, { dataDir: resumeDir, hostId: 'codex' });
+  const resumeStep1 = await resumeHarness.callAction('ui_control_pair_accept', { pairingCode: resumeVoucher.pairingCode });
+  assert.equal(resumeStep1.body?.code, 'MISSING_REPOS_ON_CENTER');
+  assert.equal(isPidAlive(resumeDaemon.pid), true, 'MISSING_REPOS_ON_CENTER must leave daemon alive before resumeAfterPair');
+  saveConfig(
+    {
+      version: 1,
+      repos: [
+        { repo: TEST_REPO_SHARED, scopeKey: TEST_SCOPE_SHARED, enabled: true },
+        { repo: 'org/added-later', scopeKey: 'github.com|default|org/added-later', enabled: true },
+      ],
+      subscriptions: [],
+    },
+    center.configPath
+  );
+  const resumeStep2 = await resumeHarness.callAction('ui_control_pair_accept', {
+    url: resumeStep1.body.url,
+    pubKeyFp: resumeStep1.body.pubKeyFp,
+    resumeAfterPair: true,
+    controlEpoch: resumeStep1.body.controlEpoch,
+  });
+  assert.equal(resumeStep2.body?.ok, true, resumeStep2.text);
+  assert.equal(resumeStep2.body?.localDispatchDisabled, true);
+  assert.equal(resumeStep2.body?.localSidecarStop?.stopped, true);
+  assert.equal(isPidAlive(resumeDaemon.pid), false);
+  assert.equal(sidecarPaused(resumeDir), false);
+
+  // Neg-5: 0-repo client completes pairing without creating dispatch.db.
+  const zeroDir = makeTmpDir(t, 'gtd-s3-zero-db-');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, repos: [], subscriptions: [] },
+    path.join(zeroDir, 'config.json')
+  );
+  const zeroVoucher = await center.createPairingCode();
+  const zeroHarness = createActionHarness(t, { dataDir: zeroDir, hostId: 'codex' });
+  const zeroRes = await zeroHarness.callAction('ui_control_pair_accept', { pairingCode: zeroVoucher.pairingCode });
+  assert.equal(zeroRes.body?.ok, true, zeroRes.text);
+  assert.equal(zeroRes.body?.missingCount, 0);
+  assert.equal(zeroRes.body?.localDispatchDisabled, true);
+  assert.equal(zeroRes.body?.localSidecarStop?.attempted, false);
+  assert.equal(zeroRes.body?.localSidecarStop?.stopped, false);
+  assert.equal(zeroRes.body?.localSidecarStop?.reason, 'no_lock');
+  assert.equal(fs.existsSync(path.join(zeroDir, 'dispatch.db')), false, '0-repo pair_accept must not create dispatch.db');
+  assert.equal(sidecarPaused(zeroDir), false);
+});
+
+test('AC-Neg-3 & ui_save_config: rejects controlServer+controlClient conflict, rejects Thin Client dispatchEnabled=true, stops Sidecar on transition, and honors preSavedConfig', async (t) => {
+  // 3a: Conflict config rejected (full and half-paired).
+  const conflictDir = makeTmpDir(t, 'gtd-s3-conflict-');
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: false,
+      controlServer: { enabled: true, host: '127.0.0.1', port: 0, displayName: 'Center' },
+      controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '' },
+      repos: [],
+      subscriptions: [],
+    },
+    path.join(conflictDir, 'config.json')
+  );
+  let checkCalls = 0;
+  const conflictHarness = createActionHarness(t, {
+    dataDir: conflictDir,
+    sidecarWatch: { health: (_d, _c, cur) => cur, check: async () => { checkCalls += 1; }, begin: () => {}, close: () => {} },
+  });
+  await expectActionRejected(
+    () =>
+      conflictHarness.callAction('ui_save_config', {
+        controlClient: { manualUrl: TEST_UNREACHABLE_URL, expectedPubKeyFp: TEST_FP },
+      }),
+    /ui_control_pair_accept|controlServer/i,
+    'full pairing conflict'
+  );
+  await expectActionRejected(
+    () =>
+      conflictHarness.callAction('ui_save_config', {
+        controlClient: { manualUrl: TEST_UNREACHABLE_URL },
+      }),
+    /ui_control_pair_accept|controlServer/i,
+    'half-paired conflict'
+  );
+  assert.equal(checkCalls, 0);
+  assert.equal(loadConfig(path.join(conflictDir, 'config.json')).controlClient.manualUrl, '');
+
+  // 3b: Direct ui_save_config({ dispatchEnabled: true }) in Thin Client mode rejected without clearing sidecar.paused.
+  const thinDir = makeTmpDir(t, 'gtd-s3-save-thin-');
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: false,
+      controlServer: { enabled: false },
+      controlClient: { discoveryMode: 'manual', manualUrl: TEST_UNREACHABLE_URL, expectedPubKeyFp: TEST_FP },
+      repos: [],
+      subscriptions: [],
+    },
+    path.join(thinDir, 'config.json')
+  );
+  setSidecarPaused(thinDir, true);
+  let thinCheckCalls = 0;
+  const thinHarness = createActionHarness(t, {
+    dataDir: thinDir,
+    sidecarWatch: { health: (_d, _c, cur) => cur, check: async () => { thinCheckCalls += 1; }, begin: () => {}, close: () => {} },
+  });
+  await expectActionRejected(
+    () => thinHarness.callAction('ui_save_config', { dispatchEnabled: true }),
+    /thin.?client|control|dispatch/i,
+    'ui_save_config dispatchEnabled=true on Thin Client'
+  );
+  assert.equal(thinCheckCalls, 0);
+  assert.equal(loadConfig(path.join(thinDir, 'config.json')).dispatchEnabled, false);
+  assert.equal(sidecarPaused(thinDir), true, 'rejected save must not clear sidecar.paused');
+
+  // 3c: Transition non-Thin-Client -> Thin Client via ui_save_config forces dispatchEnabled=false and stops host-managed Sidecar.
+  const transDir = makeTmpDir(t, 'gtd-s3-save-trans-');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, pollIntervalSec: 300, controlServer: { enabled: false }, repos: [], subscriptions: [] },
+    path.join(transDir, 'config.json')
+  );
+  const daemon = await startRealHostManagedDaemon(t, transDir);
+  let transCheckCalls = 0;
+  const transHarness = createActionHarness(t, {
+    dataDir: transDir,
+    sidecarWatch: { health: (_d, _c, cur) => cur, check: async () => { transCheckCalls += 1; }, begin: () => {}, close: () => {} },
+  });
+  const transRes = await transHarness.callAction('ui_save_config', {
+    controlClient: { discoveryMode: 'manual', manualUrl: TEST_UNREACHABLE_URL, expectedPubKeyFp: TEST_FP },
+  });
+  assert.notEqual(transRes.raw?.isError, true, transRes.text);
+  assert.equal(transCheckCalls, 0, 'transition into Thin Client must not call sidecarWatch.check()');
+  assert.equal(loadConfig(path.join(transDir, 'config.json')).dispatchEnabled, false);
+  assert.equal(isPidAlive(daemon.pid), false, 'transition into Thin Client must stop host-managed Sidecar');
+  assert.equal(sidecarPaused(transDir), false, 'transition into Thin Client must not write sidecar.paused');
+
+  // 3c-ii: Transition non-Thin-Client -> Thin Client via ui_save_config sends 0 signals to standalone-control.
+  const transStandaloneDir = makeTmpDir(t, 'gtd-s3-save-standalone-');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, controlServer: { enabled: false }, repos: [], subscriptions: [] },
+    path.join(transStandaloneDir, 'config.json')
+  );
+  const transTrap = await startStandaloneTrapProcess(t, transStandaloneDir);
+  let transStandaloneCheckCalls = 0;
+  const transStandaloneHarness = createActionHarness(t, {
+    dataDir: transStandaloneDir,
+    sidecarWatch: { health: (_d, _c, cur) => cur, check: async () => { transStandaloneCheckCalls += 1; }, begin: () => {}, close: () => {} },
+  });
+  const transStandaloneRes = await transStandaloneHarness.callAction('ui_save_config', {
+    controlClient: { discoveryMode: 'manual', manualUrl: TEST_UNREACHABLE_URL, expectedPubKeyFp: TEST_FP },
+  });
+  assert.notEqual(transStandaloneRes.raw?.isError, true, transStandaloneRes.text);
+  assert.equal(transStandaloneCheckCalls, 0);
+  assert.equal(loadConfig(path.join(transStandaloneDir, 'config.json')).dispatchEnabled, false);
+  assert.equal(isPidAlive(transTrap.pid), true);
+  assert.deepEqual(transTrap.readSignals(), [], 'ui_save_config transition must send 0 signals to standalone-control');
+
+  // 3d: preSavedConfig governs Thin Client -> standalone return (and vice versa).
+  const preDir = makeTmpDir(t, 'gtd-s3-presaved-');
+  const standaloneSaved = saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: true,
+      controlServer: { enabled: false },
+      controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '' },
+      repos: [],
+      subscriptions: [],
+    },
+    path.join(preDir, 'config.json')
+  );
+  let preCheckCalls = 0;
+  const preHarness = createActionHarness(t, {
+    dataDir: preDir,
+    sidecarWatch: { health: (_d, _c, cur) => cur, check: async () => { preCheckCalls += 1; }, begin: () => {}, close: () => {} },
+  });
+  const backRes = await preHarness.callAction(
+    'ui_save_config',
+    { controlClient: { manualUrl: '', expectedPubKeyFp: '' }, dispatchEnabled: true },
+    { preSavedConfig: standaloneSaved, savedAtMs: Date.now() }
+  );
+  assert.notEqual(backRes.raw?.isError, true, backRes.text);
+  assert.equal(preCheckCalls, 1, 'preSavedConfig standalone with dispatchEnabled=true must check sidecarWatch');
+});
+
+test('AC-Neg-4 & lifecycle: startManagedSidecar, ui_check_health(startSidecar), and MCP ui_save_config refuse Thin Client without clearing sidecar.paused; orphan cleanup respects panelManagedSidecar', async (t) => {
+  const thinDir = makeTmpDir(t, 'gtd-s3-start-block-');
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: false,
+      controlServer: { enabled: false },
+      controlClient: { discoveryMode: 'manual', manualUrl: TEST_UNREACHABLE_URL, expectedPubKeyFp: TEST_FP },
+      repos: [],
+      subscriptions: [],
+    },
+    path.join(thinDir, 'config.json')
+  );
+  setSidecarPaused(thinDir, true);
+  useDataDir(t, thinDir);
+  const db = getSharedDb();
+
+  const codexLifecycle = createManagedSidecarLifecycle({
+    hostAdapter: getHostAdapter('codex'),
+    pluginRoot: WORKTREE_ROOT,
+  });
+  await assert.rejects(() => codexLifecycle.startManagedSidecar(db, true));
+  assert.equal(sidecarPaused(thinDir), true, 'startManagedSidecar(manual=true) must not clear sidecar.paused in Thin Client mode');
+  await assert.rejects(() => codexLifecycle.startManagedSidecar(db, false));
+  assert.equal(sidecarPaused(thinDir), true);
+  assert.equal(fs.existsSync(path.join(thinDir, 'sidecar.lock')), false);
+
+  let startCalls = 0;
+  const harness = createActionHarness(t, {
+    dataDir: thinDir,
+    startManagedSidecar: async () => {
+      startCalls += 1;
+    },
+  });
+  await expectActionRejected(
+    () => harness.callAction('ui_check_health', { startSidecar: true }),
+    /thin.?client|control|sidecar/i,
+    'ui_check_health({ startSidecar: true }) on Thin Client'
+  );
+  assert.equal(startCalls, 0);
+  assert.equal(sidecarPaused(thinDir), true);
+
+  // MCP stdio ui_save_config({ dispatchEnabled: true }) in Thin Client mode is rejected and keeps sidecar.paused.
+  const mcp = startMcpStdioClient(t, { dataDir: thinDir, hostId: 'codex' });
+  await mcp.init();
+  const mcpSave = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_save_config', params: { dispatchEnabled: true } },
+    })
+  );
+  assert.equal(mcpSave.body?.ok, false);
+  assert.equal(sidecarPaused(thinDir), true);
+  assert.equal(loadConfig(path.join(thinDir, 'config.json')).dispatchEnabled, false);
+  await mcp.close();
+
+  // stopOrphanedManagedSidecarOnThinClient is a no-op when panelManagedSidecar === false.
+  const agDir = makeTmpDir(t, 'gtd-s3-non-panel-');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
+    path.join(agDir, 'config.json')
+  );
+  const agDaemon = await startRealHostManagedDaemon(t, agDir);
+  useDataDir(t, agDir);
+  const agLifecycle = createManagedSidecarLifecycle({
+    hostAdapter: getHostAdapter('antigravity'),
+    pluginRoot: WORKTREE_ROOT,
+  });
+  assert.equal(agLifecycle.panelManagedSidecar, false);
+  assert.equal(typeof agLifecycle.stopOrphanedManagedSidecarOnThinClient, 'function');
+  await agLifecycle.stopOrphanedManagedSidecarOnThinClient();
+  assert.equal(isPidAlive(agDaemon.pid), true, 'non-panel-managed host must not stop host-managed Sidecar');
+  assert.equal(sidecarPaused(agDir), false);
+
+  // stopOrphanedManagedSidecarOnThinClient stops an orphaned host-managed Sidecar when panelManagedSidecar === true.
+  const codexOrphanDir = makeTmpDir(t, 'gtd-s3-panel-orphan-');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
+    path.join(codexOrphanDir, 'config.json')
+  );
+  const codexOrphanDaemon = await startRealHostManagedDaemon(t, codexOrphanDir);
+  useDataDir(t, codexOrphanDir);
+  const codexOrphanLifecycle = createManagedSidecarLifecycle({
+    hostAdapter: getHostAdapter('codex'),
+    pluginRoot: WORKTREE_ROOT,
+  });
+  assert.equal(codexOrphanLifecycle.panelManagedSidecar, true);
+  assert.equal(typeof codexOrphanLifecycle.stopOrphanedManagedSidecarOnThinClient, 'function');
+  await codexOrphanLifecycle.stopOrphanedManagedSidecarOnThinClient();
+  assert.equal(isPidAlive(codexOrphanDaemon.pid), false, 'panel-managed host must stop orphaned host-managed Sidecar');
+  assert.equal(sidecarPaused(codexOrphanDir), false);
+
+  // prepareManagedSidecarLifecycle reuses stopManagedSidecarWithWait.
+  const lifecycleSrc = fs.readFileSync(path.join(WORKTREE_ROOT, 'src/server/sidecar-lifecycle.mjs'), 'utf8');
+  assert.match(lifecycleSrc, /stopManagedSidecarWithWait/);
+});
+
+test('AC-Bnd-1 & Gates: pair_accept -> self_revoke -> re-enable dispatchEnabled=true starts standalone Sidecar; mcp-server.mjs <= 800 lines and zero U+00B7', async (t) => {
+  const center = await createCenterServer(t, { repos: [] });
+  const dataDir = makeTmpDir(t, 'gtd-s3-roundtrip-');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
+    path.join(dataDir, 'config.json')
+  );
+  const initialDaemon = await startRealHostManagedDaemon(t, dataDir);
+  const voucher = await center.createPairingCode();
+  const harness = createActionHarness(t, { dataDir, hostId: 'codex' });
+
+  const pairRes = await harness.callAction('ui_control_pair_accept', { pairingCode: voucher.pairingCode });
+  assert.equal(pairRes.body?.ok, true, pairRes.text);
+  assert.equal(isPidAlive(initialDaemon.pid), false);
+  assert.equal(sidecarPaused(dataDir), false);
+
+  const revokeRes = parseToolPayload(
+    await handleThinClientSelfRevoke({
+      args: {},
+      extra: {},
+      cfg: loadConfig(path.join(dataDir, 'config.json')),
+      hostAdapter: getHostAdapter('codex'),
+      stateRuntime: harness.stateRuntime,
+    })
+  );
+  assert.equal(revokeRes.body?.ok, true, revokeRes.text);
+  assert.equal(loadConfig(path.join(dataDir, 'config.json')).controlClient.manualUrl, '');
+  assert.equal(sidecarPaused(dataDir), false, 'self-revoke must leave sidecar.paused absent');
+
+  const saveRes = await harness.callAction('ui_save_config', { dispatchEnabled: true });
+  assert.notEqual(saveRes.raw?.isError, true, saveRes.text);
+  assert.equal(loadConfig(path.join(dataDir, 'config.json')).dispatchEnabled, true);
+
+  const lifecycle = createManagedSidecarLifecycle({
+    hostAdapter: getHostAdapter('codex'),
+    pluginRoot: WORKTREE_ROOT,
+  });
+  await lifecycle.startManagedSidecar(getSharedDb(), false);
+  const lockMeta = JSON.parse(fs.readFileSync(path.join(dataDir, 'sidecar.lock'), 'utf8'));
+  registerOwnedSidecar(t, { dataDir, pid: Number(lockMeta?.pid) });
+  assert.ok(Number.isInteger(lockMeta?.pid) && lockMeta.pid !== initialDaemon.pid);
+  assert.equal(isPidAlive(lockMeta.pid), true, 'standalone Sidecar must restart with manual=false after self-revoke');
+  const stopRes = await stopManagedSidecarWithWait({ dataDir, skipModes: ['standalone-control'] });
+  assert.equal(stopRes.stopped, true, `restarted standalone Sidecar must stop cleanly: ${JSON.stringify(stopRes)}`);
+  assert.equal(isPidAlive(lockMeta.pid), false);
+
+  // Gate checks: mcp-server.mjs <= 800 lines & zero U+00B7 across target source files.
+  const mcpServerText = fs.readFileSync(path.join(WORKTREE_ROOT, 'src/server/mcp-server.mjs'), 'utf8');
+  const mcpServerLines = countLines(mcpServerText);
+  assert.ok(mcpServerLines <= 800, `src/server/mcp-server.mjs has ${mcpServerLines} lines (must be <= 800)`);
+  for (const rel of TARGET_SOURCE_FILES) {
+    const content = fs.readFileSync(path.join(WORKTREE_ROOT, rel), 'utf8');
+    assert.equal(content.includes(MIDDLE_DOT), false, `${rel} must not contain U+00B7`);
+  }
+});
