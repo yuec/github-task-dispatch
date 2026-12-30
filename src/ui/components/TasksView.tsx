@@ -37,6 +37,7 @@ import { EmptyState } from '@/components/ui/empty';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { hasActiveLease } from '../../shared/agent-state-leases.mjs';
 
 interface TasksViewProps {
   officeActions?: OfficeActions;
@@ -94,7 +95,7 @@ function TaskSummary({ tasks, agents, isBlocked, renderRow }: {
     const result: Record<SummaryGroup, TaskItem[]> = { running: [], pending: [], blocked: [], unassigned: [] };
     for (const task of tasks.values()) {
       if (isBlocked(task)) result.blocked.push(task);
-      else if (active.has(task.number) || Object.keys(task.active_leases || {}).length) result.running.push(task);
+      else if (active.has(task.number) || hasActiveLease(task.active_leases)) result.running.push(task);
       else if (queued.has(task.number)) result.pending.push(task);
       else result.unassigned.push(task);
     }
@@ -234,7 +235,7 @@ export function TasksView({
 
   const isActiveTask = React.useCallback(
     (t: TaskItem) =>
-      !isBlockedTask(t) && (Boolean(t.stage) || Object.keys(t.active_leases || {}).length > 0),
+      !isBlockedTask(t) && (Boolean(t.stage) || hasActiveLease(t.active_leases)),
     [isBlockedTask]
   );
 
@@ -254,7 +255,7 @@ export function TasksView({
       const hasLeases =
         c.hasLeases !== undefined
           ? Boolean(c.hasLeases)
-          : Object.keys(taskByNumber.get(Number(c.number))?.active_leases || {}).length > 0;
+          : hasActiveLease(taskByNumber.get(Number(c.number))?.active_leases);
       if (isStageMode) {
         if (stageSeg === 'blocked' && !isBlockedCandidate(c)) return false;
         if (stageSeg === 'active' && (isBlockedCandidate(c) || (!Boolean(c.stage) && !hasLeases))) {

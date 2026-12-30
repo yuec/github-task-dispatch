@@ -731,6 +731,7 @@ export interface AgentActiveTask {
   conversationId?: string;
   acquiredAt: number;
   expiresAt: number;
+  source?: 'occupancy' | 'github_lease';
   liveness?: TaskLivenessState;
   isStalled?: boolean;
   conversationRunState?: string;

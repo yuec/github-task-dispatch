@@ -195,6 +195,7 @@ function collectStalledTaskNumbersFromAgentStates(agents = []) {
   const stalledNumbers = new Set();
   const collectActive = (list, parentStalled) => {
     for (const at of Array.isArray(list) ? list : []) {
+      if (at?.source === 'github_lease') continue;
       if (at?.isStalled || at?.liveness === 'stalled' || parentStalled) {
         const n = Number(at?.number || 0);
         if (n > 0) stalledNumbers.add(Math.trunc(n));
