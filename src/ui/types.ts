@@ -492,6 +492,7 @@ export interface WorkspaceContext {
 export interface SidecarHealth {
   running: boolean;
   status: string;
+  pauseReason?: 'manual' | 'lifecycle';
   lastTickAt: number;
   lastError: string;
   updatedAt: number;

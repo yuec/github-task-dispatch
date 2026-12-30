@@ -14,8 +14,10 @@ import {
 export const SIDECAR_BOOT_MS = 5000;
 const CHECK_MS = 2500;
 
-function isSidecarPaused(dataDir) {
-  return sidecarPaused(dataDir) || sidecarLifecyclePaused(dataDir);
+function getSidecarPauseReason(dataDir) {
+  if (sidecarPaused(dataDir)) return 'manual';
+  if (sidecarLifecyclePaused(dataDir)) return 'lifecycle';
+  return '';
 }
 
 // Each MCP connection can take over. The normal path reads only the process lock.
@@ -38,7 +40,7 @@ export function watchManagedSidecar(host, start) {
     try {
       const dir = getDataDir();
       const alive = () => isProcessAlive(readSidecarLockMetadata(path.join(dir, 'sidecar.lock'))?.pid);
-      if (alive() || isSidecarPaused(dir) || !((c) => c?.dispatchEnabled || c?.controlServer?.enabled)(loadConfig())) return;
+      if (alive() || Boolean(getSidecarPauseReason(dir)) || !((c) => c?.dispatchEnabled || c?.controlServer?.enabled)(loadConfig())) return;
       const db = getSharedDb();
       const owner = `${process.pid}:${randomUUID()}`;
       let acquired = db.tryAcquireLock(lockKey, owner, SIDECAR_BOOT_MS + CHECK_MS);
@@ -50,7 +52,7 @@ export function watchManagedSidecar(host, start) {
       try {
         const now = Date.now();
         const prev = db.getKv(attemptKey);
-        if (closed || alive() || isSidecarPaused(dir) || !((c) => c?.dispatchEnabled || c?.controlServer?.enabled)(loadConfig())) return;
+        if (closed || alive() || Boolean(getSidecarPauseReason(dir)) || !((c) => c?.dispatchEnabled || c?.controlServer?.enabled)(loadConfig())) return;
         if (prev && now >= prev.at && now < prev.retryAt) return;
         // A quick crash after a valid first heartbeat still counts toward backoff.
         const failures = prev && now >= prev.at && now - prev.at < 60_000 ? prev.failures + 1 : 0;
@@ -72,7 +74,8 @@ export function watchManagedSidecar(host, start) {
 
   function health(db, cfg, current) {
     if (!enabled || !(cfg.dispatchEnabled || cfg.controlServer?.enabled) || current.running) return current;
-    if (isSidecarPaused(getDataDir())) return { ...current, status: 'paused' };
+    const pauseReason = getSidecarPauseReason(getDataDir());
+    if (pauseReason) return { ...current, status: 'paused', pauseReason };
     const attempt = db.getKv(attemptKey);
     const now = Date.now();
     if ((lastFailure && lastFailure >= (attempt?.at ?? 0)) ||

@@ -8,7 +8,7 @@ import {
   resolveEntryScopeKey,
   resolveStateScopeKey,
 } from '@/lib/scope';
-import { resolveEffectiveGithubAccount } from '@/lib/status';
+import { resolveEffectiveGithubAccount, resolveSidecarPauseReason } from '@/lib/status';
 import { isControlWritePending, WAVE2_READONLY_HINT } from '@/lib/utils';
 
 export interface UseRepoOperationsParams {
@@ -586,8 +586,12 @@ export function useRepoOperations({
         healthIssue = scopedRoleAuthError;
       }
     } else if (sidecarStarting) healthIssue = '正在启动 Sidecar…';
-    else if (sidecarPaused) healthIssue = 'Sidecar 已手动停止，自动恢复已暂停';
-    else if (sidecarOptional) healthIssue = 'Sidecar 未运行，仍可手动操作';
+    else if (sidecarPaused) {
+      healthIssue =
+        resolveSidecarPauseReason(sidecar, state.sidecarPause) === 'lifecycle'
+          ? 'Sidecar 随宿主周期暂停，重载宿主后自动恢复，也可点击手动启动'
+          : 'Sidecar 已手动停止，自动恢复已暂停';
+    } else if (sidecarOptional) healthIssue = 'Sidecar 未运行，仍可手动操作';
     else if (state.sidecar?.status === 'unresponsive')
       healthIssue = 'Sidecar 进程仍在，暂未收到心跳';
     else if (!state.sidecar?.running) {

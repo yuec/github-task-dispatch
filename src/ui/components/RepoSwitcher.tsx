@@ -1,6 +1,10 @@
 import { ArrowLeftRight, ChevronDown, FolderGit2, RefreshCw } from 'lucide-react';
 import type { AppState, SubscriptionConfig } from '@/types';
-import { getChannelRuntimeBadge, getControlChannelHealth } from '@/lib/status';
+import {
+  getChannelRuntimeBadge,
+  getControlChannelHealth,
+  resolveSidecarPauseReason,
+} from '@/lib/status';
 import { formatTimeAgo, getRepoModeBadge } from '@/lib/utils';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -34,7 +38,12 @@ export function RepoSwitcher({
 }: RepoSwitcherProps) {
   const badge = getRepoModeBadge(activeSubs);
   const sidecarLabel: Record<string, string> = {
-    starting: '正在启动', paused: '已手动停止', retrying: '等待自动重试',
+    starting: '正在启动',
+    paused:
+      resolveSidecarPauseReason(state.sidecar, state.sidecarPause) === 'lifecycle'
+        ? '随宿主周期暂停'
+        : '已手动停止',
+    retrying: '等待自动重试',
   };
   const channelSubs = activeSubs.filter(
     (s) => s.role === 'control' && s.humanChannel?.enabled && s.humanChannel?.channelId

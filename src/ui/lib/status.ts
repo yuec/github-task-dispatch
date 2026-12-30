@@ -1360,3 +1360,15 @@ export function filterMismatchesForTask(
   const num = Number(taskNumber);
   return mismatches.filter((m) => Number(m.number) === num);
 }
+
+export function resolveSidecarPauseReason(
+  sidecar?: Pick<SidecarHealth, 'pauseReason'> | null,
+  sidecarPause?: AppState['sidecarPause'] | null
+): 'manual' | 'lifecycle' {
+  if (sidecar?.pauseReason === 'manual') return 'manual';
+  if (sidecarPause?.paused === true) return 'manual';
+  if (sidecar?.pauseReason === 'lifecycle' || sidecarPause?.lifecyclePaused === true) {
+    return 'lifecycle';
+  }
+  return 'manual';
+}
