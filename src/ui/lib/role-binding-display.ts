@@ -105,9 +105,37 @@ function describeWindow(input: BindingDisplayInput): RoleBindingDisplay {
   return { windows: [kind], host, description: details.join(' | ') };
 }
 
+export function safeConversationTitle(conversationId: string, titles?: Record<string, string>): string {
+  const id = conversationId.trim();
+  if (!id) return '';
+  const raw = titles?.[id] ?? titles?.[conversationId];
+  const title = typeof raw === 'string' ? raw.trim() : '';
+  return title && !title.includes(id) ? title : '';
+}
+
+export function safeConversationShortId(conversationId: string): string {
+  const id = conversationId.trim();
+  return id.length > 8 ? id.slice(0, 8) : '';
+}
+
+export function formatBoundWindowLabel(
+  conversationId: string,
+  titles?: Record<string, string>,
+  style: 'paren' | 'pipe' = 'paren'
+): string {
+  const id = conversationId.trim();
+  if (!id) return '';
+  const title = safeConversationTitle(id, titles);
+  const shortId = safeConversationShortId(id);
+  if (title) {
+    if (!shortId) return title;
+    return style === 'pipe' ? `${title} | 窗口 ${shortId}` : `${title} (${shortId})`;
+  }
+  return shortId ? `窗口 ${shortId}` : '固定窗口';
+}
+
 export function bindingWindowTitle(conversationId: string, titles: Record<string, string>): string {
-  if (!conversationId) return '固定窗口（远端节点）';
-  const title = titles?.[conversationId];
-  if (typeof title === 'string' && title && !title.includes(conversationId)) return title;
-  return conversationId.length > 8 ? conversationId.slice(0, 8) : '固定窗口';
+  const id = conversationId.trim();
+  if (!id) return '固定窗口（远端节点）';
+  return safeConversationTitle(id, titles) || safeConversationShortId(id) || '固定窗口';
 }

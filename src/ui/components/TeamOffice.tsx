@@ -25,7 +25,7 @@ import type {
   SubscriptionConfig,
 } from '@/types';
 import { findPendingRebind, formatPendingRebindLabel } from '@/lib/binding-status';
-import { describeRoleBindingDisplay } from '@/lib/role-binding-display';
+import { describeRoleBindingDisplay, safeConversationTitle } from '@/lib/role-binding-display';
 import { RoleHostBadge, RoleWindowTag } from '@/components/RoleBindingBadge';
 import {
   buildMemberBindTarget,
@@ -553,7 +553,7 @@ function MemberDesk({
             isFixedMode={isFixedMode}
             isActiveRole={isActiveRole}
             convId={convId}
-            windowTitle={convId ? office.conversationTitles?.[convId] || '' : ''}
+            windowTitle={convId ? safeConversationTitle(convId, office.conversationTitles) : ''}
             identifying={Boolean(office.identifying)}
             currentTarget={menuHandlers.currentTarget}
             working={menuHandlers.working}

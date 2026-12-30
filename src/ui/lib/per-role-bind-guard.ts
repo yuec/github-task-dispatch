@@ -5,6 +5,7 @@ import type {
   RoleKind,
   RouteMode,
 } from '@/types';
+import { formatBoundWindowLabel } from '@/lib/role-binding-display';
 
 export const REMOTE_REDACTED_NODE_LABEL = '远端节点（已脱敏）';
 export const DEFAULT_CENTER_HOST_LABEL = '本机默认宿主';
@@ -134,14 +135,9 @@ function resolveBoundSummaryParts(
   const boundHostLabel = host || formatNodeShort(node);
   const isRemoteRedacted = !convId;
 
-  let boundWindowLabel = '';
-  if (convId) {
-    const title = cleanStr(conversationTitles?.[convId]);
-    const shortId = convId.slice(0, 8);
-    boundWindowLabel = title ? `${title} (${shortId})` : `窗口 ${shortId}`;
-  } else {
-    boundWindowLabel = REMOTE_REDACTED_NODE_LABEL;
-  }
+  const boundWindowLabel = convId
+    ? formatBoundWindowLabel(convId, conversationTitles, 'paren')
+    : REMOTE_REDACTED_NODE_LABEL;
 
   const boundSummary = [boundHostLabel, boundWindowLabel].filter(Boolean).join(' | ');
   return {
