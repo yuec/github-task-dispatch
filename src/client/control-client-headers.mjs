@@ -227,6 +227,26 @@ export function commitValidatedStateHeader(state, validated, onStateInvalidated 
   return nextEpoch;
 }
 
+export async function syncHealthWithEpochGuard({
+  syncFn,
+  isGuardAlive,
+  getControlEpoch,
+  commitActiveEpoch,
+}) {
+  if (!isGuardAlive()) return null;
+  const { body, nextActiveEpoch } = await syncFn();
+  if (!isGuardAlive()) return null;
+  const currentControlEpoch = getControlEpoch();
+  if (currentControlEpoch > 0 && nextActiveEpoch < currentControlEpoch) {
+    throw failWithCode(
+      'CONTROL_EPOCH_ROLLBACK',
+      `CONTROL_EPOCH_ROLLBACK: received ${nextActiveEpoch} < ${currentControlEpoch}`
+    );
+  }
+  commitActiveEpoch(nextActiveEpoch);
+  return body;
+}
+
 export async function executeResyncWithFenceBackoff({
   resyncData,
   seqOverride,

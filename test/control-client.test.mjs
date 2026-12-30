@@ -6791,6 +6791,292 @@ test('issue #376 control-client rework: omitted clusterRole fenced resync avoids
   assert.equal(cc2.getState().offlineReason, 'PEER_REVOKED');
 });
 
+test('issue #376 control-client rework: stale verifyHealthAndEpoch cannot overwrite activeEpoch across reconnect or stop/start (backoff wakeup, first resync, control & rollback)', async (t) => {
+  const mods = await loadClusterModules();
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-376-epoch-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-376-epoch-client-'));
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center.privKeyPem,
+    pubKeyPem: center.pubKeyPem,
+    nodeId: center.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+
+  const parseEnvelopeEpoch = (req) => {
+    const raw = req.headers['x-gtd-envelope'];
+    if (typeof raw !== 'string' || !raw) return null;
+    try { return Number(JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')).controlEpoch || 0); }
+    catch { return null; }
+  };
+
+  let serverGuard = {
+    controlEpoch: 5, clusterRole: 'fenced_standby', maxKnownEpoch: 8,
+    fencedReason: 'HIGHER_EPOCH', conflict: { reason: 'HIGHER_EPOCH', localEpoch: 5, remoteEpoch: 8 }, fencedAt: 1798626000000,
+  };
+  let heartbeatStatus = 200;
+  let holdNextHealth = false;
+  let pendingHealthResolve = null;
+  let pollQueue = [];
+  let pendingPollRes = null;
+  let hbEpochs = [];
+  let stateCalls = 0;
+
+  const server = https.createServer({ key: center.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    if (url.pathname === '/v1/health') {
+      const reply = (epochSnapshot) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: epochSnapshot }));
+      };
+      if (holdNextHealth) {
+        holdNextHealth = false;
+        const capturedEpoch = serverGuard.controlEpoch;
+        pendingHealthResolve = () => reply(capturedEpoch);
+        return;
+      }
+      reply(serverGuard.controlEpoch);
+      return;
+    }
+    const signedEpoch = parseEnvelopeEpoch(req);
+    if (signedEpoch !== null && signedEpoch < serverGuard.controlEpoch) {
+      res.writeHead(409, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, code: 'STALE_CONTROL_EPOCH', error: `stale epoch ${signedEpoch} < ${serverGuard.controlEpoch}` }));
+      return;
+    }
+    if (url.pathname === '/v1/clients/heartbeat') {
+      hbEpochs.push(signedEpoch);
+      res.writeHead(heartbeatStatus, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(
+        heartbeatStatus === 200
+          ? { ok: true, proto: 1, runtime: { nodeId: client.nodeId, hostId: 'custom.376' } }
+          : { ok: false, code: 'HEARTBEAT_FAILED', error: 'simulated 503' }
+      ));
+      return;
+    }
+    if (url.pathname === '/v1/state') {
+      stateCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: serverGuard.controlEpoch,
+        saltEpoch: 1, instanceBootId: 'boot-376-epoch', hostRuntimes: [], directoryHash: 'hash-376-epoch',
+        configuredScopeKeys: [], repos: [], scope: null,
+        clusterRole: serverGuard.clusterRole, maxKnownEpoch: serverGuard.maxKnownEpoch,
+        fencedReason: serverGuard.fencedReason, conflict: serverGuard.conflict, fencedAt: serverGuard.fencedAt,
+      }));
+      return;
+    }
+    if (url.pathname === '/v1/events' && url.searchParams.get('mode') === 'poll') {
+      if (pollQueue.length > 0) {
+        const next = pollQueue.shift();
+        res.writeHead(next.status || 200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(next.body));
+        return;
+      }
+      pendingPollRes = res;
+      req.on('close', () => { if (pendingPollRes === res) pendingPollRes = null; });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `https://127.0.0.1:${server.address().port}`;
+  t.after(() => {
+    pendingPollRes?.end?.();
+    pendingHealthResolve?.();
+    server.closeAllConnections?.();
+    return new Promise((resolve) => server.close(() => resolve()));
+  });
+
+  const findPendingTimer = (sched, predicate) => sched.timers.find((x) => !x.cancelled && !x.fired && predicate(x));
+  const makeClient = (sched, resyncOut) => {
+    const cc = mods.clientMod.createControlClient({
+      identity: client,
+      centerNodeId: center.nodeId,
+      expectedPubKeyFp: center.pubKeyFp,
+      controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+      hostAdapter: makeCustomHostAdapter('custom.376'),
+      eventMode: 'poll',
+      pollTimeoutMs: 5000,
+      heartbeatIntervalMs: 30_000,
+      scheduleFn: sched.scheduleFn,
+      clearScheduleFn: sched.clearScheduleFn,
+      randomFn: () => 0.5,
+    });
+    cc.subscribeEvents((evt) => { if (evt?.type === 'resync') resyncOut.push(evt); });
+    return cc;
+  };
+  const fireTimer = async (tmr) => { tmr.fired = true; return await tmr.fn(); };
+
+  // 1. Backoff wakeup held /v1/health (epoch 5) released AFTER heartbeat 503 + reconnect to epoch 7
+  pollQueue = [{ status: 200, body: { ok: true, resync: true, reason: 'fenced_standby', latestSeq: 1, controlEpoch: 5, events: [] } }];
+  const sched1 = createFakeScheduler();
+  const resync1 = [];
+  const cc1 = makeClient(sched1, resync1);
+  t.after(() => cc1.stop());
+  await cc1.start();
+  const backoff1 = await waitForCondition(() => findPendingTimer(sched1, (x) => x.delayMs < 30_000));
+  assert.deepEqual(hbEpochs, [5]);
+
+  holdNextHealth = true;
+  const oldWakeupPromise1 = fireTimer(backoff1);
+  await waitForCondition(() => typeof pendingHealthResolve === 'function');
+
+  // Heartbeat 503 -> control_offline -> reconnect to center epoch 7
+  heartbeatStatus = 503;
+  const hb503 = findPendingTimer(sched1, (x) => x.delayMs === 30_000);
+  await fireTimer(hb503);
+  assert.equal(cc1.getState().connectionState, 'control_offline');
+
+  heartbeatStatus = 200;
+  serverGuard = { controlEpoch: 7, clusterRole: 'center', maxKnownEpoch: 7, fencedReason: '', conflict: null, fencedAt: null };
+  const recon1 = await waitForCondition(() => findPendingTimer(sched1, (x) => x.delayMs < 30_000));
+  await fireTimer(recon1);
+  await waitForCondition(() => cc1.getState().connectionState === 'online' && cc1.getState().controlEpoch === 7);
+  const hb7a = await waitForCondition(() => findPendingTimer(sched1, (x) => x.delayMs === 30_000));
+  await fireTimer(hb7a);
+  assert.equal(hbEpochs.at(-1), 7);
+
+  // Release stale epoch-5 health response -> must NOT overwrite activeEpoch, pull state, or notify resync
+  const stateCallsBefore1 = stateCalls;
+  const releaseHealth1 = pendingHealthResolve;
+  pendingHealthResolve = null;
+  releaseHealth1();
+  await oldWakeupPromise1;
+  assert.equal(stateCalls, stateCallsBefore1, 'stale wakeup must not issue extra /v1/state pull');
+  assert.equal(resync1.length, 0, 'stale wakeup must not emit resync');
+
+  const hb7b = await waitForCondition(() => findPendingTimer(sched1, (x) => x.delayMs === 30_000));
+  await fireTimer(hb7b);
+  assert.deepEqual(hbEpochs, [5, 5, 7, 7, 7], 'next heartbeat on reconnected client must still sign epoch 7');
+  assert.equal(cc1.getState().connectionState, 'online');
+  assert.equal(cc1.getState().controlEpoch, 7);
+  cc1.stop();
+
+  // 2. Backoff wakeup held /v1/health (epoch 5) released AFTER stop() -> start() at epoch 7
+  hbEpochs = [];
+  serverGuard = {
+    controlEpoch: 5, clusterRole: 'fenced_standby', maxKnownEpoch: 8,
+    fencedReason: 'HIGHER_EPOCH', conflict: { reason: 'HIGHER_EPOCH', localEpoch: 5, remoteEpoch: 8 }, fencedAt: 1798626000000,
+  };
+  pollQueue = [{ status: 200, body: { ok: true, resync: true, reason: 'fenced_standby', latestSeq: 2, controlEpoch: 5, events: [] } }];
+  const sched2 = createFakeScheduler();
+  const resync2 = [];
+  const cc2 = makeClient(sched2, resync2);
+  t.after(() => cc2.stop());
+  await cc2.start();
+  const backoff2 = await waitForCondition(() => findPendingTimer(sched2, (x) => x.delayMs < 30_000));
+
+  holdNextHealth = true;
+  const oldWakeupPromise2 = fireTimer(backoff2);
+  await waitForCondition(() => typeof pendingHealthResolve === 'function');
+
+  cc2.stop();
+  serverGuard = { controlEpoch: 7, clusterRole: 'center', maxKnownEpoch: 7, fencedReason: '', conflict: null, fencedAt: null };
+  await cc2.start();
+  assert.equal(cc2.getState().connectionState, 'online');
+  assert.equal(cc2.getState().controlEpoch, 7);
+  assert.deepEqual(hbEpochs, [5, 7]);
+
+  const stateCallsBefore2 = stateCalls;
+  const releaseHealth2 = pendingHealthResolve;
+  pendingHealthResolve = null;
+  releaseHealth2();
+  await oldWakeupPromise2;
+  assert.equal(stateCalls, stateCallsBefore2, 'stale pre-stop wakeup must not pull /v1/state');
+  assert.equal(resync2.length, 0, 'stale pre-stop wakeup must not emit resync');
+
+  const hb2 = await waitForCondition(() => findPendingTimer(sched2, (x) => x.delayMs === 30_000));
+  await fireTimer(hb2);
+  assert.deepEqual(hbEpochs, [5, 7, 7], 'next heartbeat after stop/start must sign epoch 7');
+  assert.equal(cc2.getState().connectionState, 'online');
+  cc2.stop();
+
+  // 3. First resync (Poll 409 CONTROL_FENCED -> resyncAndPull) held /v1/health (epoch 5) released AFTER reconnect to epoch 7
+  hbEpochs = [];
+  pendingPollRes = null;
+  serverGuard = { controlEpoch: 5, clusterRole: 'center', maxKnownEpoch: 5, fencedReason: '', conflict: null, fencedAt: null };
+  const sched3 = createFakeScheduler();
+  const resync3 = [];
+  const cc3 = makeClient(sched3, resync3);
+  t.after(() => cc3.stop());
+  await cc3.start();
+  await waitForCondition(() => Boolean(pendingPollRes));
+
+  holdNextHealth = true;
+  serverGuard = {
+    controlEpoch: 5, clusterRole: 'fenced_standby', maxKnownEpoch: 8,
+    fencedReason: 'HIGHER_EPOCH', conflict: { reason: 'HIGHER_EPOCH', localEpoch: 5, remoteEpoch: 8 }, fencedAt: 1798626000000,
+  };
+  pendingPollRes.writeHead(409, { 'Content-Type': 'application/json' });
+  pendingPollRes.end(JSON.stringify({ ok: false, code: 'CONTROL_FENCED', error: 'Control node is fenced' }));
+  pendingPollRes = null;
+  await waitForCondition(() => typeof pendingHealthResolve === 'function');
+
+  heartbeatStatus = 503;
+  const hb3Fail = findPendingTimer(sched3, (x) => x.delayMs === 30_000);
+  await fireTimer(hb3Fail);
+  assert.equal(cc3.getState().connectionState, 'control_offline');
+
+  heartbeatStatus = 200;
+  serverGuard = { controlEpoch: 7, clusterRole: 'center', maxKnownEpoch: 7, fencedReason: '', conflict: null, fencedAt: null };
+  const recon3 = await waitForCondition(() => findPendingTimer(sched3, (x) => x.delayMs < 30_000));
+  await fireTimer(recon3);
+  await waitForCondition(() => cc3.getState().connectionState === 'online' && cc3.getState().controlEpoch === 7);
+
+  const stateCallsBefore3 = stateCalls;
+  const releaseHealth3 = pendingHealthResolve;
+  pendingHealthResolve = null;
+  releaseHealth3();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(stateCalls, stateCallsBefore3, 'stale first-resync health must not issue /v1/state pull');
+  assert.equal(resync3.length, 0, 'stale first-resync health must not emit resync');
+
+  const hb3Ok = await waitForCondition(() => findPendingTimer(sched3, (x) => x.delayMs === 30_000));
+  await fireTimer(hb3Ok);
+  assert.deepEqual(hbEpochs, [5, 5, 7, 7]);
+  assert.equal(cc3.getState().connectionState, 'online');
+  cc3.stop();
+
+  // 4. Control case: old /v1/health completes BEFORE enterOffline + reconnect -> stays online (5 -> 5 -> 7 -> 7)
+  hbEpochs = [];
+  serverGuard = {
+    controlEpoch: 5, clusterRole: 'fenced_standby', maxKnownEpoch: 8,
+    fencedReason: 'HIGHER_EPOCH', conflict: { reason: 'HIGHER_EPOCH', localEpoch: 5, remoteEpoch: 8 }, fencedAt: 1798626000000,
+  };
+  pollQueue = [{ status: 200, body: { ok: true, resync: true, reason: 'fenced_standby', latestSeq: 3, controlEpoch: 5, events: [] } }];
+  const sched4 = createFakeScheduler();
+  const cc4 = makeClient(sched4, []);
+  t.after(() => cc4.stop());
+  await cc4.start();
+  const backoff4 = await waitForCondition(() => findPendingTimer(sched4, (x) => x.delayMs < 30_000));
+  await fireTimer(backoff4);
+  heartbeatStatus = 503;
+  await fireTimer(findPendingTimer(sched4, (x) => x.delayMs === 30_000));
+  heartbeatStatus = 200;
+  serverGuard = { controlEpoch: 7, clusterRole: 'center', maxKnownEpoch: 7, fencedReason: '', conflict: null, fencedAt: null };
+  const recon4 = await waitForCondition(() => findPendingTimer(sched4, (x) => x.delayMs < 30_000));
+  await fireTimer(recon4);
+  await waitForCondition(() => cc4.getState().connectionState === 'online' && cc4.getState().controlEpoch === 7);
+  await fireTimer(await waitForCondition(() => findPendingTimer(sched4, (x) => x.delayMs === 30_000)));
+  assert.deepEqual(hbEpochs, [5, 5, 7, 7]);
+  assert.equal(cc4.getState().connectionState, 'online');
+
+  // 5. Rollback guard preserved on live connection
+  const headersMod = await import(urlFor('src/client/control-client-headers.mjs'));
+  let committed = 7;
+  await assert.rejects(
+    () => headersMod.syncHealthWithEpochGuard({
+      syncFn: async () => ({ body: { ok: true, controlEpoch: 5 }, nextActiveEpoch: 5 }),
+      isGuardAlive: () => true,
+      getControlEpoch: () => 7,
+      commitActiveEpoch: (v) => { committed = v; },
+    }),
+    (err) => err?.code === 'CONTROL_EPOCH_ROLLBACK'
+  );
+  assert.equal(committed, 7);
+});
+
 test('issue #376 thin-client-runtime: buildOfflineCachedScopeState preserves newer baseState guard fields in both directions', async (t) => {
   const mods = await loadClusterModules();
   const runtimeMod = await import(urlFor('src/server/thin-client-runtime.mjs'));

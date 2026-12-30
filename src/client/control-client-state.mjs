@@ -11,6 +11,7 @@ import {
   failWithCode,
   isFencedResyncReason,
   runFencedBackoffLoop,
+  syncHealthWithEpochGuard,
   validateHealthPayload,
   validateStateHeaderPayload,
 } from './control-client-headers.mjs';
@@ -22,6 +23,7 @@ export {
   failWithCode,
   isFencedResyncReason,
   runFencedBackoffLoop,
+  syncHealthWithEpochGuard,
   validateHealthPayload,
   validateStateHeaderPayload,
 };

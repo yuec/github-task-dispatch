@@ -11,7 +11,7 @@ import {
   executeResyncWithFenceBackoff, extractDirectoryPayload, extractScopePayload, failWithCode,
   mergeHostRuntimeEntry, normalizeFp, normalizeScopeKeyInput, parseNonNegativeSeq, readStreamErrorBody,
   resolveAgentLivenessInvalidation, resolveClientHostAdapter, resolveControlTarget,
-  sendSignedClientRequest, toPositiveNumber, validateStateHeaderPayload,
+  sendSignedClientRequest, syncHealthWithEpochGuard, toPositiveNumber, validateStateHeaderPayload,
 } from './control-client-state.mjs';
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
@@ -101,6 +101,8 @@ export function createControlClient({
   const isLifecycleAlive = (myEpoch) => running && !stopped && myEpoch === lifecycleEpoch;
   const isConnAlive = (myEpoch, myConnEpoch) =>
     running && !stopped && myEpoch === lifecycleEpoch && myConnEpoch === connEpoch;
+  const captureEpochGuard = (myEpoch, myConnEpoch, reqEpoch = myEpoch ?? lifecycleEpoch, reqConn = myConnEpoch ?? connEpoch) =>
+    () => !stopped && reqEpoch === lifecycleEpoch && reqConn === connEpoch && (myEpoch === undefined || running);
 
   const state = createInitialClientState(cleanCenterNodeId);
 
@@ -220,26 +222,26 @@ export function createControlClient({
     }
   }
 
-  async function verifyHealthAndEpoch(targetUrl, target = null) {
-    const { body, nextActiveEpoch } = await syncEpochViaHealth({
-      targetUrl, cleanExpectedFp, timeoutMs: effectiveRequestTimeoutMs,
-      cleanCenterNodeId, currentControlEpoch: state.controlEpoch, activeEpoch, target,
-    });
-    activeEpoch = nextActiveEpoch;
-    return body;
-  }
+  const verifyHealthAndEpoch = (targetUrl, target = null, { myEpoch, myConnEpoch } = {}) => syncHealthWithEpochGuard({
+    syncFn: () => syncEpochViaHealth({ targetUrl, cleanExpectedFp, timeoutMs: effectiveRequestTimeoutMs, cleanCenterNodeId, currentControlEpoch: state.controlEpoch, activeEpoch, target }),
+    isGuardAlive: captureEpochGuard(myEpoch, myConnEpoch),
+    getControlEpoch: () => state.controlEpoch,
+    commitActiveEpoch: (v) => { activeEpoch = v; },
+  });
 
   const buildStatePath = (sk = activeScopeKey) => (sk ? `/v1/state?scopeKey=${encodeURIComponent(sk)}` : '/v1/state');
 
-  const sendStateGetWithEpochSync = (targetUrl, statePath, { myEpoch, myConnEpoch } = {}) =>
-    sendStateGetWithEpochRecovery({
+  const sendStateGetWithEpochSync = (targetUrl, statePath, { myEpoch, myConnEpoch } = {}) => {
+    const isGuardAlive = captureEpochGuard(myEpoch, myConnEpoch);
+    return sendStateGetWithEpochRecovery({
       targetUrl, statePath, sendSignedJson,
       getMinEpoch: () => (state.controlEpoch > 0 ? state.controlEpoch : 1),
       getActiveEpoch: () => activeEpoch,
-      setActiveEpoch: (v) => { activeEpoch = v; },
-      syncHealthFn: (url) => verifyHealthAndEpoch(url),
-      isAlive: () => (myEpoch === undefined ? true : isConnAlive(myEpoch, myConnEpoch)),
+      setActiveEpoch: (v) => { if (isGuardAlive()) activeEpoch = v; },
+      syncHealthFn: (url) => verifyHealthAndEpoch(url, null, { myEpoch, myConnEpoch }),
+      isAlive: isGuardAlive,
     });
+  };
 
   async function ensureBareDirectory(
     targetUrl,
@@ -377,6 +379,7 @@ export function createControlClient({
       }
       throw err;
     }
+    if (!body) return projectSnapshot(scopeCache.get(targetScopeKey)?.scope ?? null, targetScopeKey);
     const validatedHeader = assertValidStateHeader(body);
     const prevCompletedSeq = scopeCompletedSeqMap.get(targetScopeKey) || 0;
     const invalidated = isInvalidatedSince(targetScopeKey, startGen);
@@ -532,7 +535,7 @@ export function createControlClient({
 
   async function resyncAndPull(targetUrl, type, evtData, myEpoch, myConnEpoch) {
     invalidateCaches(type, evtData);
-    await verifyHealthAndEpoch(targetUrl);
+    await verifyHealthAndEpoch(targetUrl, null, { myEpoch, myConnEpoch });
     if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return false;
     await pullState(targetUrl, { myEpoch, myConnEpoch });
     return myEpoch === undefined || isConnAlive(myEpoch, myConnEpoch);
@@ -548,7 +551,7 @@ export function createControlClient({
       nextDelayMs: () => computeJitteredBackoffMs(fencedBackoffAttempt++, randomFn),
       resetBackoff: () => { fencedBackoffAttempt = 0; },
       scheduleFn, clearScheduleFn, setBackoffHandle: (h) => { fencedBackoffHandle = h; },
-      onWakeup: async () => { await verifyHealthAndEpoch(targetUrl); if (isConnAlive(myEpoch, myConnEpoch)) await pullState(targetUrl, { myEpoch, myConnEpoch }); },
+      onWakeup: async () => { await verifyHealthAndEpoch(targetUrl, null, { myEpoch, myConnEpoch }); if (isConnAlive(myEpoch, myConnEpoch)) await pullState(targetUrl, { myEpoch, myConnEpoch }); },
       notifyResync: (seq) => notifyEventListeners({ type: 'resync', data: null, seq }),
     });
 
@@ -571,7 +574,9 @@ export function createControlClient({
     } else if (RESYNC_EVENT_TYPES.has(evtType)) {
       await resyncAndPull(targetUrl, evtType, evtData, myEpoch, myConnEpoch);
     }
-    notifyEventListeners({ type: evtType, data: evtData, seq: seqNum });
+    if (myEpoch === undefined || isConnAlive(myEpoch, myConnEpoch)) {
+      notifyEventListeners({ type: evtType, data: evtData, seq: seqNum });
+    }
   }
 
   async function runSseOnce(targetUrl, myEpoch, myConnEpoch) {
@@ -623,7 +628,7 @@ export function createControlClient({
     if (res.status !== 200 || !res.body?.ok) {
       const code = res.body?.code || `POLL_HTTP_${res.status}`;
       if (code === 'STALE_CONTROL_EPOCH') {
-        await verifyHealthAndEpoch(targetUrl);
+        await verifyHealthAndEpoch(targetUrl, null, { myEpoch, myConnEpoch });
         if (isConnAlive(myEpoch, myConnEpoch)) await pullStateWithEpochSync(targetUrl, { markOnline: true, myEpoch, myConnEpoch });
         return;
       }
@@ -672,7 +677,7 @@ export function createControlClient({
     if (!cleanExpectedFp || !cleanCenterNodeId) return enterOffline('MISSING_TRUST_PIN', myEpoch, myConnEpoch);
 
     try {
-      await verifyHealthAndEpoch(target.url, target);
+      await verifyHealthAndEpoch(target.url, target, { myEpoch, myConnEpoch });
       if (!isConnAlive(myEpoch, myConnEpoch)) return;
       await pullStateWithEpochSync(target.url, { markOnline: false, myEpoch, myConnEpoch });
       if (!isConnAlive(myEpoch, myConnEpoch)) return;
