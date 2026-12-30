@@ -59,7 +59,12 @@ export const SheetContent = React.forwardRef<
           const target = opener.current;
           if (!event.defaultPrevented && target?.isConnected && !target.closest('[hidden], [aria-hidden="true"]')) {
             event.preventDefault();
-            target.focus({ preventScroll: true });
+            target.setAttribute('data-suppress-tooltip-focus', '1');
+            try {
+              target.focus({ preventScroll: true });
+            } finally {
+              queueMicrotask(() => target.removeAttribute('data-suppress-tooltip-focus'));
+            }
           }
         }}
         {...props}

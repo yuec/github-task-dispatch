@@ -26,6 +26,8 @@ import type {
   SubscriptionConfig,
 } from '@/types';
 import type { SlackDialogFocus } from '@/components/slack/types';
+import type { DisconnectNoticeState } from '@/components/DisconnectNoticeBanner';
+import type { ThinClientDisconnectOutcome } from '@/hooks/useThinClientDisconnect';
 
 export type SettingsTabId = 'repo' | 'accounts' | 'session' | 'connection';
 
@@ -73,6 +75,7 @@ export interface SettingsDialogProps {
   lastSyncedAt?: number;
   offlineReason?: string;
   centerNodeId?: string;
+  localNodeId?: string;
   controlEpoch?: number;
   clusterId?: string;
   clusterRole?: ClusterRole;
@@ -85,6 +88,13 @@ export interface SettingsDialogProps {
   readonly?: boolean;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onStateUpdated: (next: AppState) => void;
+  onDisconnectNotice: (notice: DisconnectNoticeState | null) => void;
+  disconnecting: boolean;
+  disconnectError: string;
+  disconnectSuccessSeq: number;
+  onClearDisconnectError: () => void;
+  onDisconnectThinClient: () => Promise<ThinClientDisconnectOutcome>;
+  onPairingCompleted: () => void;
   onClose: () => void;
   onOpenFactoryInit: (repo: string) => void;
   onDeleteRepo: (repo: string) => Promise<void>;

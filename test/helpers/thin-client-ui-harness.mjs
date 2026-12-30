@@ -294,6 +294,13 @@ export function __mount(Comp, initialProps = {}) {
       el?.props?.onChange?.({ target: { value }, currentTarget: { value } });
       this.settle();
     },
+    changeValue(el, value) {
+      this.changeInput(el, value);
+    },
+    submitForm(el) {
+      el?.props?.onSubmit?.({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el });
+      this.settle();
+    },
     unmount() {
       for (const inst of instances.values()) {
         for (const h of inst.hooks) {

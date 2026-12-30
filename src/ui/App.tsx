@@ -29,6 +29,7 @@ import {
 import { ChannelMessagesView } from '@/components/ChannelMessagesView';
 import { ConnectRepoFooter, ConnectRepoView } from '@/components/ConnectRepoView';
 import { ControlStatusBanner } from '@/components/ControlStatusBanner';
+import { DisconnectNoticeBanner, type DisconnectNoticeState } from '@/components/DisconnectNoticeBanner';
 import { FactoryInitDialog } from '@/components/FactoryInitDialog';
 import { HostIdentityGuideCard } from '@/components/HostIdentityGuideCard';
 import type { SlackDialogFocus } from '@/components/slack/types';
@@ -55,6 +56,7 @@ import { useWindowHandshake } from '@/hooks/useWindowHandshake';
 import { useRepoOperations } from '@/hooks/useRepoOperations';
 import { useRoleManager } from '@/hooks/useRoleManager';
 import { useTaskInspector } from '@/hooks/useTaskInspector';
+import { useThinClientDisconnect } from '@/hooks/useThinClientDisconnect';
 import {
   deriveScopedWorkspaceSlice,
   hasMatchingWorkspaceScope,
@@ -86,6 +88,7 @@ export function App() {
   });
   const [factoryInitRepo, setFactoryInitRepo] = React.useState<string>('');
   const [identityGuideDismissed, setIdentityGuideDismissed] = React.useState<boolean>(false);
+  const [disconnectNotice, setDisconnectNotice] = React.useState<DisconnectNoticeState | null>(null);
   const [historyOpen, setHistoryOpen] = React.useState(false);
   const [bossInboxOpen, setBossInboxOpen] = React.useState(false);
   const [activeBossTodoId, setActiveBossTodoId] = React.useState<string | null>(null);
@@ -382,6 +385,19 @@ export function App() {
     }
   }, [activeChannelSubs.length, historyOpen]);
 
+  const handleDisconnectNotice = React.useCallback((notice: DisconnectNoticeState | null) => {
+    setDisconnectNotice(notice);
+    if (notice) closeSettings();
+  }, [closeSettings]);
+
+  const thinClientDisconnect = useThinClientDisconnect({ stateRef, callUiTool, onStateUpdated: applyNextState, onDisconnectNotice: handleDisconnectNotice, toast });
+
+  React.useEffect(() => {
+    if (state?.controlMode === 'thin-client' && state?.connectionState === 'online') {
+      setDisconnectNotice((prev) => (prev && prev.clearOnThinClientOnline === false ? prev : null));
+    }
+  }, [state?.controlMode, state?.connectionState]);
+
   React.useEffect(() => {
     if (!bossThreadTarget) return;
     const valid = activeChannelSubs.some(
@@ -595,15 +611,12 @@ export function App() {
       <ControlStatusBanner
         controlMode={state.controlMode} clusterRole={state.clusterRole} centerNodeId={centerNodeId} controlEpoch={state.controlEpoch}
         maxKnownEpoch={state.maxKnownEpoch} fencedReason={state.fencedReason} conflict={state.conflict} fencedAt={state.fencedAt} callUiTool={callUiTool} onStateUpdated={applyNextState}
-        connectionState={state.connectionState}
-        readonlySnapshot={state.readonlySnapshot}
-        lastSyncedAt={state.lastSyncedAt}
-        offlineReason={state.offlineReason}
-        diagnostics={clusterDiagnostics}
-        retrying={repoOps.checkingHealth}
+        connectionState={state.connectionState} readonlySnapshot={state.readonlySnapshot} lastSyncedAt={state.lastSyncedAt}
+        offlineReason={state.offlineReason} diagnostics={clusterDiagnostics} retrying={repoOps.checkingHealth}
         onRetryHealth={hideBannerActions ? undefined : () => void repoOps.handleCheckHealth()}
         onOpenSettings={hideBannerActions ? undefined : () => openSettings({ tab: 'connection' })}
       />
+      <DisconnectNoticeBanner notice={disconnectNotice} onDismiss={() => setDisconnectNotice(null)} />
 
       {showRepoWorkspace && activeSubs.length > 0 && !thisWindow.convId && (
         <div role="region" aria-label="窗口识别提示" className="flex shrink-0 items-center justify-between gap-2 border-b border-primary/25 bg-primary/[0.06] px-3 py-1.5 text-[11px]">
@@ -905,12 +918,16 @@ export function App() {
         lastSyncedAt={state.lastSyncedAt}
         offlineReason={state.offlineReason}
         centerNodeId={state.centerNodeId || state.controlNodeId}
+        localNodeId={state.localNodeId || ''}
         controlEpoch={state.controlEpoch}
         clusterId={state.clusterId} clusterRole={state.clusterRole} maxKnownEpoch={state.maxKnownEpoch}
         fencedReason={state.fencedReason} conflict={state.conflict} fencedAt={state.fencedAt} localRepos={state.localRepos}
         networkDiagnostics={clusterDiagnostics}
         callUiTool={callUiTool}
         onStateUpdated={applyNextState}
+        onDisconnectNotice={handleDisconnectNotice}
+        disconnecting={thinClientDisconnect.disconnecting} disconnectError={thinClientDisconnect.disconnectError} disconnectSuccessSeq={thinClientDisconnect.disconnectSuccessSeq}
+        onClearDisconnectError={thinClientDisconnect.clearDisconnectError} onDisconnectThinClient={thinClientDisconnect.executeDisconnect} onPairingCompleted={thinClientDisconnect.markPairingChanged}
         onClose={closeSettings}
         onOpenFactoryInit={(repo) => setFactoryInitRepo(repo)}
         onDeleteRepo={repoOps.handleDeleteRepo}
@@ -1093,11 +1110,7 @@ export function App() {
           taskInspector.closeTaskSheet();
           setActiveBossTodoId(null);
           setHistoryOpen(true);
-          setRequestedThread({
-            subscriptionId: thread.subscription_id,
-            channelId: thread.channel_id,
-            threadId: thread.thread_id,
-          });
+          setRequestedThread({ subscriptionId: thread.subscription_id, channelId: thread.channel_id, threadId: thread.thread_id });
         }}
         onTriggerDispatch={taskInspector.handleTriggerDispatch}
         onPostComment={taskInspector.handlePostComment}
@@ -1106,19 +1119,9 @@ export function App() {
 
       {/* Boss Todo Inbox Sheet */}
       <BossInboxSheet
-        open={bossInboxOpen}
-        onOpenChange={setBossInboxOpen}
-        repo={activeRepo}
-        todos={bossTodos}
-        onOpenTodo={openBossTodo}
-        onOpenTask={(r, num) => {
-          setBossInboxOpen(false);
-          const matchedTodo = bossTodos.find((t) => t.repo === r && t.number === num);
-          setActiveBossTodoId(matchedTodo?.id || null);
-          taskInspector.openTaskByRepoAndNumber(r, num);
-        }}
-        onOpenChannel={openBossChannel}
-        hasChannel={activeChannelSubs.length > 0}
+        open={bossInboxOpen} onOpenChange={setBossInboxOpen} repo={activeRepo} todos={bossTodos} onOpenTodo={openBossTodo}
+        onOpenTask={(r, num) => { setBossInboxOpen(false); const matchedTodo = bossTodos.find((t) => t.repo === r && t.number === num); setActiveBossTodoId(matchedTodo?.id || null); taskInspector.openTaskByRepoAndNumber(r, num); }}
+        onOpenChannel={openBossChannel} hasChannel={activeChannelSubs.length > 0}
       />
 
       {/* Direct Thread Sheet from BossDesk / BossInboxSheet */}

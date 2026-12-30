@@ -53,6 +53,7 @@ export function SettingsDialog({
   lastSyncedAt = 0,
   offlineReason = '',
   centerNodeId = '',
+  localNodeId = '',
   controlEpoch = 0,
   clusterId = '',
   clusterRole = 'center',
@@ -65,6 +66,13 @@ export function SettingsDialog({
   readonly = false,
   callUiTool,
   onStateUpdated,
+  onDisconnectNotice,
+  disconnecting,
+  disconnectError,
+  disconnectSuccessSeq,
+  onClearDisconnectError,
+  onDisconnectThinClient,
+  onPairingCompleted,
   onClose,
   onOpenFactoryInit,
   onDeleteRepo,
@@ -277,6 +285,7 @@ export function SettingsDialog({
               lastSyncedAt={lastSyncedAt}
               offlineReason={offlineReason}
               centerNodeId={centerNodeId}
+              localNodeId={localNodeId}
               controlEpoch={controlEpoch}
               clusterId={clusterId}
               clusterRole={clusterRole}
@@ -291,6 +300,13 @@ export function SettingsDialog({
               readonly={readonly}
               callUiTool={callUiTool}
               onStateUpdated={onStateUpdated}
+              onDisconnectNotice={onDisconnectNotice}
+              disconnecting={disconnecting}
+              disconnectError={disconnectError}
+              disconnectSuccessSeq={disconnectSuccessSeq}
+              onClearDisconnectError={onClearDisconnectError}
+              onDisconnectThinClient={onDisconnectThinClient}
+              onPairingCompleted={onPairingCompleted}
             />
           </TabsContent>
         </Tabs>

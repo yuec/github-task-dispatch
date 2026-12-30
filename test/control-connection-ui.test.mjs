@@ -599,11 +599,10 @@ test('AC-4, AC-5 & AC-6: control_offline lock, Thin Client forbids DB actions, d
   thinMount.clickElement(findButtonByAriaLabel(thinMount, '断开 Thin Client'));
   thinMount.clickElement(findButtonByText(thinMount, /确认断开/));
   await new Promise((r) => setTimeout(r, 15));
-  const disconnectCall = calls.find((c) => c.name === 'ui_save_config');
+  const disconnectCall = calls.find((c) => c.name === 'ui_control_self_revoke');
   assert.ok(disconnectCall);
-  assert.deepEqual(disconnectCall.args, {
-    controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '' },
-  });
+  assert.deepEqual(disconnectCall.args, {});
+  assert.equal(calls.some((c) => c.name === 'ui_save_config'), false);
   thinMount.unmount();
 
   // 3. ui_control_server_toggle ok:false with configSaved:true syncs res.state & shows reason/guidance

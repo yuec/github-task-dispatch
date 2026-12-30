@@ -1,7 +1,18 @@
 import * as React from 'react';
 import { AlertTriangle, Eye, EyeOff, Link2, Pencil, RefreshCw, Unplug, X } from 'lucide-react';
-import type { AppState } from '@/types';
+import type { AppState, SubscriptionConfig } from '@/types';
+import type { DisconnectNoticeState } from '@/components/DisconnectNoticeBanner';
+import type { ThinClientDisconnectOutcome } from '@/hooks/useThinClientDisconnect';
 import { isControlRevokedOfflineReason } from '../ControlStatusBanner';
+import { collectAffectedRolesForNode } from './affected-roles';
+import { ThinClientDisconnectDialog } from './ThinClientDisconnectDialog';
+import {
+  MAX_PAIRING_CODE_BYTES,
+  diagnosePairingCodeInput,
+  formatPairingCodeFailure,
+} from './control-connection-helpers';
+
+export { MAX_PAIRING_CODE_BYTES, diagnosePairingCodeInput, formatPairingCodeFailure };
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
   AlertDialog,
@@ -52,104 +63,24 @@ export interface ThinClientPairCardProps {
   centerNodeId: string;
   expectedPubKeyFp?: string;
   offlineReason?: string;
+  localNodeId?: string;
+  subscriptions?: SubscriptionConfig[];
   inFlightRef: React.MutableRefObject<boolean>;
   mountedRef: React.MutableRefObject<boolean>;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onStateUpdated: (next: AppState) => void;
   onPairSuccess: (res: any) => Promise<void>;
   onDisconnectSuccess: () => void;
+  onDisconnectNotice: (notice: DisconnectNoticeState | null) => void;
+  disconnecting: boolean;
+  disconnectError: string;
+  disconnectSuccessSeq: number;
+  onClearDisconnectError: () => void;
+  onDisconnectThinClient: () => Promise<ThinClientDisconnectOutcome>;
+  onPairingCompleted: () => void;
   formatControlFailureMessage: (res: any, fallback: string) => string;
   sanitizeMessageSecret: (msg: string, secret: string) => string;
   formatShortFp: (fp?: string) => string;
-}
-
-const PAIRING_CODE_PREFIX = 'gtd-pair://v1/';
-export const MAX_PAIRING_CODE_BYTES = 2048;
-
-/**
- * Inspect trimmed pairing code input for common paste/corruption defects without echoing the secret.
- */
-export function diagnosePairingCodeInput(trimmed: string, isPlaintext = false): string | null {
-  if (!trimmed) {
-    return '请先粘贴 Center 生成的配对码';
-  }
-  const firstPrefixIdx = trimmed.indexOf(PAIRING_CODE_PREFIX);
-  if (
-    firstPrefixIdx !== -1 &&
-    trimmed.indexOf(PAIRING_CODE_PREFIX, firstPrefixIdx + PAIRING_CODE_PREFIX.length) !== -1
-  ) {
-    return '检测到包含多段配对码（出现多个 gtd-pair://v1/），请清空后仅粘贴一次最新的配对码';
-  }
-  const inspectOrClearCopy = isPlaintext
-    ? '请检查上方明文内容或清空后重新复制'
-    : '请点击眼睛图标排查或清空后重新复制';
-  const inspectOrClearPaste = isPlaintext
-    ? '请检查上方明文内容或清空后重新粘贴'
-    : '请点击眼睛图标排查或清空后重新粘贴';
-  if (trimmed.includes('\u00b7')) {
-    return `配对码中包含非法中点符号（U+00B7），${inspectOrClearCopy}`;
-  }
-  if (/[\r\n]/.test(trimmed)) {
-    return `配对码中包含换行符（可能误粘贴了多行内容），${inspectOrClearPaste}`;
-  }
-  if (/\s/.test(trimmed)) {
-    return `配对码中包含内部空格或制表符（可能混入了多余文本），${inspectOrClearPaste}`;
-  }
-  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
-    return '配对码中包含非法控制字符，请清空后重新复制粘贴';
-  }
-  if (new TextEncoder().encode(trimmed).length > MAX_PAIRING_CODE_BYTES) {
-    return `配对码长度超过 ${MAX_PAIRING_CODE_BYTES} 字节上限（可能误粘贴了其他内容），请清空后重新粘贴`;
-  }
-  if (!trimmed.startsWith(PAIRING_CODE_PREFIX)) {
-    return '配对码格式无效：必须以 gtd-pair://v1/ 开头，请确认复制了完整配对码';
-  }
-  return null;
-}
-
-/**
- * Map pairing errors (including English decodePairingCode messages) to actionable Chinese hints without echoing secrets.
- */
-export function formatPairingCodeFailure(
-  rawError: string,
-  submittedInput: string,
-  sanitizeMessageSecret: (msg: string, secret: string) => string,
-  isPlaintext = false
-): string {
-  const safeRaw = sanitizeMessageSecret(rawError, submittedInput);
-  if (/Invalid pairing code:/i.test(safeRaw)) {
-    const inputDiag = diagnosePairingCodeInput(submittedInput, isPlaintext);
-    if (inputDiag) return inputDiag;
-    if (/forbidden whitespace or control characters/i.test(safeRaw)) {
-      return isPlaintext
-        ? '配对码包含非法空白字符、换行、控制字符或中点符号（U+00B7），请检查上方明文内容或清空后重新粘贴'
-        : '配对码包含非法空白字符、换行、控制字符或中点符号（U+00B7），请点击眼睛图标排查或清空后重新粘贴';
-    }
-    if (/expected gtd-pair:\/\/v1\/ prefix/i.test(safeRaw)) {
-      return '配对码格式无效：必须以 gtd-pair://v1/ 开头，请确认复制了完整配对码';
-    }
-    const exceedsMatch = safeRaw.match(/exceeds (\d+) UTF-8 bytes/i);
-    if (exceedsMatch) {
-      const limitBytes = Number(exceedsMatch[1]) || MAX_PAIRING_CODE_BYTES;
-      return `配对码长度超过 ${limitBytes} 字节上限（可能误粘贴了其他内容），请清空后重新粘贴`;
-    }
-    if (/malformed unpadded base64url|non-canonical base64url/i.test(safeRaw)) {
-      return '配对码载荷编码损坏（非标准 Base64URL），请确认复制完整且未截断，或重新生成配对码';
-    }
-    if (/invalid UTF-8|malformed JSON|payload must be a JSON object|unsupported payload field|unsupported version/i.test(safeRaw)) {
-      return '配对码内容解析失败或版本不受支持，请在 Center 重新生成最新配对码';
-    }
-    if (/wildcard listen host/i.test(safeRaw)) {
-      return '配对码中的 Center 地址无效（禁止通配符监听地址），请在 Center 切换具体网卡地址后重新生成';
-    }
-    if (/malformed url|url must not|url is required|pubKeyFp is required/i.test(safeRaw)) {
-      return '配对码缺少有效的 Center 地址或公钥指纹，请在 Center 重新生成配对码';
-    }
-    return isPlaintext
-      ? '配对码校验未通过，请检查上方明文内容或清空后在 Center 重新生成'
-      : '配对码校验未通过，请点击眼睛图标检查内容或清空后在 Center 重新生成';
-  }
-  return safeRaw;
 }
 
 export function ThinClientPairCard({
@@ -164,12 +95,21 @@ export function ThinClientPairCard({
   centerNodeId,
   expectedPubKeyFp = '',
   offlineReason = '',
+  localNodeId = '',
+  subscriptions = [],
   inFlightRef,
   mountedRef,
   callUiTool,
   onStateUpdated,
   onPairSuccess,
   onDisconnectSuccess,
+  onDisconnectNotice: _onDisconnectNotice,
+  disconnecting = false,
+  disconnectError = '',
+  disconnectSuccessSeq = 0,
+  onClearDisconnectError,
+  onDisconnectThinClient,
+  onPairingCompleted,
   formatControlFailureMessage,
   sanitizeMessageSecret,
   formatShortFp,
@@ -181,7 +121,6 @@ export function ThinClientPairCard({
   const [editingPairCode, setEditingPairCode] = React.useState(false);
   const [pairing, setPairing] = React.useState(false);
   const [resuming, setResuming] = React.useState(false);
-  const [disconnecting, setDisconnecting] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState('');
   const [pendingResume, setPendingResume] = React.useState<PendingPairResume | null>(null);
   const [missingReposConfirm, setMissingReposConfirm] = React.useState<MissingReposConfirmation | null>(
@@ -194,6 +133,11 @@ export function ThinClientPairCard({
   const prevIsThinClientRef = React.useRef(isThinClient);
   const isRevokedOffline = isControlRevokedOfflineReason(offlineReason);
   const prevRevokedOfflineRef = React.useRef(isRevokedOffline);
+  const displayedError = errorMsg || disconnectError;
+  const previewAffectedRoles = React.useMemo(
+    () => collectAffectedRolesForNode(subscriptions, localNodeId),
+    [subscriptions, localNodeId]
+  );
   const showPairForm =
     !isThinClient || editingPairCode || Boolean(pendingResume) || isRevokedOffline;
   const actionDisabled = !canEditLocal || pairing || resuming || disconnecting;
@@ -204,11 +148,23 @@ export function ThinClientPairCard({
       setShowPairingCode(false);
       setEditingPairCode(false);
       setErrorMsg('');
+      onClearDisconnectError?.();
       setPendingResume(null);
       setMissingReposConfirm(null);
       setDisconnectOpen(false);
     }
-  }, [open]);
+  }, [open, onClearDisconnectError]);
+
+  React.useEffect(() => {
+    if (disconnectSuccessSeq > 0) {
+      setDisconnectOpen(false);
+      setEditingPairCode(false);
+      setPairingCode('');
+      setShowPairingCode(false);
+      setPendingResume(null);
+      setMissingReposConfirm(null);
+    }
+  }, [disconnectSuccessSeq]);
 
   React.useEffect(() => {
     const prev = prevIsThinClientRef.current;
@@ -299,6 +255,8 @@ export function ThinClientPairCard({
       setShowPairingCode(false);
       setEditingPairCode(false);
       setErrorMsg('');
+      onClearDisconnectError?.();
+      onPairingCompleted?.();
       setPendingResume(null);
       setMissingReposConfirm(null);
       await onPairSuccess(res);
@@ -339,7 +297,8 @@ export function ThinClientPairCard({
 
   const handlePairSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canEditLocal || inFlightRef.current) return;
+    if (!canEditLocal || inFlightRef.current || disconnecting) return;
+    onClearDisconnectError?.();
     const trimmed = pairingCode.trim();
     const localDiag = diagnosePairingCodeInput(trimmed, showPairingCode);
     if (localDiag) {
@@ -370,7 +329,8 @@ export function ThinClientPairCard({
   };
 
   const handleResumePair = async () => {
-    if (!canEditLocal || !pendingResume || inFlightRef.current) return;
+    if (!canEditLocal || !pendingResume || inFlightRef.current || disconnecting) return;
+    onClearDisconnectError?.();
     const target = pendingResume;
     inFlightRef.current = true;
     setResuming(true);
@@ -400,7 +360,8 @@ export function ThinClientPairCard({
   };
 
   const handleConfirmMissingRepos = async () => {
-    if (!missingReposConfirm || inFlightRef.current) return;
+    if (!missingReposConfirm || inFlightRef.current || disconnecting) return;
+    onClearDisconnectError?.();
     inFlightRef.current = true;
     setConfirmingMissingRepos(true);
     setMissingReposConfirm((prev) => (prev ? { ...prev, confirmError: '' } : null));
@@ -417,6 +378,8 @@ export function ThinClientPairCard({
         setShowPairingCode(false);
         setEditingPairCode(false);
         setErrorMsg('');
+        onClearDisconnectError?.();
+        onPairingCompleted?.();
         setPendingResume(null);
         setMissingReposConfirm(null);
         await onPairSuccess(res);
@@ -440,41 +403,31 @@ export function ThinClientPairCard({
     }
   };
 
+  // Disconnect request (ui_control_self_revoke), mutex, and classification live in App's useThinClientDisconnect.
   const handleDisconnectThinClient = async () => {
-    if (!canEditLocal || !isThinClient || inFlightRef.current) return;
-    inFlightRef.current = true;
-    setDisconnecting(true);
+    if (!canEditLocal || !isThinClient || disconnecting || inFlightRef.current) return;
+    if (typeof onDisconnectThinClient !== 'function') {
+      throw new Error('onDisconnectThinClient must be provided by App or test container');
+    }
+    setDisconnectOpen(false);
     setErrorMsg('');
-    try {
-      const res = await callUiTool('ui_save_config', {
-        controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '' },
-      });
-      if (!mountedRef.current) return;
-      if (res?.state) onStateUpdated(res.state);
-      if (res?.ok === false) {
-        setErrorMsg(formatControlFailureMessage(res, '断开 Thin Client 失败'));
-        return;
-      }
-      setDisconnectOpen(false);
+    onClearDisconnectError?.();
+    const outcome = await onDisconnectThinClient();
+    if (!mountedRef.current) return;
+    if (outcome === 'revoked' || outcome === 'local_only') {
+      onDisconnectSuccess();
       setEditingPairCode(false);
       setPairingCode('');
       setShowPairingCode(false);
       setPendingResume(null);
       setMissingReposConfirm(null);
-      onDisconnectSuccess();
-      toast({ title: '已断开 Thin Client，返回单机模式' });
-    } catch (err: any) {
-      if (!mountedRef.current) return;
-      setErrorMsg(err?.message || '断开 Thin Client 失败');
-    } finally {
-      inFlightRef.current = false;
-      if (mountedRef.current) setDisconnecting(false);
     }
   };
 
   const handleStartEditPairCode = () => {
     if (actionDisabled) return;
     setErrorMsg('');
+    onClearDisconnectError?.();
     setEditingPairCode(true);
   };
 
@@ -507,10 +460,10 @@ export function ThinClientPairCard({
         </CardHeader>
 
         <CardContent className="space-y-3">
-          {errorMsg && (
+          {displayedError && (
             <Alert variant="destructive" className="py-2">
               <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
-                {errorMsg}
+                {displayedError}
               </AlertDescription>
             </Alert>
           )}
@@ -762,27 +715,17 @@ export function ThinClientPairCard({
         </AlertDialogContent>
       </AlertDialog>
 
-      <AlertDialog open={disconnectOpen} onOpenChange={setDisconnectOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>确认断开并返回单机模式？</AlertDialogTitle>
-            <AlertDialogDescription>
-              将清空当前 Center URL 与公钥指纹并切回单机模式（保留局域网自动发现模式与已保存的 Registry 地址）。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel onClick={() => setDisconnectOpen(false)}>取消</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                setDisconnectOpen(false);
-                void handleDisconnectThinClient();
-              }}
-            >
-              确认断开
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ThinClientDisconnectDialog
+        open={disconnectOpen}
+        onOpenChange={setDisconnectOpen}
+        isOffline={isOffline}
+        offlineReason={offlineReason}
+        previewAffectedRoles={previewAffectedRoles}
+        onConfirmDisconnect={() => {
+          setDisconnectOpen(false);
+          void handleDisconnectThinClient();
+        }}
+      />
     </>
   );
 }

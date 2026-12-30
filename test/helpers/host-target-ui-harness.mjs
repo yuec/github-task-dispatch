@@ -89,7 +89,16 @@ export const Trigger = React.forwardRef(({ asChild, children, onClick, ...props 
   };
   return renderSlotOrTag('button', { type: 'button', 'data-stub-trigger': '1', asChild, children, ...props, onClick: handleClick }, ref);
 });
-export const Close = makeEl('button', { type: 'button', 'data-stub-close': '1' });
+export const Close = React.forwardRef(({ asChild, children, onClick, ...props }, ref) => {
+  const ctx = React.useContext(DialogValueCtx);
+  const childOnClick = asChild && React.isValidElement(children) ? children.props?.onClick : undefined;
+  const handleClick = (e) => {
+    childOnClick?.(e);
+    onClick?.(e);
+    ctx?.onOpenChange?.(false);
+  };
+  return renderSlotOrTag('button', { type: 'button', 'data-stub-close': '1', asChild, children, ...props, onClick: handleClick }, ref);
+});
 export const CollapsibleTrigger = Trigger;
 export const CollapsibleContent = React.forwardRef(({ children, ...props }, ref) => {
   const ctx = React.useContext(DialogValueCtx);

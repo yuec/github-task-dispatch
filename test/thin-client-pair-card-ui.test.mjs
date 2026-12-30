@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bundleUiModule, readSrc } from './helpers/host-target-ui-harness.mjs';
 import {
+  DISCONNECT_TEST_EXPORTS,
   FAKE_FP,
   FAKE_PAIR_CODE,
   loadTabUi,
+  mountPairCard,
   mountTab,
   findButtonByText,
   findButtonByAriaLabel,
@@ -13,8 +15,7 @@ import {
 test('Issue #331 AC-1..AC-4: ThinClientPairCard pendingResume retry, cancel-after-missing-repos resume, PEER_REVOKED/NODE_NOT_PAIRED clear, and local-center/disconnect cleanup', async (t) => {
   const ui = await bundleUiModule(
     t,
-    `export { __mount, createElement } from 'react';
-     export { ToastProvider } from '@/components/ui/toaster';
+    `${DISCONNECT_TEST_EXPORTS}
      export { ControlConnectionTab } from '@/components/settings/ControlConnectionTab';
      export { ThinClientPairCard } from '@/components/settings/ThinClientPairCard';`
   );
@@ -29,9 +30,7 @@ test('Issue #331 AC-1..AC-4: ThinClientPairCard pendingResume retry, cancel-afte
   const calls1 = [];
   let pairSuccessCount1 = 0;
   let resumeStage = 'transient_fail';
-  const m1 = ui.__mount(
-    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ThinClientPairCard, p)),
-    {
+  const m1 = mountPairCard(ui, {
       baseId: 'tc-331-scopes',
       open: true,
       isOffline: false,
@@ -87,8 +86,7 @@ test('Issue #331 AC-1..AC-4: ThinClientPairCard pendingResume retry, cancel-afte
       formatControlFailureMessage: (r, fb) => `${r?.error || fb}${r?.code ? ` [${r.code}]` : ''}`,
       sanitizeMessageSecret: (msg) => msg,
       formatShortFp: (fp) => String(fp || '').slice(0, 8),
-    }
-  );
+  });
   t.after(() => m1.unmount());
 
   m1.changeValue(m1.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
@@ -128,9 +126,7 @@ test('Issue #331 AC-1..AC-4: ThinClientPairCard pendingResume retry, cancel-afte
 
   // 2. Cancel MISSING_REPOS_ON_CENTER -> keeps 继续完成切换 -> retry does NOT skip confirmation -> opens modal again
   const calls2 = [];
-  const m2 = ui.__mount(
-    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ThinClientPairCard, p)),
-    {
+  const m2 = mountPairCard(ui, {
       baseId: 'tc-331-missing',
       open: true,
       isOffline: false,
@@ -155,7 +151,12 @@ test('Issue #331 AC-1..AC-4: ThinClientPairCard pendingResume retry, cancel-afte
             missingCount: 1,
           };
         }
-        return { ok: true, state: { controlMode: 'control', connectionState: 'online', config: { repos: [], subscriptions: [], dispatchEnabled: false } } };
+        return {
+          ok: true,
+          centerRevoked: true,
+          alreadyRevoked: false,
+          state: { controlMode: 'control', connectionState: 'online', config: { repos: [], subscriptions: [], dispatchEnabled: false } },
+        };
       },
       onStateUpdated: () => {},
       onPairSuccess: async () => {},
@@ -163,8 +164,7 @@ test('Issue #331 AC-1..AC-4: ThinClientPairCard pendingResume retry, cancel-afte
       formatControlFailureMessage: (r, fb) => r?.error || fb,
       sanitizeMessageSecret: (msg) => msg,
       formatShortFp: (fp) => String(fp || '').slice(0, 8),
-    }
-  );
+  });
   t.after(() => m2.unmount());
 
   m2.clickElement(findButtonByAriaLabel(m2, '修改配对码'));
@@ -195,9 +195,7 @@ test('Issue #331 AC-1..AC-4: ThinClientPairCard pendingResume retry, cancel-afte
 
   // 3. PEER_REVOKED / NODE_NOT_PAIRED on resume clears pendingResume and guides user to re-pair
   for (const revokeCode of ['PEER_REVOKED', 'NODE_NOT_PAIRED']) {
-    const m3 = ui.__mount(
-      (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ThinClientPairCard, p)),
-      {
+    const m3 = mountPairCard(ui, {
         baseId: `tc-331-${revokeCode}`,
         open: true,
         isOffline: false,
@@ -232,8 +230,7 @@ test('Issue #331 AC-1..AC-4: ThinClientPairCard pendingResume retry, cancel-afte
         formatControlFailureMessage: (r, fb) => r?.error || fb,
         sanitizeMessageSecret: (msg) => msg,
         formatShortFp: (fp) => String(fp || '').slice(0, 8),
-      }
-    );
+    });
     m3.changeValue(m3.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
     m3.submitForm(m3.findAll((n) => n.tag === 'form')[0]);
     await new Promise((r) => setTimeout(r, 15));
@@ -250,9 +247,7 @@ test('Issue #331 AC-1..AC-4: ThinClientPairCard pendingResume retry, cancel-afte
   }
 
   // 4. 清除并重来 clears pendingResume & errorMsg, and ControlConnectionTab start local Center clears pendingResume
-  const tabMount = ui.__mount(
-    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ControlConnectionTab, p)),
-    {
+  const tabMount = mountTab(ui, {
       open: true,
       controlMode: 'control',
       connectionState: 'online',
@@ -286,8 +281,7 @@ test('Issue #331 AC-1..AC-4: ThinClientPairCard pendingResume retry, cancel-afte
         return { ok: true, peers: [] };
       },
       onStateUpdated: () => {},
-    }
-  );
+  });
   t.after(() => tabMount.unmount());
 
   tabMount.changeValue(tabMount.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
@@ -594,9 +588,11 @@ test('Issue #343 regression: PEER_REVOKED recovery to online and confirmed disco
       registryUrl: '',
     },
     callUiTool: async (name) => {
-      if (name === 'ui_save_config') {
+      if (name === 'ui_control_self_revoke') {
         return {
           ok: true,
+          centerRevoked: true,
+          alreadyRevoked: false,
           state: {
             controlMode: 'control',
             connectionState: 'online',
