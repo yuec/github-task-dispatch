@@ -20,6 +20,7 @@ import { createScopesCheckHandler } from './scopes-check.mjs';
 import { registerControlChannelRoutes } from './channel-routes.mjs';
 import { registerControlMutationRoutes } from './mutations.mjs';
 import { createControlAutoPromoter } from './pending-rebind-routes.mjs';
+import { registerControlPeerRoutes } from './peer-routes.mjs';
 import { registerControlRepoRoutes } from './repo-routes.mjs';
 import { setupControlSessionLiveness } from './session-liveness.mjs';
 import { buildSanitizedDirectoryProjection, buildSanitizedScopeProjection, readControlConfig, sanitizeProjectionText } from './state-projection.mjs';
@@ -37,6 +38,7 @@ const FENCED_BLOCKED_ROUTES = new Set([
   'POST /v1/handshakes/bind', 'POST /v1/roles/bind', 'POST /v1/roles/pending-rebind',
   'POST /v1/subscriptions/save', 'POST /v1/subscriptions/delete', 'POST /v1/repos/preset',
   'POST /v1/slots/release', 'POST /v1/channels/send', 'POST /v1/repos/connect',
+  'POST /v1/peers/self-revoke',
 ]);
 
 const PairAcceptBodySchema = z.object({
@@ -322,6 +324,7 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
   });
 
   registerControlClaimRoutes(routeTable, { conn, events, configPath, autoPromoter });
+  registerControlPeerRoutes(routeTable, { conn, db, events, configPath, autoPromoter });
 
   routeTable.set('GET /v1/state', {
     authMode: 'envelope',
