@@ -1125,7 +1125,9 @@ test('Codex auto-dispatch shares one daemon, survives window loss, restarts on c
       const reopened = connect();
       clients.push(reopened);
       await reopened.init();
-      assert.equal((await health(reopened, 2)).status, 'paused');
+      const pausedSidecar = await health(reopened, 2);
+      assert.equal(pausedSidecar.status, 'paused');
+      assert.equal(pausedSidecar.pauseReason, 'manual');
       assert.equal(pid(), false);
       const resumed = await health(reopened, 3, { startSidecar: true });
       assert.equal(resumed.running, true);
