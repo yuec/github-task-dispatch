@@ -4804,26 +4804,35 @@ test('issue #288: agent_liveness helper normalizes scopeKeys, control-client inv
     'SCOPE_C must stay in client scopeCache (no global clear, no "a,b" key)'
   );
 
-  // Verify thin-client-runtime snapshot cache invalidation directly via offline fallback:
-  // SCOPE_A and SCOPE_B were evicted from snapshot cache, while SCOPE_C snapshot remains cached.
+  // Verify thin-client-runtime fresh snapshot cache eviction via hasCachedScopeSnapshot(),
+  // while staleScopeSnapshotCache remains available for offline readonly fallback (#393).
+  assert.equal(runtimeMod.hasCachedScopeSnapshot(SCOPE_A), false, 'SCOPE_A fresh snapshot cache must be evicted');
+  assert.equal(runtimeMod.hasCachedScopeSnapshot(SCOPE_B), false, 'SCOPE_B fresh snapshot cache must be evicted');
+  assert.equal(runtimeMod.hasCachedScopeSnapshot(SCOPE_C), true, 'SCOPE_C fresh snapshot cache must NOT be evicted by [SCOPE_A, SCOPE_B]');
   serverOnline = false;
   const offlineA = await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_A, hostAdapter: makeCustomHostAdapter('custom.288') });
   const offlineC = await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_C, hostAdapter: makeCustomHostAdapter('custom.288') });
-  assert.deepEqual(offlineA.agentStates, {}, 'SCOPE_A snapshot must be evicted so offline fallback has empty agentStates');
+  assert.equal(offlineA.connectionState, 'control_offline');
+  assert.equal(offlineA.readonlySnapshot, true);
+  assert.equal(offlineA.agentStates['sub:ctrl']?.status, 'busy', 'SCOPE_A offline fallback must recover from staleScopeSnapshotCache');
   assert.equal(offlineC.agentStates['sub:ctrl']?.status, 'busy', 'SCOPE_C snapshot must NOT be evicted by [SCOPE_A, SCOPE_B]');
 
-  // All-malformed scopeKeys: ['malformed'] on thin-client-runtime falls back to global snapshot cache clear
+  // All-malformed scopeKeys: ['malformed'] on thin-client-runtime falls back to global fresh snapshot cache clear
   serverOnline = true;
   await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_A, hostAdapter: makeCustomHostAdapter('custom.288') });
   await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_C, hostAdapter: makeCustomHostAdapter('custom.288') });
   const genBeforeMalformed = rtClient.getCacheGeneration();
   emitSse('agent_liveness', { scopeKeys: ['malformed'] });
   await waitForCondition(() => rtClient.getCacheGeneration() > genBeforeMalformed);
+  assert.equal(runtimeMod.hasCachedScopeSnapshot(SCOPE_A), false, 'all-malformed scopeKeys must clear SCOPE_A fresh snapshot');
+  assert.equal(runtimeMod.hasCachedScopeSnapshot(SCOPE_C), false, 'all-malformed scopeKeys must clear SCOPE_C fresh snapshot');
   serverOnline = false;
   const offMalformedA = await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_A, hostAdapter: makeCustomHostAdapter('custom.288') });
   const offMalformedC = await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_C, hostAdapter: makeCustomHostAdapter('custom.288') });
-  assert.deepEqual(offMalformedA.agentStates, {}, 'all-malformed scopeKeys must clear SCOPE_A snapshot');
-  assert.deepEqual(offMalformedC.agentStates, {}, 'all-malformed scopeKeys must clear SCOPE_C snapshot');
+  assert.equal(offMalformedA.connectionState, 'control_offline');
+  assert.equal(offMalformedC.connectionState, 'control_offline');
+  assert.equal(offMalformedA.agentStates['sub:ctrl']?.status, 'idle', 'SCOPE_A offline fallback recovers from staleScopeSnapshotCache');
+  assert.equal(offMalformedC.agentStates['sub:ctrl']?.status, 'idle', 'SCOPE_C offline fallback recovers from staleScopeSnapshotCache');
 
   // Single-repo scope_updated without scopeKeys must NOT degrade to global clear
   serverOnline = true;
@@ -4833,10 +4842,14 @@ test('issue #288: agent_liveness helper normalizes scopeKeys, control-client inv
   const genBeforeScopeUpd = rtClient.getCacheGeneration();
   emitSse('scope_updated', { scopeKey: SCOPE_A });
   await waitForCondition(() => rtClient.getCacheGeneration() > genBeforeScopeUpd && bareStateCalls > 0);
+  assert.equal(runtimeMod.hasCachedScopeSnapshot(SCOPE_A), false, 'SCOPE_A fresh snapshot must be invalidated by scope_updated');
+  assert.equal(runtimeMod.hasCachedScopeSnapshot(SCOPE_B), true, 'single-repo scope_updated must NOT clear SCOPE_B fresh snapshot');
   serverOnline = false;
   const afterSingleScopeOffB = await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_B, hostAdapter: makeCustomHostAdapter('custom.288') });
   const afterSingleScopeOffA = await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_A, hostAdapter: makeCustomHostAdapter('custom.288') });
-  assert.deepEqual(afterSingleScopeOffA.agentStates, {}, 'SCOPE_A snapshot must be invalidated by scope_updated');
+  assert.equal(afterSingleScopeOffA.connectionState, 'control_offline');
+  assert.equal(afterSingleScopeOffA.readonlySnapshot, true);
+  assert.equal(afterSingleScopeOffA.agentStates['sub:ctrl']?.status, 'idle', 'SCOPE_A offline fallback recovers from staleScopeSnapshotCache');
   assert.equal(afterSingleScopeOffB.agentStates['sub:ctrl']?.status, 'idle', 'single-repo scope_updated must NOT clear SCOPE_B snapshot');
 });
 

@@ -365,6 +365,8 @@ export function buildClientUiState({
     activeScopeKey,
     ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
     scope: hasScope ? { scopeKey: String(scope.scopeKey || activeScopeKey || '') } : null,
+    scopeResyncing: Boolean(cs.scopeResyncing),
+    scopeError: String(cs.scopeError || ''),
     directoryHash: String(directory.directoryHash || cs.directoryHash || snapshot.directoryHash || ''),
     hostRuntimes,
     availableHostAdapters: listHostAdapters(),

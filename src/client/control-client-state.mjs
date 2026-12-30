@@ -715,6 +715,7 @@ export function buildClientSnapshotState({
     localNodeId: String(localNodeId || ''),
     activeScopeKey: String(activeScopeKey || ''),
     scopeKey: String(activeScopeKey || ''),
+    bareDirectoryLoaded: Boolean(directory?._bareLoaded),
     directoryHash: pubDir.directoryHash,
     directory: pubDir,
     config,
