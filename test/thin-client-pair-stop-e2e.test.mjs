@@ -944,6 +944,16 @@ test('AC-Neg-4 & lifecycle: startManagedSidecar, ui_check_health(startSidecar), 
     path.join(agDir, 'config.json')
   );
   const agDaemon = await startRealHostManagedDaemon(t, agDir);
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: false,
+      repos: [],
+      subscriptions: [],
+      controlClient: { discoveryMode: 'manual', manualUrl: TEST_UNREACHABLE_URL, expectedPubKeyFp: TEST_FP },
+    },
+    path.join(agDir, 'config.json')
+  );
   useDataDir(t, agDir);
   const agLifecycle = createManagedSidecarLifecycle({
     hostAdapter: getHostAdapter('antigravity'),
@@ -955,7 +965,7 @@ test('AC-Neg-4 & lifecycle: startManagedSidecar, ui_check_health(startSidecar), 
   assert.equal(isPidAlive(agDaemon.pid), true, 'non-panel-managed host must not stop host-managed Sidecar');
   assert.equal(sidecarPaused(agDir), false);
 
-  // stopOrphanedManagedSidecarOnThinClient stops an orphaned host-managed Sidecar when panelManagedSidecar === true.
+  // stopOrphanedManagedSidecarOnThinClient refuses standalone config and stops orphaned host-managed Sidecar only when Thin Client & panelManagedSidecar === true.
   const codexOrphanDir = makeTmpDir(t, 'gtd-s3-panel-orphan-');
   saveConfig(
     { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
@@ -969,6 +979,21 @@ test('AC-Neg-4 & lifecycle: startManagedSidecar, ui_check_health(startSidecar), 
   });
   assert.equal(codexOrphanLifecycle.panelManagedSidecar, true);
   assert.equal(typeof codexOrphanLifecycle.stopOrphanedManagedSidecarOnThinClient, 'function');
+  const standaloneSkipRes = await codexOrphanLifecycle.stopOrphanedManagedSidecarOnThinClient();
+  assert.equal(standaloneSkipRes?.stopped, false);
+  assert.equal(standaloneSkipRes?.reason, 'config_changed');
+  assert.equal(isPidAlive(codexOrphanDaemon.pid), true, 'standalone config must never be stopped by Thin Client orphan cleanup');
+
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: false,
+      repos: [],
+      subscriptions: [],
+      controlClient: { discoveryMode: 'manual', manualUrl: TEST_UNREACHABLE_URL, expectedPubKeyFp: TEST_FP },
+    },
+    path.join(codexOrphanDir, 'config.json')
+  );
   await codexOrphanLifecycle.stopOrphanedManagedSidecarOnThinClient();
   assert.equal(isPidAlive(codexOrphanDaemon.pid), false, 'panel-managed host must stop orphaned host-managed Sidecar');
   assert.equal(sidecarPaused(codexOrphanDir), false);
@@ -1793,4 +1818,453 @@ test('Judge-5c: delayed detachThinClient with real Sidecar replacement protects 
   assert.equal(res2.body?.localSidecarStop?.pid, trap.pid);
   assert.equal(isPidAlive(trap.pid), true);
   assert.deepEqual(trap.readSignals(), []);
+});
+
+function writePauseAfterConnectPreload(dir, { markerPath, signalLogPath }) {
+  const preloadPath = path.join(dir, 'pause-after-connect.mjs');
+  const mcpModUrl = import.meta.resolve('@modelcontextprotocol/sdk/server/mcp.js');
+  fs.writeFileSync(
+    preloadPath,
+    [
+      `import fs from 'node:fs';`,
+      `import { McpServer } from ${JSON.stringify(mcpModUrl)};`,
+      `const isDaemon = process.argv.some((a) => String(a || '').includes('daemon.mjs'));`,
+      `if (!isDaemon) {`,
+      `  const markerPath = ${JSON.stringify(markerPath)};`,
+      `  const signalLogPath = ${JSON.stringify(signalLogPath)};`,
+      `  const origKill = process.kill.bind(process);`,
+      `  process.kill = (pid, sig = 'SIGTERM') => {`,
+      `    if (Number(pid) !== process.pid && sig !== 0 && sig !== '0') {`,
+      `      fs.appendFileSync(signalLogPath, JSON.stringify({ pid: Number(pid), sig: String(sig) }) + '\\n');`,
+      `    }`,
+      `    return origKill(pid, sig);`,
+      `  };`,
+      `  let pausedOnce = false;`,
+      `  const origConnect = McpServer.prototype.connect;`,
+      `  McpServer.prototype.connect = async function (...connectArgs) {`,
+      `    const res = await origConnect.apply(this, connectArgs);`,
+      `    if (!pausedOnce) {`,
+      `      pausedOnce = true;`,
+      `      fs.writeFileSync(markerPath, String(process.pid));`,
+      `      origKill(process.pid, 'SIGSTOP');`,
+      `    }`,
+      `    return res;`,
+      `  };`,
+      `}`,
+    ].join('\n'),
+    'utf8'
+  );
+  return preloadPath;
+}
+
+function readLoggedKillSignals(signalLogPath) {
+  if (!fs.existsSync(signalLogPath)) return [];
+  return fs
+    .readFileSync(signalLogPath, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+test('Judge-6a: Thin Client boot cleanup pausing right after McpServer.connect keeps B standalone Sidecar PID/lock/heartbeat alive (0 signals) + normal-order control', async (t) => {
+  const center = await createCenterServer(t, { repos: [] });
+
+  // 6a-1: Concurrent race — A reads Thin Client bootCfg, pauses right after McpServer.connect;
+  // B self-revokes and enables dispatch -> pidB starts; A resumes and must send 0 signals to pidB.
+  const dataDir = makeTmpDir(t, 'gtd-s3-j6a-race-');
+  const cfgPath = path.join(dataDir, 'config.json');
+  const lockPath = path.join(dataDir, 'sidecar.lock');
+  const markerPath = path.join(dataDir, 'mcp-a-connect-paused.txt');
+  const signalLogPath = path.join(dataDir, 'mcp-a-signals.jsonl');
+  saveConfig(
+    { version: 1, dispatchEnabled: false, pollIntervalSec: 300, repos: [], subscriptions: [] },
+    cfgPath
+  );
+
+  const mcpB = startMcpStdioClient(t, {
+    dataDir,
+    hostId: 'codex',
+    extraEnv: { GTD_NO_SIDECAR_AUTOSTART: '0' },
+  });
+  await mcpB.init();
+  const voucher = await center.createPairingCode();
+  const pairB = parseToolPayload(
+    await mcpB.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_control_pair_accept', params: { pairingCode: voucher.pairingCode } },
+    })
+  );
+  assert.equal(pairB.body?.ok, true, pairB.text);
+  assert.equal(fs.existsSync(lockPath), false, 'initial Thin Client state must have no sidecar.lock');
+
+  const preloadPath = writePauseAfterConnectPreload(dataDir, { markerPath, signalLogPath });
+  const baseNodeOpts = process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : '';
+  const mcpA = startMcpStdioClient(t, {
+    dataDir,
+    hostId: 'codex',
+    extraEnv: {
+      GTD_NO_SIDECAR_AUTOSTART: '0',
+      NODE_OPTIONS: `${baseNodeOpts}--import ${pathToFileURL(preloadPath).href}`,
+    },
+  });
+  onCleanup(t, () => {
+    try {
+      process.kill(mcpA.pid, 'SIGCONT');
+    } catch (err) {
+      if (err?.code !== 'ESRCH') throw err;
+    }
+  });
+
+  await waitFor(() => fs.existsSync(markerPath), {
+    timeoutMs: 8000,
+    message: 'Window A must pause right after McpServer.connect completes',
+  });
+  assert.equal(fs.existsSync(lockPath), false, 'still no sidecar.lock while A is paused');
+
+  const revB = parseToolPayload(
+    await mcpB.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_control_self_revoke', params: {} },
+    })
+  );
+  assert.equal(revB.body?.ok, true, revB.text);
+  const saveB = parseToolPayload(
+    await mcpB.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_save_config', params: { dispatchEnabled: true } },
+    })
+  );
+  assert.notEqual(saveB.raw?.isError, true, saveB.text);
+
+  const pidB = await waitFor(
+    () => {
+      if (!fs.existsSync(lockPath)) return 0;
+      const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      const hb = readHeartbeat(dataDir);
+      return Number(meta?.pid) > 0 &&
+        isPidAlive(meta.pid) &&
+        hb?.running === true &&
+        Number(hb?.pid) === Number(meta.pid) &&
+        Number(hb?.lastTickAt || 0) > 0
+        ? Number(meta.pid)
+        : 0;
+    },
+    { timeoutMs: 8000, message: 'Window B must start standalone Sidecar pidB with live heartbeat' }
+  );
+
+  // Resume Window A and complete initialize.
+  process.kill(mcpA.pid, 'SIGCONT');
+  await mcpA.init();
+  await sleep(600);
+
+  assert.equal(isPidAlive(pidB), true, 'Window B Sidecar pidB must stay alive after Window A resumes');
+  const lockAfter = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  assert.equal(Number(lockAfter?.pid), pidB, 'sidecar.lock must continue pointing to pidB');
+  const hbAfter = readHeartbeat(dataDir);
+  assert.equal(hbAfter?.running, true);
+  assert.equal(Number(hbAfter?.pid), pidB);
+  const cfgAfter = loadConfig(cfgPath);
+  assert.equal(cfgAfter.dispatchEnabled, true);
+  assert.equal(cfgAfter.controlClient?.manualUrl, '');
+  const signalsToB = readLoggedKillSignals(signalLogPath).filter((s) => s.pid === pidB);
+  assert.deepEqual(signalsToB, [], 'Window A must send 0 signals to Window B Sidecar pidB');
+
+  process.kill(mcpA.pid, 'SIGTERM');
+  await waitFor(() => !isPidAlive(mcpA.pid), { timeoutMs: 4000, message: 'Window A must exit on SIGTERM' });
+  await sleep(300);
+  assert.equal(isPidAlive(pidB), true, 'closing A while B stays open keeps pidB alive');
+  await mcpB.close();
+  await waitFor(() => !isPidAlive(pidB), { timeoutMs: 6000, message: 'closing last owner B stops pidB' });
+
+  // 6a-2: Normal-order control — A completes initialize before B revokes & enables dispatch.
+  const ctrlDir = makeTmpDir(t, 'gtd-s3-j6a-ctrl-');
+  const ctrlCfgPath = path.join(ctrlDir, 'config.json');
+  const ctrlLockPath = path.join(ctrlDir, 'sidecar.lock');
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: false,
+      pollIntervalSec: 300,
+      repos: [],
+      subscriptions: [],
+      controlClient: { discoveryMode: 'manual', manualUrl: center.srv.url, expectedPubKeyFp: center.center.pubKeyFp },
+    },
+    ctrlCfgPath
+  );
+  const ctrlMcpA = startMcpStdioClient(t, {
+    dataDir: ctrlDir,
+    hostId: 'codex',
+    extraEnv: { GTD_NO_SIDECAR_AUTOSTART: '0' },
+  });
+  const ctrlMcpB = startMcpStdioClient(t, {
+    dataDir: ctrlDir,
+    hostId: 'codex',
+    extraEnv: { GTD_NO_SIDECAR_AUTOSTART: '0' },
+  });
+  await ctrlMcpA.init();
+  await ctrlMcpB.init();
+  const ctrlRev = parseToolPayload(
+    await ctrlMcpB.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_control_self_revoke', params: {} },
+    })
+  );
+  assert.equal(ctrlRev.body?.ok, true, ctrlRev.text);
+  await ctrlMcpB.rpc('tools/call', {
+    name: 'ui_action',
+    arguments: { action: 'ui_save_config', params: { dispatchEnabled: true } },
+  });
+  const ctrlPidB = await waitFor(
+    () => {
+      if (!fs.existsSync(ctrlLockPath)) return 0;
+      const meta = JSON.parse(fs.readFileSync(ctrlLockPath, 'utf8'));
+      const hb = readHeartbeat(ctrlDir);
+      return Number(meta?.pid) > 0 &&
+        isPidAlive(meta.pid) &&
+        hb?.running === true &&
+        Number(hb?.pid) === Number(meta.pid) &&
+        Number(hb?.lastTickAt || 0) > 0
+        ? Number(meta.pid)
+        : 0;
+    },
+    { timeoutMs: 8000, message: 'normal-order control Sidecar did not start' }
+  );
+  await sleep(400);
+  assert.equal(isPidAlive(ctrlPidB), true);
+  assert.equal(Number(JSON.parse(fs.readFileSync(ctrlLockPath, 'utf8')).pid), ctrlPidB);
+  assert.equal(readHeartbeat(ctrlDir)?.running, true);
+  await ctrlMcpA.close();
+  await ctrlMcpB.close();
+});
+
+test('Judge-6b: Thin Client boot cleanup protects replacement PID (even on same-center re-pair) and pairing changes during McpServer.connect', async (t) => {
+  const center1 = await createCenterServer(t, { repos: [] });
+  const center2 = await createCenterServer(t, { repos: [], clusterId: 'cluster-slice3-other' });
+
+  // 6b-1: Initial orphaned host-managed daemonA exists at boot; during McpServer.connect, daemonA exits,
+  // replacement daemonB starts, and config is re-paired to SAME Center 1 -> expectedInstance prevents A from signaling daemonB.
+  const replaceDir = makeTmpDir(t, 'gtd-s3-j6b-replace-');
+  const replaceCfgPath = path.join(replaceDir, 'config.json');
+  const replaceMarker = path.join(replaceDir, 'mcp-a-replace-paused.txt');
+  const replaceSignalLog = path.join(replaceDir, 'mcp-a-replace-signals.jsonl');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
+    replaceCfgPath
+  );
+  const daemonA = await startRealHostManagedDaemon(t, replaceDir);
+  const center1ThinCfg = {
+    version: 1,
+    dispatchEnabled: false,
+    pollIntervalSec: 300,
+    repos: [],
+    subscriptions: [],
+    controlClient: { discoveryMode: 'manual', manualUrl: center1.srv.url, expectedPubKeyFp: center1.center.pubKeyFp },
+  };
+  saveConfig(center1ThinCfg, replaceCfgPath);
+
+  const preloadReplace = writePauseAfterConnectPreload(replaceDir, {
+    markerPath: replaceMarker,
+    signalLogPath: replaceSignalLog,
+  });
+  const baseNodeOpts = process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : '';
+  const mcpReplace = startMcpStdioClient(t, {
+    dataDir: replaceDir,
+    hostId: 'codex',
+    extraEnv: {
+      GTD_NO_SIDECAR_AUTOSTART: '0',
+      NODE_OPTIONS: `${baseNodeOpts}--import ${pathToFileURL(preloadReplace).href}`,
+    },
+  });
+  onCleanup(t, () => {
+    try {
+      process.kill(mcpReplace.pid, 'SIGCONT');
+    } catch (err) {
+      if (err?.code !== 'ESRCH') throw err;
+    }
+  });
+  await waitFor(() => fs.existsSync(replaceMarker), {
+    timeoutMs: 8000,
+    message: 'mcpReplace must pause right after McpServer.connect',
+  });
+
+  await waitFor(() => !isPidAlive(daemonA.pid) && !fs.existsSync(daemonA.lockPath), {
+    timeoutMs: 6000,
+    message: 'daemonA must exit via thin_client_mode before daemonB starts',
+  });
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: true,
+      pollIntervalSec: 300,
+      repos: [],
+      subscriptions: [],
+      controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '' },
+    },
+    replaceCfgPath
+  );
+  const daemonB = await startRealHostManagedDaemon(t, replaceDir);
+  // Re-apply Center 1 pairing so config ownership still matches Center 1, testing expectedInstance pinning.
+  saveConfig(center1ThinCfg, replaceCfgPath);
+
+  process.kill(mcpReplace.pid, 'SIGCONT');
+  await mcpReplace.init();
+  await sleep(400);
+  const replaceSignals = readLoggedKillSignals(replaceSignalLog);
+  assert.deepEqual(
+    replaceSignals.filter((s) => s.pid === daemonB.pid),
+    [],
+    'replacement daemonB must receive 0 signals from Window A boot cleanup even on same-center re-pair'
+  );
+  await mcpReplace.close();
+
+  // 6b-2: Pairing changes to Center 2 during McpServer.connect while old orphaned daemonC is still alive ->
+  // ownsThinClientPairing detects Center 2 !== Center 1 and sends 0 signals.
+  const rebindDir = makeTmpDir(t, 'gtd-s3-j6b-rebind-');
+  const rebindCfgPath = path.join(rebindDir, 'config.json');
+  const rebindMarker = path.join(rebindDir, 'mcp-a-rebind-paused.txt');
+  const rebindSignalLog = path.join(rebindDir, 'mcp-a-rebind-signals.jsonl');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
+    rebindCfgPath
+  );
+  const daemonC = await startRealHostManagedDaemon(t, rebindDir);
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: false,
+      pollIntervalSec: 300,
+      repos: [],
+      subscriptions: [],
+      controlClient: { discoveryMode: 'manual', manualUrl: center1.srv.url, expectedPubKeyFp: center1.center.pubKeyFp },
+    },
+    rebindCfgPath
+  );
+  const preloadRebind = writePauseAfterConnectPreload(rebindDir, {
+    markerPath: rebindMarker,
+    signalLogPath: rebindSignalLog,
+  });
+  const mcpRebind = startMcpStdioClient(t, {
+    dataDir: rebindDir,
+    hostId: 'codex',
+    extraEnv: {
+      GTD_NO_SIDECAR_AUTOSTART: '0',
+      NODE_OPTIONS: `${baseNodeOpts}--import ${pathToFileURL(preloadRebind).href}`,
+    },
+  });
+  onCleanup(t, () => {
+    try {
+      process.kill(mcpRebind.pid, 'SIGCONT');
+    } catch (err) {
+      if (err?.code !== 'ESRCH') throw err;
+    }
+  });
+  await waitFor(() => fs.existsSync(rebindMarker), {
+    timeoutMs: 8000,
+    message: 'mcpRebind must pause right after McpServer.connect',
+  });
+
+  // Switch pairing from Center 1 to Center 2 before Window A resumes.
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: false,
+      pollIntervalSec: 300,
+      repos: [],
+      subscriptions: [],
+      controlClient: { discoveryMode: 'manual', manualUrl: center2.srv.url, expectedPubKeyFp: center2.center.pubKeyFp },
+    },
+    rebindCfgPath
+  );
+
+  process.kill(mcpRebind.pid, 'SIGCONT');
+  await mcpRebind.init();
+  await sleep(400);
+  const rebindSignals = readLoggedKillSignals(rebindSignalLog);
+  assert.deepEqual(
+    rebindSignals.filter((s) => s.pid === daemonC.pid),
+    [],
+    'stale boot cleanup for Center 1 must send 0 signals when pairing changed to Center 2'
+  );
+  await mcpRebind.close();
+});
+
+test('Judge-6c: stopOrphanedManagedSidecarOnThinClient re-verifies config ownership before SIGKILL escalation', async (t) => {
+  const dir = makeTmpDir(t, 'gtd-s3-j6c-sigkill-');
+  const cfgPath = path.join(dir, 'config.json');
+  const sigtermMarker = path.join(dir, 'sigterm-seen.txt');
+  const sigkillLog = path.join(dir, 'sigkill-guard.txt');
+  const preloadPath = path.join(dir, 'ignore-sigterm-once.mjs');
+  fs.writeFileSync(
+    preloadPath,
+    [
+      `import fs from 'node:fs';`,
+      `const marker = ${JSON.stringify(sigtermMarker)};`,
+      `const origOn = process.on.bind(process);`,
+      `process.on = (ev, handler) => {`,
+      `  if (ev === 'SIGTERM') {`,
+      `    return origOn(ev, () => {`,
+      `      fs.writeFileSync(marker, String(Date.now()));`,
+      `    });`,
+      `  }`,
+      `  return origOn(ev, handler);`,
+      `};`,
+    ].join('\n'),
+    'utf8'
+  );
+  saveConfig({ version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] }, cfgPath);
+  const slowDaemon = await startRealHostManagedDaemon(t, dir, { nodeArgs: ['--import', preloadPath] });
+
+  const thinCfg = {
+    version: 1,
+    dispatchEnabled: false,
+    pollIntervalSec: 300,
+    repos: [],
+    subscriptions: [],
+    controlClient: { discoveryMode: 'manual', manualUrl: TEST_UNREACHABLE_URL, expectedPubKeyFp: TEST_FP },
+  };
+  saveConfig(thinCfg, cfgPath);
+
+  useDataDir(t, dir);
+  const lifecycle = createManagedSidecarLifecycle({
+    hostAdapter: getHostAdapter('codex'),
+    pluginRoot: WORKTREE_ROOT,
+  });
+  const preSnapshot = lifecycle.captureThinClientBootSnapshot();
+  assert.equal(preSnapshot?.verifiedInstance?.pid, slowDaemon.pid);
+
+  const stopPromise = lifecycle.stopOrphanedManagedSidecarOnThinClient({
+    expectedPairing: thinCfg.controlClient,
+    preSnapshot,
+    timeoutMs: 600,
+  });
+
+  await waitFor(() => fs.existsSync(sigtermMarker), {
+    timeoutMs: 4000,
+    message: 'slowDaemon must receive initial SIGTERM',
+  });
+
+  // Switch config back to standalone BEFORE SIGKILL escalation fires.
+  await withConfigLock(
+    async () => {
+      saveConfig(
+        {
+          version: 1,
+          dispatchEnabled: true,
+          pollIntervalSec: 300,
+          repos: [],
+          subscriptions: [],
+          controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '' },
+        },
+        cfgPath
+      );
+      fs.writeFileSync(sigkillLog, 'switched');
+    },
+    { configPath: cfgPath, timeoutMs: 4000 }
+  );
+
+  const stopRes = await stopPromise;
+  assert.equal(stopRes?.stopped, false);
+  assert.equal(stopRes?.reason, 'config_changed', `SIGKILL escalation must abort when config switched back to standalone: ${JSON.stringify(stopRes)}`);
+  assert.equal(isPidAlive(slowDaemon.pid), true, 'slowDaemon must NOT receive SIGKILL after config changed to standalone');
 });

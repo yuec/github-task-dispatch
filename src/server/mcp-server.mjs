@@ -785,14 +785,14 @@ process.on('exit', () => {
 
 const bootCfg = loadConfig();
 const bootThinClient = isThinClientConfig(bootCfg);
-if (!bootThinClient) {
-  await sidecarLifecycle.prepareManagedSidecarLifecycle();
-}
+const bootThinClientSnapshot = bootThinClient ? sidecarLifecycle.captureThinClientBootSnapshot() : null;
+if (!bootThinClient) await sidecarLifecycle.prepareManagedSidecarLifecycle();
 const transport = new StdioServerTransport();
 await server.connect(transport);
 if (bootThinClient) {
-  void sidecarLifecycle.stopOrphanedManagedSidecarOnThinClient();
-  void resolveThinClientState(bootCfg, { hostAdapter }).catch(() => {});
-} else {
-  sidecarLifecycle.resumeAfterConnect();
-}
+  const postConnectCfg = loadConfig();
+  if (isThinClientConfig(postConnectCfg)) {
+    void sidecarLifecycle.stopOrphanedManagedSidecarOnThinClient({ expectedPairing: bootCfg.controlClient, preSnapshot: bootThinClientSnapshot });
+    void resolveThinClientState(postConnectCfg, { hostAdapter }).catch(() => {});
+  } else sidecarLifecycle.ensureStandaloneLifecycleActive();
+} else sidecarLifecycle.resumeAfterConnect();

@@ -15,6 +15,10 @@ import {
 } from '../shared/hosts/index.mjs';
 import { getSidecarHealth } from '../shared/operations.mjs';
 import { getDataDir } from '../shared/paths.mjs';
+import {
+  capturePreThinClientSidecarSnapshot,
+  stopPreThinClientSidecarSafely,
+} from './thin-client-sidecar-stop.mjs';
 
 export function createManagedSidecarLifecycle({ hostAdapter, pluginRoot }) {
   const panelManagedSidecar =
@@ -84,18 +88,30 @@ export function createManagedSidecarLifecycle({ hostAdapter, pluginRoot }) {
     sidecarWatch.resetBackoff();
   }
 
-  async function stopOrphanedManagedSidecarOnThinClient() {
-    if (!panelManagedSidecar) return;
+  function captureThinClientBootSnapshot() {
+    if (!panelManagedSidecar) return null;
+    return capturePreThinClientSidecarSnapshot(sidecarLifecycleDataDir);
+  }
+
+  async function stopOrphanedManagedSidecarOnThinClient({
+    expectedPairing = null,
+    preSnapshot = null,
+    timeoutMs = undefined,
+  } = {}) {
+    if (!panelManagedSidecar) return { attempted: false, stopped: false, reason: 'unsupported_host' };
     try {
-      await stopManagedSidecarWithWait({
+      return await stopPreThinClientSidecarSafely({
         dataDir: sidecarLifecycleDataDir,
-        skipModes: ['standalone-control'],
+        expectedPairing,
+        preSnapshot,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       });
     } catch (err) {
       console.error(
         `[${hostAdapter.id}-sidecar] failed stopping orphaned Sidecar in Thin Client mode:`,
         err?.message || err
       );
+      return { attempted: true, stopped: false, reason: String(err?.code || 'stop_failed') };
     }
   }
 
@@ -136,6 +152,7 @@ export function createManagedSidecarLifecycle({ hostAdapter, pluginRoot }) {
     sidecarWatch,
     startManagedSidecar,
     prepareManagedSidecarLifecycle,
+    captureThinClientBootSnapshot,
     stopOrphanedManagedSidecarOnThinClient,
     releaseManagedSidecarLifecycle,
     resumeAfterConnect,
