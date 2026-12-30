@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   canonicalizePath,
+  isPathInCodexCache,
   isTrustedCodexCacheDaemonScript,
   resolveDefaultExpectedSidecarScripts,
 } from './sidecar-expected-scripts.mjs';
@@ -330,17 +331,16 @@ export function isExpectedSidecarScriptPath(
   if (!Array.isArray(targets) || (targets.length === 0 && !useDefaultWhitelist)) return false;
   const normalizedCandidate = normalizeScriptPathForComparison(raw, { platform, processCwd });
   if (!normalizedCandidate) return false;
+  if (useDefaultWhitelist && platform !== 'win32') {
+    if (isPathInCodexCache(raw) || isPathInCodexCache(normalizedCandidate)) {
+      return isPlatformAbsolute(raw, platform) && isTrustedCodexCacheDaemonScript(raw);
+    }
+  }
   for (const target of targets) {
     const normalizedTarget = normalizeScriptPathForComparison(target, { platform });
     if (normalizedTarget && normalizedCandidate === normalizedTarget) {
       return true;
     }
-  }
-  if (useDefaultWhitelist && platform !== 'win32') {
-    if (!isPlatformAbsolute(raw, platform)) {
-      return false;
-    }
-    return isTrustedCodexCacheDaemonScript(raw);
   }
   return false;
 }

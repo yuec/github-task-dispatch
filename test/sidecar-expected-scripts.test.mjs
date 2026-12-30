@@ -1152,3 +1152,215 @@ test('stopManagedSidecarWithWait handles lock deletion, lock takeover, escalatio
     });
   }
 });
+
+test('codex cache rules apply across normal install and cache-copy loaders for both sidecar and control daemons', async (t) => {
+  const tmpHome = makeTmpDir(t, 'gtd-loader-matrix-home-');
+  const evilCodexHome = makeTmpDir(t, 'gtd-loader-matrix-evil-home-');
+  const evilOutsideDir = makeTmpDir(t, 'gtd-loader-matrix-evil-out-');
+  const evilOutsideDaemon = touchFile(path.join(evilOutsideDir, 'daemon.mjs'));
+
+  const copyInspectStack = (targetRoot, { symlinkToEvil = false } = {}) => {
+    const hostsDir = path.join(targetRoot, 'src/shared/hosts');
+    fs.mkdirSync(hostsDir, { recursive: true });
+    for (const file of [
+      'sidecar-expected-scripts.mjs',
+      'sidecar-process-inspect.mjs',
+      'sidecar-launcher.mjs',
+    ]) {
+      fs.copyFileSync(
+        path.join(WORKTREE_ROOT, 'src/shared/hosts', file),
+        path.join(hostsDir, file)
+      );
+    }
+    for (const kind of ['sidecar', 'control']) {
+      const daemonPath = path.join(targetRoot, 'src', kind, 'daemon.mjs');
+      fs.mkdirSync(path.dirname(daemonPath), { recursive: true });
+      if (symlinkToEvil) {
+        fs.symlinkSync(evilOutsideDaemon, daemonPath);
+      } else {
+        touchFile(daemonPath);
+      }
+    }
+    return hostsDir;
+  };
+
+  const installRoot = path.join(tmpHome, '.github-task-dispatch/installs/codex');
+  const cacheRootReal = path.join(tmpHome, '.codex/plugins/cache/gtd-local/github-task-dispatch/1.0.0');
+  const cacheRootSymlink = path.join(tmpHome, '.codex/plugins/cache/gtd-local/github-task-dispatch/1.0.1');
+  fs.mkdirSync(path.join(tmpHome, '.codex/plugins/cache/nested'), { recursive: true });
+
+  const installHostsDir = copyInspectStack(installRoot, { symlinkToEvil: false });
+  const cacheRealHostsDir = copyInspectStack(cacheRootReal, { symlinkToEvil: false });
+  const cacheSymHostsDir = copyInspectStack(cacheRootSymlink, { symlinkToEvil: true });
+  const explicitScript = touchFile(path.join(makeTmpDir(t, 'gtd-loader-explicit-'), 'daemon.mjs'));
+
+  const dataDir = makeTmpDir(t, 'gtd-loader-matrix-data-');
+  const resolvedDataDir = path.resolve(dataDir);
+  const startedAt = Date.now();
+  const fakePid = process.pid + 100301;
+  fs.writeFileSync(
+    path.join(resolvedDataDir, 'sidecar.lock'),
+    JSON.stringify({ pid: fakePid, dataDir: resolvedDataDir, startedAt, mode: 'host-managed' })
+  );
+
+  const probeScript = `
+    const { pathToFileURL } = await import('node:url');
+    const path = (await import('node:path')).default;
+    const p = JSON.parse(process.env.PROBE_PAYLOAD);
+    const lstart = new Date(p.startedAt).toUTCString();
+    const makePs = (scriptPath) => (_bin, args) => {
+      if (args.includes('command=') && !args.includes('eww')) {
+        return process.execPath + ' ' + scriptPath + ' --data-dir ' + p.dataDir;
+      }
+      if (args.includes('lstart=')) return lstart;
+      if (args.includes('ppid=')) return '1';
+      return '';
+    };
+    const loadPair = async (hostsDir) => {
+      const inspectMod = await import(pathToFileURL(path.join(hostsDir, 'sidecar-process-inspect.mjs')).href);
+      const launcherMod = await import(pathToFileURL(path.join(hostsDir, 'sidecar-launcher.mjs')).href);
+      return { inspectMod, launcherMod };
+    };
+    const evalCase = async (hostsDir, scriptPath, { processCwd = '', expectedScripts = null } = {}) => {
+      const { inspectMod, launcherMod } = await loadPair(hostsDir);
+      const signals = [];
+      const match = inspectMod.isExpectedSidecarScriptPath(scriptPath, expectedScripts, {
+        platform: 'darwin',
+        processCwd,
+      });
+      const inspectRes = inspectMod.inspectManagedSidecarProcess(p.pid, {
+        dataDir: p.dataDir,
+        platform: 'darwin',
+        expectedScripts,
+        processCwd,
+        execFileSyncFn: makePs(scriptPath),
+      });
+      const stopRes = launcherMod.stopManagedSidecar({
+        dataDir: p.dataDir,
+        killFn: (pid, sig) => signals.push({ pid, sig }),
+        isPidAliveFn: () => true,
+        inspectProcessFn: (pid, opts) =>
+          inspectMod.inspectManagedSidecarProcess(pid, {
+            ...opts,
+            platform: 'darwin',
+            expectedScripts,
+            processCwd,
+            execFileSyncFn: makePs(scriptPath),
+          }),
+      });
+      return { match, inspectRes, stopRes, signals };
+    };
+
+    const results = { cases: [], controls: {} };
+    for (const kind of ['sidecar', 'control']) {
+      const validCache = path.join(p.cacheRootReal, 'src', kind, 'daemon.mjs');
+      const innerTrav = path.join(p.cacheRootReal, 'src', kind) + '/../' + kind + '/daemon.mjs';
+      const outerTrav = p.tmpHome + '/.codex/plugins/cache/nested/../gtd-local/github-task-dispatch/1.0.0/src/' + kind + '/daemon.mjs';
+      const symlinkCache = path.join(p.cacheRootSymlink, 'src', kind, 'daemon.mjs');
+
+      for (const [loaderLabel, hostsDir] of [
+        ['install', p.installHostsDir],
+        ['cacheReal', p.cacheRealHostsDir],
+      ]) {
+        results.cases.push({
+          label: loaderLabel + ':' + kind + ':valid',
+          expectPass: true,
+          ...(await evalCase(hostsDir, validCache)),
+        });
+        results.cases.push({
+          label: loaderLabel + ':' + kind + ':innerTrav',
+          expectPass: false,
+          ...(await evalCase(hostsDir, innerTrav)),
+        });
+        results.cases.push({
+          label: loaderLabel + ':' + kind + ':outerTrav',
+          expectPass: false,
+          ...(await evalCase(hostsDir, outerTrav)),
+        });
+      }
+
+      for (const [loaderLabel, hostsDir] of [
+        ['install', p.installHostsDir],
+        ['cacheSym', p.cacheSymHostsDir],
+      ]) {
+        results.cases.push({
+          label: loaderLabel + ':' + kind + ':symlinkEscape',
+          expectPass: false,
+          ...(await evalCase(hostsDir, symlinkCache)),
+        });
+      }
+
+      results.cases.push({
+        label: 'install:' + kind + ':normalAbs',
+        expectPass: true,
+        ...(await evalCase(p.installHostsDir, path.join(p.installRoot, 'src', kind, 'daemon.mjs'))),
+      });
+      results.cases.push({
+        label: 'install:' + kind + ':normalRel',
+        expectPass: true,
+        ...(await evalCase(p.installHostsDir, path.join('src', kind, 'daemon.mjs'), {
+          processCwd: p.installRoot,
+        })),
+      });
+    }
+
+    results.cases.push({
+      label: 'cacheSym:outsideTargetDirect',
+      expectPass: false,
+      ...(await evalCase(p.cacheSymHostsDir, p.evilOutsideDaemon)),
+    });
+    results.controls.explicitMatchesOwn = await evalCase(p.cacheRealHostsDir, p.explicitScript, {
+      expectedScripts: [p.explicitScript],
+    });
+    results.controls.explicitRejectsCache = await evalCase(
+      p.cacheRealHostsDir,
+      path.join(p.cacheRootReal, 'src/sidecar/daemon.mjs'),
+      { expectedScripts: [p.explicitScript] }
+    );
+    console.log(JSON.stringify(results));
+  `;
+
+  const out = runProbeWithHome({
+    homeDir: tmpHome,
+    codexHome: evilCodexHome,
+    payload: {
+      tmpHome,
+      pid: fakePid,
+      dataDir: resolvedDataDir,
+      startedAt,
+      installRoot,
+      cacheRootReal,
+      cacheRootSymlink,
+      installHostsDir,
+      cacheRealHostsDir,
+      cacheSymHostsDir,
+      evilOutsideDaemon,
+      explicitScript,
+    },
+    script: probeScript,
+  });
+
+  for (const item of out.cases) {
+    if (item.expectPass) {
+      assert.equal(item.match, true, `${item.label}: match must be true`);
+      assert.equal(item.inspectRes.verified, true, `${item.label}: inspect must pass`);
+      assert.equal(item.stopRes.stopped, true, `${item.label}: stop must succeed`);
+      assert.deepEqual(item.signals, [{ pid: fakePid, sig: 'SIGTERM' }], `${item.label}: must send SIGTERM`);
+    } else {
+      assert.equal(item.match, false, `${item.label}: match must be false`);
+      assert.equal(item.inspectRes.verified, false, `${item.label}: inspect must reject`);
+      assert.equal(item.inspectRes.reason, 'not_sidecar_process', `${item.label}: inspect reason`);
+      assert.equal(item.stopRes.stopped, false, `${item.label}: stop must not stop`);
+      assert.equal(item.stopRes.reason, 'not_sidecar_process', `${item.label}: stop reason`);
+      assert.deepEqual(item.signals, [], `${item.label}: signal log must be empty`);
+    }
+  }
+
+  assert.equal(out.controls.explicitMatchesOwn.match, true);
+  assert.equal(out.controls.explicitMatchesOwn.inspectRes.verified, true);
+  assert.equal(out.controls.explicitMatchesOwn.stopRes.stopped, true);
+  assert.equal(out.controls.explicitRejectsCache.match, false);
+  assert.equal(out.controls.explicitRejectsCache.inspectRes.reason, 'not_sidecar_process');
+  assert.equal(out.controls.explicitRejectsCache.stopRes.stopped, false);
+  assert.deepEqual(out.controls.explicitRejectsCache.signals, []);
+});

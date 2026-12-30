@@ -35,11 +35,15 @@ export function canonicalizePath(targetPath) {
   }
 }
 
-function resolveCodexCacheRoot(codexCacheRoot) {
+function resolveRawCodexCacheRoot(codexCacheRoot) {
   if (typeof codexCacheRoot === 'string' && codexCacheRoot.trim()) {
-    return canonicalizePath(codexCacheRoot.trim());
+    return path.resolve(codexCacheRoot.trim());
   }
-  return canonicalizePath(path.join(os.homedir(), '.codex', 'plugins', 'cache'));
+  return path.resolve(path.join(os.homedir(), '.codex', 'plugins', 'cache'));
+}
+
+function resolveCodexCacheRoot(codexCacheRoot) {
+  return canonicalizePath(resolveRawCodexCacheRoot(codexCacheRoot));
 }
 
 function isValidCacheSegment(value) {
@@ -51,12 +55,36 @@ function isValidCacheSegment(value) {
 }
 
 /**
+ * Return true when targetPath lexically or canonically touches the Codex plugin cache root.
+ */
+export function isPathInCodexCache(targetPath, { codexCacheRoot } = {}) {
+  if (typeof targetPath !== 'string' || !targetPath.trim()) return false;
+  const raw = targetPath.trim();
+  if (raw.includes('\0') || !path.isAbsolute(raw)) return false;
+  const rawCacheRoot = resolveRawCodexCacheRoot(codexCacheRoot);
+  const canonicalCacheRoot = canonicalizePath(rawCacheRoot);
+  const rawPrefix = rawCacheRoot.endsWith(path.sep) ? rawCacheRoot : `${rawCacheRoot}${path.sep}`;
+  const canonicalPrefix = canonicalCacheRoot.endsWith(path.sep)
+    ? canonicalCacheRoot
+    : `${canonicalCacheRoot}${path.sep}`;
+  const resolved = path.resolve(raw);
+  const canonical = canonicalizePath(resolved);
+  return (
+    raw.startsWith(rawPrefix) ||
+    raw.startsWith(canonicalPrefix) ||
+    resolved.startsWith(rawPrefix) ||
+    resolved.startsWith(canonicalPrefix) ||
+    canonical.startsWith(canonicalPrefix)
+  );
+}
+
+/**
  * Return canonicalized base sidecar and control daemon entrypoint paths.
  */
 export function resolveDefaultExpectedSidecarScripts({
   baseSidecarScript = DEFAULT_SIDECAR_DAEMON_SCRIPT,
   baseControlScript = DEFAULT_CONTROL_DAEMON_SCRIPT,
-  codexCacheRoot: _codexCacheRoot,
+  codexCacheRoot,
 } = {}) {
   const sidecar =
     typeof baseSidecarScript === 'string' && baseSidecarScript.trim()
@@ -66,7 +94,17 @@ export function resolveDefaultExpectedSidecarScripts({
     typeof baseControlScript === 'string' && baseControlScript.trim()
       ? baseControlScript.trim()
       : DEFAULT_CONTROL_DAEMON_SCRIPT;
-  return [...new Set([canonicalizePath(sidecar), canonicalizePath(control)])];
+  const resolved = [];
+  for (const scriptPath of [sidecar, control]) {
+    if (isPathInCodexCache(scriptPath, { codexCacheRoot })) {
+      if (isTrustedCodexCacheDaemonScript(scriptPath, { codexCacheRoot })) {
+        resolved.push(canonicalizePath(scriptPath));
+      }
+    } else {
+      resolved.push(canonicalizePath(scriptPath));
+    }
+  }
+  return [...new Set(resolved)];
 }
 
 /**
