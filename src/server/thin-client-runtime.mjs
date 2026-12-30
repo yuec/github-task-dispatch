@@ -24,6 +24,7 @@ let activeThinClientRemoteWorker = null;
 let activeThinClientConfigKey = '';
 let activeThinClientStartPromise = null;
 let thinClientGeneration = 0;
+const inFlightBootHandles = new Map();
 
 const scopeSnapshotCache = new Map();
 const scopeRequestSeq = new Map();
@@ -77,11 +78,73 @@ export function getActiveThinClient() {
   return activeThinClient;
 }
 
+/**
+ * Wait up to `timeoutMs` for an already-booting Thin Client without starting a new one.
+ */
+export async function waitForActiveThinClient({ timeoutMs = 2000 } = {}) {
+  if (activeThinClient) {
+    return { client: activeThinClient, remoteWorker: activeThinClientRemoteWorker, timedOut: false };
+  }
+  if (!activeThinClientStartPromise) {
+    return { client: null, remoteWorker: null, timedOut: false };
+  }
+  const budgetMs = Math.max(0, Number(timeoutMs) || 0);
+  const deadline = Date.now() + budgetMs;
+  let timedOut = false;
+  while (!activeThinClient && activeThinClientStartPromise) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      timedOut = true;
+      break;
+    }
+    const pending = activeThinClientStartPromise;
+    let timer = null;
+    const raceRes = await Promise.race([
+      pending.then(() => 'settled', () => 'settled'),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), remaining);
+        timer.unref?.();
+      }),
+    ]);
+    if (timer !== null) clearTimeout(timer);
+    if (raceRes === 'timeout') {
+      timedOut = true;
+      break;
+    }
+    if (pending === activeThinClientStartPromise && !activeThinClient) break;
+  }
+  return {
+    client: activeThinClient,
+    remoteWorker: activeThinClient ? activeThinClientRemoteWorker : null,
+    timedOut: timedOut && !activeThinClient,
+  };
+}
+
+/**
+ * Stop only the remote dispatch worker attached to the specified client instance.
+ */
+export function stopRemoteWorkerForClient(client) {
+  if (!client || activeThinClient !== client || !activeThinClientRemoteWorker) return false;
+  activeThinClientRemoteWorker.stop();
+  return true;
+}
+
+/**
+ * Restart the remote dispatch worker only if `client` is still the active online client.
+ */
+export function restoreRemoteWorkerForClient(client) {
+  if (!client || activeThinClient !== client || !activeThinClientRemoteWorker) return false;
+  if (client.getState?.()?.connectionState !== 'online') return false;
+  return Boolean(activeThinClientRemoteWorker.start());
+}
+
 export function detachActiveThinClient() {
   thinClientGeneration += 1;
   const workerToStop = activeThinClientRemoteWorker;
   const clientToStop = activeThinClient;
   const discoveryToStop = activeThinClientDiscovery;
+  const bootToStop = [...inFlightBootHandles.values()];
+  inFlightBootHandles.clear();
   activeThinClientRemoteWorker = null;
   activeThinClient = null;
   activeThinClientDiscovery = null;
@@ -92,6 +155,7 @@ export function detachActiveThinClient() {
   scopeCompletedSeq.clear();
   scopeSnapshotInvalidationGen.clear();
   globalSnapshotInvalidationGen += 1;
+  const stopPromises = [];
   if (workerToStop) {
     workerToStop.stop();
   }
@@ -99,7 +163,17 @@ export function detachActiveThinClient() {
     clientToStop.stop();
   }
   if (discoveryToStop) {
-    return discoveryToStop.stop().catch(() => {});
+    stopPromises.push(discoveryToStop.stop().catch(() => {}));
+  }
+  for (const handles of bootToStop) {
+    handles.remoteWorker?.stop?.();
+    handles.client?.stop?.();
+    if (handles.discovery) {
+      stopPromises.push(handles.discovery.stop().catch(() => {}));
+    }
+  }
+  if (stopPromises.length > 0) {
+    return Promise.all(stopPromises).then(() => {});
   }
   return Promise.resolve();
 }
@@ -218,10 +292,13 @@ async function ensureActiveThinClient(cfg, hostAdapter = null) {
   const prevStopPromise = detachActiveThinClient();
   const myGen = ++thinClientGeneration;
   activeThinClientConfigKey = nextKey;
+  const bootHandles = { discovery: null, client: null, remoteWorker: null };
+  inFlightBootHandles.set(myGen, bootHandles);
 
   const startPromise = (async () => {
-    await prevStopPromise;
-    if (myGen !== thinClientGeneration) return null;
+    try {
+      await prevStopPromise;
+      if (myGen !== thinClientGeneration) return null;
 
     const dataDir = getDataDir();
     const keyPath = path.join(dataDir, 'identity', 'node.key');
@@ -262,6 +339,7 @@ async function ensureActiveThinClient(cfg, hostAdapter = null) {
           return null;
         }
         discovery = rawDiscovery;
+        bootHandles.discovery = discovery;
       } catch (err) {
         await rawDiscovery.stop().catch(() => {});
         if (myGen !== thinClientGeneration) return null;
@@ -341,6 +419,8 @@ async function ensureActiveThinClient(cfg, hostAdapter = null) {
       return null;
     }
 
+    bootHandles.client = client;
+    bootHandles.remoteWorker = remoteWorker;
     remoteWorker?.start();
     try {
       await client.start();
@@ -357,10 +437,14 @@ async function ensureActiveThinClient(cfg, hostAdapter = null) {
       return null;
     }
 
+    inFlightBootHandles.delete(myGen);
     activeThinClientDiscovery = discovery;
     activeThinClientRemoteWorker = remoteWorker;
     activeThinClient = client;
     return client.getState();
+    } finally {
+      inFlightBootHandles.delete(myGen);
+    }
   })();
 
   activeThinClientStartPromise = startPromise;

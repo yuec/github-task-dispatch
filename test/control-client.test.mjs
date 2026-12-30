@@ -47,6 +47,7 @@ const ALLOWED_OFFLINE_ACTIONS = [
   'ui_list_conversations',
   'ui_pick_directory',
 ];
+const OFFLINE_RECOVERY_ACTIONS = ['ui_control_self_revoke'];
 
 function makeTmpDir(t, prefix = 'gtd-client-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -875,7 +876,7 @@ test('mcp-server thin-client offline gate: dual-Map default-deny CONTROL_OFFLINE
   // 4. Default-deny gate covers EVERY write action in BOTH ui_action and ui_channel_action Maps.
   const { uiActions, channelActions } = discoverRegisteredActions();
   assert.ok(uiActions.length > 0 && channelActions.length > 0);
-  const allowedSet = new Set(ALLOWED_OFFLINE_ACTIONS);
+  const allowedSet = new Set([...ALLOWED_OFFLINE_ACTIONS, ...OFFLINE_RECOVERY_ACTIONS]);
 
   for (const action of [...uiActions.filter((a) => !allowedSet.has(a)), 'ui_unknown_mutation']) {
     const res = parseToolPayload(
@@ -952,6 +953,17 @@ test('mcp-server thin-client offline gate: dual-Map default-deny CONTROL_OFFLINE
     false,
     'open_task_dispatch in offline Thin Client mode must skip getSharedDb() and not create dispatch.db'
   );
+
+  // Offline recovery action ui_control_self_revoke must bypass CONTROL_OFFLINE and clear local pairing.
+  const selfRevokeRes = parseToolPayload(
+    await emptyClient.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_control_self_revoke', params: {} },
+    })
+  );
+  assert.notEqual(selfRevokeRes.body?.code || selfRevokeRes.body?.errorCode, 'CONTROL_OFFLINE');
+  assert.equal(selfRevokeRes.body?.ok, true);
+  assert.equal(selfRevokeRes.body?.centerRevoked, false);
 });
 
 test('client-state projection returns required Thin Client fields cleanly', async () => {

@@ -49,6 +49,7 @@ import {
   getActiveThinClient,
   resolveThinClientState,
 } from './thin-client-runtime.mjs';
+import { handleThinClientSelfRevoke } from './thin-client-self-revoke.mjs';
 import {
   THIN_CLIENT_WRITE_ACTIONS,
   buildControlOfflineResponse,
@@ -64,6 +65,7 @@ const CONTROL_OFFLINE_ALLOWED_ACTIONS = new Set([
   'ui_open_external_url',
   'ui_list_conversations',
   'ui_pick_directory',
+  'ui_control_self_revoke',
 ]);
 
 // ui_save_config only accepts controlClient; controlServer transitions use ui_control_server_toggle.
@@ -602,6 +604,9 @@ server.registerTool(
   async (args, extra) => {
     const action = String(args?.action || '').trim();
     const cfg = loadConfig();
+    if (action === 'ui_control_self_revoke' && isThinClientConfig(cfg)) {
+      return await handleThinClientSelfRevoke({ args, extra, cfg, hostAdapter, stateRuntime });
+    }
     if (isThinClientConfig(cfg)) {
       const healthScopeKey =
         action === 'ui_check_health' ? String(args?.params?.scopeKey || '').trim() : '';
@@ -720,6 +725,9 @@ server.registerTool(
   async (args, extra) => {
     const action = String(args?.action || '').trim();
     const cfg = loadConfig();
+    if (action === 'ui_control_self_revoke' && isThinClientConfig(cfg)) {
+      return await handleThinClientSelfRevoke({ args, extra, cfg, hostAdapter, stateRuntime });
+    }
     if (isThinClientConfig(cfg)) {
       return await handleThinClientChannelAction({
         action,

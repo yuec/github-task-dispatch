@@ -566,4 +566,25 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
       });
     }
   );
+
+  registerUiAction(
+    'ui_control_self_revoke',
+    {
+      title: 'UI Self-Revoke Thin Client',
+      description: 'Disconnect Thin Client from Control Center and clear local pairing config.',
+      inputSchema: {},
+      _meta: APP_ONLY_META,
+    },
+    async (_args, extra) => {
+      const db = getSharedDb();
+      const cfg = loadConfig();
+      return jsonToolResponse({
+        ok: true,
+        alreadyLocal: true,
+        centerRevoked: false,
+        alreadyRevoked: false,
+        state: await stateRuntime.buildStateForCall(db, cfg, extra),
+      });
+    }
+  );
 }

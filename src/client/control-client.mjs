@@ -770,6 +770,7 @@ export function createControlClient({
     getLifecycleEpoch: () => lifecycleEpoch,
     resolveHostId: () => resolveAdapter({ hostRegistry, hostAdapter, hostId })?.id || '',
     commitMutationState,
+    syncHealthFn: (url) => verifyHealthAndEpoch(url),
   });
 
   return {
