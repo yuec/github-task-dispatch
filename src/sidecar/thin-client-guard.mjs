@@ -266,3 +266,32 @@ export function buildChannelPollContext(activeCfg, mgr) {
   }
   return { prePollCatchUpSnapshot, pollingAccountSubCounts, activeSubById };
 }
+
+export async function drainAndReleaseCoordinator(coordinator, getDbFn, effectiveGraceMs) {
+  if (!coordinator) return;
+  if (coordinator.activeCount() > 0 && effectiveGraceMs > 0) {
+    let graceTimer = null;
+    const gracePromise = new Promise((resolve) => {
+      graceTimer = setTimeout(resolve, effectiveGraceMs);
+    });
+    try {
+      await Promise.race([coordinator.waitForIdle(), gracePromise]);
+    } finally {
+      if (graceTimer) clearTimeout(graceTimer);
+    }
+  }
+  try {
+    const db = getDbFn();
+    const releaseNowMs = Date.now();
+    const activeIds = coordinator.activeItemIds?.() || [];
+    const activeEventKeys = activeIds
+      .map((id) => db.getChannelInboxById?.(id)?.event_key)
+      .filter(Boolean);
+    coordinator.releaseAll(db, releaseNowMs);
+    if (activeEventKeys.length > 0 && typeof db.releaseClaimedDispatches === 'function') {
+      db.releaseClaimedDispatches(activeEventKeys, releaseNowMs);
+    }
+  } catch (cleanupErr) {
+    console.warn('[sidecar] claim release cleanup failed during shutdown:', cleanupErr?.message || cleanupErr);
+  }
+}

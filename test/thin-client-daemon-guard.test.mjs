@@ -1277,3 +1277,284 @@ test('transient invalid config.json pauses runtime safely without uncaught exit,
   writeJson(recCfgPath, makeThinClientConfig(recDir));
   await waitFor(() => recThin === 1 && !runner.isRunning(), { message: 'expected clean Thin Client shutdown after recovery' });
 });
+
+test('config recovery rebuilds GitHub timer even when checkSleepDrift reads valid config before checkConfigChange (with contrast)', async (t) => {
+  const flushAsync = async () => {
+    for (let i = 0; i < 8; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  t.after(() => t.mock.timers.reset());
+
+  for (const scenario of [
+    { name: 'sleep-check-first', restoreAtMs: 4400 },
+    { name: 'config-check-first-contrast', restoreAtMs: 5300 },
+  ]) {
+    t.mock.timers.reset();
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 });
+    const dir = makeTmpDir(t, `gtd-sleep-rec-${scenario.name}-`);
+    const cfgPath = path.join(dir, 'config.json');
+    const localCfg = {
+      ...makeLocalConfig(dir, { withChannel: false, withRepo: false }),
+      pollIntervalSec: 10,
+    };
+    writeJson(cfgPath, localCfg);
+    const db = makeDbWithHeartbeat(t, dir);
+    let githubTicks = 0;
+    let thinCalls = 0;
+    let runner;
+    runner = createSidecarRunner({
+      loadConfigFn: () => loadConfig(cfgPath),
+      getDbFn: () => db,
+      closeDbFn: () => {},
+      configPath: cfgPath,
+      configWatchIntervalMs: 3000,
+      sleepWatchIntervalMs: 5000,
+      factoryRefreshIntervalMs: 0,
+      userSyncIntervalMs: 0,
+      socketManager: makeFakeSocketManager(),
+      hostAdapter: makeFakeHostAdapter(),
+      runTickFn: async () => {
+        githubTicks += 1;
+      },
+      onThinClientMode: () => {
+        thinCalls += 1;
+        void runner.stop({ closeDb: false, writeStoppedHeartbeat: true, stoppedReason: 'thin_client_mode' });
+      },
+    });
+
+    runner.start();
+    await flushAsync();
+    assert.equal(githubTicks, 1, `${scenario.name}: expected initial tick at t=0`);
+
+    let elapsed = 0;
+    const advanceTo = async (targetMs) => {
+      const delta = targetMs - elapsed;
+      if (delta > 0) {
+        t.mock.timers.tick(delta);
+        elapsed = targetMs;
+        await flushAsync();
+      }
+    };
+
+    // 2.4s: corrupt config.json -> 3.0s checkConfigChange pauses polling
+    await advanceTo(2400);
+    fs.writeFileSync(cfgPath, '{', 'utf8');
+    await advanceTo(3000);
+    assert.equal(db.getKv('sidecar_heartbeat', null)?.status, 'error', `${scenario.name}: expected error heartbeat at 3s`);
+    assert.equal(githubTicks, 1, `${scenario.name}: must not dispatch while paused`);
+
+    if (scenario.restoreAtMs < 5000) {
+      await advanceTo(scenario.restoreAtMs);
+      writeJson(cfgPath, localCfg);
+      await advanceTo(5000);
+      assert.equal(db.getKv('sidecar_heartbeat', null)?.status, 'ok', 'sleep check must clear error heartbeat');
+      assert.equal(db.getKv('sidecar_heartbeat', null)?.lastError, '');
+      assert.equal(githubTicks, 2, 'sleep check recovery must immediately trigger GitHub tick');
+    } else {
+      await advanceTo(5000);
+      assert.equal(db.getKv('sidecar_heartbeat', null)?.status, 'error');
+      assert.equal(githubTicks, 1);
+      await advanceTo(scenario.restoreAtMs);
+      writeJson(cfgPath, localCfg);
+    }
+
+    // Advance to t=6000ms (config check)
+    await advanceTo(6000);
+    assert.equal(db.getKv('sidecar_heartbeat', null)?.status, 'ok', `${scenario.name}: heartbeat must be ok at 6s`);
+    assert.equal(githubTicks, 2, `${scenario.name}: must not duplicate recovery tick at 6s`);
+
+    // Advance across two 10s GitHub periods -> expect periodic ticks without duplicate timers
+    const recoveryAtMs = scenario.restoreAtMs < 5000 ? 5000 : 6000;
+    await advanceTo(recoveryAtMs + 10_000);
+    assert.equal(githubTicks, 3, `${scenario.name}: expected 1st periodic tick after recovery`);
+    await advanceTo(recoveryAtMs + 20_000);
+    assert.equal(githubTicks, 4, `${scenario.name}: expected 2nd periodic tick after recovery (no duplicate timers)`);
+
+    // Switch to Thin Client -> single shutdown
+    writeJson(cfgPath, makeThinClientConfig(dir, { withChannel: false, withRepo: false }));
+    await advanceTo(recoveryAtMs + 23_000);
+    assert.equal(thinCalls, 1, `${scenario.name}: expected single Thin Client shutdown`);
+    assert.equal(runner.isRunning(), false);
+    assert.equal(db.getKv('sidecar_heartbeat', null)?.stoppedReason, 'thin_client_mode');
+    await runner.stop({ closeDb: false, writeStoppedHeartbeat: false });
+  }
+});
+
+test('in-flight lock never leaks when runGithubTick or runChannelTick hits invalid config before first await (with contrast)', async (t) => {
+  const flushAsync = async () => {
+    for (let i = 0; i < 8; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 2_000_000 });
+  t.after(() => t.mock.timers.reset());
+
+  // Part A: runGithubTick encounters invalid config first (at 10.0s, before 12.0s config check)
+  {
+    const dir = makeTmpDir(t, 'gtd-gh-first-bad-');
+    const cfgPath = path.join(dir, 'config.json');
+    const localCfg = {
+      ...makeLocalConfig(dir, { withChannel: false, withRepo: false }),
+      pollIntervalSec: 10,
+    };
+    writeJson(cfgPath, localCfg);
+    const db = makeDbWithHeartbeat(t, dir);
+    let githubTicks = 0;
+    let thinCalls = 0;
+    let runner;
+    runner = createSidecarRunner({
+      loadConfigFn: () => loadConfig(cfgPath),
+      getDbFn: () => db,
+      closeDbFn: () => {},
+      configPath: cfgPath,
+      configWatchIntervalMs: 3000,
+      sleepWatchIntervalMs: 0,
+      factoryRefreshIntervalMs: 0,
+      userSyncIntervalMs: 0,
+      socketManager: makeFakeSocketManager(),
+      hostAdapter: makeFakeHostAdapter(),
+      runTickFn: async () => {
+        githubTicks += 1;
+      },
+      onThinClientMode: () => {
+        thinCalls += 1;
+        void runner.stop({ closeDb: false, writeStoppedHeartbeat: true, stoppedReason: 'thin_client_mode' });
+      },
+    });
+
+    runner.start();
+    await flushAsync();
+    assert.equal(githubTicks, 1);
+
+    // 9.4s: corrupt config -> 10.0s runGithubTick hits invalid config first -> 10.5s restore -> 12.0s checkConfigChange recovers
+    t.mock.timers.tick(9400);
+    await flushAsync();
+    fs.writeFileSync(cfgPath, '{', 'utf8');
+    t.mock.timers.tick(600); // t=10000ms: runGithubTick runs and reads '{' before any await
+    await flushAsync();
+    assert.equal(db.getKv('sidecar_heartbeat', null)?.status, 'error');
+    assert.equal(githubTicks, 1);
+
+    t.mock.timers.tick(500); // t=10500ms
+    await flushAsync();
+    writeJson(cfgPath, localCfg);
+
+    t.mock.timers.tick(1500); // t=12000ms: checkConfigChange recovers
+    await flushAsync();
+    assert.equal(db.getKv('sidecar_heartbeat', null)?.status, 'ok');
+    assert.equal(githubTicks, 2, 'githubTickInFlight must not be stuck after pre-await early return');
+
+    // Subsequent periodic ticks at 22s and 32s must execute without duplicates
+    t.mock.timers.tick(10_000);
+    await flushAsync();
+    assert.equal(githubTicks, 3);
+    t.mock.timers.tick(10_000);
+    await flushAsync();
+    assert.equal(githubTicks, 4);
+
+    writeJson(cfgPath, makeThinClientConfig(dir, { withChannel: false, withRepo: false }));
+    t.mock.timers.tick(3000);
+    await flushAsync();
+    assert.equal(thinCalls, 1);
+    assert.equal(runner.isRunning(), false);
+    await runner.stop({ closeDb: false, writeStoppedHeartbeat: false });
+  }
+
+  // Part B: runChannelTick encounters invalid config first (at 3.0s) vs checkConfigChange-first contrast
+  for (const scenario of [
+    { name: 'channel-tick-first', corruptAtMs: 2600, restoreAtMs: 3500 },
+    { name: 'config-check-first-contrast', corruptAtMs: 1750, restoreAtMs: 2550 },
+  ]) {
+    const dir = makeTmpDir(t, `gtd-ch-first-bad-${scenario.name}-`);
+    const cfgPath = path.join(dir, 'config.json');
+    const localCfg = {
+      ...makeLocalConfig(dir, { withChannel: true, withRepo: false }),
+      pollIntervalSec: 10,
+      channelPollIntervalSec: 3,
+    };
+    writeJson(cfgPath, localCfg);
+    const db = makeDbWithHeartbeat(t, dir);
+    let githubTicks = 0;
+    let channelPolls = 0;
+    let thinCalls = 0;
+    let runner;
+    runner = createSidecarRunner({
+      loadConfigFn: () => loadConfig(cfgPath),
+      getDbFn: () => db,
+      closeDbFn: () => {},
+      configPath: cfgPath,
+      configWatchIntervalMs: 800,
+      sleepWatchIntervalMs: 5000,
+      factoryRefreshIntervalMs: 0,
+      userSyncIntervalMs: 0,
+      socketManager: makeFakeSocketManager(),
+      hostAdapter: makeFakeHostAdapter(),
+      runTickFn: async () => {
+        githubTicks += 1;
+      },
+      pollChannelsFn: async () => {
+        channelPolls += 1;
+        return [];
+      },
+      onThinClientMode: () => {
+        thinCalls += 1;
+        void runner.stop({ closeDb: false, writeStoppedHeartbeat: true, stoppedReason: 'thin_client_mode' });
+      },
+    });
+
+    runner.start();
+    await flushAsync();
+    assert.equal(githubTicks, 1, `${scenario.name}: expected initial github tick`);
+    assert.equal(channelPolls, 1, `${scenario.name}: expected initial channel poll`);
+
+    let elapsed = 0;
+    const advanceTo = async (targetMs) => {
+      const delta = targetMs - elapsed;
+      if (delta > 0) {
+        t.mock.timers.tick(delta);
+        elapsed = targetMs;
+        await flushAsync();
+      }
+    };
+
+    await advanceTo(scenario.corruptAtMs);
+    fs.writeFileSync(cfgPath, '{', 'utf8');
+
+    const errorCheckAtMs = scenario.name === 'channel-tick-first' ? 3000 : 2400;
+    await advanceTo(errorCheckAtMs);
+    assert.equal(db.getKv('sidecar_heartbeat', null)?.status, 'error', `${scenario.name}: expected pause heartbeat`);
+    assert.equal(channelPolls, 1, `${scenario.name}: must not poll channel on invalid config`);
+    assert.equal(githubTicks, 1, `${scenario.name}: must not tick github on invalid config`);
+
+    await advanceTo(scenario.restoreAtMs);
+    writeJson(cfgPath, localCfg);
+
+    const recoverAtMs = scenario.name === 'channel-tick-first' ? 4000 : 3200;
+    await advanceTo(recoverAtMs);
+    assert.equal(db.getKv('sidecar_heartbeat', null)?.status, 'ok', `${scenario.name}: expected ok heartbeat after recovery`);
+    assert.equal(channelPolls, 2, `${scenario.name}: channel loop must resume immediately on recovery`);
+    assert.equal(githubTicks, 2, `${scenario.name}: github loop must resume immediately on recovery`);
+
+    // Verify 3 subsequent 3s channel intervals & 10s github interval fire cleanly with zero duplicate timers
+    await advanceTo(recoverAtMs + 3000);
+    assert.equal(channelPolls, 3, `${scenario.name}: channel poll +3s`);
+    await advanceTo(recoverAtMs + 6000);
+    assert.equal(channelPolls, 4, `${scenario.name}: channel poll +6s`);
+    await advanceTo(recoverAtMs + 9000);
+    assert.equal(channelPolls, 5, `${scenario.name}: channel poll +9s`);
+    await advanceTo(recoverAtMs + 10_000);
+    assert.equal(githubTicks, 3, `${scenario.name}: github tick +10s`);
+    assert.equal(channelPolls, 5, `${scenario.name}: no extra channel poll at +10s`);
+    await advanceTo(recoverAtMs + 12_000);
+    assert.equal(channelPolls, 6, `${scenario.name}: channel poll +12s`);
+
+    // Switch to Thin Client -> single shutdown
+    writeJson(cfgPath, makeThinClientConfig(dir, { withChannel: true, withRepo: false }));
+    await advanceTo(recoverAtMs + 12_800);
+    assert.equal(thinCalls, 1, `${scenario.name}: expected single Thin Client shutdown`);
+    assert.equal(runner.isRunning(), false);
+    assert.equal(runner.isChannelLoopActive(), false);
+    await runner.stop({ closeDb: false, writeStoppedHeartbeat: false });
+  }
+});

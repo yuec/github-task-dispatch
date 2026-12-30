@@ -40,6 +40,7 @@ import {
 import {
   buildChannelPollContext,
   createSingleFlightShutdown,
+  drainAndReleaseCoordinator,
   getChannelDelayMs,
   getGithubDelayMs,
   loadConfigAtDataDir,
@@ -166,14 +167,37 @@ export function createSidecarRunner({
     }
   }
 
+  function recoverFromConfigError(cfg) {
+    configReadError = null;
+    lastConfigErrorLogged = '';
+    lastConfigMtimeMs = readMtimeMs(effectiveConfigPath);
+    lastHeartbeatRefreshAt = Date.now();
+    refreshSidecarHeartbeatRecord(getDbFn(), process.pid, lastHeartbeatRefreshAt, {
+      clearError: true,
+    });
+    if (stopping || !running || epochFence.isFenced()) return;
+    try {
+      reconcileChannelServices(cfg);
+    } catch (reconcileErr) {
+      console.warn('[sidecar] channel reconcile failed during config recovery:', reconcileErr?.message || reconcileErr);
+    }
+    if (!githubTimer && !githubTickInFlight && !stopping && running && !epochFence.isFenced()) {
+      void runGithubTick();
+    }
+    if (typeof controlHost?.syncWithConfig === 'function') {
+      void controlHost.syncWithConfig().catch((syncErr) => {
+        console.error('[sidecar] control-host config sync failed:', syncErr?.message || syncErr);
+      });
+    }
+  }
+
   function readRuntimeConfigOrPause(source = 'runtime') {
     if (stopping || !running) return null;
     try {
       const cfg = readEffectiveConfig();
       if (abortIfThinClient(cfg)) return null;
       if (configReadError) {
-        configReadError = null;
-        lastConfigErrorLogged = '';
+        recoverFromConfigError(cfg);
       }
       return cfg;
     } catch (err) {
@@ -420,8 +444,11 @@ export function createSidecarRunner({
     let nextDelayMs = currentChannelIntervalMs;
     let stillActive = false;
 
-    const work = (async () => {
+    let work = null;
+    work = (async () => {
       try {
+        await Promise.resolve();
+        if (stopping || !running || epochFence.isFenced()) return;
         const db = getDbFn();
         const cfg = readActiveGuardCfg('runChannelTick');
         if (!cfg) return;
@@ -604,7 +631,9 @@ export function createSidecarRunner({
           stillActive = false;
         }
       } finally {
-        channelTickInFlight = null;
+        if (channelTickInFlight === work) {
+          channelTickInFlight = null;
+        }
         if (!stopping && running && stillActive && !configReadError && !epochFence.isFenced()) {
           if (channelTickQueued) {
             channelTickQueued = false;
@@ -646,9 +675,12 @@ export function createSidecarRunner({
     }
 
     let nextDelayMs = 30_000;
-    const work = (async () => {
-      const db = getDbFn();
+    let work = null;
+    work = (async () => {
       try {
+        await Promise.resolve();
+        if (stopping || !running || epochFence.isFenced()) return;
+        const db = getDbFn();
         const cfg = readActiveGuardCfg('runGithubTick');
         if (!cfg) return;
         nextDelayMs = getGithubDelayMs(cfg);
@@ -707,11 +739,17 @@ export function createSidecarRunner({
         }
       } catch (err) {
         if (!stopping && running && !configReadError) {
-          recordGithubTickErrorHeartbeat(db, process.pid, err, Date.now());
+          recordGithubTickErrorHeartbeat(getDbFn(), process.pid, err, Date.now());
         }
       } finally {
-        githubTickInFlight = null;
+        if (githubTickInFlight === work) {
+          githubTickInFlight = null;
+        }
         if (!stopping && running && !configReadError && !epochFence.isFenced()) {
+          if (githubTimer) {
+            clearTimeout(githubTimer);
+            githubTimer = null;
+          }
           githubTimer = setTimeout(() => {
             githubTimer = null;
             void runGithubTick();
@@ -727,29 +765,20 @@ export function createSidecarRunner({
 
   function checkConfigChange() {
     if (stopping || !running) return;
-    const wasConfigError = Boolean(configReadError);
+    const hadConfigError = Boolean(configReadError);
     const cfg = readRuntimeConfigOrPause('checkConfigChange');
     if (!cfg) return;
     if (epochFence.isFenced()) return;
     const mtimeMs = readMtimeMs(effectiveConfigPath);
-    if (wasConfigError || mtimeMs !== lastConfigMtimeMs) {
+    if (!hadConfigError && mtimeMs !== lastConfigMtimeMs) {
       lastConfigMtimeMs = mtimeMs;
-      if (wasConfigError) {
-        lastHeartbeatRefreshAt = Date.now();
-        refreshSidecarHeartbeatRecord(getDbFn(), process.pid, lastHeartbeatRefreshAt, {
-          clearError: true,
-        });
-      }
       try {
         reconcileChannelServices(cfg);
       } catch {
         // ignore config reload errors during watch
       }
-      if (wasConfigError && !githubTimer && !githubTickInFlight && !stopping && running) {
-        void runGithubTick();
-      }
     }
-    if (typeof controlHost?.syncWithConfig === 'function') {
+    if (!hadConfigError && typeof controlHost?.syncWithConfig === 'function') {
       void controlHost.syncWithConfig().catch((syncErr) => {
         console.error('[sidecar] control-host config sync failed:', syncErr?.message || syncErr);
       });
@@ -850,38 +879,11 @@ export function createSidecarRunner({
       await Promise.allSettled(pending);
     }
 
-    if (activeDispatchCoordinator.activeCount() > 0) {
-      const effectiveGraceMs = Math.max(
-        0,
-        Number(stopGraceOverride !== undefined ? stopGraceOverride : stopGraceMs) || 0
-      );
-      if (effectiveGraceMs > 0) {
-        let graceTimer = null;
-        const gracePromise = new Promise((resolve) => {
-          graceTimer = setTimeout(resolve, effectiveGraceMs);
-        });
-        try {
-          await Promise.race([activeDispatchCoordinator.waitForIdle(), gracePromise]);
-        } finally {
-          if (graceTimer) clearTimeout(graceTimer);
-        }
-      }
-    }
-
-    try {
-      const db = getDbFn();
-      const releaseNowMs = Date.now();
-      const activeIds = activeDispatchCoordinator.activeItemIds?.() || [];
-      const activeEventKeys = activeIds
-        .map((id) => db.getChannelInboxById?.(id)?.event_key)
-        .filter(Boolean);
-      activeDispatchCoordinator.releaseAll(db, releaseNowMs);
-      if (activeEventKeys.length > 0 && typeof db.releaseClaimedDispatches === 'function') {
-        db.releaseClaimedDispatches(activeEventKeys, releaseNowMs);
-      }
-    } catch {
-      // ignore claim release cleanup errors during shutdown
-    }
+    const effectiveGraceMs = Math.max(
+      0,
+      Number(stopGraceOverride !== undefined ? stopGraceOverride : stopGraceMs) || 0
+    );
+    await drainAndReleaseCoordinator(activeDispatchCoordinator, getDbFn, effectiveGraceMs);
 
     if (writeStoppedHeartbeat) {
       writeStoppedSidecarHeartbeat(getDbFn(), stoppedReason, Date.now());
