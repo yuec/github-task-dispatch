@@ -113,8 +113,7 @@ export function createControlClient({
   function abortActiveStream() {
     const errReason = abortStreamResources(activeStreamCtrl, activeStreamHandle);
     if (errReason && !state.offlineReason) state.offlineReason = errReason;
-    activeStreamCtrl = null;
-    activeStreamHandle = null;
+    activeStreamCtrl = activeStreamHandle = null;
   }
 
   function readDiagnostics() {
@@ -179,10 +178,10 @@ export function createControlClient({
     });
   };
 
-  const sendSignedJson = (targetUrl, method, reqPath, bodyObj = undefined) =>
+  const sendSignedJson = (targetUrl, method, reqPath, bodyObj = undefined, opts = undefined) =>
     sendSignedClientRequest({
       targetUrl, method, reqPath, bodyObj, identity, cleanCenterNodeId, cleanExpectedFp,
-      envelopeEpoch: getEnvelopeEpoch(), timeoutMs: effectiveRequestTimeoutMs,
+      envelopeEpoch: getEnvelopeEpoch(), timeoutMs: opts?.timeoutMs ?? effectiveRequestTimeoutMs, signal: opts?.signal ?? null,
     });
 
   const buildHeartbeatPayload = (opts = {}) =>
@@ -395,17 +394,8 @@ export function createControlClient({
     directory = extractDirectoryPayload(body, directory, { isBare: false });
 
     const nextScope = extractScopePayload(body, targetScopeKey);
-    scopeCache.set(targetScopeKey, {
-      scopeKey: targetScopeKey,
-      scope: nextScope,
-      directoryHash: String(body?.directoryHash || ''),
-      syncedAt: Date.now(),
-      seq: mySeq,
-    });
-    await ensureBareDirectory(targetUrl, body?.directoryHash, {
-      markOnline: state.connectionState === 'online',
-      callerInvalidated: () => isInvalidatedSince('', startGen),
-    });
+    scopeCache.set(targetScopeKey, { scopeKey: targetScopeKey, scope: nextScope, directoryHash: String(body?.directoryHash || ''), syncedAt: Date.now(), seq: mySeq });
+    await ensureBareDirectory(targetUrl, body?.directoryHash, { markOnline: state.connectionState === 'online', callerInvalidated: () => isInvalidatedSince('', startGen) });
 
     const postInvalidated = isInvalidatedSince(targetScopeKey, startGen);
     if (postInvalidated || mySeq < (scopeCompletedSeqMap.get(targetScopeKey) || 0)) {
@@ -619,19 +609,13 @@ export function createControlClient({
 
   async function runPollOnce(targetUrl, myEpoch, myConnEpoch) {
     const reqPath = buildEventsPath('poll');
-    const envelope = buildSignedHeaders({ method: 'GET', path: reqPath, rawBody: Buffer.alloc(0) });
-    const pollAc = new AbortController();
-    activeStreamCtrl = pollAc;
+    const pollAc = (activeStreamCtrl = new AbortController());
     let res;
     try {
-      res = await pinnedHttpsRequest({
-        url: targetUrl, expectedPubKeyFp: cleanExpectedFp, method: 'GET', path: reqPath,
-        envelope, timeoutMs: Math.max(effectiveRequestTimeoutMs, effectivePollTimeoutMs + 5000),
-        signal: pollAc.signal,
+      res = await sendSignedJson(targetUrl, 'GET', reqPath, undefined, {
+        timeoutMs: Math.max(effectiveRequestTimeoutMs, effectivePollTimeoutMs + 5000), signal: pollAc.signal,
       });
-    } finally {
-      if (activeStreamCtrl === pollAc) activeStreamCtrl = null;
-    }
+    } finally { if (activeStreamCtrl === pollAc) activeStreamCtrl = null; }
     if (!isConnAlive(myEpoch, myConnEpoch)) return;
     if (res.status !== 200 || !res.body?.ok) {
       const code = res.body?.code || `POLL_HTTP_${res.status}`;
@@ -645,14 +629,13 @@ export function createControlClient({
       }
       throw failWithCode(code, res.body?.error || `Poll failed (${res.status})`);
     }
+    const nextLatestSeq = parseNonNegativeSeq(res.body.latestSeq);
     if (res.body.resync) {
-      const nextLatestSeq = parseNonNegativeSeq(res.body.latestSeq);
       await handleResyncEvent(targetUrl, res.body, nextLatestSeq, myEpoch, myConnEpoch, () => {
         if (nextLatestSeq !== null) lastSeq = nextLatestSeq;
       });
       return;
     }
-    const nextLatestSeq = parseNonNegativeSeq(res.body.latestSeq);
     if (nextLatestSeq !== null && nextLatestSeq > lastSeq) lastSeq = nextLatestSeq;
     for (const evt of Array.isArray(res.body.events) ? res.body.events : []) {
       if (!isConnAlive(myEpoch, myConnEpoch)) return;
