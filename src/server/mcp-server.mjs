@@ -725,9 +725,6 @@ server.registerTool(
   async (args, extra) => {
     const action = String(args?.action || '').trim();
     const cfg = loadConfig();
-    if (action === 'ui_control_self_revoke' && isThinClientConfig(cfg)) {
-      return await handleThinClientSelfRevoke({ args, extra, cfg, hostAdapter, stateRuntime });
-    }
     if (isThinClientConfig(cfg)) {
       return await handleThinClientChannelAction({
         action,

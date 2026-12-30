@@ -194,7 +194,7 @@ export function createControlClientMutations({
       throw err;
     }
 
-    if (res.status !== 200 || !res.body?.ok) {
+    if (res.status !== 200 || res.body?.ok !== true) {
       const httpFallback =
         res.status === 413
           ? 'PAYLOAD_TOO_LARGE'
@@ -419,10 +419,21 @@ export function createControlClientMutations({
   async function selfRevokePeer({ timeoutMs } = {}) {
     const startEpoch = typeof getLifecycleEpoch === 'function' ? getLifecycleEpoch() : null;
     try {
-      return await sendSignedMutation('POST', '/v1/peers/self-revoke', {}, 'SELF_REVOKE_FAILED', { timeoutMs });
+      const resBody = await sendSignedMutation('POST', '/v1/peers/self-revoke', {}, 'SELF_REVOKE_FAILED', {
+        timeoutMs,
+      });
+      if (resBody?.ok !== true) {
+        throw buildErrorWithCode('SELF_REVOKE_FAILED', 'Invalid self-revoke response payload', {
+          status: 200,
+          body: resBody,
+        });
+      }
+      return resBody;
     } catch (err) {
+      const errStatus = Number(err?.status || 0);
       const errCode = String(err?.code || '').trim().toUpperCase();
       if (
+        errStatus !== 409 ||
         errCode !== 'STALE_CONTROL_EPOCH' ||
         NON_RETRYABLE_SELF_REVOKE_CODES.has(errCode) ||
         typeof syncHealthFn !== 'function' ||
@@ -446,7 +457,16 @@ export function createControlClientMutations({
       if (!isSelfRevokeLifecycleAlive(startEpoch)) {
         throw err;
       }
-      return await sendSignedMutation('POST', '/v1/peers/self-revoke', {}, 'SELF_REVOKE_FAILED', { timeoutMs });
+      const retryBody = await sendSignedMutation('POST', '/v1/peers/self-revoke', {}, 'SELF_REVOKE_FAILED', {
+        timeoutMs,
+      });
+      if (retryBody?.ok !== true) {
+        throw buildErrorWithCode('SELF_REVOKE_FAILED', 'Invalid self-revoke response payload', {
+          status: 200,
+          body: retryBody,
+        });
+      }
+      return retryBody;
     }
   }
 

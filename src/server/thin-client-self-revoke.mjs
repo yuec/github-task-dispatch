@@ -4,8 +4,10 @@ import { buildClientUiState, isThinClientConfig } from './client-state.mjs';
 import { buildScopedExtra, jsonToolResponse } from './mcp-utils.mjs';
 import {
   detachActiveThinClient,
-  resolveThinClientState,
+  getThinClientRuntimeSnapshot,
+  normalizeThinClientPairing,
   restoreRemoteWorkerForClient,
+  sameThinClientPairing,
   stopRemoteWorkerForClient,
   waitForActiveThinClient,
 } from './thin-client-runtime.mjs';
@@ -20,6 +22,19 @@ const KNOWN_OFFLINE_REVOKE_CODES = new Set([
   'FORBIDDEN',
   'NODE_NOT_PAIRED',
   'STALE_CONTROL_EPOCH',
+]);
+
+const KNOWN_ONLINE_REVOKE_ERROR_CODES = new Set([
+  'CONTROL_FENCED',
+  'SPLIT_BRAIN_CONFLICT',
+  'STALE_CONTROL_EPOCH',
+  'NODE_NOT_PAIRED',
+  'SALT_EPOCH_MISMATCH',
+  'FORBIDDEN',
+  'UNTRUSTED_PEER',
+  'SELF_REVOKE_FORBIDDEN',
+  'CONTROL_OFFLINE',
+  'SELF_REVOKE_FAILED',
 ]);
 
 function formatSelfRevokeWarning(revokeErrorCode) {
@@ -71,13 +86,18 @@ function projectSelfRevokePayload(res) {
 }
 
 function classifyOnlineRevokeFailure(err) {
+  const status = Number(err?.status || 0);
   const causeCode = String(err?.cause?.code || '').trim().toUpperCase();
   const rawCode = String(err?.code || err?.errorCode || '').trim().toUpperCase();
-  if (rawCode === 'PEER_REVOKED') {
+  if (status === 403 && rawCode === 'PEER_REVOKED') {
     return { centerRevoked: true, alreadyRevoked: true, revokeErrorCode: '', warning: '' };
   }
   const revokeErrorCode =
-    causeCode === 'NODE_NOT_PAIRED' ? 'NODE_NOT_PAIRED' : rawCode || 'SELF_REVOKE_FAILED';
+    causeCode === 'NODE_NOT_PAIRED'
+      ? 'NODE_NOT_PAIRED'
+      : KNOWN_ONLINE_REVOKE_ERROR_CODES.has(rawCode)
+        ? rawCode
+        : 'SELF_REVOKE_FAILED';
   return {
     centerRevoked: false,
     alreadyRevoked: false,
@@ -102,9 +122,53 @@ function classifyOfflineRevokeStatus(clientState) {
   };
 }
 
+async function buildConcurrentPairingChangeResponse({
+  latestCfg,
+  hostAdapter,
+  stateRuntime,
+  scopedExtra,
+  args,
+  centerRevoked = false,
+  alreadyRevoked = false,
+  revokeErrorCode = '',
+  warning = '',
+  selfRevoke = null,
+}) {
+  let state;
+  if (isThinClientConfig(latestCfg)) {
+    const rtSnap = getThinClientRuntimeSnapshot();
+    const matchingClientState =
+      rtSnap.activeClient && sameThinClientPairing(rtSnap.activePairing, latestCfg.controlClient)
+        ? rtSnap.activeClient.getState?.()
+        : null;
+    const convId = stateRuntime.extractCallConversationId(scopedExtra, args?.conversationId);
+    state = buildClientUiState({
+      clientState: matchingClientState,
+      cfg: latestCfg,
+      hostAdapter,
+      currentConversationId: convId,
+    });
+  } else {
+    state = await stateRuntime.buildStateForCall(getSharedDb(), latestCfg, scopedExtra);
+  }
+  return jsonToolResponse({
+    ok: false,
+    code: 'PAIRING_CHANGED_CONCURRENTLY',
+    errorCode: 'PAIRING_CHANGED_CONCURRENTLY',
+    error: '配对配置在断开期间已并发变更，已保留新配置。',
+    centerRevoked,
+    alreadyRevoked,
+    ...(revokeErrorCode ? { revokeErrorCode } : {}),
+    ...(warning ? { warning } : {}),
+    ...(selfRevoke ? { selfRevoke } : {}),
+    state,
+  });
+}
+
 /**
- * Disconnect a Thin Client cleanly: attempt signed `POST /v1/peers/self-revoke` when online,
- * honestly degrade when offline/timed out/fenced, and clear local pairing only under snapshot lock.
+ * Disconnect a Thin Client cleanly: pin original generation/pairing snapshot, verify instance
+ * and latest disk config before stopping worker or sending signed `POST /v1/peers/self-revoke`,
+ * honestly degrade on offline/timeout/guard errors, and clear local pairing under snapshot lock.
  */
 export async function handleThinClientSelfRevoke({
   args,
@@ -126,15 +190,70 @@ export async function handleThinClientSelfRevoke({
     });
   }
 
-  const snapCc = cfg?.controlClient && typeof cfg.controlClient === 'object' ? cfg.controlClient : {};
-  const snap = {
-    manualUrl: String(snapCc.manualUrl || '').trim(),
-    expectedPubKeyFp: String(snapCc.expectedPubKeyFp || '').trim(),
-  };
+  const diskPairing = normalizeThinClientPairing(cfg?.controlClient);
+  const entrySnap = getThinClientRuntimeSnapshot();
+  const hasPinnedInstance = Boolean(entrySnap.activeClient || entrySnap.booting);
+  const pinnedGeneration = entrySnap.activeClient
+    ? entrySnap.activeGeneration
+    : entrySnap.booting
+      ? entrySnap.bootGeneration
+      : entrySnap.generation;
+  const pinnedPairing = entrySnap.activeClient
+    ? entrySnap.activePairing
+    : entrySnap.booting
+      ? entrySnap.bootPairing
+      : diskPairing;
 
-  const { client } = await waitForActiveThinClient({ timeoutMs: SELF_REVOKE_BOOT_WAIT_MS });
+  if (hasPinnedInstance && !sameThinClientPairing(pinnedPairing, diskPairing)) {
+    return await buildConcurrentPairingChangeResponse({
+      latestCfg: cfg,
+      hostAdapter,
+      stateRuntime,
+      scopedExtra,
+      args,
+    });
+  }
+
+  let client = entrySnap.activeClient;
+  if (!client && entrySnap.booting) {
+    const waitRes = await waitForActiveThinClient({
+      timeoutMs: SELF_REVOKE_BOOT_WAIT_MS,
+      expectedGeneration: pinnedGeneration,
+      expectedPairing: pinnedPairing,
+    });
+    if (waitRes.generationChanged) {
+      return await buildConcurrentPairingChangeResponse({
+        latestCfg: loadConfig(),
+        hostAdapter,
+        stateRuntime,
+        scopedExtra,
+        args,
+      });
+    }
+    client = waitRes.client;
+  }
+
+  const latestBeforePost = loadConfig();
+  const rtBeforePost = getThinClientRuntimeSnapshot();
+  const prePostConflict =
+    !isThinClientConfig(latestBeforePost) ||
+    !sameThinClientPairing(latestBeforePost.controlClient, pinnedPairing) ||
+    rtBeforePost.generation !== pinnedGeneration ||
+    (client !== null &&
+      (rtBeforePost.activeClient !== client ||
+        rtBeforePost.activeGeneration !== pinnedGeneration ||
+        !sameThinClientPairing(rtBeforePost.activePairing, pinnedPairing)));
+  if (prePostConflict) {
+    return await buildConcurrentPairingChangeResponse({
+      latestCfg: latestBeforePost,
+      hostAdapter,
+      stateRuntime,
+      scopedExtra,
+      args,
+    });
+  }
+
   const clientState = client ? client.getState?.() : null;
-
   let centerRevoked = false;
   let alreadyRevoked = false;
   let revokeErrorCode = '';
@@ -142,12 +261,20 @@ export async function handleThinClientSelfRevoke({
   let selfRevoke = null;
 
   if (client && clientState?.connectionState === 'online') {
-    stopRemoteWorkerForClient(client);
+    stopRemoteWorkerForClient(client, pinnedGeneration);
     try {
       const res = await client.selfRevokePeer({ timeoutMs: SELF_REVOKE_REQUEST_TIMEOUT_MS });
-      centerRevoked = true;
-      alreadyRevoked = false;
-      selfRevoke = projectSelfRevokePayload(res);
+      if (res?.ok !== true) {
+        ({ centerRevoked, alreadyRevoked, revokeErrorCode, warning } = classifyOnlineRevokeFailure({
+          status: 200,
+          code: res?.code || 'SELF_REVOKE_FAILED',
+          body: res,
+        }));
+      } else {
+        centerRevoked = true;
+        alreadyRevoked = false;
+        selfRevoke = projectSelfRevokePayload(res);
+      }
     } catch (err) {
       ({ centerRevoked, alreadyRevoked, revokeErrorCode, warning } = classifyOnlineRevokeFailure(err));
     }
@@ -158,13 +285,11 @@ export async function handleThinClientSelfRevoke({
   let clearedLocal = false;
   const latestAfter = await withConfigLock(async () => {
     const latest = loadConfig();
-    const latestCc = latest?.controlClient && typeof latest.controlClient === 'object' ? latest.controlClient : {};
-    const latestUrl = String(latestCc.manualUrl || '').trim();
-    const latestFp = String(latestCc.expectedPubKeyFp || '').trim();
-    if (latestUrl !== snap.manualUrl || latestFp !== snap.expectedPubKeyFp) {
+    if (!isThinClientConfig(latest) || !sameThinClientPairing(latest.controlClient, pinnedPairing)) {
       return latest;
     }
     clearedLocal = true;
+    const latestCc = latest.controlClient && typeof latest.controlClient === 'object' ? latest.controlClient : {};
     const patch = {
       controlClient: {
         discoveryMode: latestCc.discoveryMode || 'lan',
@@ -179,7 +304,7 @@ export async function handleThinClientSelfRevoke({
   });
 
   if (clearedLocal) {
-    await detachActiveThinClient();
+    await detachActiveThinClient({ expectedGeneration: pinnedGeneration });
     const state = await stateRuntime.buildStateForCall(getSharedDb(), latestAfter, scopedExtra);
     return jsonToolResponse({
       ok: true,
@@ -192,31 +317,17 @@ export async function handleThinClientSelfRevoke({
     });
   }
 
-  restoreRemoteWorkerForClient(client);
-  let state;
-  if (isThinClientConfig(latestAfter)) {
-    const nextClientState = await resolveThinClientState(latestAfter, { hostAdapter });
-    const convId = stateRuntime.extractCallConversationId(scopedExtra, args?.conversationId);
-    state = buildClientUiState({
-      clientState: nextClientState,
-      cfg: latestAfter,
-      hostAdapter,
-      currentConversationId: convId,
-    });
-  } else {
-    state = await stateRuntime.buildStateForCall(getSharedDb(), latestAfter, scopedExtra);
-  }
-
-  return jsonToolResponse({
-    ok: false,
-    code: 'PAIRING_CHANGED_CONCURRENTLY',
-    errorCode: 'PAIRING_CHANGED_CONCURRENTLY',
-    error: '配对配置在断开期间已并发变更，已保留新配置。',
+  restoreRemoteWorkerForClient(client, pinnedGeneration);
+  return await buildConcurrentPairingChangeResponse({
+    latestCfg: latestAfter,
+    hostAdapter,
+    stateRuntime,
+    scopedExtra,
+    args,
     centerRevoked,
     alreadyRevoked,
-    ...(revokeErrorCode ? { revokeErrorCode } : {}),
-    ...(warning ? { warning } : {}),
-    ...(selfRevoke ? { selfRevoke } : {}),
-    state,
+    revokeErrorCode,
+    warning,
+    selfRevoke,
   });
 }
