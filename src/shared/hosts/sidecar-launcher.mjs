@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -421,6 +421,7 @@ export async function ensureManagedSidecarRunning({
  */
 export function stopManagedSidecar({
   dataDir,
+  skipModes = [],
   expectedStartedAt = undefined,
   expectedInstance = undefined,
   signal = 'SIGTERM',
@@ -447,7 +448,7 @@ export function stopManagedSidecar({
   const holder = readSidecarLockMetadata(lockPath);
   if (!holder?.pid) return { stopped: false, reason: 'no_lock', dataDir: resolvedDataDir };
   const pid = Number(holder.pid);
-  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
     return { stopped: false, reason: 'invalid_pid', dataDir: resolvedDataDir };
   }
   if (typeof holder.dataDir !== 'string' || !holder.dataDir.trim()) {
@@ -455,6 +456,18 @@ export function stopManagedSidecar({
   }
   if (canonicalizePath(holder.dataDir) !== canonicalDataDir) {
     return { stopped: false, reason: 'data_dir_mismatch', pid, dataDir: resolvedDataDir };
+  }
+  if (Array.isArray(skipModes) && holder.mode && skipModes.includes(holder.mode)) {
+    return {
+      stopped: false,
+      reason: 'mode_skipped',
+      mode: holder.mode,
+      pid,
+      dataDir: resolvedDataDir,
+    };
+  }
+  if (pid === process.pid) {
+    return { stopped: false, reason: 'invalid_pid', dataDir: resolvedDataDir };
   }
   const holderStartedAt = Number(holder.startedAt);
   if (!Number.isFinite(holderStartedAt) || holderStartedAt <= 0) {
@@ -504,7 +517,128 @@ export function stopManagedSidecar({
     if (err?.code === 'ESRCH') return { stopped: false, reason: 'not_alive', pid, dataDir: resolvedDataDir };
     throw err;
   }
-  return { stopped: true, pid, startedAt: holderStartedAt, signal, dataDir: resolvedDataDir };
+  return {
+    stopped: true,
+    pid,
+    startedAt: holderStartedAt,
+    ...(holder.mode ? { mode: holder.mode } : {}),
+    signal,
+    dataDir: resolvedDataDir,
+  };
+}
+
+const NON_ATTEMPTED_STOP_REASONS = new Set(['no_lock', 'not_alive', 'mode_skipped']);
+
+function buildStopWithWaitResult(stopRes, { stopped, reason, dataDir }) {
+  return {
+    attempted: !NON_ATTEMPTED_STOP_REASONS.has(reason),
+    stopped,
+    reason,
+    ...(stopRes?.pid ? { pid: stopRes.pid } : {}),
+    ...(stopRes?.startedAt ? { startedAt: stopRes.startedAt } : {}),
+    ...(stopRes?.mode ? { mode: stopRes.mode } : {}),
+    dataDir: stopRes?.dataDir || dataDir,
+  };
+}
+
+/**
+ * Stop a managed Sidecar and wait for exit, escalating to SIGKILL with instance pinning on timeout.
+ */
+export async function stopManagedSidecarWithWait({
+  dataDir,
+  skipModes = [],
+  expectedStartedAt = undefined,
+  expectedInstance = undefined,
+  timeoutMs = 5000,
+  stopFn = stopManagedSidecar,
+  waitFn = waitForManagedSidecarStopped,
+} = {}) {
+  const resolvedDataDir = dataDir && String(dataDir).trim() ? path.resolve(String(dataDir)) : '';
+  const baseArgs = {
+    dataDir,
+    skipModes,
+    ...(expectedStartedAt !== undefined ? { expectedStartedAt } : {}),
+    ...(expectedInstance !== undefined ? { expectedInstance } : {}),
+  };
+  const stopRes = stopFn(baseArgs);
+  if (!stopRes?.stopped) {
+    const reason = stopRes?.reason || 'stop_failed';
+    return buildStopWithWaitResult(stopRes, {
+      stopped: false,
+      reason,
+      dataDir: resolvedDataDir,
+    });
+  }
+
+  let stopped = await waitFn({
+    dataDir: resolvedDataDir,
+    pid: stopRes.pid,
+    timeoutMs,
+  });
+  if (stopped) {
+    return buildStopWithWaitResult(stopRes, {
+      stopped: true,
+      reason: 'stopped',
+      dataDir: resolvedDataDir,
+    });
+  }
+
+  let killRes = null;
+  let killError = null;
+  try {
+    killRes = stopFn({
+      ...baseArgs,
+      signal: 'SIGKILL',
+      expectedInstance: {
+        pid: stopRes.pid,
+        startedAt: stopRes.startedAt,
+        dataDir: stopRes.dataDir || resolvedDataDir,
+      },
+    });
+  } catch (err) {
+    killError = err;
+  }
+
+  stopped = await waitFn({
+    dataDir: resolvedDataDir,
+    pid: stopRes.pid,
+    timeoutMs,
+  });
+  if (stopped) {
+    return buildStopWithWaitResult(stopRes, {
+      stopped: true,
+      reason: 'stopped',
+      dataDir: resolvedDataDir,
+    });
+  }
+  if (killError) {
+    throw killError;
+  }
+  if (killRes?.stopped) {
+    return buildStopWithWaitResult(killRes, {
+      stopped: false,
+      reason: 'timeout',
+      dataDir: resolvedDataDir,
+    });
+  }
+  return buildStopWithWaitResult(killRes, {
+    stopped: false,
+    reason: killRes?.reason || 'sigkill_failed',
+    dataDir: resolvedDataDir,
+  });
+}
+
+function isPosixZombieProcess(pid) {
+  if (process.platform === 'win32') return false;
+  try {
+    const stat = execFileSync('ps', ['-p', String(pid), '-o', 'stat='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return stat.startsWith('Z');
+  } catch {
+    return false;
+  }
 }
 
 export async function waitForManagedSidecarStopped({
@@ -529,6 +663,11 @@ export async function waitForManagedSidecarStopped({
       if (Number.isInteger(holderPid) && holderPid > 0) trackedPid = holderPid;
     }
     if (!trackedPid || !isPidAliveFn(trackedPid)) return true;
+    if (isPidAliveFn === isProcessAlive && isPosixZombieProcess(trackedPid)) {
+      // Allow the current process one timer tick to reap its own child's SIGCHLD before returning.
+      await sleepFn(Math.min(pollMs, Math.max(1, deadline - Date.now())));
+      return true;
+    }
     if (Date.now() >= deadline) return false;
     await sleepFn(Math.min(pollMs, Math.max(1, deadline - Date.now())));
   }

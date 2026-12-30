@@ -1,18 +1,14 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import {
+  canonicalizePath,
+  isPathInCodexCache,
+  isTrustedCodexCacheDaemonScript,
+  resolveDefaultExpectedSidecarScripts,
+} from './sidecar-expected-scripts.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const DEFAULT_SIDECAR_DAEMON_SCRIPT = path.resolve(__dirname, '../../sidecar/daemon.mjs');
-const DEFAULT_CONTROL_DAEMON_SCRIPT = path.resolve(__dirname, '../../control/daemon.mjs');
-const CANONICAL_SIDECAR_DAEMON_SCRIPT = canonicalizePath(DEFAULT_SIDECAR_DAEMON_SCRIPT);
-const CANONICAL_CONTROL_DAEMON_SCRIPT = canonicalizePath(DEFAULT_CONTROL_DAEMON_SCRIPT);
-const DEFAULT_EXPECTED_SCRIPTS = Object.freeze([
-  CANONICAL_SIDECAR_DAEMON_SCRIPT,
-  CANONICAL_CONTROL_DAEMON_SCRIPT,
-]);
+export { canonicalizePath };
 const SCRIPT_EXTENSION_RE = /\.(?:[cm]?js|[cm]?ts|jsx|tsx|py|sh|zsh|bash|rb|pl|php|bak)$/i;
 const NODE_RUNTIME_BASE_RE = /^(?:node(?:js|[-_.]?v?\d+(?:\.\d+)*)?|iojs|electron)$/i;
 const HOST_RUNTIME_BASE_RE = /^(?:antigravity|codex|deepseek(?:-harness)?)(?:[\s_-]+helper.*)?$/i;
@@ -116,26 +112,6 @@ const SIDECAR_OPEN_FILE_NAMES = new Set([
   'dispatch.db-shm',
   'sidecar.lock',
 ]);
-
-export function canonicalizePath(targetPath) {
-  const resolved = path.resolve(String(targetPath || ''));
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    const tail = [];
-    let cursor = resolved;
-    while (cursor && cursor !== path.dirname(cursor)) {
-      tail.unshift(path.basename(cursor));
-      cursor = path.dirname(cursor);
-      try {
-        return path.join(fs.realpathSync(cursor), ...tail);
-      } catch {
-        tail[0] = tail[0];
-      }
-    }
-    return resolved;
-  }
-}
 
 function parseWindowsCreationDateMs(raw) {
   if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
@@ -350,11 +326,16 @@ export function isExpectedSidecarScriptPath(
 ) {
   const raw = String(candidate || '').trim();
   if (!raw) return false;
-  const targets =
-    expectedScripts === null || expectedScripts === undefined ? DEFAULT_EXPECTED_SCRIPTS : expectedScripts;
-  if (!Array.isArray(targets) || targets.length === 0) return false;
+  const useDefaultWhitelist = expectedScripts === null || expectedScripts === undefined;
+  const targets = useDefaultWhitelist ? resolveDefaultExpectedSidecarScripts() : expectedScripts;
+  if (!Array.isArray(targets) || (targets.length === 0 && !useDefaultWhitelist)) return false;
   const normalizedCandidate = normalizeScriptPathForComparison(raw, { platform, processCwd });
   if (!normalizedCandidate) return false;
+  if (useDefaultWhitelist && platform !== 'win32') {
+    if (isPathInCodexCache(raw) || isPathInCodexCache(normalizedCandidate)) {
+      return isPlatformAbsolute(raw, platform) && isTrustedCodexCacheDaemonScript(raw);
+    }
+  }
   for (const target of targets) {
     const normalizedTarget = normalizeScriptPathForComparison(target, { platform });
     if (normalizedTarget && normalizedCandidate === normalizedTarget) {
@@ -697,7 +678,7 @@ export function inspectManagedSidecarProcess(
 
   try {
     if (!command) {
-      command = runPosixCommand(execFileSyncFn, ['ps', '/bin/ps'], ['-p', String(numericPid), '-o', 'command=']).trim();
+      command = runPosixCommand(execFileSyncFn, ['ps', '/bin/ps'], ['-ww', '-p', String(numericPid), '-o', 'command=']).trim();
       cliDataDir = extractCliDataDirFromCommand(command, { preserveUnquotedSpaces: true });
     }
     const entryCheck = resolveExecutedSidecarEntry({
