@@ -162,7 +162,7 @@ export function App() {
     activeRepoRef, errorMsg, setErrorMsg, busyMsg, beginBusy, endBusy, retryingConnect,
     handleRetryConnect, repos, hasRepos, canMessageConversation, thisWindow, isNativeSidebar,
     appRef, stateRef, paneNonceRef, paneIdentifiedConvRef, setPaneIdentifiedConv,
-    verifiedConvIdRef, stateEpochRef, dispatchTogglingRef, busyOpsCountRef, pollInFlightRef,
+    verifiedConvIdRef, stateEpochRef, writeLockEpochRef, dispatchTogglingRef, busyOpsCountRef, pollInFlightRef,
     connectInFlightRef, callUiTool, openExternalUrl, applyNextState, refreshState,
     handleChannelHealthSync, workspaceLocalPathForRepo,
   } = session;
@@ -301,7 +301,7 @@ export function App() {
 
   const handshake = useWindowHandshake({
     state,
-    stateRef,
+    stateRef, writeLockEpochRef,
     activeScopeKey: effectiveScopeKey,
     activeRepo,
     thisWindow,
@@ -916,7 +916,7 @@ export function App() {
         fencedReason={state.fencedReason} conflict={state.conflict} fencedAt={state.fencedAt} localRepos={state.localRepos}
         networkDiagnostics={clusterDiagnostics}
         callUiTool={callUiTool}
-        onStateUpdated={applyNextState}
+        onStateUpdated={applyNextState} stateEpochRef={stateEpochRef}
         onDisconnectNotice={handleDisconnectNotice}
         disconnecting={thinClientDisconnect.disconnecting} disconnectError={thinClientDisconnect.disconnectError} disconnectSuccessSeq={thinClientDisconnect.disconnectSuccessSeq}
         onClearDisconnectError={thinClientDisconnect.clearDisconnectError} onDisconnectThinClient={thinClientDisconnect.executeDisconnect} onPairingCompleted={thinClientDisconnect.markPairingChanged}

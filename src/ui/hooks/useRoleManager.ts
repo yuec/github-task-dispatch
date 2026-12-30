@@ -123,6 +123,7 @@ export function useRoleManager({
             ? { syncMissingLabels: opts.syncMissingLabels }
             : {}),
         });
+        if (isWriteLockedNow() && !isUiWriteLocked(res?.state)) return;
         if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
@@ -230,6 +231,7 @@ export function useRoleManager({
         ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
         syncMissingLabels: true,
       });
+      if (isWriteLockedNow() && !isUiWriteLocked(res?.state)) return;
       if (isControlWritePending(res)) {
         toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
         return;
@@ -286,6 +288,7 @@ export function useRoleManager({
       const opId = beginBusy('删除中...');
       try {
         const res = await callUiTool('ui_delete_subscription', { subscriptionId });
+        if (isWriteLockedNow() && !isUiWriteLocked(res?.state)) return;
         if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
@@ -331,6 +334,7 @@ export function useRoleManager({
               ? { ...args, scopeKey: activeScopeKey }
               : args;
         const res = await callUiTool('ui_release_slot', payload);
+        if (isWriteLockedNow() && !isUiWriteLocked(res?.state)) return;
         if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
@@ -375,6 +379,7 @@ export function useRoleManager({
               }
             : args;
         const res = await callUiTool('ui_channel_retry_inbox', payload);
+        if (isWriteLockedNow() && !isUiWriteLocked(res?.state)) return;
         if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
@@ -434,6 +439,7 @@ export function useRoleManager({
       setErrorMsgRef.current('');
       try {
         const res = await callUiTool('ui_channel_dismiss_inbox', { id });
+        if (isWriteLockedNow() && !isUiWriteLocked(res?.state)) return;
         if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;

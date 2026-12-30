@@ -1111,6 +1111,610 @@ test('Slice B (#377): a remote write lock cancels pending session identification
   }
 });
 
+test('Slice B (#377): in-flight ui_wait_handshake (identify & bind) and rechecks never unlock a newer remote fence or restart stale waits', async (t) => {
+  const env = makeTempEnv('gtd-wait-fence-');
+  const previousWindow = globalThis.window;
+  t.after(() => {
+    globalThis.window = previousWindow;
+    env.cleanup();
+  });
+  globalThis.window = { localStorage: { getItem: () => null, setItem() {} } };
+  const ui = await loadUiHarness(env.dir);
+  const host = ui.__mockAppControl;
+
+  const repoEntry = {
+    id: 'repo:acme/repo-a',
+    repo: 'acme/repo-a',
+    scopeKey: 'github.com|default|acme/repo-a',
+    alias: 'a',
+    localPath: '/tmp/a',
+    enabled: true,
+    factoryConfigPath: '',
+    allowSelfWakeMarkers: true,
+  };
+  const boundCtrl = makeSub('acme/repo-a', 'Control', 'control', {
+    scopeKey: 'github.com|default|acme/repo-a',
+    conversationId: 'conv-this-win',
+    nodeId: 'node:thin-1',
+    hostId: 'antigravity',
+    boundNodeId: 'node:thin-1',
+    boundHostId: 'antigravity',
+  });
+  const unboundPlanner = makeSub('acme/repo-a', 'Planner', 'planner', {
+    scopeKey: 'github.com|default|acme/repo-a',
+    conversationId: '',
+  });
+  const makeBoundHealthy = (ts = 1000) =>
+    makeBaseAppState({
+      controlMode: 'thin-client',
+      connectionState: 'online',
+      controlOnline: true,
+      clusterRole: 'center',
+      localNodeId: 'node:thin-1',
+      centerNodeId: 'node:center-1',
+      lastSyncedAt: ts,
+      hostInfo: { id: 'antigravity', capabilities: { message: {} } },
+      currentConversationId: 'conv-this-win',
+      sessionRepo: 'acme/repo-a',
+      sessionScopeKey: 'github.com|default|acme/repo-a',
+      conversationTitles: { 'conv-this-win': 'Current Window' },
+      config: { repos: [repoEntry], subscriptions: [boundCtrl, unboundPlanner], dispatchEnabled: false },
+    });
+
+  // Part A: Identify wait (matched+nonce, timedOut, and shutdown+recheck) across fenced_standby / split_brain_conflict
+  for (const role of ['fenced_standby', 'split_brain_conflict']) {
+    for (const outcome of ['matched', 'timedOut', 'shutdownRecheck']) {
+      await t.test(`identify wait / ${role} / ${outcome}`, async (t) => {
+        const waitResolvers = [];
+        const recheckGet = Promise.withResolvers();
+        const calls = [];
+        let capturedNonce = '';
+        let phase = 'init';
+        const healthyInitial = makeBoundHealthy(1000);
+        const fenced = {
+          ...makeBoundHealthy(2000),
+          clusterRole: role,
+          fencedReason: role === 'split_brain_conflict' ? 'SPLIT_BRAIN_CONFLICT' : 'HIGHER_EPOCH',
+          controlEpoch: 5,
+          maxKnownEpoch: 8,
+        };
+
+        host.toolHandler = async ({ name, arguments: args }) => {
+          if (name === 'ui_get_state') {
+            if (phase === 'recheck') {
+              calls.push('ui_get_state_recheck');
+              return recheckGet.promise;
+            }
+            return toolJson(healthyInitial);
+          }
+          if (args?.action === 'ui_wait_handshake') {
+            calls.push({ action: 'ui_wait_handshake', waitAction: args.params?.action, nonce: args.params?.nonce });
+            return new Promise((resolve) => {
+              waitResolvers.push(resolve);
+            });
+          }
+          if (args?.action === 'ui_save_config') {
+            calls.push({ action: 'ui_save_config', params: args.params });
+            return toolJson({ ok: true, state: makeBoundHealthy(4000) });
+          }
+          return toolJson({});
+        };
+        host.sendMessageHandler = async (msg) => {
+          calls.push('ui/message');
+          const text = msg?.content?.[0]?.text || '';
+          const m = text.match(/^nonce:\s*(\S+)$/m);
+          if (m) capturedNonce = m[1];
+          return { isError: false };
+        };
+
+        const view = ui.__mount(() =>
+          ui.createElement(
+            ui.ToastProvider,
+            null,
+            ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App))
+          )
+        );
+        t.after(() => {
+          view.unmount();
+          for (const resolve of waitResolvers) resolve(toolJson({ cancelled: true }));
+          recheckGet.resolve(toolJson(healthyInitial));
+        });
+        const settle = async () => {
+          await new Promise(setImmediate);
+          view.settle();
+        };
+        const push = (nextState) => {
+          host.pushToolResult(toolJson(nextState));
+          view.settle();
+        };
+        const dispatchSwitch = () =>
+          view.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '自动派发')[0];
+        const syncBtn = () =>
+          view.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '同步 GitHub 任务')[0];
+
+        await settle();
+        const reidentifyBtn = view.findAll(
+          (n) => n.tag === 'button' && view.textOf(n).trim() === '重新识别本窗口'
+        )[0];
+        assert.ok(reidentifyBtn, 'Expected 重新识别本窗口 menu action on bound Control window');
+        view.clickElement(reidentifyBtn);
+        await settle();
+        assert.ok(capturedNonce, 'Expected identify nonce sent via ui/message');
+        assert.equal(
+          calls.filter((c) => c?.action === 'ui_wait_handshake').length,
+          1,
+          'Expected initial ui_wait_handshake to start'
+        );
+
+        // Push remote guard state while ui_wait_handshake is in flight
+        push(fenced);
+        assert.match(view.textOf(), /远端 Center/);
+        assert.equal(Boolean(dispatchSwitch()?.props?.disabled), true);
+        assert.equal(Boolean(syncBtn()?.props?.disabled), true);
+
+        const waitCountBeforeResolve = calls.filter((c) => c?.action === 'ui_wait_handshake').length;
+        const staleSnapshot = makeBoundHealthy(1000);
+        if (outcome === 'matched') {
+          waitResolvers[0](
+            toolJson({
+              matched: true,
+              state: {
+                ...staleSnapshot,
+                identifiedSession: {
+                  nonce: capturedNonce,
+                  conversationId: 'conv-this-win',
+                  identifiedAt: 1500,
+                },
+              },
+            })
+          );
+          await settle();
+        } else if (outcome === 'timedOut') {
+          waitResolvers[0](toolJson({ matched: false, timedOut: true, state: staleSnapshot }));
+          await settle();
+        } else {
+          phase = 'recheck';
+          waitResolvers[0](toolJson({ matched: false, cancelled: true, reason: 'shutdown', state: null }));
+          await settle();
+          recheckGet.resolve(
+            toolJson({
+              ...staleSnapshot,
+              identifiedSession: {
+                nonce: capturedNonce,
+                conversationId: 'conv-this-win',
+                identifiedAt: 1500,
+              },
+            })
+          );
+          await settle();
+        }
+
+        // Guard banner & write lock MUST survive; no restart; no ui_save_config; no success toast
+        assert.match(view.textOf(), /远端 Center/, 'Stale wait response must NOT clear remote guard banner');
+        assert.equal(Boolean(dispatchSwitch()?.props?.disabled), true, 'Auto-dispatch switch must stay disabled');
+        assert.equal(Boolean(syncBtn()?.props?.disabled), true, 'Sync button must stay disabled');
+        assert.equal(view.textOf().includes('已识别本窗口'), false, 'Must NOT toast 已识别本窗口');
+        assert.equal(
+          calls.filter((c) => c?.action === 'ui_wait_handshake').length,
+          waitCountBeforeResolve,
+          'Stale timedOut/shutdown wait must NOT restart ui_wait_handshake'
+        );
+        if (dispatchSwitch()) view.clickElement(dispatchSwitch());
+        await settle();
+        assert.equal(
+          calls.filter((c) => c?.action === 'ui_save_config').length,
+          0,
+          'Clicking disabled auto-dispatch must issue zero ui_save_config calls'
+        );
+
+        // Real recovery restores auto-dispatch
+        push(makeBoundHealthy(3000));
+        assert.equal(Boolean(dispatchSwitch()?.props?.disabled), false);
+        assert.equal(view.textOf().includes('远端 Center'), false);
+        view.clickElement(dispatchSwitch());
+        await settle();
+        assert.equal(calls.filter((c) => c?.action === 'ui_save_config').length, 1);
+      });
+    }
+  }
+
+  // Part B: Bind wait (matched and timedOut) across fenced_standby / split_brain_conflict
+  for (const role of ['fenced_standby', 'split_brain_conflict']) {
+    for (const outcome of ['matched', 'timedOut']) {
+      await t.test(`bind wait / ${role} / ${outcome}`, async (t) => {
+        const waitResolvers = [];
+        const calls = [];
+        const unboundHealthy = makeBaseAppState({
+          controlMode: 'thin-client',
+          connectionState: 'online',
+          controlOnline: true,
+          clusterRole: 'center',
+          localNodeId: 'node:thin-1',
+          centerNodeId: 'node:center-1',
+          lastSyncedAt: 1000,
+          hostInfo: { id: 'antigravity', capabilities: { message: {} } },
+          currentConversationId: '',
+          sessionRepo: 'acme/repo-a',
+          sessionScopeKey: 'github.com|default|acme/repo-a',
+          workspaceContext: {
+            repo: 'acme/repo-a',
+            scopeKey: 'github.com|default|acme/repo-a',
+            localPath: '/tmp/a',
+          },
+          config: {
+            repos: [repoEntry],
+            subscriptions: [makeSub('acme/repo-a', 'Control', 'control', { scopeKey: 'github.com|default|acme/repo-a', conversationId: '' })],
+            dispatchEnabled: false,
+          },
+        });
+        const fenced = {
+          ...unboundHealthy,
+          lastSyncedAt: 2000,
+          clusterRole: role,
+          fencedReason: role === 'split_brain_conflict' ? 'SPLIT_BRAIN_CONFLICT' : 'HIGHER_EPOCH',
+        };
+
+        host.toolHandler = async ({ name, arguments: args }) => {
+          if (name === 'ui_get_state') return toolJson(unboundHealthy);
+          if (args?.action === 'ui_wait_handshake') {
+            calls.push({ action: 'ui_wait_handshake', waitAction: args.params?.action });
+            return new Promise((resolve) => {
+              waitResolvers.push(resolve);
+            });
+          }
+          if (args?.action === 'ui_save_config') {
+            calls.push({ action: 'ui_save_config', params: args.params });
+            return toolJson({ ok: true, state: { ...unboundHealthy, lastSyncedAt: 4000 } });
+          }
+          return toolJson({});
+        };
+        host.sendMessageHandler = async () => {
+          calls.push('ui/message');
+          return { isError: false };
+        };
+
+        const view = ui.__mount(() =>
+          ui.createElement(
+            ui.ToastProvider,
+            null,
+            ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App))
+          )
+        );
+        t.after(() => {
+          view.unmount();
+          for (const resolve of waitResolvers) resolve(toolJson({ cancelled: true }));
+        });
+        const settle = async () => {
+          await new Promise(setImmediate);
+          view.settle();
+        };
+        const push = (nextState) => {
+          host.pushToolResult(toolJson(nextState));
+          view.settle();
+        };
+        const dispatchSwitch = () =>
+          view.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '自动派发')[0];
+
+        await settle();
+        const bindCurrentBtn = view.findAll(
+          (n) => n.tag === 'button' && /绑定本窗口/.test(view.textOf(n))
+        )[0];
+        assert.ok(bindCurrentBtn, 'Expected 绑定本窗口 button for unbound role');
+        view.clickElement(bindCurrentBtn);
+        await settle();
+        assert.equal(calls.filter((c) => c?.action === 'ui_wait_handshake' && c.waitAction === 'bind').length, 1);
+
+        push(fenced);
+        assert.match(view.textOf(), /远端 Center/);
+        assert.equal(Boolean(dispatchSwitch()?.props?.disabled), true);
+
+        const waitCountBefore = calls.filter((c) => c?.action === 'ui_wait_handshake').length;
+        if (outcome === 'matched') {
+          waitResolvers[0](
+            toolJson({
+              matched: true,
+              conversationId: 'conv-bound-new',
+              state: {
+                ...unboundHealthy,
+                lastBindEvent: {
+                  subscriptionId: 'sub:acme__repo-a:control',
+                  memberId: '',
+                  conversationId: 'conv-bound-new',
+                  boundAt: Date.now() + 1000,
+                },
+              },
+            })
+          );
+        } else {
+          waitResolvers[0](toolJson({ matched: false, timedOut: true, state: unboundHealthy }));
+        }
+        await settle();
+
+        assert.match(view.textOf(), /远端 Center/);
+        assert.equal(Boolean(dispatchSwitch()?.props?.disabled), true);
+        assert.equal(view.textOf().includes('窗口绑定成功'), false);
+        assert.equal(calls.filter((c) => c?.action === 'ui_wait_handshake').length, waitCountBefore);
+        if (dispatchSwitch()) view.clickElement(dispatchSwitch());
+        await settle();
+        assert.equal(calls.filter((c) => c?.action === 'ui_save_config').length, 0);
+
+        push({ ...unboundHealthy, lastSyncedAt: 3000 });
+        assert.equal(Boolean(dispatchSwitch()?.props?.disabled), false);
+        view.clickElement(dispatchSwitch());
+        await settle();
+        assert.equal(calls.filter((c) => c?.action === 'ui_save_config').length, 1);
+      });
+    }
+  }
+});
+
+test('Slice B (#377): delayed ui_check_health from ControlConnectionTab and offline banner never clears remote fence or toasts healthy', async (t) => {
+  const env = makeTempEnv('gtd-health-fence-');
+  const previousWindow = globalThis.window;
+  t.after(() => {
+    globalThis.window = previousWindow;
+    env.cleanup();
+  });
+  globalThis.window = { localStorage: { getItem: () => null, setItem() {} } };
+  const ui = await loadUiHarness(env.dir);
+  const host = ui.__mockAppControl;
+
+  const repoEntry = {
+    id: 'repo:acme/repo-a',
+    repo: 'acme/repo-a',
+    scopeKey: 'github.com|default|acme/repo-a',
+    alias: 'a',
+    localPath: '/tmp/a',
+    enabled: true,
+    factoryConfigPath: '',
+    allowSelfWakeMarkers: true,
+  };
+  const boundCtrl = makeSub('acme/repo-a', 'Control', 'control', {
+    scopeKey: 'github.com|default|acme/repo-a',
+    conversationId: 'conv-this-win',
+    nodeId: 'node:thin-1',
+    hostId: 'antigravity',
+  });
+  const makeThinState = (overrides = {}) =>
+    makeBaseAppState({
+      controlMode: 'thin-client',
+      connectionState: 'online',
+      readonlySnapshot: false,
+      controlOnline: true,
+      clusterRole: 'center',
+      localNodeId: 'node:thin-1',
+      centerNodeId: 'node:center-1',
+      lastSyncedAt: 1000,
+      hostInfo: { id: 'antigravity', capabilities: { message: {} } },
+      currentConversationId: 'conv-this-win',
+      sessionRepo: 'acme/repo-a',
+      sessionScopeKey: 'github.com|default|acme/repo-a',
+      config: { repos: [repoEntry], subscriptions: [boundCtrl], dispatchEnabled: false },
+      ...overrides,
+    });
+
+  for (const role of ['fenced_standby', 'split_brain_conflict']) {
+    const fencedReason = role === 'split_brain_conflict' ? 'SPLIT_BRAIN_CONFLICT' : 'HIGHER_EPOCH';
+
+    // Scenario A: Settings -> 连接与诊断 -> 重新检测 delayed healthy response after fence push
+    await t.test(`ControlConnectionTab recheck / ${role}`, async (t) => {
+      const healthResolvers = [];
+      const calls = [];
+      let healthMode = 'delayed';
+      const initialHealthy = makeThinState({ lastSyncedAt: 1000 });
+      const fencedState = makeThinState({ lastSyncedAt: 2000, clusterRole: role, fencedReason, controlEpoch: 5, maxKnownEpoch: 8 });
+      const recoveredState = makeThinState({ lastSyncedAt: 3000, clusterRole: 'center', fencedReason: '' });
+
+      host.toolHandler = async ({ name, arguments: args }) => {
+        if (name === 'ui_get_state') return toolJson(initialHealthy);
+        if (args?.action === 'ui_check_health') {
+          calls.push('ui_check_health');
+          if (healthMode === 'delayed') {
+            return new Promise((resolve) => {
+              healthResolvers.push(resolve);
+            });
+          }
+          return toolJson({ ok: true, controlMode: 'thin-client', connectionState: 'online', readonlySnapshot: false, clusterRole: 'center', state: recoveredState });
+        }
+        if (args?.action === 'ui_save_config') {
+          calls.push('ui_save_config');
+          return toolJson({ ok: true, state: makeThinState({ lastSyncedAt: 4000 }) });
+        }
+        return toolJson({});
+      };
+
+      const view = ui.__mount(() =>
+        ui.createElement(
+          ui.ToastProvider,
+          null,
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App))
+        )
+      );
+      t.after(() => {
+        view.unmount();
+        for (const r of healthResolvers) r(toolJson({ ok: true, state: initialHealthy }));
+      });
+      const settle = async () => {
+        await new Promise(setImmediate);
+        view.settle();
+      };
+      const push = (nextState) => {
+        host.pushToolResult(toolJson(nextState));
+        view.settle();
+      };
+      const dispatchSwitch = () =>
+        view.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '自动派发')[0];
+
+      await settle();
+      view.clickElement(view.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '设置')[0]);
+      await settle();
+      view.clickElement(view.findAll((n) => n.tag === 'button' && view.textOf(n).includes('连接与诊断'))[0]);
+      await settle();
+
+      const recheckBtn = view.findAll((n) => n.tag === 'button' && view.textOf(n).includes('重新检测'))[0];
+      assert.ok(recheckBtn, 'Expected 重新检测 button in ControlConnectionTab');
+      view.clickElement(recheckBtn);
+      await settle();
+      assert.equal(calls.filter((c) => c === 'ui_check_health').length, 1);
+
+      // Fence arrives while ui_check_health is in flight
+      push(fencedState);
+      assert.match(view.textOf(), /远端 Center/);
+      const startCenterBtn = view.findAll((n) => n.tag === 'button' && /一键启动 Control 中心/.test(view.textOf(n)))[0];
+      assert.ok(startCenterBtn && !startCenterBtn.props?.disabled, 'Local Center recovery button must stay enabled');
+
+      // Delayed healthy response arrives
+      healthResolvers[0](
+        toolJson({
+          ok: true,
+          controlMode: 'thin-client',
+          connectionState: 'online',
+          readonlySnapshot: false,
+          clusterRole: 'center',
+          state: initialHealthy,
+        })
+      );
+      await settle();
+
+      assert.equal(view.textOf().includes('连接状态正常'), false, 'Stale health check must NOT toast 连接状态正常');
+      assert.match(view.textOf(), /远端 Center/, 'Stale health check must NOT clear remote guard banner');
+
+      // Close Settings and verify auto-dispatch is still locked and emits zero ui_save_config
+      const closeBtn = view.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '关闭')[0];
+      assert.ok(closeBtn, 'Expected dialog close button');
+      view.clickElement(closeBtn);
+      await settle();
+      assert.equal(Boolean(dispatchSwitch()?.props?.disabled), true);
+      if (dispatchSwitch()) view.clickElement(dispatchSwitch());
+      await settle();
+      assert.equal(calls.filter((c) => c === 'ui_save_config').length, 0);
+
+      // Real subsequent healthy check recovers UI and unlocks auto-dispatch
+      healthMode = 'recover';
+      view.clickElement(view.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '设置')[0]);
+      await settle();
+      view.clickElement(view.findAll((n) => n.tag === 'button' && view.textOf(n).includes('连接与诊断'))[0]);
+      await settle();
+      view.clickElement(view.findAll((n) => n.tag === 'button' && view.textOf(n).includes('重新检测'))[0]);
+      await settle();
+      assert.match(view.textOf(), /连接状态正常/);
+      assert.equal(view.textOf().includes('远端 Center'), false);
+      view.clickElement(view.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '关闭')[0]);
+      await settle();
+      assert.equal(Boolean(dispatchSwitch()?.props?.disabled), false);
+      view.clickElement(dispatchSwitch());
+      await settle();
+      assert.equal(calls.filter((c) => c === 'ui_save_config').length, 1);
+    });
+
+    // Scenario B: Cached offline page top 重试 delayed healthy response after fence push
+    await t.test(`Offline banner retry / ${role}`, async (t) => {
+      const healthResolvers = [];
+      const calls = [];
+      let healthMode = 'delayed';
+      const offlineCached = makeThinState({
+        connectionState: 'control_offline',
+        readonlySnapshot: true,
+        controlOnline: false,
+        offlineReason: 'CONTROL_UNREACHABLE',
+        lastSyncedAt: 1000,
+      });
+      const healthyInitial = makeThinState({ lastSyncedAt: 1500 });
+      const fencedState = makeThinState({ lastSyncedAt: 2000, clusterRole: role, fencedReason, controlEpoch: 5, maxKnownEpoch: 8 });
+      const recoveredState = makeThinState({ lastSyncedAt: 3000, clusterRole: 'center', fencedReason: '' });
+
+      host.toolHandler = async ({ name, arguments: args }) => {
+        if (name === 'ui_get_state') return toolJson(offlineCached);
+        if (args?.action === 'ui_check_health') {
+          calls.push('ui_check_health');
+          if (healthMode === 'delayed') {
+            return new Promise((resolve) => {
+              healthResolvers.push(resolve);
+            });
+          }
+          return toolJson({ ok: true, controlMode: 'thin-client', connectionState: 'online', readonlySnapshot: false, clusterRole: 'center', state: recoveredState });
+        }
+        if (args?.action === 'ui_save_config') {
+          calls.push('ui_save_config');
+          return toolJson({ ok: true, state: makeThinState({ lastSyncedAt: 4000 }) });
+        }
+        return toolJson({});
+      };
+
+      const view = ui.__mount(() =>
+        ui.createElement(
+          ui.ToastProvider,
+          null,
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App))
+        )
+      );
+      t.after(() => {
+        view.unmount();
+        for (const r of healthResolvers) r(toolJson({ ok: true, state: healthyInitial }));
+      });
+      const settle = async () => {
+        await new Promise(setImmediate);
+        view.settle();
+      };
+      const push = (nextState) => {
+        host.pushToolResult(toolJson(nextState));
+        view.settle();
+      };
+      const dispatchSwitch = () =>
+        view.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '自动派发')[0];
+
+      await settle();
+      const retryBtn = view.findAll((n) => n.tag === 'button' && view.textOf(n).trim() === '重试')[0];
+      assert.ok(retryBtn, 'Expected 重试 button on offline banner');
+      view.clickElement(retryBtn);
+      await settle();
+      assert.equal(calls.filter((c) => c === 'ui_check_health').length, 1);
+
+      // Push online+fenced while offline banner retry is in flight
+      push(fencedState);
+      assert.match(view.textOf(), /远端 Center/);
+      assert.equal(Boolean(dispatchSwitch()?.props?.disabled), true);
+
+      // Delayed healthy response resolves
+      healthResolvers[0](
+        toolJson({
+          ok: true,
+          controlMode: 'thin-client',
+          connectionState: 'online',
+          readonlySnapshot: false,
+          clusterRole: 'center',
+          state: healthyInitial,
+        })
+      );
+      await settle();
+
+      assert.equal(view.textOf().includes('连接状态正常'), false, 'Stale offline retry must NOT toast 连接状态正常');
+      assert.match(view.textOf(), /远端 Center/);
+      assert.equal(Boolean(dispatchSwitch()?.props?.disabled), true);
+      if (dispatchSwitch()) view.clickElement(dispatchSwitch());
+      await settle();
+      assert.equal(calls.filter((c) => c === 'ui_save_config').length, 0);
+
+      // Subsequent real healthy recovery via Settings recheck unlocks auto-dispatch
+      healthMode = 'recover';
+      view.clickElement(view.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '设置')[0]);
+      await settle();
+      view.clickElement(view.findAll((n) => n.tag === 'button' && view.textOf(n).includes('连接与诊断'))[0]);
+      await settle();
+      view.clickElement(view.findAll((n) => n.tag === 'button' && view.textOf(n).includes('重新检测'))[0]);
+      await settle();
+      assert.match(view.textOf(), /连接状态正常/);
+      assert.equal(view.textOf().includes('远端 Center'), false);
+      view.clickElement(view.findAll((n) => n.tag === 'button' && n.props?.['aria-label'] === '关闭')[0]);
+      await settle();
+      assert.equal(Boolean(dispatchSwitch()?.props?.disabled), false);
+      view.clickElement(dispatchSwitch());
+      await settle();
+      assert.equal(calls.filter((c) => c === 'ui_save_config').length, 1);
+    });
+  }
+});
+
 test('Session isolation 4: UI aux_pane gate ignores legacy identifiedWindow and foreign nonce, resolves nonce handshake, hides multi-repo list, and isolates global view', async () => {
   const env = makeTempEnv('gtd-ui-iso-');
   const prevWin = globalThis.window;

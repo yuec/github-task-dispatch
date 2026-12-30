@@ -11,6 +11,7 @@ import type { AppState } from '@/types';
 import {
   hasMatchingWorkspaceScope,
   isAmbiguousRepoSlug,
+  isUiWriteLocked,
   parseScopeKeyUi,
   resolveActiveRepoFromScope,
   resolveActiveScopeKey,
@@ -54,6 +55,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
   const busyOpsCountRef = React.useRef(0);
   busyOpsCountRef.current = busyOps.length;
   const stateEpochRef = React.useRef(0);
+  const writeLockEpochRef = React.useRef(0);
   const pollInFlightRef = React.useRef(false);
   const connectInFlightCountRef = React.useRef(0);
   const connectInFlightRef = React.useRef(false);
@@ -333,6 +335,9 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
         verifiedConvIdRef.current = resolvedConvId;
       }
 
+      if (isUiWriteLocked(mergedNext)) {
+        writeLockEpochRef.current += 1;
+      }
       stateRef.current = mergedNext;
       setState(mergedNext);
       if (isOfflineSnapshot) {
@@ -496,6 +501,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
       const prev = stateRef.current;
       if (prev) {
         stateEpochRef.current += 1;
+        writeLockEpochRef.current += 1;
         const offlineFallback: AppState = {
           ...prev,
           connectionState: 'control_offline',
@@ -577,6 +583,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
       const prev = stateRef.current;
       if (prev) {
         stateEpochRef.current += 1;
+        writeLockEpochRef.current += 1;
         const offlineFallback: AppState = {
           ...prev,
           connectionState: 'control_offline',
@@ -686,6 +693,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
     setPaneIdentifiedConv,
     verifiedConvIdRef,
     stateEpochRef,
+    writeLockEpochRef,
     dispatchTogglingRef,
     busyOpsCountRef,
     pollInFlightRef,

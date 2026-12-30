@@ -4,6 +4,7 @@ import type { GithubRepoSummary } from '@/components/ConnectRepoView';
 import {
   isRemoteCenterFenced,
   isThinClientOfflineState,
+  isUiWriteLocked,
   matchesRepoScope,
   parseScopeKeyUi,
   resolveEntryScopeKey,
@@ -11,6 +12,21 @@ import {
 } from '@/lib/scope';
 import { resolveEffectiveGithubAccount, resolveSidecarPauseReason } from '@/lib/status';
 import { isControlWritePending, WAVE2_READONLY_HINT } from '@/lib/utils';
+
+function getHealthCheckStateSig(s: AppState | null | undefined): string {
+  if (!s) return '';
+  return [
+    s.controlMode || '',
+    s.connectionState || '',
+    Boolean(s.readonlySnapshot),
+    s.clusterRole || '',
+    Number(s.lastSyncedAt || 0),
+    Number(s.controlEpoch || 0),
+    Number(s.maxKnownEpoch || 0),
+    s.fencedReason || '',
+    s.offlineReason || '',
+  ].join('|');
+}
 
 export interface UseRepoOperationsParams {
   state: AppState | null;
@@ -80,6 +96,7 @@ export function useRepoOperations({
   setActiveRepoRef.current = setActiveRepo;
   const setErrorMsgRef = React.useRef(setErrorMsg);
   setErrorMsgRef.current = setErrorMsg;
+  const checkHealthReqSeqRef = React.useRef(0);
   const onResetTransientRef = React.useRef(onResetTransientOnRepoSwitch);
   onResetTransientRef.current = onResetTransientOnRepoSwitch;
 
@@ -311,14 +328,19 @@ export function useRepoOperations({
 
   const handleToggleDispatch = React.useCallback(
     async (nextVal: boolean) => {
-      if (dispatchTogglingRef.current) return;
+      if (dispatchTogglingRef.current || isUiWriteLocked(stateLatestRef.current)) return;
       dispatchTogglingRef.current = true;
-      stateEpochRef.current += 1;
+      const reqEpoch = stateEpochRef ? ++stateEpochRef.current : 0;
       setDispatchToggling(true);
       setErrorMsgRef.current('');
       const opId = beginBusy(nextVal ? '开启中...' : '暂停中...');
       try {
         const res = await callUiTool('ui_save_config', { dispatchEnabled: nextVal });
+        const staleLocked =
+          Boolean(stateEpochRef && reqEpoch !== stateEpochRef.current) &&
+          isUiWriteLocked(stateLatestRef.current) &&
+          !isUiWriteLocked(res?.state);
+        if (staleLocked) return;
         if (isControlWritePending(res)) {
           const latestState = stateLatestRef.current;
           if (res?.state) {
@@ -347,6 +369,13 @@ export function useRepoOperations({
         if (res?.state) applyNextState(res.state as AppState);
         toast(nextVal ? '已开启自动派发' : '已暂停自动派发');
       } catch (err: any) {
+        if (
+          stateEpochRef &&
+          reqEpoch !== stateEpochRef.current &&
+          isUiWriteLocked(stateLatestRef.current)
+        ) {
+          return;
+        }
         const msg = err?.message || '切换自动派发状态失败';
         setErrorMsgRef.current(msg);
         toast({ variant: 'destructive', title: '操作失败', description: msg });
@@ -360,7 +389,9 @@ export function useRepoOperations({
   );
 
   const handleSyncNow = React.useCallback(async () => {
+    if (isUiWriteLocked(stateLatestRef.current)) return;
     setErrorMsgRef.current('');
+    const reqEpoch = stateEpochRef ? ++stateEpochRef.current : 0;
     const opId = beginBusy('同步中...');
     try {
       const res = await callUiTool(
@@ -371,6 +402,14 @@ export function useRepoOperations({
             ? { repo: activeRepo }
             : {}
       );
+      if (
+        stateEpochRef &&
+        reqEpoch !== stateEpochRef.current &&
+        isUiWriteLocked(stateLatestRef.current) &&
+        !isUiWriteLocked(res?.state)
+      ) {
+        return;
+      }
       if (isControlWritePending(res)) {
         toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
         return;
@@ -449,9 +488,15 @@ export function useRepoOperations({
   const sidecarOptional = canStartSidecar && !state?.config?.dispatchEnabled;
 
   const handleCheckHealth = React.useCallback(async () => {
+    const reqSeq = ++checkHealthReqSeqRef.current;
+    const startSig = getHealthCheckStateSig(stateLatestRef.current);
     setCheckingHealth(true);
     setErrorMsgRef.current('');
     const reqEpoch = stateEpochRef ? ++stateEpochRef.current : 0;
+    const isStaleCheck = () =>
+      reqSeq !== checkHealthReqSeqRef.current ||
+      (Boolean(stateEpochRef) && reqEpoch !== stateEpochRef.current) ||
+      getHealthCheckStateSig(stateLatestRef.current) !== startSig;
     try {
       const checkScopeKey = activeScopeKeyRef?.current || activeScopeKey || '';
       const checkParams = canStartSidecar
@@ -460,7 +505,8 @@ export function useRepoOperations({
           ? { scopeKey: checkScopeKey }
           : {};
       const res = await callUiTool('ui_check_health', checkParams);
-      if (res?.state && (!stateEpochRef || reqEpoch === stateEpochRef.current)) applyNextState(res.state as AppState);
+      if (isStaleCheck()) return;
+      if (res?.state) applyNextState(res.state as AppState);
       const isThinClientRes =
         res?.controlMode === 'thin-client' ||
         res?.state?.controlMode === 'thin-client' ||
@@ -521,11 +567,12 @@ export function useRepoOperations({
         });
       }
     } catch (err: any) {
+      if (isStaleCheck()) return;
       const msg = err?.message || '检查运行健康状态失败';
       setErrorMsgRef.current(msg);
       toast({ variant: 'destructive', title: '检查失败', description: msg });
     } finally {
-      setCheckingHealth(false);
+      if (reqSeq === checkHealthReqSeqRef.current) setCheckingHealth(false);
     }
   }, [
     callUiTool,

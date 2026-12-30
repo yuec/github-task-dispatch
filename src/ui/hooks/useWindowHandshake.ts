@@ -26,20 +26,16 @@ import {
   HANDSHAKE_SLOW_HINT_TEXT,
   MAX_HANDSHAKE_TRANSIENT_RETRIES,
   HANDSHAKE_TRANSIENT_RETRY_DELAYS_MS,
-  type HandshakeWaitResponse,
-  type MatchBindingResult,
   buildBindHandshakePrompt,
   buildIdentifyHandshakePrompt,
-  createCancelableSleep,
   executeResolvePendingRebind,
   executeSwitchWindowMode,
   executeUnbindWindow,
-  matchBindingFromState,
-  notifyHandshakeWaitCancelled,
-  notifyPendingOrNoopBind,
-  runHandshakeWaitLoop,
-  startSlowHintTimer,
 } from './handshakeWaitHelpers';
+import {
+  startBindWaitSession,
+  startIdentifyWaitSession,
+} from './handshakeSessionRunners';
 
 export {
   HANDSHAKE_WAIT_WINDOW_MS,
@@ -54,6 +50,7 @@ export {
 export interface UseWindowHandshakeParams {
   state: AppState | null;
   stateRef?: React.MutableRefObject<AppState | null>;
+  writeLockEpochRef?: React.MutableRefObject<number>;
   activeScopeKey?: string;
   activeRepo: string;
   thisWindow: ThisWindowInfo;
@@ -79,6 +76,7 @@ export interface UseWindowHandshakeParams {
 export function useWindowHandshake({
   state,
   stateRef,
+  writeLockEpochRef,
   activeScopeKey = '',
   activeRepo,
   thisWindow,
@@ -127,11 +125,21 @@ export function useWindowHandshake({
     () => isUiWriteLocked(stateRef?.current ?? latestStateRef.current),
     [stateRef]
   );
-  // A precheck or host acknowledgement can outlive both the lock and its recovery.
+  const getWriteLockEpoch = React.useCallback(
+    () => writeLockEpochRef?.current ?? 0,
+    [writeLockEpochRef]
+  );
+  // Precheck, send-ack, and long-poll waits can outlive both the lock and its recovery.
   const identifyAttemptRef = React.useRef(0);
+  const bindAttemptRef = React.useRef(0);
   const writeLocked = isUiWriteLocked(state);
   React.useEffect(() => {
-    if (writeLocked) identifyAttemptRef.current += 1;
+    if (writeLocked) {
+      identifyAttemptRef.current += 1;
+      bindAttemptRef.current += 1;
+      setIdentifyWait(null);
+      setBindingWait(null);
+    }
   }, [writeLocked]);
 
   const applyIdentifiedWindowState = React.useCallback(
@@ -179,7 +187,7 @@ export function useWindowHandshake({
         identifyNonce: cleanNonce,
         ...(activeScopeKeyRef.current ? { scopeKey: activeScopeKeyRef.current } : {}),
       })) as AppState | null;
-      if (isCancelled() || !next?.config) {
+      if (isCancelled() || !next?.config || isUiWriteLocked(next)) {
         return { matched: false, state: next };
       }
 
@@ -197,13 +205,18 @@ export function useWindowHandshake({
           identifyNonce: cleanNonce,
           ...(activeScopeKeyRef.current ? { scopeKey: activeScopeKeyRef.current } : {}),
         })) as AppState | null;
-        if (!isCancelled() && fresh?.config) {
+        if (isCancelled() || (fresh?.config && isUiWriteLocked(fresh))) {
+          return { matched: false, state: fresh || next };
+        }
+        if (fresh?.config) {
           finalState = fresh;
         }
       } catch {
         // Fall back to already fetched snapshot
       }
-      if (isCancelled()) return { matched: true, state: finalState };
+      if (isCancelled() || isUiWriteLocked(finalState)) {
+        return { matched: false, state: finalState };
+      }
 
       applyIdentifiedWindowState(
         finalState,
@@ -254,141 +267,38 @@ export function useWindowHandshake({
       setBindingSlow(false);
       return;
     }
+    if (isWriteLockedNow()) {
+      setBindingWait(null);
+      setBindingSlow(false);
+      return;
+    }
     let cancelled = false;
-    const retrySleep = createCancelableSleep(() => cancelled);
-    const slowTimer = startSlowHintTimer(
-      bindingWait.startedAt,
+    const waitAttempt = bindAttemptRef.current;
+    const startLockEpoch = getWriteLockEpoch();
+    const stop = startBindWaitSession({
+      bindingWait,
+      isCancelled: () =>
+        cancelled ||
+        waitAttempt !== bindAttemptRef.current ||
+        isWriteLockedNow() ||
+        getWriteLockEpoch() !== startLockEpoch,
+      activeScopeKeyRef,
+      paneNonceRef,
+      paneIdentifiedConvRef,
+      verifiedConvIdRef,
+      setPaneIdentifiedConv: (val) => setPaneIdentifiedConvRef.current(val),
+      setBindingWait,
       setBindingSlow,
-      '仍在等待对话绑定',
+      setErrorMsg: (msg) => setErrorMsgRef.current(msg),
+      callUiTool,
+      applyNextState,
       toast,
-      () => cancelled
-    );
-
-    const completeMatchedBinding = async (next: AppState, match: MatchBindingResult): Promise<boolean> => {
-      if (match.pending || match.noop) {
-        setBindingWait(null);
-        applyNextState(next);
-        notifyPendingOrNoopBind(match, toast);
-        return true;
-      }
-      const finalId = match.conversationId;
-      let finalState = next;
-      if (finalId && !verifiedConvIdRef.current) {
-        const nextIdentified = {
-          convId: finalId,
-          identifiedAt: Number(next.lastBindEvent?.boundAt || Date.now()),
-        };
-        paneIdentifiedConvRef.current = nextIdentified;
-        verifiedConvIdRef.current = finalId;
-        setPaneIdentifiedConvRef.current(nextIdentified);
-        if (next.currentConversationId !== finalId) {
-          try {
-            const fresh = (await callUiTool('ui_get_state', {
-              conversationId: finalId,
-              identifyNonce: paneNonceRef.current,
-              ...(activeScopeKeyRef.current ? { scopeKey: activeScopeKeyRef.current } : {}),
-            })) as AppState | null;
-            if (!cancelled && fresh?.config) {
-              finalState = fresh;
-            }
-          } catch {
-            // Fall back to already fetched snapshot
-          }
-        }
-        if (cancelled) return true;
-      }
-      setBindingWait(null);
-      applyNextState(finalState);
-      const title = finalState.conversationTitles?.[finalId] || finalId.slice(0, 8);
-      toast({
-        title: '窗口绑定成功',
-        description: `${bindingWait.unitLabel} 已绑定到窗口「${title}」`,
-      });
-      return true;
-    };
-
-    const failBindingCancelled = (res: HandshakeWaitResponse) => {
-      setBindingWait(null);
-      notifyHandshakeWaitCancelled(res, {
-        kindLabel: '绑定',
-        supersededDesc: '当前窗口等待已让位，后台将继续同步最新状态',
-        retryHint: '请重试或点右上角同步刷新',
-        toast,
-      });
-    };
-
-    void runHandshakeWaitLoop({
-      isCancelled: () => cancelled,
-      callWait: () =>
-        callUiTool('ui_wait_handshake', {
-          action: 'bind',
-          subscriptionId: bindingWait.subscriptionId,
-          memberId: bindingWait.memberId,
-          prevConvId: bindingWait.prevConvId,
-          startedAt: bindingWait.startedAt,
-          nonce: paneNonceRef.current || undefined,
-          waitTimeoutMs: HANDSHAKE_WAIT_WINDOW_MS,
-          ...(activeScopeKeyRef.current ? { scopeKey: activeScopeKeyRef.current } : {}),
-        }) as Promise<HandshakeWaitResponse | null>,
-      onWaitResponse: async (res) => {
-        if (res?.state?.config) {
-          const next = res.state;
-          const match = matchBindingFromState(
-            next,
-            bindingWait,
-            Boolean(res.matched),
-            res.conversationId || '',
-            Boolean(res.pending),
-            res.pendingRebind || null,
-            Boolean(res.noop)
-          );
-          if (match.matched) {
-            return completeMatchedBinding(next, match);
-          }
-          applyNextState(next, { fromPoll: true });
-        } else if (res?.matched && (res.pending || res.noop)) {
-          setBindingWait(null);
-          notifyPendingOrNoopBind(res, toast);
-          return true;
-        }
-        return false;
-      },
-      recheckTruthSource: async () => {
-        const fresh = (await callUiTool(
-          'ui_get_state',
-          activeScopeKeyRef.current ? { scopeKey: activeScopeKeyRef.current } : {}
-        )) as AppState | null;
-        if (cancelled) return true;
-        if (fresh?.config) {
-          const match = matchBindingFromState(fresh, bindingWait);
-          if (match.matched) {
-            return completeMatchedBinding(fresh, match);
-          }
-          applyNextState(fresh, { fromPoll: true });
-        }
-        return false;
-      },
-      onSupersededOrNonTransientCancel: failBindingCancelled,
-      onExhaustedCancel: failBindingCancelled,
-      onExhaustedError: (err: any) => {
-        const msg = err?.message || '等待窗口绑定时连接中断，请重试';
-        setBindingWait(null);
-        setErrorMsgRef.current(msg);
-        toast({
-          variant: 'destructive',
-          title: '绑定等待中断',
-          description: `${msg}（请重试或点右上角同步刷新）`,
-        });
-      },
-      sleepWithCancel: retrySleep.sleep,
     });
-
     return () => {
       cancelled = true;
-      retrySleep.cancel();
-      if (slowTimer) clearTimeout(slowTimer);
+      stop();
     };
-  }, [bindingWait, callUiTool, applyNextState, toast]);
+  }, [bindingWait, callUiTool, applyNextState, toast, isWriteLockedNow, getWriteLockEpoch]);
 
   // Event-driven long-polling while waiting for current window identification
   React.useEffect(() => {
@@ -396,87 +306,36 @@ export function useWindowHandshake({
       setIdentifySlow(false);
       return;
     }
-    let cancelled = false;
-    const retrySleep = createCancelableSleep(() => cancelled);
-    const slowTimer = startSlowHintTimer(
-      identifyWait.startedAt,
-      setIdentifySlow,
-      '仍在等待对话识别',
-      toast,
-      () => cancelled
-    );
-
-    const failIdentifyCancelled = (res: HandshakeWaitResponse) => {
+    if (isWriteLockedNow()) {
       setIdentifyWait(null);
-      notifyHandshakeWaitCancelled(res, {
-        kindLabel: '识别',
-        supersededDesc: '当前窗口等待已让位，后台将继续检查识别结果',
-        retryHint: '可点击重新检查状态或重试',
-        toast,
-      });
-    };
-
-    void runHandshakeWaitLoop({
-      isCancelled: () => cancelled,
-      callWait: () =>
-        callUiTool('ui_wait_handshake', {
-          action: 'identify',
-          nonce: identifyWait.nonce,
-          startedAt: identifyWait.startedAt,
-          waitTimeoutMs: HANDSHAKE_WAIT_WINDOW_MS,
-          ...(activeScopeKeyRef.current ? { scopeKey: activeScopeKeyRef.current } : {}),
-        }) as Promise<HandshakeWaitResponse | null>,
-      onWaitResponse: async (res) => {
-        if (res?.matched && res?.state?.config) {
-          const ns = res.state.identifiedSession;
-          const matchedConvId =
-            ns && ns.nonce === identifyWait.nonce && ns.conversationId ? ns.conversationId : '';
-          if (matchedConvId) {
-            applyIdentifiedWindowState(
-              res.state,
-              matchedConvId,
-              Number(ns?.identifiedAt || Date.now())
-            );
-            return true;
-          }
-        }
-        if (res?.state?.config) {
-          applyNextState(res.state, { fromPoll: true });
-        }
-        return false;
-      },
-      recheckTruthSource: async () => {
-        const probeRes = await probeIdentifyNonce(identifyWait.nonce, {
-          isCancelled: () => cancelled,
-        });
-        if (cancelled) return true;
-        if (probeRes.matched) return true;
-        if (probeRes.state?.config) {
-          applyNextState(probeRes.state, { fromPoll: true });
-        }
-        return false;
-      },
-      onSupersededOrNonTransientCancel: failIdentifyCancelled,
-      onExhaustedCancel: failIdentifyCancelled,
-      onExhaustedError: (err: any) => {
-        const msg = err?.message || '等待窗口识别时连接中断，请重试';
-        setIdentifyWait(null);
-        setErrorMsgRef.current(msg);
-        toast({
-          variant: 'destructive',
-          title: '识别等待中断',
-          description: `${msg}（可点击重新检查状态或重试）`,
-        });
-      },
-      sleepWithCancel: retrySleep.sleep,
+      setIdentifySlow(false);
+      return;
+    }
+    let cancelled = false;
+    const waitAttempt = identifyAttemptRef.current;
+    const startLockEpoch = getWriteLockEpoch();
+    const stop = startIdentifyWaitSession({
+      identifyWait,
+      isCancelled: () =>
+        cancelled ||
+        waitAttempt !== identifyAttemptRef.current ||
+        isWriteLockedNow() ||
+        getWriteLockEpoch() !== startLockEpoch,
+      activeScopeKeyRef,
+      setIdentifyWait,
+      setIdentifySlow,
+      setErrorMsg: (msg) => setErrorMsgRef.current(msg),
+      callUiTool,
+      applyNextState,
+      applyIdentifiedWindowState,
+      probeIdentifyNonce,
+      toast,
     });
-
     return () => {
       cancelled = true;
-      retrySleep.cancel();
-      if (slowTimer) clearTimeout(slowTimer);
+      stop();
     };
-  }, [identifyWait, callUiTool, applyNextState, applyIdentifiedWindowState, probeIdentifyNonce, toast]);
+  }, [identifyWait, callUiTool, applyNextState, applyIdentifiedWindowState, probeIdentifyNonce, toast, isWriteLockedNow, getWriteLockEpoch]);
 
   const thisWindowHasRole = React.useMemo(
     () =>
@@ -551,6 +410,8 @@ export function useWindowHandshake({
       convTitle = ''
     ) => {
       if (isWriteLockedNow()) return Promise.resolve();
+      const attempt = bindAttemptRef.current;
+      const startLockEpoch = getWriteLockEpoch();
       return executeSwitchWindowMode({
         target,
         windowMode,
@@ -564,14 +425,20 @@ export function useWindowHandshake({
           setBindTarget(null);
           setBindPaneUnavailable(false);
         },
+        isStale: () =>
+          attempt !== bindAttemptRef.current ||
+          isWriteLockedNow() ||
+          getWriteLockEpoch() !== startLockEpoch,
       });
     },
-    [isWriteLockedNow, callUiTool, applyNextState, toast]
+    [isWriteLockedNow, getWriteLockEpoch, callUiTool, applyNextState, toast]
   );
 
   const handleUnbind = React.useCallback(
     (target: BindWindowTarget) => {
       if (isWriteLockedNow()) return Promise.resolve();
+      const attempt = bindAttemptRef.current;
+      const startLockEpoch = getWriteLockEpoch();
       const curState = stateRef?.current ?? latestStateRef.current;
       return executeUnbindWindow({
         target,
@@ -582,20 +449,30 @@ export function useWindowHandshake({
         setErrorMsg: setErrorMsgRef.current,
         beginBusy,
         endBusy,
+        isStale: () =>
+          attempt !== bindAttemptRef.current ||
+          isWriteLockedNow() ||
+          getWriteLockEpoch() !== startLockEpoch,
       });
     },
-    [isWriteLockedNow, stateRef, beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [isWriteLockedNow, getWriteLockEpoch, stateRef, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleResolvePendingRebind = React.useCallback(
     (record: PendingRebindRecord, action: 'apply' | 'cancel') => {
       if (isWriteLockedNow()) return Promise.resolve();
+      const attempt = bindAttemptRef.current;
+      const startLockEpoch = getWriteLockEpoch();
       return executeResolvePendingRebind({
         record, action, callUiTool, applyNextState, toast,
         setErrorMsg: setErrorMsgRef.current, beginBusy, endBusy,
+        isStale: () =>
+          attempt !== bindAttemptRef.current ||
+          isWriteLockedNow() ||
+          getWriteLockEpoch() !== startLockEpoch,
       });
     },
-    [isWriteLockedNow, beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [isWriteLockedNow, getWriteLockEpoch, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleSwitchThisWindowRole = React.useCallback(
@@ -607,12 +484,24 @@ export function useWindowHandshake({
   );
 
   const recheckIdentifyWindow = React.useCallback(async () => {
+    if (isWriteLockedNow()) return;
     setErrorMsgRef.current('');
     const nonce = paneNonceRef.current || pendingIdentifyNonce;
     if (!nonce || !appRef.current || recheckingIdentify) return;
+    const attempt = identifyAttemptRef.current;
+    const startLockEpoch = getWriteLockEpoch();
+    const isCancelled = () =>
+      attempt !== identifyAttemptRef.current ||
+      isWriteLockedNow() ||
+      getWriteLockEpoch() !== startLockEpoch;
     setRecheckingIdentify(true);
     try {
-      const res = await probeIdentifyNonce(nonce);
+      const res = await probeIdentifyNonce(nonce, { isCancelled });
+      if (isCancelled()) return;
+      if (res.state?.config && isUiWriteLocked(res.state)) {
+        applyNextState(res.state, { fromPoll: true });
+        return;
+      }
       if (!res.matched) {
         toast({
           title: '尚未检测到识别结果',
@@ -620,6 +509,7 @@ export function useWindowHandshake({
         });
       }
     } catch (err: any) {
+      if (isCancelled()) return;
       toast({
         variant: 'destructive',
         title: '检查识别状态失败',
@@ -628,7 +518,7 @@ export function useWindowHandshake({
     } finally {
       setRecheckingIdentify(false);
     }
-  }, [pendingIdentifyNonce, recheckingIdentify, probeIdentifyNonce, toast]);
+  }, [isWriteLockedNow, getWriteLockEpoch, pendingIdentifyNonce, recheckingIdentify, probeIdentifyNonce, applyNextState, toast]);
 
   const startIdentifyWindow = React.useCallback(async () => {
     if (isWriteLockedNow()) return;
@@ -643,11 +533,20 @@ export function useWindowHandshake({
       return;
     }
     const attempt = ++identifyAttemptRef.current;
-    const isCancelled = () => attempt !== identifyAttemptRef.current || isWriteLockedNow();
+    const startLockEpoch = getWriteLockEpoch();
+    const isCancelled = () =>
+      attempt !== identifyAttemptRef.current ||
+      isWriteLockedNow() ||
+      getWriteLockEpoch() !== startLockEpoch;
     if (!thisWindow.convId && paneNonceRef.current) {
       try {
         const precheck = await probeIdentifyNonce(paneNonceRef.current, { isCancelled });
-        if (precheck.matched || isUiWriteLocked(precheck.state)) return;
+        if (isCancelled()) return;
+        if (isUiWriteLocked(precheck.state)) {
+          if (precheck.state?.config) applyNextState(precheck.state, { fromPoll: true });
+          return;
+        }
+        if (precheck.matched) return;
       } catch {
         // Fall through to sending a handshake message
       }
@@ -684,7 +583,7 @@ export function useWindowHandshake({
       title: '无法识别本窗口',
       description: '当前不在活跃对话中，无法识别',
     });
-  }, [isWriteLockedNow, thisWindow.convId, probeIdentifyNonce, toast]);
+  }, [isWriteLockedNow, getWriteLockEpoch, thisWindow.convId, probeIdentifyNonce, applyNextState, toast]);
 
   const startBindCurrentHandshake = React.useCallback(
     async (target: BindWindowTarget) => {
@@ -711,6 +610,13 @@ export function useWindowHandshake({
         return;
       }
 
+      const attempt = ++bindAttemptRef.current;
+      const startLockEpoch = getWriteLockEpoch();
+      const isCancelled = () =>
+        attempt !== bindAttemptRef.current ||
+        isWriteLockedNow() ||
+        getWriteLockEpoch() !== startLockEpoch;
+
       const app = appRef.current;
       if (app) {
         try {
@@ -721,6 +627,7 @@ export function useWindowHandshake({
             role: 'user',
             content: [{ type: 'text', text: handshakeText }],
           });
+          if (isCancelled()) return;
           if (!sendRes?.isError) {
             setBindTarget(null);
             setBindPaneUnavailable(false);
@@ -743,11 +650,12 @@ export function useWindowHandshake({
         }
       }
 
+      if (isCancelled()) return;
       setBindPaneUnavailable(true);
       setBindTarget(target);
       toast('当前不在活跃对话中，请从列表选择一个已有对话');
     },
-    [isWriteLockedNow, thisWindow, handleSwitchWindowMode, toast]
+    [isWriteLockedNow, getWriteLockEpoch, thisWindow, handleSwitchWindowMode, toast]
   );
 
   return {

@@ -86,6 +86,7 @@ export interface SettingsDialogProps {
   localRepos?: LocalRepoProjection[];
   networkDiagnostics?: ClusterDiagnosticItem[];
   readonly?: boolean;
+  stateEpochRef?: React.MutableRefObject<number>;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onStateUpdated: (next: AppState) => void;
   onDisconnectNotice: (notice: DisconnectNoticeState | null) => void;

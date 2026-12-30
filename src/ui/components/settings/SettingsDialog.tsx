@@ -65,6 +65,7 @@ export function SettingsDialog({
   localRepos = [],
   networkDiagnostics = [],
   readonly = false,
+  stateEpochRef,
   callUiTool,
   onStateUpdated,
   onDisconnectNotice,
@@ -303,6 +304,7 @@ export function SettingsDialog({
               diagnostics={networkDiagnostics}
               subscriptions={allSubscriptions.length > 0 ? allSubscriptions : subscriptions}
               readonly={readonly}
+              stateEpochRef={stateEpochRef}
               callUiTool={callUiTool}
               onStateUpdated={onStateUpdated}
               onDisconnectNotice={onDisconnectNotice}

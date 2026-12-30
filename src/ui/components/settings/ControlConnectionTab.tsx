@@ -63,6 +63,7 @@ export interface ControlConnectionTabProps {
   diagnostics?: ClusterDiagnosticItem[];
   subscriptions?: SubscriptionConfig[];
   readonly?: boolean;
+  stateEpochRef?: React.MutableRefObject<number>;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onStateUpdated: (next: AppState) => void;
   onDisconnectNotice: (notice: DisconnectNoticeState | null) => void;
@@ -96,6 +97,7 @@ export function ControlConnectionTab({
   diagnostics = [],
   subscriptions = [],
   readonly = false,
+  stateEpochRef,
   callUiTool,
   onStateUpdated,
   onDisconnectNotice,
@@ -147,6 +149,20 @@ export function ControlConnectionTab({
   const serverDirtyRef = React.useRef(false);
   const clientDirtyRef = React.useRef(false);
   const postPairSeqRef = React.useRef(0);
+  const checkSeqRef = React.useRef(0);
+  const currentStateSig = [
+    controlMode,
+    connectionState,
+    Boolean(readonlySnapshot),
+    clusterRole,
+    Number(lastSyncedAt || 0),
+    Number(controlEpoch || 0),
+    Number(maxKnownEpoch || 0),
+    fencedReason,
+    offlineReason,
+  ].join('|');
+  const stateSigRef = React.useRef(currentStateSig);
+  stateSigRef.current = currentStateSig;
 
   const handleDisconnectSuccess = React.useCallback(() => {
     clientDirtyRef.current = false;
@@ -211,10 +227,19 @@ export function ControlConnectionTab({
 
   const handleCheckConnection = async () => {
     if (checking) return;
+    const reqSeq = ++checkSeqRef.current;
+    const reqSig = stateSigRef.current;
+    const reqEpoch = stateEpochRef ? ++stateEpochRef.current : 0;
+    const isStaleCheck = () =>
+      !mountedRef.current ||
+      !openRef.current ||
+      reqSeq !== checkSeqRef.current ||
+      stateSigRef.current !== reqSig ||
+      (Boolean(stateEpochRef) && reqEpoch !== stateEpochRef?.current);
     setChecking(true);
     try {
       const res = await callUiTool('ui_check_health', {});
-      if (!mountedRef.current) return;
+      if (isStaleCheck()) return;
       if (res?.state) onStateUpdated(res.state);
       const nextOffline =
         res?.connectionState === 'control_offline' ||
@@ -253,14 +278,14 @@ export function ControlConnectionTab({
             : { title: '连接状态正常' }
       );
     } catch (err: any) {
-      if (!mountedRef.current) return;
+      if (isStaleCheck()) return;
       toast({
         variant: 'destructive',
         title: '重新检测连接失败',
         description: err?.message || '未知错误',
       });
     } finally {
-      if (mountedRef.current) setChecking(false);
+      if (mountedRef.current && reqSeq === checkSeqRef.current) setChecking(false);
     }
   };
 
@@ -345,9 +370,15 @@ export function ControlConnectionTab({
       }
       if (res?.state) onStateUpdated(res.state);
       const seq = ++postPairSeqRef.current;
+      const postPairEpoch = stateEpochRef ? stateEpochRef.current : 0;
       try {
         const freshState = await callUiTool('ui_get_state', {});
-        if (!mountedRef.current || !openRef.current || seq !== postPairSeqRef.current) return;
+        if (
+          !mountedRef.current ||
+          !openRef.current ||
+          seq !== postPairSeqRef.current ||
+          (stateEpochRef && postPairEpoch !== stateEpochRef.current)
+        ) return;
         if (freshState?.ok === false) {
           setPostPairRefreshWarning(
             '已接入 Control 中心，但刷新完整节点快照失败，请点击上方「重新检测」同步最新状态。'
