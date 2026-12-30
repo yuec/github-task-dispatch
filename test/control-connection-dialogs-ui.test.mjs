@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bundleUiModule, readSrc } from './helpers/host-target-ui-harness.mjs';
 import {
+  DISCONNECT_TEST_EXPORTS,
   FAKE_FP,
   FAKE_PAIR_CODE,
   loadTabUi,
+  mountPairCard,
   mountTab,
   findButtonByText,
   findButtonsByText,
@@ -253,8 +255,7 @@ test('Issue #327 AC-1..AC-3: SettingsDialog connection badge, ControlCenterCard 
 test('Issue #329 (AC-2 & AC-3): clean user-facing copy in connection tab, advanced section, center card, and thin client pair card', async (t) => {
   const ui = await bundleUiModule(
     t,
-    `export { __mount, createElement } from 'react';
-     export { ToastProvider } from '@/components/ui/toaster';
+    `${DISCONNECT_TEST_EXPORTS}
      export { ControlConnectionTab } from '@/components/settings/ControlConnectionTab';
      export { ControlCenterCard } from '@/components/settings/ControlCenterCard';
      export { ThinClientPairCard } from '@/components/settings/ThinClientPairCard';`
@@ -270,17 +271,14 @@ test('Issue #329 (AC-2 & AC-3): clean user-facing copy in connection tab, advanc
   assert.match(advSrc, /根路径合法 HTTPS 非通配地址/);
 
   // 1. ControlConnectionTab: salt_epoch_mismatch guidance uses 配对码配对 + ControlAdvancedSection clean note
-  const tabMount = ui.__mount(
-    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ControlConnectionTab, p)),
-    {
-      open: true,
-      controlMode: 'thin-client',
-      connectionState: 'online',
-      diagnostics: [{ code: 'salt_epoch_mismatch', detail: 'salt mismatch' }],
-      callUiTool: async () => ({ ok: true }),
-      onStateUpdated: () => {},
-    }
-  );
+  const tabMount = mountTab(ui, {
+    open: true,
+    controlMode: 'thin-client',
+    connectionState: 'online',
+    diagnostics: [{ code: 'salt_epoch_mismatch', detail: 'salt mismatch' }],
+    callUiTool: async () => ({ ok: true }),
+    onStateUpdated: () => {},
+  });
   t.after(() => tabMount.unmount());
   assert.match(tabMount.textOf(), /需重新使用配对码配对/);
   assert.equal(tabMount.textOf().includes('扫码'), false);
@@ -290,26 +288,23 @@ test('Issue #329 (AC-2 & AC-3): clean user-facing copy in connection tab, advanc
   assert.equal(tabMount.textOf().includes('normalizeHttpsEndpointUrl'), false);
 
   // 2. ThinClientPairCard: symmetric global host pairing subtitle + clean disconnect modal copy
-  const tcMount = ui.__mount(
-    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ThinClientPairCard, p)),
-    {
-      baseId: 'tc-329',
-      open: true,
-      isOffline: false,
-      isReadonly: false,
-      isThinClient: true,
-      centerNodeId: 'node:1111222233334444',
-      inFlightRef: { current: false },
-      mountedRef: { current: true },
-      callUiTool: async () => ({ ok: true }),
-      onStateUpdated: () => {},
-      onPairSuccess: async () => {},
-      onDisconnectSuccess: () => {},
-      formatControlFailureMessage: (r, fb) => r?.error || fb,
-      sanitizeMessageSecret: (m) => m,
-      formatShortFp: (fp) => String(fp || '').slice(0, 8),
-    }
-  );
+  const tcMount = mountPairCard(ui, {
+    baseId: 'tc-329',
+    open: true,
+    isOffline: false,
+    isReadonly: false,
+    isThinClient: true,
+    centerNodeId: 'node:1111222233334444',
+    inFlightRef: { current: false },
+    mountedRef: { current: true },
+    callUiTool: async () => ({ ok: true }),
+    onStateUpdated: () => {},
+    onPairSuccess: async () => {},
+    onDisconnectSuccess: () => {},
+    formatControlFailureMessage: (r, fb) => r?.error || fb,
+    sanitizeMessageSecret: (m) => m,
+    formatShortFp: (fp) => String(fp || '').slice(0, 8),
+  });
   t.after(() => tcMount.unmount());
   assert.match(tcMount.textOf(), /全局宿主配对，一次接入覆盖 Center 全部托管仓库；各仓库数据仍按 scopeKey 严格隔离/);
   tcMount.clickElement(findButtonByAriaLabel(tcMount, '断开 Thin Client'));

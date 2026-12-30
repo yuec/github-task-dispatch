@@ -13,7 +13,17 @@ export type ThinClientDisconnectOutcome =
   | 'superseded';
 
 export type SelfRevokeClassification =
-  | { kind: 'conflict'; code: string; message: string }
+  | {
+      kind: 'conflict';
+      code: string;
+      message: string;
+      centerRevoked: boolean;
+      alreadyRevoked: boolean;
+      revokeErrorCode: string;
+      warning: string;
+      affectedBoundCount: number;
+      affectedRoles: AffectedBoundRoleSummary[];
+    }
   | { kind: 'error'; code: string; message: string }
   | { kind: 'unconfirmed'; message: string }
   | {
@@ -46,6 +56,31 @@ function readThinClientPairingIdentity(state: AppState | null): PairingIdentityS
   };
 }
 
+function hasExplicitIdentityDifference(
+  startIdentity: PairingIdentitySnapshot,
+  curIdentity: PairingIdentitySnapshot
+): boolean {
+  if (
+    startIdentity.centerNodeId &&
+    curIdentity.centerNodeId &&
+    startIdentity.centerNodeId !== curIdentity.centerNodeId
+  ) {
+    return true;
+  }
+  const startFp = startIdentity.expectedPubKeyFp.toLowerCase();
+  const curFp = curIdentity.expectedPubKeyFp.toLowerCase();
+  if (startFp && curFp && startFp !== curFp) {
+    return true;
+  }
+  if (startIdentity.manualUrl && curIdentity.manualUrl && startIdentity.manualUrl !== curIdentity.manualUrl) {
+    return true;
+  }
+  if (Boolean(startFp) !== Boolean(curFp) || Boolean(startIdentity.manualUrl) !== Boolean(curIdentity.manualUrl)) {
+    return true;
+  }
+  return false;
+}
+
 function hasSupersededPairing(
   curState: AppState | null,
   startIdentity: PairingIdentitySnapshot | null,
@@ -53,20 +88,13 @@ function hasSupersededPairing(
   currentPairEpoch: number
 ): boolean {
   if (currentPairEpoch !== startPairEpoch) return true;
-  if (!curState || curState.controlMode !== 'thin-client' || curState.connectionState !== 'online') {
+  if (!curState || curState.controlMode !== 'thin-client') {
     return false;
   }
   const curIdentity = readThinClientPairingIdentity(curState);
   if (!curIdentity) return false;
   if (!startIdentity) return true;
-  return (
-    (Boolean(curIdentity.centerNodeId || startIdentity.centerNodeId) &&
-      curIdentity.centerNodeId !== startIdentity.centerNodeId) ||
-    (Boolean(curIdentity.expectedPubKeyFp || startIdentity.expectedPubKeyFp) &&
-      curIdentity.expectedPubKeyFp !== startIdentity.expectedPubKeyFp) ||
-    (Boolean(curIdentity.manualUrl || startIdentity.manualUrl) &&
-      curIdentity.manualUrl !== startIdentity.manualUrl)
-  );
+  return hasExplicitIdentityDifference(startIdentity, curIdentity);
 }
 
 function sanitizeAffectedRoles(selfRevoke: any): {
@@ -98,10 +126,18 @@ function sanitizeAffectedRoles(selfRevoke: any): {
 export function classifySelfRevokeResponse(res: any): SelfRevokeClassification {
   const code = String(res?.code || '').trim();
   if (code === 'PAIRING_CHANGED_CONCURRENTLY') {
+    const selfRevoke = res?.selfRevoke && typeof res.selfRevoke === 'object' ? res.selfRevoke : null;
+    const { affectedBoundCount, affectedRoles } = sanitizeAffectedRoles(selfRevoke);
     return {
       kind: 'conflict',
       code,
       message: formatControlFailureMessage(res, '配对配置在断开期间已并发变更，已保留新配置。'),
+      centerRevoked: res?.centerRevoked === true,
+      alreadyRevoked: res?.alreadyRevoked === true,
+      revokeErrorCode: String(res?.revokeErrorCode || '').trim(),
+      warning: String(res?.warning || '').trim(),
+      affectedBoundCount,
+      affectedRoles,
     };
   }
   if (!res || typeof res !== 'object' || res.ok === false || Boolean(code)) {
@@ -223,29 +259,51 @@ export function useThinClientDisconnect({
         pairEpochRef.current
       );
 
-      if (superseded) {
-        if (classified.kind === 'conflict' && pairEpochRef.current === startPairEpoch) {
-          if (mountedRef.current) callbacksRef.current.toast({
+      if (classified.kind === 'conflict') {
+        if (!superseded && res?.state && typeof res.state === 'object') {
+          callbacksRef.current.onStateUpdated(res.state as AppState);
+        }
+        if (!superseded && mountedRef.current) setDisconnectError(classified.message);
+
+        if (classified.centerRevoked) {
+          callbacksRef.current.onDisconnectNotice?.({
+            centerRevoked: true,
+            alreadyRevoked: classified.alreadyRevoked,
+            revokeErrorCode: '',
+            warning: '',
+            affectedBoundCount: classified.affectedBoundCount,
+            affectedRoles: classified.affectedRoles,
+            concurrentConflict: true,
+            oldCenterNodeId: startIdentity?.centerNodeId || '',
+            clearOnThinClientOnline: false,
+          });
+          const rolePart =
+            classified.affectedBoundCount > 0
+              ? `；原 Center 仍有 ${classified.affectedBoundCount} 个固定绑窗角色受影响，请前往对应工位详情核对`
+              : '';
+          callbacksRef.current.toast({
+            variant: 'destructive',
+            title: classified.alreadyRevoked
+              ? '配对已并发变更：旧中心此前已撤销，新配对已保留'
+              : '配对已并发变更：旧中心已撤销，新配对已保留',
+            description: `${classified.message}${rolePart}`,
+          });
+        } else {
+          callbacksRef.current.toast({
             variant: 'destructive',
             title: '配对已并发变更，未执行断开',
             description: classified.message,
           });
         }
+        return superseded ? 'superseded' : 'conflict';
+      }
+
+      if (superseded) {
         return 'superseded';
       }
 
       if (res?.state && typeof res.state === 'object') {
         callbacksRef.current.onStateUpdated(res.state as AppState);
-      }
-
-      if (classified.kind === 'conflict') {
-        if (mountedRef.current) setDisconnectError(classified.message);
-        callbacksRef.current.toast({
-          variant: 'destructive',
-          title: '配对已并发变更，未执行断开',
-          description: classified.message,
-        });
-        return 'conflict';
       }
 
       if (classified.kind === 'error') {
@@ -279,6 +337,7 @@ export function useThinClientDisconnect({
           warning: classified.warning,
           affectedBoundCount: classified.affectedBoundCount,
           affectedRoles: classified.affectedRoles,
+          clearOnThinClientOnline: true,
         });
         const cleanWarn = (
           classified.warning ||
@@ -304,6 +363,7 @@ export function useThinClientDisconnect({
           warning: '',
           affectedBoundCount: classified.affectedBoundCount,
           affectedRoles: classified.affectedRoles,
+          clearOnThinClientOnline: true,
         });
       } else {
         callbacksRef.current.onDisconnectNotice?.(null);

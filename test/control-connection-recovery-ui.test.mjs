@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bundleUiModule, readSrc } from './helpers/host-target-ui-harness.mjs';
 import {
+  DISCONNECT_TEST_EXPORTS,
   FAKE_FP,
   FAKE_PAIR_CODE,
   loadTabUi,
+  mountSettingsDialog,
   mountTab,
   findButtonByText,
 } from './helpers/control-connection-ui-helpers.mjs';
@@ -118,9 +120,7 @@ test('AC-4, AC-6 & AC-8: 4s polling dirty-draft protection, double-click mutex, 
 test('Issue #308 AC-1..AC-3: control_offline / PEER_REVOKED keeps recovery actions enabled, clarifies guidance, and keeps business tabs + explicit readonly locked', async (t) => {
   const ui = await bundleUiModule(
     t,
-    `export { __mount, createElement } from 'react';
-     export { ToastProvider } from '@/components/ui/toaster';
-     export { TooltipProvider } from '@/components/ui/tooltip';
+    `${DISCONNECT_TEST_EXPORTS}
      export { ControlStatusBanner, isControlRevokedOfflineReason } from '@/components/ControlStatusBanner';
      export { ControlConnectionTab } from '@/components/settings/ControlConnectionTab';
      export { SettingsDialog } from '@/components/settings/SettingsDialog';`
@@ -157,9 +157,7 @@ test('Issue #308 AC-1..AC-3: control_offline / PEER_REVOKED keeps recovery actio
   // 2. ControlConnectionTab under control_offline + PEER_REVOKED (without explicit readonly=true):
   //    recovery controls (一键启动 Control 中心, pairing input + 一键配对并接入, 断开并返回单机, 保存客户端配置) MUST stay enabled!
   const recoveryCalls = [];
-  const revokedTab = ui.__mount(
-    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.ControlConnectionTab, p)),
-    {
+  const revokedTab = mountTab(ui, {
       open: true,
       controlMode: 'thin-client',
       connectionState: 'control_offline',
@@ -180,8 +178,7 @@ test('Issue #308 AC-1..AC-3: control_offline / PEER_REVOKED keeps recovery actio
         return { ok: true, state: { controlMode: 'control', connectionState: 'online', readonlySnapshot: false, config: { repos: [], subscriptions: [], dispatchEnabled: false } } };
       },
       onStateUpdated: () => {},
-    }
-  );
+  });
   const tabText = revokedTab.textOf();
   assert.match(tabText, /当前设备已被原 Control 撤销或移除（PEER_REVOKED）/);
   assert.equal(/自动重连中/.test(tabText), false, 'PEER_REVOKED tab must not display 自动重连中');
@@ -259,10 +256,7 @@ test('Issue #308 AC-1..AC-3: control_offline / PEER_REVOKED keeps recovery actio
     onDeleteRepo: async () => {},
   };
 
-  const dlgOffline = ui.__mount(
-    (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.SettingsDialog, p))),
-    dlgProps
-  );
+  const dlgOffline = mountSettingsDialog(ui, dlgProps);
   const offlineFieldsets = dlgOffline.findAll((n) => n.tag === 'fieldset');
   assert.equal(offlineFieldsets.length >= 3, true);
   assert.equal(offlineFieldsets.every((fs) => Boolean(fs.props?.disabled)), true, 'Business tabs must stay readonly-locked when control_offline');

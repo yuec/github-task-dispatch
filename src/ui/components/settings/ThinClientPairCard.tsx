@@ -2,10 +2,7 @@ import * as React from 'react';
 import { AlertTriangle, Eye, EyeOff, Link2, Pencil, RefreshCw, Unplug, X } from 'lucide-react';
 import type { AppState, SubscriptionConfig } from '@/types';
 import type { DisconnectNoticeState } from '@/components/DisconnectNoticeBanner';
-import {
-  type ThinClientDisconnectOutcome,
-  useThinClientDisconnect,
-} from '@/hooks/useThinClientDisconnect';
+import type { ThinClientDisconnectOutcome } from '@/hooks/useThinClientDisconnect';
 import { isControlRevokedOfflineReason } from '../ControlStatusBanner';
 import { collectAffectedRolesForNode } from './affected-roles';
 import { ThinClientDisconnectDialog } from './ThinClientDisconnectDialog';
@@ -74,12 +71,13 @@ export interface ThinClientPairCardProps {
   onStateUpdated: (next: AppState) => void;
   onPairSuccess: (res: any) => Promise<void>;
   onDisconnectSuccess: () => void;
-  onDisconnectNotice?: (notice: DisconnectNoticeState | null) => void;
-  disconnecting?: boolean;
-  disconnectError?: string;
-  disconnectSuccessSeq?: number;
-  onClearDisconnectError?: () => void;
-  onDisconnectThinClient?: () => Promise<ThinClientDisconnectOutcome>;
+  onDisconnectNotice: (notice: DisconnectNoticeState | null) => void;
+  disconnecting: boolean;
+  disconnectError: string;
+  disconnectSuccessSeq: number;
+  onClearDisconnectError: () => void;
+  onDisconnectThinClient: () => Promise<ThinClientDisconnectOutcome>;
+  onPairingCompleted: () => void;
   formatControlFailureMessage: (res: any, fallback: string) => string;
   sanitizeMessageSecret: (msg: string, secret: string) => string;
   formatShortFp: (fp?: string) => string;
@@ -105,12 +103,13 @@ export function ThinClientPairCard({
   onStateUpdated,
   onPairSuccess,
   onDisconnectSuccess,
-  onDisconnectNotice,
-  disconnecting: controlledDisconnecting,
-  disconnectError: controlledDisconnectError,
+  onDisconnectNotice: _onDisconnectNotice,
+  disconnecting = false,
+  disconnectError = '',
   disconnectSuccessSeq = 0,
   onClearDisconnectError,
   onDisconnectThinClient,
+  onPairingCompleted,
   formatControlFailureMessage,
   sanitizeMessageSecret,
   formatShortFp,
@@ -134,31 +133,7 @@ export function ThinClientPairCard({
   const prevIsThinClientRef = React.useRef(isThinClient);
   const isRevokedOffline = isControlRevokedOfflineReason(offlineReason);
   const prevRevokedOfflineRef = React.useRef(isRevokedOffline);
-  const fallbackStateRef = React.useRef<AppState | null>(null);
-  fallbackStateRef.current = {
-    controlMode: isThinClient ? 'thin-client' : 'control',
-    connectionState: isOffline ? 'control_offline' : 'online',
-    centerNodeId,
-    config: { controlClient: { expectedPubKeyFp } },
-  } as AppState;
-  const localDisconnect = useThinClientDisconnect({
-    stateRef: fallbackStateRef,
-    callUiTool,
-    onStateUpdated,
-    onDisconnectSuccess,
-    onDisconnectNotice,
-    toast,
-  });
-  const disconnecting = onDisconnectThinClient
-    ? Boolean(controlledDisconnecting)
-    : localDisconnect.disconnecting;
-  const effectiveDisconnectError = onDisconnectThinClient
-    ? String(controlledDisconnectError || '')
-    : localDisconnect.disconnectError;
-  const clearEffectiveDisconnectError = onDisconnectThinClient
-    ? onClearDisconnectError
-    : localDisconnect.clearDisconnectError;
-  const displayedError = errorMsg || effectiveDisconnectError;
+  const displayedError = errorMsg || disconnectError;
   const previewAffectedRoles = React.useMemo(
     () => collectAffectedRolesForNode(subscriptions, localNodeId),
     [subscriptions, localNodeId]
@@ -173,12 +148,12 @@ export function ThinClientPairCard({
       setShowPairingCode(false);
       setEditingPairCode(false);
       setErrorMsg('');
-      clearEffectiveDisconnectError?.();
+      onClearDisconnectError?.();
       setPendingResume(null);
       setMissingReposConfirm(null);
       setDisconnectOpen(false);
     }
-  }, [open, clearEffectiveDisconnectError]);
+  }, [open, onClearDisconnectError]);
 
   React.useEffect(() => {
     if (disconnectSuccessSeq > 0) {
@@ -280,8 +255,8 @@ export function ThinClientPairCard({
       setShowPairingCode(false);
       setEditingPairCode(false);
       setErrorMsg('');
-      clearEffectiveDisconnectError?.();
-      localDisconnect.markPairingChanged();
+      onClearDisconnectError?.();
+      onPairingCompleted?.();
       setPendingResume(null);
       setMissingReposConfirm(null);
       await onPairSuccess(res);
@@ -323,7 +298,7 @@ export function ThinClientPairCard({
   const handlePairSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canEditLocal || inFlightRef.current || disconnecting) return;
-    clearEffectiveDisconnectError?.();
+    onClearDisconnectError?.();
     const trimmed = pairingCode.trim();
     const localDiag = diagnosePairingCodeInput(trimmed, showPairingCode);
     if (localDiag) {
@@ -355,7 +330,7 @@ export function ThinClientPairCard({
 
   const handleResumePair = async () => {
     if (!canEditLocal || !pendingResume || inFlightRef.current || disconnecting) return;
-    clearEffectiveDisconnectError?.();
+    onClearDisconnectError?.();
     const target = pendingResume;
     inFlightRef.current = true;
     setResuming(true);
@@ -386,7 +361,7 @@ export function ThinClientPairCard({
 
   const handleConfirmMissingRepos = async () => {
     if (!missingReposConfirm || inFlightRef.current || disconnecting) return;
-    clearEffectiveDisconnectError?.();
+    onClearDisconnectError?.();
     inFlightRef.current = true;
     setConfirmingMissingRepos(true);
     setMissingReposConfirm((prev) => (prev ? { ...prev, confirmError: '' } : null));
@@ -403,8 +378,8 @@ export function ThinClientPairCard({
         setShowPairingCode(false);
         setEditingPairCode(false);
         setErrorMsg('');
-        clearEffectiveDisconnectError?.();
-        localDisconnect.markPairingChanged();
+        onClearDisconnectError?.();
+        onPairingCompleted?.();
         setPendingResume(null);
         setMissingReposConfirm(null);
         await onPairSuccess(res);
@@ -428,17 +403,19 @@ export function ThinClientPairCard({
     }
   };
 
-  // Disconnect request (ui_control_self_revoke), mutex, and classification live in useThinClientDisconnect.
+  // Disconnect request (ui_control_self_revoke), mutex, and classification live in App's useThinClientDisconnect.
   const handleDisconnectThinClient = async () => {
     if (!canEditLocal || !isThinClient || disconnecting || inFlightRef.current) return;
+    if (typeof onDisconnectThinClient !== 'function') {
+      throw new Error('onDisconnectThinClient must be provided by App or test container');
+    }
     setDisconnectOpen(false);
     setErrorMsg('');
-    clearEffectiveDisconnectError?.();
-    const outcome = onDisconnectThinClient
-      ? await onDisconnectThinClient()
-      : await localDisconnect.executeDisconnect();
+    onClearDisconnectError?.();
+    const outcome = await onDisconnectThinClient();
     if (!mountedRef.current) return;
     if (outcome === 'revoked' || outcome === 'local_only') {
+      onDisconnectSuccess();
       setEditingPairCode(false);
       setPairingCode('');
       setShowPairingCode(false);
@@ -450,7 +427,7 @@ export function ThinClientPairCard({
   const handleStartEditPairCode = () => {
     if (actionDisabled) return;
     setErrorMsg('');
-    clearEffectiveDisconnectError?.();
+    onClearDisconnectError?.();
     setEditingPairCode(true);
   };
 

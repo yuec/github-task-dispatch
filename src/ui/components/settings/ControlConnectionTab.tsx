@@ -12,10 +12,7 @@ import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
 import { useToast } from '@/components/ui/toaster';
 import type { DisconnectNoticeState } from '@/components/DisconnectNoticeBanner';
-import {
-  type ThinClientDisconnectOutcome,
-  useThinClientDisconnect,
-} from '@/hooks/useThinClientDisconnect';
+import type { ThinClientDisconnectOutcome } from '@/hooks/useThinClientDisconnect';
 import { ControlAdvancedSection } from './ControlAdvancedSection';
 import { ControlCenterCard } from './ControlCenterCard';
 import { ScopeMappingSection } from './ScopeMappingSection';
@@ -67,13 +64,13 @@ export interface ControlConnectionTabProps {
   readonly?: boolean;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onStateUpdated: (next: AppState) => void;
-  onDisconnectNotice?: (notice: DisconnectNoticeState | null) => void;
-  disconnecting?: boolean;
-  disconnectError?: string;
-  disconnectSuccessSeq?: number;
-  onClearDisconnectError?: () => void;
-  onDisconnectThinClient?: () => Promise<ThinClientDisconnectOutcome>;
-  onPairingCompleted?: () => void;
+  onDisconnectNotice: (notice: DisconnectNoticeState | null) => void;
+  disconnecting: boolean;
+  disconnectError: string;
+  disconnectSuccessSeq: number;
+  onClearDisconnectError: () => void;
+  onDisconnectThinClient: () => Promise<ThinClientDisconnectOutcome>;
+  onPairingCompleted: () => void;
 }
 
 export function ControlConnectionTab({
@@ -149,13 +146,6 @@ export function ControlConnectionTab({
   const serverDirtyRef = React.useRef(false);
   const clientDirtyRef = React.useRef(false);
   const postPairSeqRef = React.useRef(0);
-  const fallbackStateRef = React.useRef<AppState | null>(null);
-  fallbackStateRef.current = {
-    controlMode,
-    connectionState,
-    centerNodeId,
-    config: { controlClient },
-  } as AppState;
 
   const handleDisconnectSuccess = React.useCallback(() => {
     clientDirtyRef.current = false;
@@ -163,34 +153,11 @@ export function ControlConnectionTab({
     setPostPairRefreshWarning('');
   }, []);
 
-  const localDisconnect = useThinClientDisconnect({
-    stateRef: fallbackStateRef,
-    callUiTool,
-    onStateUpdated,
-    onDisconnectSuccess: handleDisconnectSuccess,
-    onDisconnectNotice,
-    toast,
-  });
-
-  const effectiveDisconnecting = onDisconnectThinClient
-    ? Boolean(disconnecting)
-    : localDisconnect.disconnecting;
-  const effectiveDisconnectError = onDisconnectThinClient
-    ? String(disconnectError || '')
-    : localDisconnect.disconnectError;
-  const effectiveDisconnectSuccessSeq = onDisconnectThinClient
-    ? Number(disconnectSuccessSeq || 0)
-    : localDisconnect.disconnectSuccessSeq;
-  const effectiveClearDisconnectError = onDisconnectThinClient
-    ? onClearDisconnectError
-    : localDisconnect.clearDisconnectError;
-  const effectiveExecuteDisconnect = onDisconnectThinClient || localDisconnect.executeDisconnect;
-
   React.useEffect(() => {
-    if (effectiveDisconnectSuccessSeq > 0) {
+    if (disconnectSuccessSeq > 0) {
       handleDisconnectSuccess();
     }
-  }, [effectiveDisconnectSuccessSeq, handleDisconnectSuccess]);
+  }, [disconnectSuccessSeq, handleDisconnectSuccess]);
 
   React.useEffect(() => {
     mountedRef.current = true;
@@ -279,7 +246,7 @@ export function ControlConnectionTab({
   };
 
   const executeToggleServer = async (enabled: boolean): Promise<boolean> => {
-    if ((enabled ? !isLocalConnectionEditable : isRemoteReadonly) || inFlightRef.current || effectiveDisconnecting) {
+    if ((enabled ? !isLocalConnectionEditable : isRemoteReadonly) || inFlightRef.current || disconnecting) {
       return false;
     }
     const serverCheck = validateControlServerDraft({
@@ -339,7 +306,6 @@ export function ControlConnectionTab({
       clientDirtyRef.current = false;
       serverDirtyRef.current = false;
       setPostPairRefreshWarning('');
-      localDisconnect.markPairingChanged();
       onPairingCompleted?.();
       onDisconnectNotice?.(null);
       if (res?.standaloneControlActive === true) {
@@ -379,7 +345,7 @@ export function ControlConnectionTab({
         }
       }
     },
-    [callUiTool, localDisconnect, onDisconnectNotice, onPairingCompleted, onStateUpdated, toast]
+    [callUiTool, onDisconnectNotice, onPairingCompleted, onStateUpdated, toast]
   );
 
   const renderTopStatusBadge = () => {
@@ -619,11 +585,12 @@ export function ControlConnectionTab({
           onPairSuccess={handlePairSuccess}
           onDisconnectSuccess={handleDisconnectSuccess}
           onDisconnectNotice={onDisconnectNotice}
-          disconnecting={effectiveDisconnecting}
-          disconnectError={effectiveDisconnectError}
-          disconnectSuccessSeq={effectiveDisconnectSuccessSeq}
-          onClearDisconnectError={effectiveClearDisconnectError}
-          onDisconnectThinClient={effectiveExecuteDisconnect}
+          disconnecting={Boolean(disconnecting)}
+          disconnectError={String(disconnectError || '')}
+          disconnectSuccessSeq={Number(disconnectSuccessSeq || 0)}
+          onClearDisconnectError={onClearDisconnectError}
+          onDisconnectThinClient={onDisconnectThinClient}
+          onPairingCompleted={onPairingCompleted}
           formatControlFailureMessage={formatControlFailureMessage}
           sanitizeMessageSecret={sanitizeMessageSecret}
           formatShortFp={formatShortFp}

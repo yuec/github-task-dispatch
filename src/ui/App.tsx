@@ -385,18 +385,17 @@ export function App() {
     }
   }, [activeChannelSubs.length, historyOpen]);
 
-  const handleDisconnectNotice = React.useCallback(
-    (notice: DisconnectNoticeState | null) => {
-      setDisconnectNotice(notice);
-      if (notice) closeSettings();
-    },
-    [closeSettings]
-  );
+  const handleDisconnectNotice = React.useCallback((notice: DisconnectNoticeState | null) => {
+    setDisconnectNotice(notice);
+    if (notice) closeSettings();
+  }, [closeSettings]);
 
   const thinClientDisconnect = useThinClientDisconnect({ stateRef, callUiTool, onStateUpdated: applyNextState, onDisconnectNotice: handleDisconnectNotice, toast });
 
   React.useEffect(() => {
-    if (state?.controlMode === 'thin-client' && state?.connectionState === 'online') setDisconnectNotice(null);
+    if (state?.controlMode === 'thin-client' && state?.connectionState === 'online') {
+      setDisconnectNotice((prev) => (prev && prev.clearOnThinClientOnline === false ? prev : null));
+    }
   }, [state?.controlMode, state?.connectionState]);
 
   React.useEffect(() => {
