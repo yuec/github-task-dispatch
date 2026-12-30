@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isThinClientConfig } from '../shared/cluster/discovery-config.mjs';
-import { loadConfig } from '../shared/config.mjs';
+import {
+  loadConfig,
+  saveConfig,
+  selectActiveControlChannelSubs,
+  upsertChannelAccount,
+  withConfigLock,
+} from '../shared/config.mjs';
 
 /**
  * Load normalized configuration from `<dataDir>/config.json`.
@@ -60,7 +66,32 @@ export function readMtimeMs(filePath) {
   }
 }
 
-export function refreshSidecarHeartbeatRecord(db, pid, nowMs = Date.now()) {
+export function refreshSidecarHeartbeatRecord(db, pid, nowMs = Date.now(), { clearError = false } = {}) {
+  if (typeof db?.getKv !== 'function' || typeof db?.setKv !== 'function') return false;
+  try {
+    const prev = db.getKv('sidecar_heartbeat', null);
+    if (prev?.status === 'stopped') return false;
+    const isErrorReset = clearError && prev?.status === 'error';
+    db.setKv(
+      'sidecar_heartbeat',
+      {
+        ...(prev && typeof prev === 'object' ? prev : {}),
+        pid,
+        running: true,
+        status: isErrorReset ? 'ok' : prev?.status || 'ok',
+        lastTickAt: Number(prev?.lastTickAt || 0),
+        lastError: isErrorReset ? '' : String(prev?.lastError || ''),
+        updatedAt: nowMs,
+      },
+      nowMs
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function recordConfigErrorHeartbeat(db, pid, errMsg, nowMs = Date.now()) {
   if (typeof db?.getKv !== 'function' || typeof db?.setKv !== 'function') return false;
   try {
     const prev = db.getKv('sidecar_heartbeat', null);
@@ -71,9 +102,8 @@ export function refreshSidecarHeartbeatRecord(db, pid, nowMs = Date.now()) {
         ...(prev && typeof prev === 'object' ? prev : {}),
         pid,
         running: true,
-        status: prev?.status || 'ok',
-        lastTickAt: Number(prev?.lastTickAt || 0),
-        lastError: String(prev?.lastError || ''),
+        status: 'error',
+        lastError: String(errMsg || 'Config read failed'),
         updatedAt: nowMs,
       },
       nowMs
@@ -180,4 +210,59 @@ export function recordChannelTickErrorHeartbeat(db, pid, errMsg, errNow = Date.n
   } catch {
     return false;
   }
+}
+
+export async function persistSlackBotAvatar({
+  acctId,
+  botAvatarUrl,
+  configPath,
+  readActiveCfgFn,
+  saveConfigFn = null,
+}) {
+  try {
+    await withConfigLock(
+      () => {
+        const freshCfg = readActiveCfgFn();
+        if (!freshCfg) return;
+        const freshAcct = (freshCfg?.channelAccounts || []).find((a) => a.id === acctId);
+        if (!freshAcct || freshAcct.provider !== 'slack' || botAvatarUrl === freshAcct.avatarUrl) {
+          return;
+        }
+        const { config: nextCfg } = upsertChannelAccount(freshCfg, {
+          ...freshAcct,
+          avatarUrl: botAvatarUrl,
+        });
+        if (typeof saveConfigFn === 'function') {
+          saveConfigFn(nextCfg);
+        } else {
+          saveConfig(nextCfg, configPath);
+        }
+      },
+      { configPath }
+    );
+  } catch (err) {
+    console.warn('[sidecar] failed persisting Slack bot avatar:', err?.message || err);
+  }
+}
+
+export function buildChannelPollContext(activeCfg, mgr) {
+  const prePollCatchUpSnapshot = new Map();
+  for (const s of activeCfg?.subscriptions || []) {
+    if (!s?.id) continue;
+    prePollCatchUpSnapshot.set(s.id, {
+      needs: Boolean(mgr?.needsCatchUp?.(s.id)),
+      epoch: mgr?.getCatchUpEpoch?.(s.id) ?? 0,
+    });
+  }
+  const accountMap = new Map((activeCfg?.channelAccounts || []).map((a) => [a.id, a]));
+  const pollingAccountSubCounts = new Map();
+  const activeControlSubs = selectActiveControlChannelSubs(activeCfg);
+  const activeSubById = new Map(activeControlSubs.map((s) => [s.id, s]));
+  for (const sub of activeControlSubs) {
+    const acctId = sub.humanChannel.accountId;
+    const acct = accountMap.get(acctId);
+    if (acct?.transportMode === 'socket') continue;
+    pollingAccountSubCounts.set(acctId, (pollingAccountSubCounts.get(acctId) || 0) + 1);
+  }
+  return { prePollCatchUpSnapshot, pollingAccountSubCounts, activeSubById };
 }

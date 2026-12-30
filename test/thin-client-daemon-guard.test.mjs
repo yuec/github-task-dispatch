@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -837,4 +837,443 @@ test('startControlDaemon wires onThinClientMode to single-flight graceful stop(t
   assert.equal(lastStopOpts?.writeStoppedHeartbeat, true);
   assert.equal(lastStopOpts?.stoppedReason, 'thin_client_mode');
   assert.equal(fakeProc.exitCodes.every((c) => c === 0), true);
+});
+
+test('runChannelTick aborts before avatar fetch/save and polling when Thin Client switches during suspended Slack user sync (watcher, direct, and local contrast)', async (t) => {
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  t.after(() => {
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+  });
+  const makeSlackPollingConfig = (dir, thinOpts = null) => {
+    const base = makeLocalConfig(dir, { withChannel: true, withRepo: false });
+    const cfg = {
+      ...base,
+      channelAccounts: [
+        { id: 'slack-a', provider: 'slack', transportMode: 'polling', accountId: 'U1', botId: 'B1', teamId: 'T1' },
+      ],
+    };
+    if (!thinOpts) return cfg;
+    return {
+      ...cfg,
+      dispatchEnabled: true,
+      controlServer: { ...cfg.controlServer, enabled: false },
+      controlClient: {
+        ...cfg.controlClient,
+        discoveryMode: 'manual',
+        manualUrl: thinOpts.manualUrl ?? TEST_URL,
+        expectedPubKeyFp: thinOpts.expectedPubKeyFp ?? TEST_FP,
+      },
+    };
+  };
+
+  for (const scenario of ['watcher-stopped-first', 'direct-no-watcher', 'local-contrast']) {
+    const dir = makeTmpDir(t, `gtd-sync-race-${scenario}-`);
+    process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dir;
+    const cfgPath = path.join(dir, 'config.json');
+    const avatarUrl = `https://avatars.slack-edge.com/${scenario}/bot.png`;
+    writeJson(cfgPath, makeSlackPollingConfig(dir));
+    const pinnedTime = new Date(Math.floor(fs.statSync(cfgPath).mtimeMs / 1000) * 1000);
+    fs.utimesSync(cfgPath, pinnedTime, pinnedTime);
+    const db = makeDbWithHeartbeat(t, dir);
+    const socketManager = makeFakeSocketManager();
+    const syncEntered = makeDeferred();
+    const syncRelease = makeDeferred();
+    const timeline = [];
+    let syncCalls = 0;
+    let fetchCalls = 0;
+    let saveCalls = 0;
+    let pollCalls = 0;
+    let lastPollCfg = null;
+    let thinModeCalls = 0;
+
+    let runner;
+    runner = createSidecarRunner({
+      loadConfigFn: () => loadConfig(cfgPath),
+      getDbFn: () => db,
+      closeDbFn: () => {},
+      configPath: cfgPath,
+      configWatchIntervalMs: scenario === 'watcher-stopped-first' ? 30 : 0,
+      sleepWatchIntervalMs: 0,
+      factoryRefreshIntervalMs: 0,
+      userSyncIntervalMs: 60_000,
+      socketManager,
+      hostAdapter: makeFakeHostAdapter(),
+      getChannelSecretFn: () => ({ botToken: 'xoxb-test-token-alpha' }),
+      syncWorkspaceUsersFn: async () => {
+        syncCalls += 1;
+        if (syncCalls === 1) {
+          timeline.push('sync');
+          syncEntered.resolve();
+          await syncRelease.promise;
+          timeline.push('resume');
+        }
+        return [{ id: 'U1', avatar_url: avatarUrl }];
+      },
+      fetchFn: async () => {
+        fetchCalls += 1;
+        timeline.push('fetch');
+        return new Response(new Uint8Array([137, 80, 78, 71]), {
+          status: 200,
+          headers: { 'content-type': 'image/png' },
+        });
+      },
+      saveConfigFn: (nextCfg) => {
+        saveCalls += 1;
+        timeline.push('save');
+        writeJson(cfgPath, nextCfg);
+      },
+      runTickFn: async () => {},
+      pollChannelsFn: async (_dbArg, cfgArg) => {
+        pollCalls += 1;
+        lastPollCfg = cfgArg;
+        timeline.push('poll');
+        return [];
+      },
+      onThinClientMode: () => {
+        thinModeCalls += 1;
+        timeline.push('thin');
+        void runner.stop({ closeDb: false, writeStoppedHeartbeat: true, stoppedReason: 'thin_client_mode' });
+      },
+    });
+    t.after(() => runner.stop({ closeDb: false, writeStoppedHeartbeat: false }));
+
+    runner.start();
+    await syncEntered.promise;
+
+    if (scenario === 'watcher-stopped-first') {
+      writeJson(cfgPath, makeSlackPollingConfig(dir, { manualUrl: TEST_URL, expectedPubKeyFp: TEST_FP }));
+      fs.utimesSync(cfgPath, pinnedTime, pinnedTime);
+      await waitFor(() => thinModeCalls >= 1 && !runner.isRunning(), {
+        message: 'watcher did not trigger thin client stop while sync was suspended',
+      });
+      syncRelease.resolve();
+      await sleep(60);
+      assert.deepEqual(timeline, ['sync', 'thin', 'resume']);
+      assert.equal(fetchCalls, 0);
+      assert.equal(saveCalls, 0);
+      assert.equal(pollCalls, 0);
+      assert.equal(runner.isRunning(), false);
+    } else if (scenario === 'direct-no-watcher') {
+      writeJson(cfgPath, makeSlackPollingConfig(dir, { manualUrl: TEST_URL, expectedPubKeyFp: '' }));
+      fs.utimesSync(cfgPath, pinnedTime, pinnedTime);
+      syncRelease.resolve();
+      await waitFor(() => thinModeCalls >= 1 && !runner.isRunning(), {
+        message: 'direct post-sync check did not detect half-paired Thin Client',
+      });
+      await sleep(40);
+      assert.deepEqual(timeline, ['sync', 'resume', 'thin']);
+      assert.equal(fetchCalls, 0);
+      assert.equal(saveCalls, 0);
+      assert.equal(pollCalls, 0);
+    } else {
+      syncRelease.resolve();
+      await waitFor(() => pollCalls >= 1, { message: 'local contrast should complete poll' });
+      assert.equal(thinModeCalls, 0);
+      assert.ok(fetchCalls >= 1);
+      assert.equal(saveCalls, 1);
+      assert.equal(lastPollCfg?.dispatchEnabled, true);
+      assert.equal(discoveryConfigMod.isThinClientConfig(lastPollCfg), false);
+    }
+  }
+});
+
+test('in-flight session probe during Thin Client switch never promotes pending_rebinds or clears KV on watcher and GitHub tick paths, with local contrast', async (t) => {
+  const CONV_OLD = '1111aaaa-1111-4111-8111-111111111111';
+  const CONV_NEW = '2222bbbb-2222-4222-8222-222222222222';
+  const CENTER_NODE_ID = 'node:0123456789abcdef';
+  const makePoolConfig = (dir, thinOpts = null) => {
+    const base = makeLocalConfig(dir, { withChannel: false, withRepo: true });
+    const cfg = {
+      ...base,
+      subscriptions: [
+        {
+          id: 'sub:app:worker',
+          scopeKey: SCOPE_A,
+          repo: 'acme/app',
+          unit: 'Worker',
+          role: 'worker',
+          routeMode: 'pool',
+          enabled: true,
+          poolMembers: [
+            {
+              memberId: 'w-1',
+              unit: 'Worker-1',
+              windowMode: 'bound',
+              conversationId: CONV_OLD,
+              hostId: 'antigravity',
+              nodeId: CENTER_NODE_ID,
+              enabled: true,
+              maxConcurrent: 1,
+            },
+          ],
+        },
+      ],
+    };
+    if (!thinOpts) return cfg;
+    return {
+      ...cfg,
+      controlServer: { ...cfg.controlServer, enabled: false },
+      controlClient: {
+        ...cfg.controlClient,
+        discoveryMode: 'manual',
+        manualUrl: thinOpts.manualUrl ?? TEST_URL,
+        expectedPubKeyFp: thinOpts.expectedPubKeyFp ?? TEST_FP,
+      },
+    };
+  };
+  const seedPendingRebind = (db) => {
+    db.setKv(
+      'pending_rebinds',
+      {
+        'sub:app:worker:w-1': {
+          subscriptionId: 'sub:app:worker',
+          memberId: 'w-1',
+          scopeKey: SCOPE_A,
+          targetNodeId: CENTER_NODE_ID,
+          targetHostId: 'antigravity',
+          targetConversationId: CONV_NEW,
+          windowMode: 'bound',
+          requestedAtMs: 1000,
+          revision: 1,
+          reason: 'test',
+        },
+      },
+      1000
+    );
+  };
+
+  for (const scenario of [
+    { name: 'watcher-full', mode: 'watcher', thinOpts: { manualUrl: TEST_URL, expectedPubKeyFp: TEST_FP } },
+    { name: 'watcher-url-only', mode: 'watcher', thinOpts: { manualUrl: TEST_URL, expectedPubKeyFp: '' } },
+    { name: 'github-tick-url-only', mode: 'github-tick', thinOpts: { manualUrl: TEST_URL, expectedPubKeyFp: '' } },
+    { name: 'local-contrast', mode: 'local', thinOpts: null },
+  ]) {
+    const dir = makeTmpDir(t, `gtd-probe-race-${scenario.name}-`);
+    const cfgPath = path.join(dir, 'config.json');
+    writeJson(cfgPath, makePoolConfig(dir));
+    const db = makeDbWithHeartbeat(t, dir);
+    db.initOrGetClusterState({ clusterId: 'cluster:0123456789abcdef', centerNodeId: CENTER_NODE_ID });
+    seedPendingRebind(db);
+
+    const publishedEvents = [];
+    const controlHost = {
+      ...makeFakeControlHost(),
+      publishEvent(evt) { publishedEvents.push(evt); },
+    };
+    const apiHostAdapter = {
+      ...makeFakeHostAdapter(),
+      capabilities: { sidecarHost: 'none', hostDelivery: false, livenessProbe: 'api' },
+    };
+
+    const probeEntered = makeDeferred();
+    const probeRelease = makeDeferred();
+    let probeCalls = 0;
+    let thinModeCalls = 0;
+    let runner;
+    runner = createSidecarRunner({
+      loadConfigFn: () => loadConfig(cfgPath),
+      getDbFn: () => db,
+      closeDbFn: () => {},
+      configPath: cfgPath,
+      configWatchIntervalMs: scenario.mode === 'watcher' ? 40 : 0,
+      sleepWatchIntervalMs: 0,
+      factoryRefreshIntervalMs: 0,
+      userSyncIntervalMs: 0,
+      socketManager: makeFakeSocketManager(),
+      controlHost,
+      hostAdapter: apiHostAdapter,
+      listLocalConversationsFn: async () => {
+        probeCalls += 1;
+        if (scenario.mode === 'watcher') {
+          if (probeCalls === 1) {
+            return scenario.name === 'watcher-full'
+              ? { available: false, conversations: [] }
+              : { available: true, conversations: [{ id: CONV_OLD, runState: 'CASCADE_RUN_STATUS_RUNNING' }] };
+          }
+          if (probeCalls === 2) {
+            probeEntered.resolve();
+            await probeRelease.promise;
+            return { available: true, conversations: [{ id: CONV_OLD, runState: 'CASCADE_RUN_STATUS_IDLE' }] };
+          }
+        } else if (scenario.mode === 'github-tick') {
+          if (probeCalls === 1) {
+            probeEntered.resolve();
+            await probeRelease.promise;
+            return { available: true, conversations: [{ id: CONV_OLD, runState: 'CASCADE_RUN_STATUS_IDLE' }] };
+          }
+        }
+        return { available: true, conversations: [{ id: CONV_OLD, runState: 'CASCADE_RUN_STATUS_IDLE' }] };
+      },
+      runTickFn: async () => {},
+      onThinClientMode: () => {
+        thinModeCalls += 1;
+        void runner.stop({ closeDb: false, writeStoppedHeartbeat: false });
+      },
+    });
+    t.after(() => runner.stop({ closeDb: false, writeStoppedHeartbeat: false }));
+
+    runner.start();
+
+    if (scenario.mode === 'local') {
+      await waitFor(
+        () => Object.keys(db.getKv('pending_rebinds', {}) || {}).length === 0,
+        { message: `${scenario.name}: expected normal local promotion to clear pending_rebinds` }
+      );
+      const afterCfg = loadConfig(cfgPath);
+      assert.equal(afterCfg.subscriptions[0].poolMembers[0].conversationId, CONV_NEW);
+      assert.equal(
+        publishedEvents.some((e) => e?.type === 'binding_updated' && e?.data?.promoted === true),
+        true
+      );
+      assert.equal(thinModeCalls, 0);
+      continue;
+    }
+
+    await probeEntered.promise;
+    writeJson(cfgPath, makePoolConfig(dir, scenario.thinOpts));
+    if (scenario.mode === 'watcher') {
+      await waitFor(() => thinModeCalls >= 1 && !runner.isRunning(), {
+        message: `${scenario.name}: watcher did not trigger onThinClientMode`,
+      });
+    }
+    probeRelease.resolve();
+    await waitFor(() => thinModeCalls >= 1 && !runner.isRunning(), {
+      message: `${scenario.name}: expected onThinClientMode after probe release`,
+    });
+    await sleep(60);
+
+    const afterCfg = loadConfig(cfgPath);
+    assert.equal(discoveryConfigMod.isThinClientConfig(afterCfg), true, scenario.name);
+    assert.equal(
+      afterCfg.subscriptions[0].poolMembers[0].conversationId,
+      CONV_OLD,
+      `${scenario.name}: must keep original member binding`
+    );
+    assert.equal(
+      Object.keys(db.getKv('pending_rebinds', {}) || {}).length,
+      1,
+      `${scenario.name}: must not consume pending_rebinds`
+    );
+    assert.equal(
+      publishedEvents.some((e) => e?.type === 'binding_updated' && e?.data?.promoted === true),
+      false,
+      `${scenario.name}: must not emit promoted binding_updated event`
+    );
+  }
+});
+
+test('transient invalid config.json pauses runtime safely without uncaught exit, reports error, and cleans up on SIGTERM or recovers when valid', async (t) => {
+  // 1) Real child process: transient invalid JSON must survive 50ms config/sleep timers, avoid dispatching, and exit 0 cleanly on SIGTERM
+  const childDir = makeTmpDir(t, 'gtd-invalid-cfg-proc-');
+  const childCfgPath = path.join(childDir, 'config.json');
+  writeJson(childCfgPath, makeLocalConfig(childDir, { withChannel: false, withRepo: false }));
+  const childScript = `
+    import path from 'node:path';
+    import { startDaemonProcess, createSidecarRunner } from ${JSON.stringify(pathToFileURL(path.join(WORKTREE_ROOT, 'src/sidecar/daemon.mjs')).href)};
+    import { DispatchDb } from ${JSON.stringify(pathToFileURL(path.join(WORKTREE_ROOT, 'src/shared/db.mjs')).href)};
+    const dir = ${JSON.stringify(childDir)};
+    const cfgPath = ${JSON.stringify(childCfgPath)};
+    const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+    startDaemonProcess({
+      resolveHostFn: () => ({ id: 'antigravity', name: 'antigravity', capabilities: { sidecarHost: 'none', hostDelivery: false } }),
+      getDataDirFn: () => dir,
+      getDbFn: () => db,
+      createControlHostFn: () => ({ start: async () => ({ started: false }), stop: async () => {} }),
+      createRunnerFn: (opts) => createSidecarRunner({
+        ...opts,
+        configPath: cfgPath,
+        configWatchIntervalMs: 50,
+        sleepWatchIntervalMs: 50,
+        closeDbFn: () => { if (db.conn?.open !== false) db.close(); },
+        runTickFn: async () => { db.setKv('test_ticks', Number(db.getKv('test_ticks', 0)) + 1, Date.now()); },
+      }),
+    });
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', childScript], {
+    cwd: WORKTREE_ROOT,
+    env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: childDir },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  });
+
+  const probeDb = new DispatchDb(path.join(childDir, 'dispatch.db'));
+  t.after(() => { if (probeDb.conn?.open !== false) probeDb.close(); });
+  await waitFor(
+    () => fs.existsSync(path.join(childDir, 'sidecar.lock')) && Number(probeDb.getKv('test_ticks', 0)) >= 1,
+    { timeoutMs: 3000, message: `child daemon did not start and complete initial tick (stderr=${stderr})` }
+  );
+  const ticksBeforeCorrupt = probeDb.getKv('test_ticks', 0);
+
+  fs.writeFileSync(childCfgPath, '{', 'utf8');
+  await waitFor(
+    () => probeDb.getKv('sidecar_heartbeat', null)?.status === 'error' && stderr.includes('Config read failed'),
+    { timeoutMs: 2000, message: 'expected explicit config read error report and heartbeat status=error' }
+  );
+  await sleep(160);
+  assert.equal(child.exitCode, null, `child must not crash on transient invalid config, stderr=${stderr}`);
+  assert.equal(probeDb.getKv('test_ticks', 0), ticksBeforeCorrupt, 'must not keep dispatching with stale config');
+
+  child.kill('SIGTERM');
+  const exitInfo = await new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+  assert.equal(exitInfo.code, 0, `expected clean exit 0 on SIGTERM, stderr=${stderr}`);
+  assert.equal(exitInfo.signal, null);
+  assert.equal(fs.existsSync(path.join(childDir, 'sidecar.lock')), false);
+  const stoppedHb = probeDb.getKv('sidecar_heartbeat', null);
+  assert.equal(stoppedHb?.running, false);
+  assert.equal(stoppedHb?.status, 'stopped');
+  assert.equal(stoppedHb?.stoppedReason, 'SIGTERM');
+
+  // 2) Runner recovery contrast: invalid config -> safe pause -> valid local config resumes -> Thin Client shuts down
+  const recDir = makeTmpDir(t, 'gtd-invalid-cfg-rec-');
+  const recCfgPath = path.join(recDir, 'config.json');
+  writeJson(recCfgPath, makeLocalConfig(recDir, { withChannel: true, withRepo: false }));
+  const recDb = makeDbWithHeartbeat(t, recDir);
+  const recSocketMgr = makeFakeSocketManager();
+  let recTicks = 0;
+  let recPolls = 0;
+  let recThin = 0;
+  let clockMs = 1_000_000;
+  const runner = createSidecarRunner({
+    loadConfigFn: () => loadConfig(recCfgPath),
+    getDbFn: () => recDb,
+    closeDbFn: () => {},
+    configPath: recCfgPath,
+    configWatchIntervalMs: 40,
+    sleepWatchIntervalMs: 40,
+    factoryRefreshIntervalMs: 0,
+    userSyncIntervalMs: 0,
+    nowFn: () => clockMs,
+    socketManager: recSocketMgr,
+    hostAdapter: makeFakeHostAdapter(),
+    runTickFn: async () => { recTicks += 1; },
+    pollChannelsFn: async () => { recPolls += 1; return []; },
+    onThinClientMode: () => { recThin += 1; void runner.stop({ closeDb: false, writeStoppedHeartbeat: true, stoppedReason: 'thin_client_mode' }); },
+  });
+  t.after(() => runner.stop({ closeDb: false, writeStoppedHeartbeat: false }));
+
+  runner.start();
+  await waitFor(() => recTicks >= 1 && recPolls >= 1, { message: 'expected initial local ticks' });
+  const ticksPre = recTicks;
+  const pollsPre = recPolls;
+
+  fs.writeFileSync(recCfgPath, '{', 'utf8');
+  await waitFor(() => recDb.getKv('sidecar_heartbeat', null)?.status === 'error', { message: 'expected error heartbeat' });
+  clockMs += 60_000;
+  assert.equal(runner.checkSleepDriftNow(), false);
+  assert.equal(recSocketMgr.calls.forceReconnectAll, 0);
+  await sleep(120);
+  assert.equal(recTicks, ticksPre);
+  assert.equal(recPolls, pollsPre);
+  assert.equal(recThin, 0);
+
+  writeJson(recCfgPath, makeLocalConfig(recDir, { withChannel: true, withRepo: false }));
+  await waitFor(() => recTicks > ticksPre && recPolls > pollsPre, { message: 'expected resume after valid config restored' });
+
+  writeJson(recCfgPath, makeThinClientConfig(recDir));
+  await waitFor(() => recThin === 1 && !runner.isRunning(), { message: 'expected clean Thin Client shutdown after recovery' });
 });
