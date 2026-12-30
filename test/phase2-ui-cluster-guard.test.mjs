@@ -602,6 +602,31 @@ test('Slice B (#377): scope.ts exports isRemoteCenterFenced and isUiWriteLocked 
   assert.equal(isUiWriteLocked({ controlMode: 'thin-client', connectionState: 'control_offline', readonlySnapshot: false, clusterRole: 'center' }), true);
   assert.equal(isUiWriteLocked({ controlMode: 'thin-client', connectionState: 'online', readonlySnapshot: true, clusterRole: 'center' }), true);
   assert.equal(isUiWriteLocked({ controlMode: 'control', connectionState: 'online', readonlySnapshot: true, clusterRole: 'center' }), true);
+
+  // AC-r2 shared receipt validity & monotonic snapshot helpers
+  const { isStaleBusinessReceipt, shouldRejectStaleHealthySnapshot } = ui.scope;
+  assert.equal(typeof isStaleBusinessReceipt, 'function');
+  assert.equal(typeof shouldRejectStaleHealthySnapshot, 'function');
+  const healthySnap = { controlMode: 'thin-client', connectionState: 'online', readonlySnapshot: false, clusterRole: 'center', lastSyncedAt: 1000 };
+  const fencedSnap = { controlMode: 'thin-client', connectionState: 'online', readonlySnapshot: false, clusterRole: 'fenced_standby', lastSyncedAt: 2000 };
+  const splitSnap = { controlMode: 'thin-client', connectionState: 'online', readonlySnapshot: false, clusterRole: 'split_brain_conflict', lastSyncedAt: 2000 };
+  assert.equal(isStaleBusinessReceipt({ startWriteLockEpoch: 0, currentWriteLockEpoch: 1, latestState: fencedSnap, incomingState: healthySnap }), true);
+  assert.equal(isStaleBusinessReceipt({ startWriteLockEpoch: 0, currentWriteLockEpoch: 1, latestState: splitSnap, incomingState: undefined }), true);
+  assert.equal(isStaleBusinessReceipt({ startWriteLockEpoch: 0, currentWriteLockEpoch: 0, startStateEpoch: 1, currentStateEpoch: 2, latestState: fencedSnap, incomingState: healthySnap }), true);
+  assert.equal(isStaleBusinessReceipt({ startWriteLockEpoch: 0, currentWriteLockEpoch: 1, latestState: healthySnap, incomingState: healthySnap }), false);
+  assert.equal(isStaleBusinessReceipt({ startWriteLockEpoch: 0, currentWriteLockEpoch: 1, latestState: fencedSnap, incomingState: fencedSnap }), false);
+  assert.equal(isStaleBusinessReceipt({ startWriteLockEpoch: 0, currentWriteLockEpoch: 0, startStateEpoch: 1, currentStateEpoch: 1, latestState: fencedSnap, incomingState: healthySnap }), false);
+
+  assert.equal(shouldRejectStaleHealthySnapshot(fencedSnap, { ...healthySnap, lastSyncedAt: 1000 }), true);
+  assert.equal(shouldRejectStaleHealthySnapshot(splitSnap, { ...healthySnap, lastSyncedAt: 1999 }), true);
+  assert.equal(shouldRejectStaleHealthySnapshot(fencedSnap, { ...healthySnap, lastSyncedAt: 2000 }), false);
+  assert.equal(shouldRejectStaleHealthySnapshot(fencedSnap, { ...healthySnap, lastSyncedAt: 3000 }), false);
+  assert.equal(shouldRejectStaleHealthySnapshot(fencedSnap, { ...healthySnap, lastSyncedAt: 0 }), false);
+  assert.equal(shouldRejectStaleHealthySnapshot(fencedSnap, { ...healthySnap, lastSyncedAt: undefined }), false);
+  assert.equal(shouldRejectStaleHealthySnapshot({ ...fencedSnap, lastSyncedAt: 0 }, { ...healthySnap, lastSyncedAt: 1000 }), false);
+  assert.equal(shouldRejectStaleHealthySnapshot(healthySnap, { ...healthySnap, lastSyncedAt: 500 }), false);
+  assert.equal(shouldRejectStaleHealthySnapshot({ ...fencedSnap, connectionState: 'control_offline', readonlySnapshot: true }, { ...healthySnap, lastSyncedAt: 500 }), false);
+  assert.equal(shouldRejectStaleHealthySnapshot(fencedSnap, { ...splitSnap, lastSyncedAt: 500 }), false);
 });
 
 test('Slice B (#377): Thin Client ClusterGuardAlert distinguishes remote Center semantics, offline single-banner hint, and preserves local Center copy', async (t) => {
@@ -1388,4 +1413,234 @@ test('Slice B (#377): TeamOffice, NextStepCard, RoleDetailSheet, RoleSettingsFor
   await hookHandle.handleUnbind({ subscriptionId: 'sub:ctrl', memberId: '', label: 'Control', role: 'control', currentConvId: 'conv-this-win', currentMode: 'bound' });
   assert.equal(rpcCalls.some((c) => c.name === 'ui_bind_conversation'), true, 'useWindowHandshake unbind recovers once stateRef returns to center');
   hookMount.unmount();
+});
+
+test('Slice B (#377) AC-r2: useRoleManager & useRepoOperations reject stale receipts/errors across fence transitions and work normally when healthy', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react';
+     export { useRoleManager } from '@/hooks/useRoleManager';
+     export { useRepoOperations } from '@/hooks/useRepoOperations';`
+  );
+
+  const sub = {
+    id: 'sub:worker',
+    repo: 'acme/service',
+    scopeKey: REMOTE_SCOPE,
+    name: 'Worker',
+    unit: 'Worker',
+    role: 'worker',
+    enabled: true,
+    routeMode: 'ephemeral',
+    conversationId: '',
+    maxConcurrent: 1,
+    model: 'inherit',
+    fallbackModels: [],
+    playbookPath: '',
+    promptTemplate: '',
+    cooldownSec: 20,
+    rules: { itemKinds: ['issue'], matchAllOpen: false, allLabels: [], anyLabels: [], excludeLabels: [], wakeAgentIds: [], watchMentions: [], allowSelfWakeMarkers: true, respectLeases: true, bestOf2Enabled: false, bestOf2Slots: [], assignees: [], unassignedOnly: false },
+    poolMembers: [],
+  };
+  const makeState = (clusterRole = 'center', lastSyncedAt = 1000) => ({
+    controlMode: 'thin-client',
+    connectionState: 'online',
+    readonlySnapshot: false,
+    clusterRole,
+    fencedReason: clusterRole === 'center' ? '' : clusterRole === 'split_brain_conflict' ? 'SPLIT_BRAIN_CONFLICT' : 'HIGHER_EPOCH',
+    lastSyncedAt,
+    config: {
+      repos: [
+        { id: 'repo:service', repo: 'acme/service', scopeKey: REMOTE_SCOPE, alias: 's', localPath: '/tmp/s', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+        { id: 'repo:other', repo: 'acme/other', scopeKey: 'github.com|default|acme/other', alias: 'o', localPath: '/tmp/o', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+      ],
+      subscriptions: [sub],
+      dispatchEnabled: false,
+    },
+  });
+
+  // 1. All 7 useRoleManager write entry points reject stale receipts & stale errors when fence activates in-flight
+  const roleCases = [
+    { name: 'ui_save_subscription', invoke: (h) => h.handleSaveSub(sub) },
+    { name: 'ui_import_factory', invoke: (h) => h.handleSyncFactoryDrift() },
+    { name: 'ui_dismiss_factory_drift', invoke: (h) => h.handleDismissFactoryDrift('hash-1') },
+    { name: 'ui_delete_subscription', invoke: (h) => h.handleDeleteSub('sub:worker') },
+    { name: 'ui_release_slot', invoke: (h) => h.handleReleaseSlot({ number: 1, slot: 'default' }) },
+    { name: 'ui_channel_retry_inbox', invoke: (h) => h.handleRetryChannelInbox({ id: 9 }) },
+    { name: 'ui_channel_dismiss_inbox', invoke: (h) => h.handleDismissChannelInbox(9) },
+  ];
+
+  for (const role of ['fenced_standby', 'split_brain_conflict']) {
+    for (const outcome of ['resolve', 'reject']) {
+      for (const tc of roleCases) {
+        if (tc.name === 'ui_dismiss_factory_drift' && outcome === 'reject') continue;
+        const healthy = makeState('center', 1000);
+        const fenced = makeState(role, 2000);
+        const stateRef = { current: healthy };
+        const stateEpochRef = { current: 1 };
+        const writeLockEpochRef = { current: 0 };
+        const applied = [];
+        const toasts = [];
+        const errors = [];
+        let pendingDeferred = null;
+        let hookHandle = null;
+
+        const m = ui.__mount(
+          (p) => {
+            hookHandle = ui.useRoleManager(p);
+            return null;
+          },
+          {
+            state: healthy,
+            stateRef,
+            stateEpochRef,
+            writeLockEpochRef,
+            activeScopeKey: REMOTE_SCOPE,
+            activeRepo: 'acme/service',
+            activeSubs: [sub],
+            setErrorMsg: (msg) => { if (msg) errors.push(msg); },
+            beginBusy: () => 1,
+            endBusy: () => {},
+            callUiTool: async () => new Promise((resolve, reject) => { pendingDeferred = { resolve, reject }; }),
+            applyNextState: (next) => { applied.push(next); },
+            toast: (tArg) => { toasts.push(tArg); },
+          }
+        );
+
+        const p = tc.invoke(hookHandle);
+        assert.ok(pendingDeferred, `Expected ${tc.name} to invoke callUiTool`);
+        stateRef.current = fenced;
+        stateEpochRef.current += 1;
+        writeLockEpochRef.current += 1;
+
+        if (outcome === 'resolve') {
+          pendingDeferred.resolve({ ok: true, state: healthy, importResult: { subscriptions: [sub] }, drainResult: { dispatchedCount: 1 } });
+        } else {
+          pendingDeferred.reject(new Error(`late-${tc.name}-error`));
+        }
+        await p;
+        assert.equal(applied.length, 0, `${tc.name} (${role}/${outcome}) must NOT applyNextState after fence`);
+        assert.equal(toasts.length, 0, `${tc.name} (${role}/${outcome}) must NOT toast after fence`);
+        assert.equal(errors.length, 0, `${tc.name} (${role}/${outcome}) must NOT overwrite errorMsg after fence`);
+        m.unmount();
+      }
+    }
+  }
+
+  // 2. Healthy control: useRoleManager operations succeed and update state + toast when center is healthy
+  {
+    const healthy = makeState('center', 1000);
+    const updated = makeState('center', 1500);
+    const stateRef = { current: healthy };
+    const stateEpochRef = { current: 1 };
+    const writeLockEpochRef = { current: 0 };
+    const applied = [];
+    const toasts = [];
+    let hookHandle = null;
+    const m = ui.__mount(
+      (p) => {
+        hookHandle = ui.useRoleManager(p);
+        return null;
+      },
+      {
+        state: healthy,
+        stateRef,
+        stateEpochRef,
+        writeLockEpochRef,
+        activeScopeKey: REMOTE_SCOPE,
+        activeRepo: 'acme/service',
+        activeSubs: [sub],
+        setErrorMsg: () => {},
+        beginBusy: () => 1,
+        endBusy: () => {},
+        callUiTool: async () => ({ ok: true, state: updated }),
+        applyNextState: (next) => { applied.push(next); },
+        toast: (tArg) => { toasts.push(tArg); },
+      }
+    );
+    await hookHandle.handleSaveSub(sub);
+    assert.equal(applied.length, 1);
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0]?.title, '角色设置已保存');
+    m.unmount();
+  }
+
+  // 3. useRepoOperations stale error suppression & writePending delayed refreshState race
+  for (const role of ['fenced_standby', 'split_brain_conflict']) {
+    const healthy = makeState('center', 1000);
+    const fenced = makeState(role, 2000);
+    const stateRef = { current: healthy };
+    const stateEpochRef = { current: 1 };
+    const writeLockEpochRef = { current: 0 };
+    const activeScopeKeyRef = { current: REMOTE_SCOPE };
+    const activeRepoRef = { current: 'acme/service' };
+    const applied = [];
+    const toasts = [];
+    const errors = [];
+    let refreshDeferred = null;
+    let hookHandle = null;
+
+    const m = ui.__mount(
+      (p) => {
+        hookHandle = ui.useRepoOperations(p);
+        return null;
+      },
+      {
+        state: healthy,
+        stateRef,
+        activeScopeKey: REMOTE_SCOPE,
+        activeScopeKeyRef,
+        activeRepo: 'acme/service',
+        activeRepoRef,
+        stateEpochRef,
+        writeLockEpochRef,
+        dispatchTogglingRef: { current: false },
+        thisWindowConvId: 'conv-1',
+        setActiveScopeKey: (sk) => { activeScopeKeyRef.current = sk; },
+        setActiveRepo: (r) => { activeRepoRef.current = r; },
+        setErrorMsg: (msg) => { if (msg) errors.push(msg); },
+        onResetTransientOnRepoSwitch: () => {},
+        beginBusy: () => 1,
+        endBusy: () => {},
+        callUiTool: async (name) => {
+          if (name === 'ui_bind_conversation_repo') {
+            return { ok: false, code: 'CONTROL_WRITE_PENDING', errorCode: 'CONTROL_WRITE_PENDING' };
+          }
+          if (name === 'ui_sync_now') {
+            return new Promise((_, reject) => {
+              setTimeout(() => {
+                stateRef.current = fenced;
+                stateEpochRef.current += 1;
+                writeLockEpochRef.current += 1;
+                reject(new Error('late-sync-err'));
+              }, 10);
+            });
+          }
+          return { ok: true, state: healthy };
+        },
+        applyNextState: (next) => { applied.push(next); },
+        refreshState: () => new Promise((resolve) => { refreshDeferred = resolve; }),
+        toast: (tArg) => { toasts.push(tArg); },
+      }
+    );
+
+    const linkPromise = hookHandle.handleLinkExistingRepo('acme/other', 'github.com|default|acme/other');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(refreshDeferred, 'writePending handleLinkExistingRepo must call refreshState');
+    stateRef.current = fenced;
+    stateEpochRef.current += 1;
+    writeLockEpochRef.current += 1;
+    refreshDeferred(healthy);
+    await linkPromise;
+    assert.equal(activeScopeKeyRef.current, REMOTE_SCOPE, `${role} writePending stale refresh must NOT mutate activeScopeKey`);
+    assert.equal(activeRepoRef.current, 'acme/service', `${role} writePending stale refresh must NOT mutate activeRepo`);
+    assert.equal(toasts.length, 0, `${role} writePending stale refresh must NOT toast 已切换预览仓库`);
+
+    // Reset back to healthy and verify stale sync error is suppressed
+    stateRef.current = healthy;
+    await hookHandle.handleSyncNow();
+    assert.equal(errors.length, 0, `${role} stale ui_sync_now error must NOT overwrite errorMsg`);
+    assert.equal(toasts.length, 0, `${role} stale ui_sync_now error must NOT toast failure`);
+    m.unmount();
+  }
 });

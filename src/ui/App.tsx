@@ -248,7 +248,7 @@ export function App() {
 
   const roleMgr = useRoleManager({
     state,
-    stateRef,
+    stateRef, stateEpochRef, writeLockEpochRef,
     activeScopeKey: effectiveScopeKey,
     activeRepo,
     activeSubs,
@@ -279,7 +279,7 @@ export function App() {
   const resetForRepoChangeRef = React.useRef<() => void>(() => {});
 
   const repoOps = useRepoOperations({
-    state,
+    state, stateRef, writeLockEpochRef,
     activeScopeKey: effectiveScopeKey,
     activeScopeKeyRef,
     activeRepo,

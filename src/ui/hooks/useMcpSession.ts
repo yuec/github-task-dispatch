@@ -16,6 +16,7 @@ import {
   resolveActiveRepoFromScope,
   resolveActiveScopeKey,
   resolveEntryScopeKey,
+  shouldRejectStaleHealthySnapshot,
 } from '@/lib/scope';
 import type { ThisWindowInfo } from '@/lib/status';
 import { copyTextToClipboard, parseToolResponse } from '@/lib/utils';
@@ -253,6 +254,10 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
       }: { allowClearConversationId?: boolean; resetActiveRepo?: boolean; fromPoll?: boolean } = {}
     ) => {
       if (!next) return;
+      const prevSnapshot = stateRef.current;
+      if (shouldRejectStaleHealthySnapshot(prevSnapshot, next)) {
+        return;
+      }
       void fromPoll;
       stateEpochRef.current += 1;
       const paneIdentified =
@@ -270,7 +275,6 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
         setPaneIdentifiedConv(paneIdentified);
       }
 
-      const prevSnapshot = stateRef.current;
       const resolvedConvId = allowClearConversationId
         ? next.currentConversationId || ''
         : next.currentConversationId ||

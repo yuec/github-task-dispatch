@@ -432,6 +432,73 @@ export function isUiWriteLocked(state: AppState | null | undefined): boolean {
   );
 }
 
+function isFinitePositiveNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+/**
+ * Monotonic snapshot guard for `applyNextState`: reject a strictly older healthy
+ * snapshot (`next.lastSyncedAt < prev.lastSyncedAt`) when the UI is already in
+ * an online Thin Client remote-fenced state, while allowing real recovery
+ * (`next.lastSyncedAt >= prev.lastSyncedAt`) or fixtures without timestamps.
+ */
+export function shouldRejectStaleHealthySnapshot(
+  prevSnapshot: AppState | null | undefined,
+  nextSnapshot: AppState | null | undefined
+): boolean {
+  if (!prevSnapshot || !nextSnapshot) return false;
+  if (!isRemoteCenterFenced(prevSnapshot)) return false;
+  if (isUiWriteLocked(nextSnapshot)) return false;
+  return (
+    isFinitePositiveNumber(prevSnapshot.lastSyncedAt) &&
+    isFinitePositiveNumber(nextSnapshot.lastSyncedAt) &&
+    nextSnapshot.lastSyncedAt < prevSnapshot.lastSyncedAt
+  );
+}
+
+export interface StaleBusinessReceiptParams {
+  startWriteLockEpoch?: number;
+  currentWriteLockEpoch?: number;
+  startStateEpoch?: number;
+  currentStateEpoch?: number;
+  wasWriteLockedAtStart?: boolean;
+  latestState: AppState | null | undefined;
+  incomingState?: AppState | null | undefined;
+}
+
+/**
+ * Determine whether an async business RPC receipt (or error) became stale
+ * because the UI entered a write-locked state while the request was in flight
+ * and the receipt does not carry a write-locked snapshot.
+ */
+export function isStaleBusinessReceipt({
+  startWriteLockEpoch,
+  currentWriteLockEpoch,
+  startStateEpoch,
+  currentStateEpoch,
+  wasWriteLockedAtStart,
+  latestState,
+  incomingState,
+}: StaleBusinessReceiptParams): boolean {
+  if (!isUiWriteLocked(latestState)) return false;
+  if (isUiWriteLocked(incomingState)) return false;
+  if (
+    startWriteLockEpoch !== undefined &&
+    currentWriteLockEpoch !== undefined &&
+    currentWriteLockEpoch !== startWriteLockEpoch
+  ) {
+    return true;
+  }
+  if (
+    startStateEpoch !== undefined &&
+    currentStateEpoch !== undefined &&
+    currentStateEpoch !== startStateEpoch
+  ) {
+    return true;
+  }
+  return wasWriteLockedAtStart === false;
+}
+
 /**
  * Verify that Thin Client's projected `state.scope` belongs to the active workspace
  * rather than being null, unready, or a cross-repo scope from another repository.

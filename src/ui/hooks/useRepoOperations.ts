@@ -3,6 +3,7 @@ import type { AppState } from '@/types';
 import type { GithubRepoSummary } from '@/components/ConnectRepoView';
 import {
   isRemoteCenterFenced,
+  isStaleBusinessReceipt,
   isThinClientOfflineState,
   isUiWriteLocked,
   matchesRepoScope,
@@ -30,11 +31,13 @@ function getHealthCheckStateSig(s: AppState | null | undefined): string {
 
 export interface UseRepoOperationsParams {
   state: AppState | null;
+  stateRef?: React.MutableRefObject<AppState | null>;
   activeScopeKey?: string;
   activeScopeKeyRef?: React.MutableRefObject<string>;
   activeRepo: string;
   activeRepoRef: React.MutableRefObject<string>;
   stateEpochRef: React.MutableRefObject<number>;
+  writeLockEpochRef?: React.MutableRefObject<number>;
   dispatchTogglingRef: React.MutableRefObject<boolean>;
   thisWindowConvId: string;
   setActiveScopeKey?: (scopeKey: string) => void;
@@ -54,11 +57,13 @@ export interface UseRepoOperationsParams {
 
 export function useRepoOperations({
   state,
+  stateRef,
   activeScopeKey = '',
   activeScopeKeyRef,
   activeRepo,
   activeRepoRef,
   stateEpochRef,
+  writeLockEpochRef,
   dispatchTogglingRef,
   thisWindowConvId,
   setActiveScopeKey,
@@ -92,6 +97,35 @@ export function useRepoOperations({
 
   const stateLatestRef = React.useRef(state);
   stateLatestRef.current = state;
+  const getLatestState = React.useCallback(
+    () => stateRef?.current ?? stateLatestRef.current,
+    [stateRef]
+  );
+  const isWriteLockedNow = React.useCallback(
+    () => isUiWriteLocked(getLatestState()),
+    [getLatestState]
+  );
+  const getWriteLockEpoch = React.useCallback(
+    () => writeLockEpochRef?.current ?? 0,
+    [writeLockEpochRef]
+  );
+  const beginWriteGuard = React.useCallback(
+    (startStateEpoch = stateEpochRef.current) => {
+      const startWriteLockEpoch = getWriteLockEpoch();
+      const wasWriteLockedAtStart = isWriteLockedNow();
+      return (incomingState?: AppState | null) =>
+        isStaleBusinessReceipt({
+          startWriteLockEpoch,
+          currentWriteLockEpoch: getWriteLockEpoch(),
+          startStateEpoch,
+          currentStateEpoch: stateEpochRef.current,
+          wasWriteLockedAtStart,
+          latestState: getLatestState(),
+          incomingState,
+        });
+    },
+    [getLatestState, getWriteLockEpoch, isWriteLockedNow, stateEpochRef]
+  );
   const setActiveRepoRef = React.useRef(setActiveRepo);
   setActiveRepoRef.current = setActiveRepo;
   const setErrorMsgRef = React.useRef(setErrorMsg);
@@ -140,15 +174,18 @@ export function useRepoOperations({
 
   const handleConnectRepo = React.useCallback(
     async (repo: string, localPath?: string) => {
+      if (isWriteLockedNow()) return;
+      const isStaleReceipt = beginWriteGuard();
       setErrorMsgRef.current('');
       setConnectError('');
       setConnectingRepo(repo);
       try {
-        const isThinClientMode = stateLatestRef.current?.controlMode === 'thin-client';
+        const isThinClientMode = getLatestState()?.controlMode === 'thin-client';
         const res = await callUiTool('ui_connect_repo', {
           repo,
           ...(!isThinClientMode && localPath ? { localPath } : {}),
         });
+        if (isStaleReceipt(res?.state)) return;
         if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
@@ -162,16 +199,16 @@ export function useRepoOperations({
           resolveEntryScopeKey(res?.connectResult?.repo) ||
           res?.state?.sessionScopeKey ||
           resolveStateScopeKey(res?.state as AppState | undefined, targetRepo) ||
-          resolveStateScopeKey(stateLatestRef.current, targetRepo);
-        stateEpochRef.current += 1;
-        activeRepoRef.current = targetRepo;
-        if (targetScopeKey && activeScopeKeyRef) {
-          activeScopeKeyRef.current = targetScopeKey;
-          setActiveScopeKey?.(targetScopeKey);
-        } else {
-          setActiveRepoRef.current(targetRepo);
-        }
+          resolveStateScopeKey(getLatestState(), targetRepo);
         if (res?.state) {
+          stateEpochRef.current += 1;
+          activeRepoRef.current = targetRepo;
+          if (targetScopeKey && activeScopeKeyRef) {
+            activeScopeKeyRef.current = targetScopeKey;
+            setActiveScopeKey?.(targetScopeKey);
+          } else {
+            setActiveRepoRef.current(targetRepo);
+          }
           applyNextState(res.state as AppState);
           if (targetScopeKey && activeScopeKeyRef && !activeScopeKeyRef.current) {
             activeScopeKeyRef.current = targetScopeKey;
@@ -183,8 +220,18 @@ export function useRepoOperations({
               setActiveRepoRef.current(targetRepo);
             }
           }
+          if (isWriteLockedNow()) return;
         } else {
-          await refreshState(targetScopeKey ? { scopeKey: targetScopeKey } : undefined);
+          const refreshed = await refreshState(targetScopeKey ? { scopeKey: targetScopeKey } : undefined);
+          if (isStaleReceipt(refreshed) || isWriteLockedNow()) return;
+          stateEpochRef.current += 1;
+          activeRepoRef.current = targetRepo;
+          if (targetScopeKey && activeScopeKeyRef) {
+            activeScopeKeyRef.current = targetScopeKey;
+            setActiveScopeKey?.(targetScopeKey);
+          } else {
+            setActiveRepoRef.current(targetRepo);
+          }
         }
         setChangingRepo(false);
         const factoryProbeError = String(res?.connectResult?.factoryProbeError || '').trim();
@@ -198,6 +245,7 @@ export function useRepoOperations({
           toast({ title: '仓库已接入', description: targetRepo });
         }
       } catch (err: any) {
+        if (isStaleReceipt()) return;
         const msg = err?.message || '接入仓库失败';
         setConnectError(msg);
         if (!showConnectViewRef.current) {
@@ -207,11 +255,13 @@ export function useRepoOperations({
         setConnectingRepo('');
       }
     },
-    [callUiTool, applyNextState, refreshState, toast]
+    [isWriteLockedNow, beginWriteGuard, getLatestState, callUiTool, applyNextState, refreshState, toast]
   );
 
   const handleLinkExistingRepo = React.useCallback(
     async (repoOrScope: string, explicitScopeKey?: string) => {
+      if (isWriteLockedNow()) return;
+      const isStaleReceipt = beginWriteGuard();
       const parsed = parseScopeKeyUi(repoOrScope);
       const repo = parsed ? parsed.repo : repoOrScope;
       const scopeKey = explicitScopeKey || (parsed ? parsed.scopeKey : '');
@@ -223,9 +273,10 @@ export function useRepoOperations({
           repo,
           ...(scopeKey ? { scopeKey } : {}),
         });
+        if (isStaleReceipt(res?.state)) return;
         const writePending = isControlWritePending(res);
         if (writePending) {
-          const matchedConfigured = (stateLatestRef.current?.config?.repos || []).find((r) =>
+          const matchedConfigured = (getLatestState()?.config?.repos || []).find((r) =>
             scopeKey
               ? resolveEntryScopeKey(r) === scopeKey
               : String(r.repo || '').toLowerCase() === repo.toLowerCase()
@@ -235,6 +286,10 @@ export function useRepoOperations({
             return;
           }
           const previewScope = resolveEntryScopeKey(matchedConfigured) || scopeKey;
+          const refreshed = await refreshState(previewScope ? { scopeKey: previewScope } : undefined);
+          if (!refreshed || isUiWriteLocked(refreshed) || isWriteLockedNow() || isStaleReceipt(refreshed)) {
+            return;
+          }
           stateEpochRef.current += 1;
           activeRepoRef.current = matchedConfigured.repo;
           if (previewScope && activeScopeKeyRef) {
@@ -242,10 +297,6 @@ export function useRepoOperations({
             setActiveScopeKey?.(previewScope);
           } else {
             setActiveRepoRef.current(matchedConfigured.repo);
-          }
-          const refreshed = await refreshState(previewScope ? { scopeKey: previewScope } : undefined);
-          if (!refreshed || refreshed.connectionState === 'control_offline' || refreshed.readonlySnapshot) {
-            return;
           }
           setChangingRepo(false);
           toast({
@@ -262,24 +313,36 @@ export function useRepoOperations({
           res?.sessionScopeKey ||
           res?.state?.sessionScopeKey ||
           scopeKey ||
-          resolveStateScopeKey(stateLatestRef.current, targetRepo);
-        stateEpochRef.current += 1;
-        if (targetScope && activeScopeKeyRef) {
-          activeScopeKeyRef.current = targetScope;
-          setActiveScopeKey?.(targetScope);
-        }
-        activeRepoRef.current = targetRepo;
+          resolveStateScopeKey(getLatestState(), targetRepo);
         if (res?.state) {
+          stateEpochRef.current += 1;
+          if (targetScope && activeScopeKeyRef) {
+            activeScopeKeyRef.current = targetScope;
+            setActiveScopeKey?.(targetScope);
+          }
+          activeRepoRef.current = targetRepo;
           applyNextState(res.state as AppState);
+          if (!targetScope || !activeScopeKeyRef) {
+            setActiveRepoRef.current(targetRepo);
+          }
+          if (isWriteLockedNow()) return;
         } else {
-          await refreshState(targetScope ? { scopeKey: targetScope } : undefined);
-        }
-        if (!targetScope || !activeScopeKeyRef) {
-          setActiveRepoRef.current(targetRepo);
+          const refreshed = await refreshState(targetScope ? { scopeKey: targetScope } : undefined);
+          if (isStaleReceipt(refreshed) || isWriteLockedNow()) return;
+          stateEpochRef.current += 1;
+          if (targetScope && activeScopeKeyRef) {
+            activeScopeKeyRef.current = targetScope;
+            setActiveScopeKey?.(targetScope);
+          }
+          activeRepoRef.current = targetRepo;
+          if (!targetScope || !activeScopeKeyRef) {
+            setActiveRepoRef.current(targetRepo);
+          }
         }
         setChangingRepo(false);
         toast({ title: '已关联到当前对话', description: targetRepo });
       } catch (err: any) {
+        if (isStaleReceipt()) return;
         const msg = err?.message || '关联仓库失败';
         setConnectError(msg);
         toast({ variant: 'destructive', title: '关联失败', description: msg });
@@ -287,19 +350,20 @@ export function useRepoOperations({
         setConnectingRepo('');
       }
     },
-    [callUiTool, applyNextState, refreshState, toast]
+    [isWriteLockedNow, beginWriteGuard, getLatestState, callUiTool, applyNextState, refreshState, toast]
   );
 
   const handleChangeConversationRepo = React.useCallback(() => {
-    if (!thisWindowConvId) return;
+    if (!thisWindowConvId || isWriteLockedNow()) return;
     setErrorMsgRef.current('');
     setConnectError('');
     onResetTransientRef.current();
     setChangingRepo(true);
-  }, [thisWindowConvId]);
+  }, [thisWindowConvId, isWriteLockedNow]);
 
   const handleApplySimplePreset = React.useCallback(async () => {
-    if (!activeRepo) return;
+    if (!activeRepo || isWriteLockedNow()) return;
+    const isStaleReceipt = beginWriteGuard();
     setErrorMsgRef.current('');
     const opId = beginBusy('套用模板中...');
     try {
@@ -308,6 +372,7 @@ export function useRepoOperations({
         ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
         preset: 'simple',
       });
+      if (isStaleReceipt(res?.state)) return;
       if (isControlWritePending(res)) {
         toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
         return;
@@ -316,33 +381,32 @@ export function useRepoOperations({
         throw new Error(res?.error || res?.message || '应用极简模式失败');
       }
       if (res?.state) applyNextState(res.state as AppState);
+      if (isWriteLockedNow()) return;
       toast({ title: '已启用极简双角色模式', description: '下一步为角色绑定或设置窗口。' });
     } catch (err: any) {
+      if (isStaleReceipt()) return;
       const msg = err?.message || '应用极简模式失败';
       setErrorMsgRef.current(msg);
       toast({ variant: 'destructive', title: '应用失败', description: msg });
     } finally {
       endBusy(opId);
     }
-  }, [activeRepo, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]);
+  }, [activeRepo, activeScopeKey, isWriteLockedNow, beginWriteGuard, beginBusy, endBusy, callUiTool, applyNextState, toast]);
 
   const handleToggleDispatch = React.useCallback(
     async (nextVal: boolean) => {
-      if (dispatchTogglingRef.current || isUiWriteLocked(stateLatestRef.current)) return;
+      if (dispatchTogglingRef.current || isWriteLockedNow()) return;
       dispatchTogglingRef.current = true;
       const reqEpoch = stateEpochRef ? ++stateEpochRef.current : 0;
+      const isStaleReceipt = beginWriteGuard(reqEpoch);
       setDispatchToggling(true);
       setErrorMsgRef.current('');
       const opId = beginBusy(nextVal ? '开启中...' : '暂停中...');
       try {
         const res = await callUiTool('ui_save_config', { dispatchEnabled: nextVal });
-        const staleLocked =
-          Boolean(stateEpochRef && reqEpoch !== stateEpochRef.current) &&
-          isUiWriteLocked(stateLatestRef.current) &&
-          !isUiWriteLocked(res?.state);
-        if (staleLocked) return;
+        if (isStaleReceipt(res?.state)) return;
         if (isControlWritePending(res)) {
-          const latestState = stateLatestRef.current;
+          const latestState = getLatestState();
           if (res?.state) {
             applyNextState(res.state as AppState);
           } else if (latestState) {
@@ -355,7 +419,7 @@ export function useRepoOperations({
           return;
         }
         if (res?.ok === false) {
-          const latestState = stateLatestRef.current;
+          const latestState = getLatestState();
           if (res?.state) {
             applyNextState(res.state as AppState);
           } else if (latestState) {
@@ -367,15 +431,10 @@ export function useRepoOperations({
           throw new Error(res?.error || res?.message || '切换自动派发状态失败');
         }
         if (res?.state) applyNextState(res.state as AppState);
+        if (isWriteLockedNow()) return;
         toast(nextVal ? '已开启自动派发' : '已暂停自动派发');
       } catch (err: any) {
-        if (
-          stateEpochRef &&
-          reqEpoch !== stateEpochRef.current &&
-          isUiWriteLocked(stateLatestRef.current)
-        ) {
-          return;
-        }
+        if (isStaleReceipt()) return;
         const msg = err?.message || '切换自动派发状态失败';
         setErrorMsgRef.current(msg);
         toast({ variant: 'destructive', title: '操作失败', description: msg });
@@ -385,13 +444,14 @@ export function useRepoOperations({
         setDispatchToggling(false);
       }
     },
-    [beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [isWriteLockedNow, beginWriteGuard, getLatestState, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleSyncNow = React.useCallback(async () => {
-    if (isUiWriteLocked(stateLatestRef.current)) return;
+    if (isWriteLockedNow()) return;
     setErrorMsgRef.current('');
     const reqEpoch = stateEpochRef ? ++stateEpochRef.current : 0;
+    const isStaleReceipt = beginWriteGuard(reqEpoch);
     const opId = beginBusy('同步中...');
     try {
       const res = await callUiTool(
@@ -402,14 +462,7 @@ export function useRepoOperations({
             ? { repo: activeRepo }
             : {}
       );
-      if (
-        stateEpochRef &&
-        reqEpoch !== stateEpochRef.current &&
-        isUiWriteLocked(stateLatestRef.current) &&
-        !isUiWriteLocked(res?.state)
-      ) {
-        return;
-      }
+      if (isStaleReceipt(res?.state)) return;
       if (isControlWritePending(res)) {
         toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
         return;
@@ -418,6 +471,7 @@ export function useRepoOperations({
         throw new Error(res?.error || res?.message || '同步仓库任务失败');
       }
       if (res?.state) applyNextState(res.state as AppState);
+      if (isWriteLockedNow()) return;
       const sr = res?.syncResult;
       const syncErr =
         sr?.error ||
@@ -434,16 +488,19 @@ export function useRepoOperations({
         toast(activeRepo ? `已同步 ${activeRepo}` : '已完成同步');
       }
     } catch (err: any) {
+      if (isStaleReceipt()) return;
       const msg = err?.message || '同步仓库任务失败';
       setErrorMsgRef.current(msg);
       toast({ variant: 'destructive', title: '同步失败', description: msg });
     } finally {
       endBusy(opId);
     }
-  }, [beginBusy, endBusy, callUiTool, activeRepo, activeScopeKey, applyNextState, toast]);
+  }, [isWriteLockedNow, beginWriteGuard, beginBusy, endBusy, callUiTool, activeRepo, activeScopeKey, applyNextState, toast]);
 
   const handleDeleteRepo = React.useCallback(
     async (repo: string) => {
+      if (isWriteLockedNow()) return;
+      const isStaleReceipt = beginWriteGuard();
       setErrorMsgRef.current('');
       const opId = beginBusy('移除仓库...');
       try {
@@ -454,6 +511,7 @@ export function useRepoOperations({
           repo: repoSlug,
           ...(targetScope ? { scopeKey: targetScope } : {}),
         });
+        if (isStaleReceipt(res?.state)) return;
         if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
@@ -462,9 +520,11 @@ export function useRepoOperations({
           throw new Error(res?.error || res?.message || '移除仓库失败');
         }
         if (res?.state) applyNextState(res.state as AppState);
+        if (isWriteLockedNow()) return;
         setChangingRepo(false);
         toast({ title: '已移除仓库接入', description: repo });
       } catch (err: any) {
+        if (isStaleReceipt()) return;
         const msg = err?.message || '移除仓库失败';
         toast({ variant: 'destructive', title: '移除失败', description: msg });
         throw err;
@@ -472,7 +532,7 @@ export function useRepoOperations({
         endBusy(opId);
       }
     },
-    [beginBusy, endBusy, callUiTool, activeScopeKey, applyNextState, toast]
+    [isWriteLockedNow, beginWriteGuard, beginBusy, endBusy, callUiTool, activeScopeKey, applyNextState, toast]
   );
 
   const capabilities = state?.hostInfo?.capabilities;
@@ -489,14 +549,14 @@ export function useRepoOperations({
 
   const handleCheckHealth = React.useCallback(async () => {
     const reqSeq = ++checkHealthReqSeqRef.current;
-    const startSig = getHealthCheckStateSig(stateLatestRef.current);
+    const startSig = getHealthCheckStateSig(getLatestState());
     setCheckingHealth(true);
     setErrorMsgRef.current('');
     const reqEpoch = stateEpochRef ? ++stateEpochRef.current : 0;
     const isStaleCheck = () =>
       reqSeq !== checkHealthReqSeqRef.current ||
       (Boolean(stateEpochRef) && reqEpoch !== stateEpochRef.current) ||
-      getHealthCheckStateSig(stateLatestRef.current) !== startSig;
+      getHealthCheckStateSig(getLatestState()) !== startSig;
     try {
       const checkScopeKey = activeScopeKeyRef?.current || activeScopeKey || '';
       const checkParams = canStartSidecar
