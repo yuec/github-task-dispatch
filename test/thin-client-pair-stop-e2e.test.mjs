@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { createControlServer } from '../src/control/server.mjs';
 import { registerControlActions } from '../src/server/actions/control.mjs';
@@ -1426,4 +1427,370 @@ test('Judge-4 (AC-Pos-1): ui_control_pair_accept reconciles verified host-manage
   assert.equal(spoofRes.body?.localSidecarStop?.stopped, false, 'spoofed non-sidecar process must not report stopped=true');
   assert.equal(spoofRes.body?.localSidecarStop?.reason, 'not_sidecar_process');
   assert.equal(isPidAlive(spoofChild.pid), true, 'spoofed process must receive 0 signals');
+});
+
+function isProcessExitedOrZombie(pid) {
+  if (!isPidAlive(pid)) return true;
+  if (process.platform === 'win32') return false;
+  try {
+    const stat = execFileSync('ps', ['-p', String(pid), '-o', 'stat='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return stat.startsWith('Z');
+  } catch {
+    return true;
+  }
+}
+
+function writePauseAfterPairLockPreload(dir, { configPath, markerPath }) {
+  const preloadPath = path.join(dir, 'pause-after-pair-lock.mjs');
+  const lockPath = path.join(path.dirname(configPath), '.config.lock');
+  fs.writeFileSync(
+    preloadPath,
+    [
+      `import fs from 'node:fs';`,
+      `import module from 'node:module';`,
+      `const isDaemon = process.argv.some((a) => String(a || '').includes('daemon.mjs'));`,
+      `if (!isDaemon) {`,
+      `  const cfgPath = ${JSON.stringify(configPath)};`,
+      `  const lockPath = ${JSON.stringify(lockPath)};`,
+      `  const markerPath = ${JSON.stringify(markerPath)};`,
+      `  let pausedOnce = false;`,
+      `  const origRmSync = fs.rmSync.bind(fs);`,
+      `  fs.rmSync = (target, opts) => {`,
+      `    const res = origRmSync(target, opts);`,
+      `    if (!pausedOnce && String(target) === lockPath && fs.existsSync(cfgPath)) {`,
+      `      try {`,
+      `        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));`,
+      `        if (String(parsed?.controlClient?.manualUrl || '').trim()) {`,
+      `          pausedOnce = true;`,
+      `          fs.writeFileSync(markerPath, String(process.pid));`,
+      `          process.kill(process.pid, 'SIGSTOP');`,
+      `        }`,
+      `      } catch {}`,
+      `    }`,
+      `    return res;`,
+      `  };`,
+      `  module.syncBuiltinESMExports();`,
+      `}`,
+    ].join('\n'),
+    'utf8'
+  );
+  return preloadPath;
+}
+
+test('Judge-5a: concurrent B self-revoke + dispatchEnabled=true after A releases .config.lock keeps B PID/lock/heartbeat alive when A started with live host-managed Sidecar', async (t) => {
+  const center = await createCenterServer(t, { repos: [] });
+  const dataDir = makeTmpDir(t, 'gtd-s3-j5a-conc-');
+  const cfgPath = path.join(dataDir, 'config.json');
+  const lockPath = path.join(dataDir, 'sidecar.lock');
+  const markerPath = path.join(dataDir, 'mcp-a-paused.txt');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
+    cfgPath
+  );
+
+  const preloadPath = writePauseAfterPairLockPreload(dataDir, { configPath: cfgPath, markerPath });
+  const baseNodeOpts = process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : '';
+  const mcpA = startMcpStdioClient(t, {
+    dataDir,
+    hostId: 'codex',
+    extraEnv: {
+      GTD_NO_SIDECAR_AUTOSTART: '0',
+      NODE_OPTIONS: `${baseNodeOpts}--import ${pathToFileURL(preloadPath).href}`,
+    },
+  });
+  onCleanup(t, () => {
+    try {
+      process.kill(mcpA.pid, 'SIGCONT');
+    } catch (err) {
+      if (err?.code !== 'ESRCH') throw err;
+    }
+  });
+  await mcpA.init();
+
+  const pidA = await waitFor(
+    () => {
+      if (!fs.existsSync(lockPath)) return 0;
+      const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      const hb = readHeartbeat(dataDir);
+      return Number(meta?.pid) > 0 && isPidAlive(meta.pid) && hb?.running === true && Number(hb?.lastTickAt || 0) > 0
+        ? Number(meta.pid)
+        : 0;
+    },
+    { timeoutMs: 8000, message: 'Window A must start initial host-managed Sidecar' }
+  );
+
+  const voucher = await center.createPairingCode();
+  const pairAPromise = mcpA.rpc('tools/call', {
+    name: 'ui_action',
+    arguments: { action: 'ui_control_pair_accept', params: { pairingCode: voucher.pairingCode } },
+  });
+
+  await waitFor(() => fs.existsSync(markerPath), {
+    timeoutMs: 8000,
+    message: 'Window A must pause right after saving config and releasing .config.lock',
+  });
+
+  // Wait for initial PID A to exit via thin_client_mode and lock to clear (allowing POSIX zombie while mcpA is SIGSTOPped).
+  await waitFor(
+    () =>
+      isProcessExitedOrZombie(pidA) &&
+      !fs.existsSync(lockPath) &&
+      readHeartbeat(dataDir)?.stoppedReason === 'thin_client_mode',
+    {
+      timeoutMs: 8000,
+      message: 'Original Sidecar PID A should self-exit before Window B revokes',
+    }
+  );
+
+  // Window B opens on the same dataDir, revokes Thin Client pairing, and re-enables dispatch.
+  const mcpB = startMcpStdioClient(t, {
+    dataDir,
+    hostId: 'codex',
+    extraEnv: { GTD_NO_SIDECAR_AUTOSTART: '0' },
+  });
+  await mcpB.init();
+
+  const revB = parseToolPayload(
+    await mcpB.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_control_self_revoke', params: {} },
+    })
+  );
+  assert.equal(revB.body?.ok, true, revB.text);
+  assert.equal(loadConfig(cfgPath).controlClient?.manualUrl, '');
+
+  const saveB = parseToolPayload(
+    await mcpB.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_save_config', params: { dispatchEnabled: true } },
+    })
+  );
+  assert.notEqual(saveB.raw?.isError, true, saveB.text);
+
+  const pidB = await waitFor(
+    () => {
+      if (!fs.existsSync(lockPath)) return 0;
+      const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      const hb = readHeartbeat(dataDir);
+      return Number(meta?.pid) > 0 &&
+        Number(meta.pid) !== pidA &&
+        isPidAlive(meta.pid) &&
+        hb?.running === true &&
+        Number(hb?.pid) === Number(meta.pid) &&
+        Number(hb?.lastTickAt || 0) > 0
+        ? Number(meta.pid)
+        : 0;
+    },
+    { timeoutMs: 8000, message: 'Window B must start new Sidecar PID B with live heartbeat' }
+  );
+
+  // Resume Window A and verify A neither signals B nor claims B as cleanup target.
+  process.kill(mcpA.pid, 'SIGCONT');
+  const pairARes = parseToolPayload(await pairAPromise);
+  assert.equal(pairARes.body?.ok, true, pairARes.text);
+  assert.equal(pairARes.body?.localSidecarStop?.attempted, false);
+  assert.equal(pairARes.body?.localSidecarStop?.stopped, true);
+  assert.equal(pairARes.body?.localSidecarStop?.reason, 'already_exited');
+  assert.equal(pairARes.body?.localSidecarStop?.pid, pidA);
+  assert.notEqual(pairARes.body?.localSidecarStop?.pid, pidB);
+
+  await sleep(300);
+  assert.equal(isPidAlive(pidB), true, 'Window B Sidecar PID must stay alive after Window A resumes');
+  const lockAfter = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  assert.equal(Number(lockAfter?.pid), pidB, 'sidecar.lock must continue pointing to Window B PID');
+  const hbAfter = readHeartbeat(dataDir);
+  assert.equal(hbAfter?.running, true);
+  assert.equal(Number(hbAfter?.pid), pidB);
+  const cfgAfter = loadConfig(cfgPath);
+  assert.equal(cfgAfter.dispatchEnabled, true);
+  assert.equal(cfgAfter.controlClient?.manualUrl, '');
+
+  await mcpB.close();
+  await mcpA.close();
+});
+
+test('Judge-5b: concurrent B self-revoke + dispatchEnabled=true after A releases .config.lock keeps B PID/lock/heartbeat alive when A started with no_lock', async (t) => {
+  const center = await createCenterServer(t, { repos: [] });
+  const dataDir = makeTmpDir(t, 'gtd-s3-j5b-nolock-');
+  const cfgPath = path.join(dataDir, 'config.json');
+  const lockPath = path.join(dataDir, 'sidecar.lock');
+  const markerPath = path.join(dataDir, 'mcp-a-nolock-paused.txt');
+  saveConfig(
+    { version: 1, dispatchEnabled: false, pollIntervalSec: 300, repos: [], subscriptions: [] },
+    cfgPath
+  );
+
+  const preloadPath = writePauseAfterPairLockPreload(dataDir, { configPath: cfgPath, markerPath });
+  const baseNodeOpts = process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : '';
+  const mcpA = startMcpStdioClient(t, {
+    dataDir,
+    hostId: 'codex',
+    extraEnv: {
+      GTD_NO_SIDECAR_AUTOSTART: '0',
+      NODE_OPTIONS: `${baseNodeOpts}--import ${pathToFileURL(preloadPath).href}`,
+    },
+  });
+  onCleanup(t, () => {
+    try {
+      process.kill(mcpA.pid, 'SIGCONT');
+    } catch (err) {
+      if (err?.code !== 'ESRCH') throw err;
+    }
+  });
+  await mcpA.init();
+  assert.equal(fs.existsSync(lockPath), false, 'initial state must have no sidecar.lock');
+
+  const voucher = await center.createPairingCode();
+  const pairAPromise = mcpA.rpc('tools/call', {
+    name: 'ui_action',
+    arguments: { action: 'ui_control_pair_accept', params: { pairingCode: voucher.pairingCode } },
+  });
+
+  await waitFor(() => fs.existsSync(markerPath), {
+    timeoutMs: 8000,
+    message: 'Window A must pause right after releasing .config.lock',
+  });
+
+  const mcpB = startMcpStdioClient(t, {
+    dataDir,
+    hostId: 'codex',
+    extraEnv: { GTD_NO_SIDECAR_AUTOSTART: '0' },
+  });
+  await mcpB.init();
+
+  const revB = parseToolPayload(
+    await mcpB.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_control_self_revoke', params: {} },
+    })
+  );
+  assert.equal(revB.body?.ok, true, revB.text);
+  const saveB = parseToolPayload(
+    await mcpB.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_save_config', params: { dispatchEnabled: true } },
+    })
+  );
+  assert.notEqual(saveB.raw?.isError, true, saveB.text);
+
+  const pidB = await waitFor(
+    () => {
+      if (!fs.existsSync(lockPath)) return 0;
+      const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      const hb = readHeartbeat(dataDir);
+      return Number(meta?.pid) > 0 &&
+        isPidAlive(meta.pid) &&
+        hb?.running === true &&
+        Number(hb?.pid) === Number(meta.pid) &&
+        Number(hb?.lastTickAt || 0) > 0
+        ? Number(meta.pid)
+        : 0;
+    },
+    { timeoutMs: 8000, message: 'Window B must start new Sidecar PID B from no-lock initial state' }
+  );
+
+  process.kill(mcpA.pid, 'SIGCONT');
+  const pairARes = parseToolPayload(await pairAPromise);
+  assert.equal(pairARes.body?.ok, true, pairARes.text);
+  assert.equal(pairARes.body?.localSidecarStop?.attempted, false);
+  assert.equal(pairARes.body?.localSidecarStop?.stopped, false);
+  assert.equal(pairARes.body?.localSidecarStop?.reason, 'config_changed');
+  assert.equal(pairARes.body?.localSidecarStop?.pid, undefined);
+
+  await sleep(300);
+  assert.equal(isPidAlive(pidB), true, 'Window B Sidecar PID must remain alive');
+  const lockAfter = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  assert.equal(Number(lockAfter?.pid), pidB);
+  const hbAfter = readHeartbeat(dataDir);
+  assert.equal(hbAfter?.running, true);
+  assert.equal(Number(hbAfter?.pid), pidB);
+  const cfgAfter = loadConfig(cfgPath);
+  assert.equal(cfgAfter.dispatchEnabled, true);
+  assert.equal(cfgAfter.controlClient?.manualUrl, '');
+
+  await mcpB.close();
+  await mcpA.close();
+});
+
+test('Judge-5c: delayed detachThinClient with real Sidecar replacement protects replacement PID (even on same-center re-pair) and keeps standalone-control 0 signals', async (t) => {
+  const center = await createCenterServer(t, { repos: [] });
+
+  // 5c-1: Old daemonA self-exits during detachThinClient; B revokes, starts daemonB, and even if config is re-paired to same Center,
+  // expectedInstance prevents old pair_accept from signaling daemonB.
+  const dir1 = makeTmpDir(t, 'gtd-s3-j5c-replace-');
+  const cfgPath1 = path.join(dir1, 'config.json');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
+    cfgPath1
+  );
+  const daemonA = await startRealHostManagedDaemon(t, dir1);
+  let daemonB = null;
+  const voucher1 = await center.createPairingCode();
+  const harness1 = createActionHarness(t, {
+    dataDir: dir1,
+    hostId: 'codex',
+    detachThinClient: async () => {
+      await waitFor(() => !isPidAlive(daemonA.pid) && !fs.existsSync(daemonA.lockPath), {
+        timeoutMs: 6000,
+        message: 'daemonA should self-exit during detachThinClient',
+      });
+      // Simulate Window B revoking, starting daemonB, and even another window re-pairing to same Center.
+      const cur = loadConfig(cfgPath1);
+      saveConfig(
+        {
+          ...cur,
+          dispatchEnabled: true,
+          controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '' },
+        },
+        cfgPath1
+      );
+      daemonB = await startRealHostManagedDaemon(t, dir1);
+      saveConfig(cur, cfgPath1);
+    },
+  });
+  const res1 = await harness1.callAction('ui_control_pair_accept', { pairingCode: voucher1.pairingCode });
+  assert.equal(res1.body?.ok, true, res1.text);
+  assert.ok(daemonB && daemonB.pid !== daemonA.pid);
+  assert.equal(isPidAlive(daemonB.pid), true, 'replacement daemonB must receive 0 signals due to expectedInstance');
+  assert.equal(res1.body?.localSidecarStop?.attempted, false);
+  assert.equal(res1.body?.localSidecarStop?.stopped, true);
+  assert.equal(res1.body?.localSidecarStop?.reason, 'already_exited');
+  assert.equal(res1.body?.localSidecarStop?.pid, daemonA.pid);
+
+  // 5c-2: standalone-control active during detachThinClient; B revokes and starts daemonC -> 0 signals to both standalone-control and daemonC.
+  const dir2 = makeTmpDir(t, 'gtd-s3-j5c-standalone-');
+  const cfgPath2 = path.join(dir2, 'config.json');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
+    cfgPath2
+  );
+  const trap = await startStandaloneTrapProcess(t, dir2);
+  const voucher2 = await center.createPairingCode();
+  const harness2 = createActionHarness(t, {
+    dataDir: dir2,
+    hostId: 'codex',
+    detachThinClient: async () => {
+      const cur = loadConfig(cfgPath2);
+      saveConfig(
+        {
+          ...cur,
+          dispatchEnabled: true,
+          controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '' },
+        },
+        cfgPath2
+      );
+    },
+  });
+  const res2 = await harness2.callAction('ui_control_pair_accept', { pairingCode: voucher2.pairingCode });
+  assert.equal(res2.body?.ok, true, res2.text);
+  assert.equal(res2.body?.standaloneControlActive, true);
+  assert.equal(res2.body?.localSidecarStop?.attempted, false);
+  assert.equal(res2.body?.localSidecarStop?.stopped, false);
+  assert.equal(res2.body?.localSidecarStop?.reason, 'mode_skipped');
+  assert.equal(res2.body?.localSidecarStop?.pid, trap.pid);
+  assert.equal(isPidAlive(trap.pid), true);
+  assert.deepEqual(trap.readSignals(), []);
 });

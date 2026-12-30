@@ -1,6 +1,10 @@
 import { getPluginVersion, buildHostInfo } from '../shared/operations.mjs';
 import { getDataDir, getToolchainStatus } from '../shared/paths.mjs';
-import { getDefaultHostRegistry, listHostAdapters, stopManagedSidecarWithWait } from '../shared/hosts/index.mjs';
+import { getDefaultHostRegistry, listHostAdapters } from '../shared/hosts/index.mjs';
+import {
+  capturePreThinClientSidecarSnapshot,
+  stopPreThinClientSidecarSafely,
+} from './thin-client-sidecar-stop.mjs';
 import { hasControlClientPairing, isThinClientConfig, normalizeScopeMappingEntry } from '../shared/cluster/discovery-config.mjs';
 import { parseScopeKey, resolveScopeComponents } from '../shared/scope-key.mjs';
 import { applyGlobalConfigPatch, loadConfig, resolveEphemeralSessionCleanup, saveConfig, withConfigLock } from '../shared/config.mjs';
@@ -438,8 +442,10 @@ export function buildClientUiState({
  */
 export async function saveValidatedGlobalConfigPatch(patch, { nowMs = Date.now() } = {}) {
   let transitionedToThinClient = false;
+  let preSnapshot = null;
   const saved = await withConfigLock(async () => {
     transitionedToThinClient = false;
+    preSnapshot = null;
     const latest = loadConfig();
     const wasThinClient = isThinClientConfig(latest);
     let nextCfg = applyGlobalConfigPatch(latest, patch, { nowMs });
@@ -456,23 +462,29 @@ export async function saveValidatedGlobalConfigPatch(patch, { nowMs = Date.now()
     }
     if (!wasThinClient && willBeThinClient) {
       transitionedToThinClient = true;
+      preSnapshot = capturePreThinClientSidecarSnapshot(getDataDir());
       if (nextCfg.dispatchEnabled !== false) {
         nextCfg = applyGlobalConfigPatch(nextCfg, { dispatchEnabled: false }, { nowMs });
       }
     }
     return saveConfig(nextCfg);
   });
-  return { saved, transitionedToThinClient };
+  return { saved, transitionedToThinClient, preSnapshot };
 }
 
 /**
  * Stop any panel-managed Sidecar after a config switch into Thin Client mode.
  */
-export async function stopManagedSidecarOnThinClientTransition() {
+export async function stopManagedSidecarOnThinClientTransition({
+  dataDir = getDataDir(),
+  expectedPairing = null,
+  preSnapshot = null,
+} = {}) {
   try {
-    await stopManagedSidecarWithWait({
-      dataDir: getDataDir(),
-      skipModes: ['standalone-control'],
+    await stopPreThinClientSidecarSafely({
+      dataDir,
+      expectedPairing,
+      preSnapshot,
     });
   } catch (err) {
     console.warn(
@@ -509,9 +521,12 @@ export async function saveThinClientConfigPatch({
   }
   const allowedPatch = Object.fromEntries(entries);
   const nowMs = Date.now();
-  const { saved, transitionedToThinClient } = await saveValidatedGlobalConfigPatch(allowedPatch, { nowMs });
+  const { saved, transitionedToThinClient, preSnapshot } = await saveValidatedGlobalConfigPatch(allowedPatch, { nowMs });
   if (transitionedToThinClient) {
-    await stopManagedSidecarOnThinClientTransition();
+    await stopManagedSidecarOnThinClientTransition({
+      expectedPairing: saved.controlClient,
+      preSnapshot,
+    });
   }
   if (!isThinClientConfig(saved)) {
     await detachActiveThinClient();

@@ -37,6 +37,7 @@ export function registerSidecarActions(
     const db = getSharedDb();
     const nowMs = savedAtMs || Date.now();
     let transitionedToThinClient = false;
+    let preSnapshot = null;
     let saved = preSavedConfig;
     if (saved) {
       if (saved.controlServer?.enabled === true && hasControlClientPairing(saved)) {
@@ -50,7 +51,7 @@ export function registerSidecarActions(
         );
       }
     } else {
-      ({ saved, transitionedToThinClient } = await saveValidatedGlobalConfigPatch(args, { nowMs }));
+      ({ saved, transitionedToThinClient, preSnapshot } = await saveValidatedGlobalConfigPatch(args, { nowMs }));
     }
     syncEphemeralDeleteBaseline(db, saved, {
       nowMs,
@@ -58,7 +59,10 @@ export function registerSidecarActions(
       includeCutoffEquality: true,
     });
     if (transitionedToThinClient) {
-      await stopManagedSidecarOnThinClientTransition();
+      await stopManagedSidecarOnThinClientTransition({
+        expectedPairing: saved.controlClient,
+        preSnapshot,
+      });
     } else if (!isThinClientConfig(saved)) {
       ensureStandaloneLifecycleActive?.();
       if (saved.dispatchEnabled === true) {

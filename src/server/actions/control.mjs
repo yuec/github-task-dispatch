@@ -14,14 +14,17 @@ import { collectBoundRolesForNode } from '../../shared/cluster/peer-revoke.mjs';
 import { NODE_ID_RE } from '../../shared/cluster/target-binding.mjs';
 import { applyGlobalConfigPatch, loadConfig, saveConfig, withConfigLock } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
-import { isProcessAlive, readSidecarLockMetadata, stopManagedSidecarWithWait, waitForManagedSidecarStopped } from '../../shared/hosts/sidecar-launcher.mjs';
-import { canonicalizePath, inspectManagedSidecarProcess } from '../../shared/hosts/sidecar-process-inspect.mjs';
+import { isProcessAlive, readSidecarLockMetadata } from '../../shared/hosts/sidecar-launcher.mjs';
 import { getSidecarHealth } from '../../shared/operations.mjs';
 import { getPendingRebindsMap, promoteReadyPendingRebinds } from '../../shared/operations/pending-rebinds.mjs';
 import { getConfigPath, getDataDir } from '../../shared/paths.mjs';
 import { parseScopeKey, resolveScopeComponents } from '../../shared/scope-key.mjs';
 import { collectLanCandidateUrls, parseExplicitControlHost, parseExplicitControlPort, resolveDefaultControlDisplayName } from '../../sidecar/control-host.mjs';
 import { isThinClientConfig } from '../client-state.mjs';
+import {
+  capturePreThinClientSidecarSnapshot,
+  stopPreThinClientSidecarSafely,
+} from '../thin-client-sidecar-stop.mjs';
 import { APP_ONLY_META, jsonToolResponse } from '../mcp-utils.mjs';
 
 const TOGGLE_WAIT_BUDGET_MS = 10_000;
@@ -137,35 +140,6 @@ async function runChunkedScopesCheck({ url, centerPubKeyFp, centerNodeId, identi
     }
   }
   return { ok: true, missingScopeKeys };
-}
-
-function inspectVerifiedHostManagedInstance(dataDir) {
-  const resolvedDataDir = path.resolve(dataDir);
-  const canonicalTarget = canonicalizePath(resolvedDataDir);
-  const lockMeta = readSidecarLockMetadata(path.join(resolvedDataDir, 'sidecar.lock'));
-  const pid = Number(lockMeta?.pid);
-  if (!lockMeta || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) return null;
-  if (lockMeta.mode === 'standalone-control') return null;
-  if (typeof lockMeta.dataDir !== 'string' || !lockMeta.dataDir.trim()) return null;
-  if (canonicalizePath(lockMeta.dataDir) !== canonicalTarget) return null;
-  const startedAt = Number(lockMeta.startedAt);
-  if (!Number.isFinite(startedAt) || startedAt <= 0) return null;
-  if (!isProcessAlive(pid)) return null;
-  const proc = inspectManagedSidecarProcess(pid, { dataDir: resolvedDataDir });
-  if (!proc?.verified) return null;
-  if (Number.isFinite(proc.startedAtMs) && proc.startedAtMs > 0) {
-    if (proc.startedAtMs > startedAt + 2000 || startedAt - proc.startedAtMs > 15_000) return null;
-  }
-  return { pid, startedAt, dataDir: resolvedDataDir };
-}
-
-function isReplacedLiveLock(lockMeta, expected) {
-  if (!lockMeta?.pid || !isProcessAlive(lockMeta.pid)) return false;
-  return (
-    lockMeta.mode === 'standalone-control' ||
-    Number(lockMeta.pid) !== expected.pid ||
-    Number(lockMeta.startedAt) !== expected.startedAt
-  );
 }
 
 export function registerControlActions(registerUiAction, { hostAdapter, startManagedSidecar, stateRuntime, detachThinClient, ensureStandaloneLifecycleActive, listInterfacesFn }) {
@@ -446,10 +420,10 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
       }
 
       let localDispatchDisabled = false;
-      let prePairInstance = null;
+      let prePairSnapshot = null;
       const saved = await withConfigLock(async () => {
         const latest = loadConfig();
-        prePairInstance = inspectVerifiedHostManagedInstance(dataDir);
+        prePairSnapshot = capturePreThinClientSidecarSnapshot(dataDir);
         localDispatchDisabled = latest.dispatchEnabled === true;
         const patch = {
           dispatchEnabled: false,
@@ -471,25 +445,14 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
       await detachThinClient?.();
       let stopRes = null;
       try {
-        stopRes = await stopManagedSidecarWithWait({ dataDir, skipModes: ['standalone-control'] });
+        stopRes = await stopPreThinClientSidecarSafely({
+          dataDir,
+          expectedPairing: saved.controlClient,
+          preSnapshot: prePairSnapshot,
+        });
       } catch (err) {
         console.warn('[control] failed stopping local host-managed Sidecar after pairing:', err?.message || err);
         stopRes = { attempted: true, stopped: false, reason: String(err?.code || 'stop_failed') };
-      }
-      if (prePairInstance && !stopRes?.stopped && stopRes?.reason !== 'mode_skipped') {
-        const curLock = readSidecarLockMetadata(path.join(dataDir, 'sidecar.lock'));
-        if (!isReplacedLiveLock(curLock, prePairInstance)) {
-          const exited = await waitForManagedSidecarStopped({ dataDir, pid: prePairInstance.pid, timeoutMs: 300 });
-          const postLock = readSidecarLockMetadata(path.join(dataDir, 'sidecar.lock'));
-          if (exited && !isReplacedLiveLock(postLock, prePairInstance)) {
-            stopRes = {
-              attempted: Boolean(stopRes?.attempted),
-              stopped: true,
-              reason: 'already_exited',
-              pid: prePairInstance.pid,
-            };
-          }
-        }
       }
       const localSidecarStop = {
         attempted: Boolean(stopRes?.attempted),
