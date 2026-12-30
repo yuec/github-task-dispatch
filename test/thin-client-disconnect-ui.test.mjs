@@ -1964,3 +1964,262 @@ test('Issue #368: ThinClientDisconnectDialog & alert-dialog layout invariants pl
   assert.match(m.textOf(fallbackNode), /断开不会自动解绑角色/);
   assert.match(m.textOf(emptyFooter), /确认断开/);
 });
+
+const LOCAL_DISPATCH_DISABLED_HINT = '已同步关闭本机遗留的自动派发开关，如需独立运行可重新开启';
+const LOCAL_DISPATCH_DISABLED_PREFIX = '已同步关闭本机遗留的自动派发开关';
+
+test('Issue #369 AC-4/AC-5 unit: classifySelfRevokeResponse strictly projects localDispatchDisabled only on revoked/local_only', async (t) => {
+  const mod = await bundleUiModule(
+    t,
+    `export { classifySelfRevokeResponse } from '@/hooks/useThinClientDisconnect';`
+  );
+
+  for (const [label, res, expectedKind] of [
+    ['revoked true', { ok: true, centerRevoked: true, alreadyRevoked: false, localDispatchDisabled: true }, 'revoked'],
+    ['alreadyRevoked true', { ok: true, centerRevoked: true, alreadyRevoked: true, localDispatchDisabled: true }, 'revoked'],
+    ['local_only true', { ok: true, centerRevoked: false, revokeErrorCode: 'CONTROL_OFFLINE', localDispatchDisabled: true }, 'local_only'],
+  ]) {
+    const out = mod.classifySelfRevokeResponse(res);
+    assert.equal(out.kind, expectedKind, `${label}: kind mismatch`);
+    assert.equal(out.localDispatchDisabled, true, `${label}: must strictly project localDispatchDisabled=true`);
+  }
+
+  for (const [label, res, expectedKind] of [
+    ['revoked false', { ok: true, centerRevoked: true, alreadyRevoked: false, localDispatchDisabled: false }, 'revoked'],
+    ['revoked omitted', { ok: true, centerRevoked: true, alreadyRevoked: false }, 'revoked'],
+    ['revoked string "true"', { ok: true, centerRevoked: true, alreadyRevoked: false, localDispatchDisabled: 'true' }, 'revoked'],
+    ['revoked number 1', { ok: true, centerRevoked: true, alreadyRevoked: false, localDispatchDisabled: 1 }, 'revoked'],
+    ['local_only false', { ok: true, centerRevoked: false, localDispatchDisabled: false }, 'local_only'],
+    ['local_only omitted', { ok: true, centerRevoked: false }, 'local_only'],
+    ['local_only string "true"', { ok: true, centerRevoked: false, localDispatchDisabled: 'true' }, 'local_only'],
+    ['local_only number 1', { ok: true, centerRevoked: false, localDispatchDisabled: 1 }, 'local_only'],
+  ]) {
+    const out = mod.classifySelfRevokeResponse(res);
+    assert.equal(out.kind, expectedKind, `${label}: kind mismatch`);
+    assert.equal(out.localDispatchDisabled, false, `${label}: must strictly coerce non-true to false`);
+  }
+
+  for (const [label, res, expectedKind] of [
+    ['pre-revoke conflict', { ok: false, code: 'PAIRING_CHANGED_CONCURRENTLY', localDispatchDisabled: true, state: {} }, 'conflict'],
+    ['post-revoke conflict', { ok: false, code: 'PAIRING_CHANGED_CONCURRENTLY', centerRevoked: true, localDispatchDisabled: true, state: {} }, 'conflict'],
+    ['error', { ok: false, error: 'boom', localDispatchDisabled: true }, 'error'],
+    ['unconfirmed missing centerRevoked', { ok: true, localDispatchDisabled: true, state: {} }, 'unconfirmed'],
+    ['unconfirmed string centerRevoked', { ok: true, centerRevoked: 'true', localDispatchDisabled: true, state: {} }, 'unconfirmed'],
+  ]) {
+    const out = mod.classifySelfRevokeResponse(res);
+    assert.equal(out.kind, expectedKind, `${label}: kind mismatch`);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(out, 'localDispatchDisabled'),
+      false,
+      `${label}: non-completion classification must not expose localDispatchDisabled`
+    );
+  }
+});
+
+test('Issue #369 AC-4/AC-5 toast: appends honest localDispatchDisabled hint without duplicate punctuation and suppresses on false/missing/non-success', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement, useRef } from 'react';
+     export { useThinClientDisconnect } from '@/hooks/useThinClientDisconnect';`
+  );
+
+  const runHookScenario = async (response) => {
+    const toasts = [];
+    let api = null;
+    function Harness() {
+      const stateRef = ui.useRef(makeThinClientAppState());
+      api = ui.useThinClientDisconnect({
+        stateRef,
+        callUiTool: async (name) => {
+          if (name === 'ui_control_self_revoke') return response;
+          return { ok: true };
+        },
+        onStateUpdated: (next) => {
+          stateRef.current = next;
+        },
+        onDisconnectNotice: () => {},
+        toast: (opts) => toasts.push(opts),
+      });
+      return null;
+    }
+    const m = ui.__mount(() => ui.createElement(Harness, null), {});
+    t.after(() => m.unmount());
+    const outcome = await api.executeDisconnect();
+    m.settle();
+    m.unmount();
+    assert.equal(toasts.length, 1, 'expected exactly one toast');
+    return { outcome, toast: toasts[0] };
+  };
+
+  // Positive cases: localDispatchDisabled === true
+  const sRevokedNoRoles = await runHookScenario({
+    ok: true,
+    centerRevoked: true,
+    alreadyRevoked: false,
+    localDispatchDisabled: true,
+    selfRevoke: { saltEpoch: 5, affectedBoundCount: 0, affectedRoles: [] },
+    state: makeStandaloneAppState(),
+  });
+  assert.equal(sRevokedNoRoles.outcome, 'revoked');
+  assert.equal(sRevokedNoRoles.toast.title, '已断开 Thin Client 并从 Center 撤销');
+  assert.equal(
+    sRevokedNoRoles.toast.description,
+    `集群盐值已轮换至 saltEpoch 5；${LOCAL_DISPATCH_DISABLED_HINT}`
+  );
+
+  const sRevokedWithRoles = await runHookScenario({
+    ok: true,
+    centerRevoked: true,
+    alreadyRevoked: false,
+    localDispatchDisabled: true,
+    selfRevoke: {
+      saltEpoch: 5,
+      affectedBoundCount: 2,
+      affectedRoles: [
+        { repo: 'acme/alpha', unit: 'Judge', role: 'judge' },
+        { repo: 'acme/beta', unit: 'Worker-A', role: 'worker', memberId: 'w-a' },
+      ],
+    },
+    state: makeStandaloneAppState(),
+  });
+  assert.equal(sRevokedWithRoles.outcome, 'revoked');
+  assert.equal(sRevokedWithRoles.toast.title, '已断开 Thin Client 并从 Center 撤销');
+  assert.equal(
+    sRevokedWithRoles.toast.description,
+    `集群盐值已轮换至 saltEpoch 5；仍有 2 个固定绑窗角色受影响，请前往工位详情二次确认解绑；${LOCAL_DISPATCH_DISABLED_HINT}`
+  );
+
+  const sAlreadyNoRoles = await runHookScenario({
+    ok: true,
+    centerRevoked: true,
+    alreadyRevoked: true,
+    localDispatchDisabled: true,
+    state: makeStandaloneAppState(),
+  });
+  assert.equal(sAlreadyNoRoles.outcome, 'revoked');
+  assert.equal(sAlreadyNoRoles.toast.title, '已断开 Thin Client（Center 侧此前已撤销）');
+  assert.equal(sAlreadyNoRoles.toast.description, LOCAL_DISPATCH_DISABLED_HINT);
+
+  const sAlreadyWithRoles = await runHookScenario({
+    ok: true,
+    centerRevoked: true,
+    alreadyRevoked: true,
+    localDispatchDisabled: true,
+    selfRevoke: {
+      affectedBoundCount: 2,
+      affectedRoles: [
+        { repo: 'acme/alpha', unit: 'Judge', role: 'judge' },
+        { repo: 'acme/beta', unit: 'Worker-A', role: 'worker', memberId: 'w-a' },
+      ],
+    },
+    state: makeStandaloneAppState(),
+  });
+  assert.equal(sAlreadyWithRoles.outcome, 'revoked');
+  assert.equal(sAlreadyWithRoles.toast.title, '已断开 Thin Client（Center 侧此前已撤销）');
+  assert.equal(
+    sAlreadyWithRoles.toast.description,
+    `仍有 2 个固定绑窗角色受影响，请前往工位详情二次确认解绑；${LOCAL_DISPATCH_DISABLED_HINT}`
+  );
+  assert.equal(/。；|；；/.test(sAlreadyWithRoles.toast.description), false, 'alreadyRevoked must not emit duplicate punctuation');
+
+  const sLocalWarn = await runHookScenario({
+    ok: true,
+    centerRevoked: false,
+    alreadyRevoked: false,
+    revokeErrorCode: 'CONTROL_OFFLINE',
+    warning: '无法连接 Center，已仅在本地断开。',
+    localDispatchDisabled: true,
+    state: makeStandaloneAppState(),
+  });
+  assert.equal(sLocalWarn.outcome, 'local_only');
+  assert.equal(sLocalWarn.toast.variant, 'destructive');
+  assert.equal(sLocalWarn.toast.title, '已仅在本地断开，请前往 Center 手动撤销本设备');
+  assert.equal(
+    sLocalWarn.toast.description,
+    `无法连接 Center，已仅在本地断开；${LOCAL_DISPATCH_DISABLED_HINT}`
+  );
+  assert.equal(/。；|；；/.test(sLocalWarn.toast.description), false, 'local_only must not emit duplicate punctuation');
+
+  const sLocalEmpty = await runHookScenario({
+    ok: true,
+    centerRevoked: false,
+    alreadyRevoked: false,
+    localDispatchDisabled: true,
+    state: makeStandaloneAppState(),
+  });
+  assert.equal(sLocalEmpty.outcome, 'local_only');
+  assert.equal(sLocalEmpty.toast.title, '已仅在本地断开，请前往 Center 手动撤销本设备');
+  assert.equal(sLocalEmpty.toast.description, LOCAL_DISPATCH_DISABLED_HINT);
+
+  // Unchanged copy when localDispatchDisabled is false, omitted, or non-boolean
+  for (const flag of [false, undefined, 'true']) {
+    const extra = flag === undefined ? {} : { localDispatchDisabled: flag };
+
+    const r1 = await runHookScenario({
+      ok: true,
+      centerRevoked: true,
+      alreadyRevoked: false,
+      selfRevoke: { saltEpoch: 5 },
+      state: makeStandaloneAppState(),
+      ...extra,
+    });
+    assert.equal(r1.toast.description, '集群盐值已轮换至 saltEpoch 5');
+
+    const r2 = await runHookScenario({
+      ok: true,
+      centerRevoked: true,
+      alreadyRevoked: true,
+      state: makeStandaloneAppState(),
+      ...extra,
+    });
+    assert.equal(r2.toast.description, undefined);
+
+    const r3 = await runHookScenario({
+      ok: true,
+      centerRevoked: true,
+      alreadyRevoked: true,
+      selfRevoke: { affectedBoundCount: 2, affectedRoles: [{ repo: 'acme/alpha', unit: 'Judge', role: 'judge' }] },
+      state: makeStandaloneAppState(),
+      ...extra,
+    });
+    assert.equal(r3.toast.description, '仍有 2 个固定绑窗角色受影响，请前往工位详情二次确认解绑。');
+
+    const r4 = await runHookScenario({
+      ok: true,
+      centerRevoked: false,
+      revokeErrorCode: 'CONTROL_OFFLINE',
+      warning: '无法连接 Center，已仅在本地断开。',
+      state: makeStandaloneAppState(),
+      ...extra,
+    });
+    assert.equal(r4.toast.description, '无法连接 Center，已仅在本地断开');
+  }
+
+  // Non-completion outcomes must NEVER show hint even if spoofed with localDispatchDisabled: true
+  for (const [label, res, expectedOutcome] of [
+    ['pre-revoke conflict', { ok: false, code: 'PAIRING_CHANGED_CONCURRENTLY', localDispatchDisabled: true, state: makeThinClientAppState() }, 'conflict'],
+    [
+      'post-revoke conflict',
+      {
+        ok: false,
+        code: 'PAIRING_CHANGED_CONCURRENTLY',
+        centerRevoked: true,
+        alreadyRevoked: false,
+        localDispatchDisabled: true,
+        error: '配对配置在断开期间已并发变更，已保留新配置。',
+        state: makeThinClientAppState(),
+      },
+      'conflict',
+    ],
+    ['unconfirmed', { ok: true, localDispatchDisabled: true, state: makeStandaloneAppState() }, 'unconfirmed'],
+    ['error', { ok: false, error: 'boom', localDispatchDisabled: true }, 'error'],
+  ]) {
+    const out = await runHookScenario(res);
+    assert.equal(out.outcome, expectedOutcome, `${label}: outcome mismatch`);
+    assert.equal(
+      String(out.toast.description || '').includes(LOCAL_DISPATCH_DISABLED_PREFIX),
+      false,
+      `${label}: must NEVER show localDispatchDisabled hint`
+    );
+  }
+});
