@@ -9,7 +9,13 @@ import { fileURLToPath } from 'node:url';
 import {
   buildAgentStatesForRepo,
   computeTaskPipelineProgress,
+  parseLivenessTimestampMs,
 } from '../src/shared/agent-state.mjs';
+import { buildSanitizedScopeProjection } from '../src/control/state-projection.mjs';
+import {
+  resolveReplyAuthTargetFromDb,
+  resolveReplyAuthTargetFromScope,
+} from '../src/shared/channels/control-reply-gate.mjs';
 import { normalizeConfig, saveConfig } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 import { buildPresetSubscriptions } from '../src/shared/factory-init.mjs';
@@ -1194,6 +1200,719 @@ test('MCP ui_get_state reflects stalled worker when Antigravity ListConversation
   } finally {
     await client.close();
     await new Promise((resolve) => mockLs.close(resolve));
+    env.cleanup();
+  }
+});
+
+test('agent-state.mjs re-exports parseLivenessTimestampMs for orchestrator compatibility', () => {
+  assert.equal(typeof parseLivenessTimestampMs, 'function');
+  assert.equal(parseLivenessTimestampMs('1800000000'), 1_800_000_000_000);
+  assert.equal(parseLivenessTimestampMs('invalid'), 0);
+});
+
+test('buildAgentStatesForRepo projects active github_lease (cross-stage, best-of-2, dedup, disabled veto, cross-repo, closed)', () => {
+  const repo = 'acme/lease-proj-repo';
+  const scopeKey = `github.com|default|${repo}`;
+  const otherScopeKey = 'github.com|default|acme/other-lease-repo';
+  const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+  const expiresIso = new Date(nowMs + 30 * 60_000).toISOString();
+  const acquiredIso = new Date(nowMs - 90_000).toISOString();
+  const createdIso = new Date(nowMs - 60_000).toISOString();
+  const subs = buildPresetSubscriptions(repo, 'factory-v3');
+  const workerSub = subs.find((s) => s.role === 'worker');
+  const judgeSub = subs.find((s) => s.role === 'judge');
+  const sensorSub = subs.find((s) => s.role === 'sensor');
+  const disabledLegacySub = {
+    id: 'sub:acme__lease-proj-repo:legacy',
+    scopeKey,
+    repo,
+    name: 'LegacyRole',
+    unit: 'LegacyRole',
+    role: 'custom',
+    enabled: false,
+    routeMode: 'per-role',
+    conversationId: '',
+    rules: { itemKinds: ['issue'], allLabels: ['legacy'] },
+    poolMembers: [],
+  };
+
+  const makeLease = (overrides = {}) => ({
+    issue: 380,
+    slot: 'default',
+    unit: 'Worker-A',
+    machine: 'secret-host.local',
+    model: 'pro',
+    nonce: 'secret-nonce',
+    acquiredAt: acquiredIso,
+    expiresAt: expiresIso,
+    status: 'active',
+    commentId: 'comment:1001',
+    createdAt: createdIso,
+    githubUser: 'octocat',
+    ...overrides,
+  });
+
+  const tasks = [
+    // #380: stage:work, held only by Worker-A GitHub lease
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 380,
+      kind: 'issue',
+      title: 'Manual lease claim in work stage',
+      state: 'open',
+      labels: ['stage:work', 'P1', 'track:full'],
+      stage: 'stage:work',
+      priority: 'P1',
+      priority_rank: 1,
+      active_leases: {
+        default: makeLease({ issue: 380, unit: '  wOrKeR-a  ' }),
+      },
+    },
+    // #377: stage:judge, still holding Worker-B GitHub lease (cross-stage leftover lease)
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 377,
+      kind: 'issue',
+      title: 'Judge task retaining Worker-B lease',
+      state: 'open',
+      labels: ['stage:judge', 'P1', 'track:full'],
+      stage: 'stage:judge',
+      priority: 'P1',
+      priority_rank: 1,
+      active_leases: {
+        default: makeLease({ issue: 377, unit: 'Worker-B', acquiredAt: '', createdAt: createdIso }),
+      },
+    },
+    // #390: mode:best-of-2 split (candidate-a occupancy, candidate-b GitHub lease with empty slot)
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 390,
+      kind: 'issue',
+      title: 'Best-of-2 split lease',
+      state: 'open',
+      labels: ['stage:work', 'mode:best-of-2', 'P1'],
+      stage: 'stage:work',
+      priority: 'P1',
+      priority_rank: 1,
+      active_leases: {
+        'candidate-b': makeLease({ issue: 390, slot: '', unit: 'Worker-B' }),
+      },
+    },
+    // #391: CAS race dedup - occupancy owns (workerSub, 391, 'default') on Worker-A; lease says Worker-B
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 391,
+      kind: 'issue',
+      title: 'CAS race dedup task',
+      state: 'open',
+      labels: ['stage:work', 'P1'],
+      stage: 'stage:work',
+      priority: 'P1',
+      priority_rank: 1,
+      active_leases: {
+        default: makeLease({ issue: 391, slot: 'default', unit: 'Worker-B' }),
+      },
+    },
+    // #392: same (workerSub, 'worker-a', 392) with different slot -> occupancy wins
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 392,
+      kind: 'issue',
+      title: 'Same unit different slot dedup',
+      state: 'open',
+      labels: ['stage:work', 'P1'],
+      stage: 'stage:work',
+      priority: 'P1',
+      priority_rank: 1,
+      active_leases: {
+        'candidate-b': makeLease({ issue: 392, slot: 'candidate-b', unit: 'Worker-A' }),
+      },
+    },
+    // #393: reverse cases (numeric / === nowMs / non-active status / pool container / unknown / empty / null / [])
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 393,
+      kind: 'issue',
+      title: 'Invalid leases must stay pending',
+      state: 'open',
+      labels: ['stage:work', 'P2'],
+      stage: 'stage:work',
+      priority: 'P2',
+      priority_rank: 2,
+      active_leases: {
+        numStr: makeLease({ issue: 393, unit: 'Worker-A', expiresAt: '1800000000' }),
+        numVal: makeLease({ issue: 393, unit: 'Worker-A', expiresAt: 1_800_000_000_000 }),
+        exactNow: makeLease({ issue: 393, unit: 'Worker-A', expiresAt: new Date(nowMs).toISOString() }),
+        badDate: makeLease({ issue: 393, unit: 'Worker-A', expiresAt: 'invalid' }),
+        released: makeLease({ issue: 393, unit: 'Worker-A', status: 'released' }),
+        expired: makeLease({ issue: 393, unit: 'Worker-A', status: 'expired' }),
+        upper: makeLease({ issue: 393, unit: 'Worker-A', status: 'ACTIVE' }),
+        noStatus: makeLease({ issue: 393, unit: 'Worker-A', status: undefined }),
+        container: makeLease({ issue: 393, unit: workerSub.unit }),
+        blank: makeLease({ issue: 393, unit: '   ' }),
+        unknown: makeLease({ issue: 393, unit: 'NoSuchRole' }),
+        legacy: makeLease({ issue: 393, unit: 'LegacyRole' }),
+      },
+    },
+    // #394: closed task with leftover lease must not project
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 394,
+      kind: 'issue',
+      title: 'Closed task lease',
+      state: 'closed',
+      labels: ['stage:work'],
+      stage: 'stage:work',
+      active_leases: {
+        default: makeLease({ issue: 394, unit: 'Sensor' }),
+      },
+    },
+    // #395: cross-repo task with same Worker-A unit
+    {
+      scope_key: otherScopeKey,
+      repo: 'acme/other-lease-repo',
+      number: 395,
+      kind: 'issue',
+      title: 'Other repo task',
+      state: 'open',
+      labels: ['stage:work'],
+      stage: 'stage:work',
+      active_leases: {
+        default: makeLease({ issue: 395, unit: 'Worker-A' }),
+      },
+    },
+    // #396: malformed null and array active_leases
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 396,
+      kind: 'issue',
+      title: 'Null leases',
+      state: 'open',
+      labels: ['stage:work'],
+      stage: 'stage:work',
+      active_leases: null,
+    },
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 397,
+      kind: 'issue',
+      title: 'Array leases',
+      state: 'open',
+      labels: ['stage:work'],
+      stage: 'stage:work',
+      active_leases: [makeLease({ issue: 397, unit: 'Sensor' })],
+    },
+    // #398: pending task for disabled sub when includeDisabled: true
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 398,
+      kind: 'issue',
+      title: 'Legacy pending item',
+      state: 'open',
+      labels: ['legacy'],
+      active_leases: {
+        default: makeLease({ issue: 398, unit: 'LegacyRole' }),
+      },
+    },
+  ];
+
+  const occupancies = [
+    {
+      scope_key: scopeKey,
+      member_id: 'worker-a',
+      subscription_id: workerSub.id,
+      repo,
+      number: 390,
+      slot: 'candidate-a',
+      conversation_id: 'conv-wa-390',
+      unit: 'Worker-A',
+      acquired_at: nowMs - 20_000,
+      expires_at: nowMs + 600_000,
+      status: 'busy',
+    },
+    {
+      scope_key: scopeKey,
+      member_id: 'worker-a',
+      subscription_id: workerSub.id,
+      repo,
+      number: 391,
+      slot: 'default',
+      conversation_id: 'conv-wa-391',
+      unit: 'Worker-A',
+      acquired_at: nowMs - 15_000,
+      expires_at: nowMs + 600_000,
+      status: 'busy',
+    },
+    {
+      scope_key: scopeKey,
+      member_id: 'worker-a',
+      subscription_id: workerSub.id,
+      repo,
+      number: 392,
+      slot: 'default',
+      conversation_id: 'conv-wa-392',
+      unit: 'Worker-A',
+      acquired_at: nowMs - 10_000,
+      expires_at: nowMs + 600_000,
+      status: 'busy',
+    },
+  ];
+
+  // Unbound Worker-A hitting active github_lease becomes busy and counts in readyCount
+  const adjustedWorkerSub = {
+    ...workerSub,
+    poolMembers: workerSub.poolMembers.map((m) =>
+      m.unit === 'Worker-A' ? { ...m, windowMode: 'bound', conversationId: '', windowBound: false } : m
+    ),
+  };
+
+  const resDefault = buildAgentStatesForRepo({
+    scopeKey,
+    repo,
+    subscriptions: [...subs.filter((s) => s.id !== workerSub.id), adjustedWorkerSub, disabledLegacySub],
+    tasks,
+    occupancies,
+    nowMs,
+  });
+
+  const workerState = resDefault.agents.find((a) => a.role === 'worker');
+  const judgeState = resDefault.agents.find((a) => a.role === 'judge');
+  const sensorState = resDefault.agents.find((a) => a.role === 'sensor');
+  assert.equal(workerState.status, 'busy');
+  assert.equal(workerState.busyCount, 2);
+  assert.equal(workerState.readyCount, 2);
+  assert.equal(sensorState.status, 'idle');
+  assert.deepEqual(sensorState.activeTasks, []);
+
+  const workerA = workerState.memberStates.find((m) => m.unit === 'Worker-A');
+  const workerB = workerState.memberStates.find((m) => m.unit === 'Worker-B');
+  const lease380 = workerA.activeTasks.find((t) => t.number === 380);
+  assert.ok(lease380, 'expected #380 projected onto Worker-A');
+  assert.equal(lease380.source, 'github_lease');
+  assert.equal(lease380.memberId, 'worker-a');
+  assert.equal(lease380.unit, 'Worker-A');
+  assert.equal(lease380.slot, 'default');
+  assert.equal(lease380.conversationId, '');
+  assert.equal(lease380.acquiredAt, Date.parse(acquiredIso));
+  assert.equal(lease380.expiresAt, Date.parse(expiresIso));
+  for (const secretKey of ['machine', 'nonce', 'commentId', 'githubUser']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(lease380, secretKey), false);
+  }
+  assert.equal(workerA.activeTasks.find((t) => t.number === 390).source, 'occupancy');
+  assert.equal(workerA.activeTasks.find((t) => t.number === 391).source, 'occupancy');
+  assert.equal(workerA.activeTasks.find((t) => t.number === 392).source, 'occupancy');
+  assert.equal(workerA.activeTasks.filter((t) => t.number === 392).length, 1);
+
+  assert.equal(workerB.activeTasks.some((t) => t.number === 391), false, 'CAS race #391 must keep Worker-A occupancy');
+  const lease377 = workerB.activeTasks.find((t) => t.number === 377);
+  assert.ok(lease377, 'cross-stage #377 must project onto Worker-B');
+  assert.equal(lease377.source, 'github_lease');
+  assert.equal(lease377.acquiredAt, Date.parse(createdIso));
+  const lease390b = workerB.activeTasks.find((t) => t.number === 390);
+  assert.ok(lease390b);
+  assert.equal(lease390b.slot, 'candidate-b');
+
+  // Pending exclusions
+  const workerPending = workerState.pendingTasks.map((t) => t.number);
+  assert.equal(workerPending.includes(380), false);
+  assert.equal(workerPending.includes(390), false);
+  assert.equal(workerPending.includes(393), true);
+  assert.equal(judgeState.pendingTasks.some((t) => t.number === 377), true);
+
+  // Disabled-only match does not fall back to other roles; includeDisabled keeps disabled empty
+  const resWithDisabled = buildAgentStatesForRepo({
+    scopeKey,
+    repo,
+    subscriptions: [...subs.filter((s) => s.id !== workerSub.id), adjustedWorkerSub, disabledLegacySub],
+    tasks,
+    occupancies,
+    includeDisabled: true,
+    nowMs,
+  });
+  const legacyAgent = resWithDisabled.agents.find((a) => a.subscriptionId === disabledLegacySub.id);
+  assert.equal(legacyAgent.status, 'disabled');
+  assert.deepEqual(legacyAgent.activeTasks, []);
+  assert.deepEqual(legacyAgent.pendingTasks, []);
+
+  // Pool enabled with disabled member matching lease.unit keeps that member empty
+  const disabledMemberWorkerSub = {
+    ...workerSub,
+    poolMembers: workerSub.poolMembers.map((m) =>
+      m.unit === 'Worker-A' ? { ...m, enabled: false } : m
+    ),
+  };
+  const resDisabledMember = buildAgentStatesForRepo({
+    scopeKey,
+    repo,
+    subscriptions: [disabledMemberWorkerSub, sensorSub, judgeSub],
+    tasks: [tasks[0]],
+    occupancies: [],
+    nowMs,
+  });
+  const dmWorkerA = resDisabledMember.agents
+    .find((a) => a.role === 'worker')
+    .memberStates.find((m) => m.unit === 'Worker-A');
+  assert.equal(dmWorkerA.status, 'disabled');
+  assert.deepEqual(dmWorkerA.activeTasks, []);
+  assert.equal(resDisabledMember.agents.find((a) => a.role === 'worker').status, 'idle');
+});
+
+test('stalled occupancy + active github_lease keeps stalled status and control-reply-gate ignores github_lease', () => {
+  const repo = 'acme/stalled-lease-repo';
+  const scopeKey = `github.com|default|${repo}`;
+  const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+  const subs = buildPresetSubscriptions(repo, 'factory-v3');
+  const workerSub = subs.find((s) => s.role === 'worker');
+  const sensorSub = subs.find((s) => s.role === 'sensor');
+  workerSub.humanChannel = {
+    enabled: true,
+    provider: 'slack',
+    accountId: 'acct-1',
+    channelId: 'C_WORK',
+  };
+
+  const tasks = [
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 52,
+      kind: 'issue',
+      title: 'Stalled occupancy task',
+      state: 'open',
+      labels: ['stage:work', 'P1'],
+      stage: 'stage:work',
+      active_leases: {},
+    },
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 53,
+      kind: 'issue',
+      title: 'Healthy github_lease task on same stalled worker',
+      state: 'open',
+      labels: ['stage:work', 'P1'],
+      stage: 'stage:work',
+      active_leases: {
+        default: {
+          issue: 53,
+          slot: 'default',
+          unit: 'Worker-A',
+          expiresAt: new Date(nowMs + 30 * 60_000).toISOString(),
+          status: 'active',
+        },
+      },
+    },
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 54,
+      kind: 'issue',
+      title: 'Stalled sensor occupancy',
+      state: 'open',
+      labels: ['stage:sensor', 'P1'],
+      stage: 'stage:sensor',
+      active_leases: {},
+    },
+    {
+      scope_key: scopeKey,
+      repo,
+      number: 55,
+      kind: 'issue',
+      title: 'Healthy sensor github_lease',
+      state: 'open',
+      labels: ['stage:sensor', 'P1'],
+      stage: 'stage:sensor',
+      active_leases: {
+        default: {
+          issue: 55,
+          slot: 'default',
+          unit: 'Sensor',
+          expiresAt: new Date(nowMs + 30 * 60_000).toISOString(),
+          status: 'active',
+        },
+      },
+    },
+  ];
+
+  const occupancies = [
+    {
+      scope_key: scopeKey,
+      member_id: 'worker-a',
+      subscription_id: workerSub.id,
+      repo,
+      number: 52,
+      slot: 'default',
+      conversation_id: 'conv-stalled-52',
+      unit: 'Worker-A',
+      acquired_at: nowMs - 300_000,
+      expires_at: nowMs + 1_200_000,
+      status: 'busy',
+    },
+    {
+      scope_key: scopeKey,
+      member_id: `ephemeral:${sensorSub.id}`,
+      subscription_id: sensorSub.id,
+      repo,
+      number: 54,
+      slot: 'default',
+      conversation_id: 'conv-stalled-54',
+      unit: 'Sensor',
+      acquired_at: nowMs - 300_000,
+      expires_at: nowMs + 1_200_000,
+      status: 'busy',
+    },
+  ];
+
+  const localConversations = [
+    {
+      id: 'conv-stalled-52',
+      runState: 'RUN_STATE_IDLE',
+      updateTime: new Date(nowMs - 240_000).toISOString(),
+    },
+    {
+      id: 'conv-stalled-54',
+      runState: 'RUN_STATE_IDLE',
+      updateTime: new Date(nowMs - 240_000).toISOString(),
+    },
+  ];
+
+  const res = buildAgentStatesForRepo({
+    scopeKey,
+    repo,
+    subscriptions: subs,
+    tasks,
+    occupancies,
+    livenessProbe: 'api',
+    localConversations,
+    nowMs,
+  });
+
+  const workerState = res.agents.find((a) => a.role === 'worker');
+  // Also explicitly assert github_lease #53 and #55 are projected alongside stalled occupancies #52 and #54
+  const workerA = workerState.memberStates.find((m) => m.unit === 'Worker-A');
+  const sensorState = res.agents.find((a) => a.role === 'sensor');
+  assert.equal(workerA.status, 'stalled');
+  assert.equal(workerA.isStalled, true);
+  assert.equal(workerState.status, 'stalled');
+  assert.equal(workerState.isStalled, true);
+  assert.equal(sensorState.status, 'stalled');
+  assert.equal(sensorState.isStalled, true);
+  assert.equal(res.syncSummary.activeAgentCount, 0);
+  assert.equal(workerA.activeTasks.some((t) => t.number === 53 && t.source === 'github_lease'), true);
+  assert.equal(sensorState.activeTasks.some((t) => t.number === 55 && t.source === 'github_lease'), true);
+
+  // control-reply-gate (scope path) must NOT mark github_lease #53 as stalled even though parent worker is stalled
+  const clientState = {
+    scope: {
+      scopeKey,
+      subscriptions: subs,
+      tasks,
+      agentStates: { [scopeKey]: res.agents },
+      taskChannelThreads: [
+        { scope_key: scopeKey, repo, number: 52, subscription_id: workerSub.id, provider: 'slack', channel_id: 'C_WORK', thread_id: 't-52', created_at: nowMs, updated_at: nowMs },
+        { scope_key: scopeKey, repo, number: 53, subscription_id: workerSub.id, provider: 'slack', channel_id: 'C_WORK', thread_id: 't-53', created_at: nowMs, updated_at: nowMs },
+      ],
+      pendingQuickReplyThreads: [],
+      channelInboxItems: [],
+    },
+  };
+  const gate52 = resolveReplyAuthTargetFromScope({
+    clientState,
+    sub: workerSub,
+    channelId: 'C_WORK',
+    threadId: 't-52',
+    repo,
+  });
+  const gate53 = resolveReplyAuthTargetFromScope({
+    clientState,
+    sub: workerSub,
+    channelId: 'C_WORK',
+    threadId: 't-53',
+    repo,
+  });
+  assert.equal(gate52.isBossTodoReply, true);
+  assert.equal(gate52.requiresControlGate, true);
+  assert.equal(gate53.isBossTodoReply, false);
+  assert.equal(gate53.requiresControlGate, false);
+
+  // control-reply-gate (DB path) matches scope path
+  const threadRows = [
+    { scope_key: scopeKey, repo, number: 52, subscription_id: workerSub.id, provider: 'slack', channel_id: 'C_WORK', thread_id: 't-52' },
+    { scope_key: scopeKey, repo, number: 53, subscription_id: workerSub.id, provider: 'slack', channel_id: 'C_WORK', thread_id: 't-53' },
+  ];
+  const dbFacade = {
+    listRepoItems: () => tasks,
+    getRepoItem: (_sk, num) => tasks.find((t) => t.number === num) || null,
+    listActiveOccupancy: () => occupancies,
+    listChannelInboxItems: () => [],
+    getKv: () => ({}),
+    listTaskChannelThreads: () => threadRows,
+  };
+  const dbGate52 = resolveReplyAuthTargetFromDb({
+    db: dbFacade,
+    cfg: { subscriptions: subs },
+    sub: workerSub,
+    channelId: 'C_WORK',
+    threadId: 't-52',
+    repo,
+    localConversations,
+    livenessProbe: 'api',
+    nowMs,
+  });
+  const dbGate53 = resolveReplyAuthTargetFromDb({
+    db: dbFacade,
+    cfg: { subscriptions: subs },
+    sub: workerSub,
+    channelId: 'C_WORK',
+    threadId: 't-53',
+    repo,
+    localConversations,
+    livenessProbe: 'api',
+    nowMs,
+  });
+  assert.equal(dbGate52.isBossTodoReply, true);
+  assert.equal(dbGate53.isBossTodoReply, false);
+});
+
+test('resolveReplyAuthTargetFromScope ignores github_lease tasks when parent worker is stalled', () => {
+  const repo = 'acme/gate-stalled-repo';
+  const scopeKey = `github.com|default|${repo}`;
+  const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+  const subs = buildPresetSubscriptions(repo, 'factory-v3');
+  const workerSub = subs.find((s) => s.role === 'worker');
+  workerSub.humanChannel = {
+    enabled: true,
+    provider: 'slack',
+    accountId: 'acct-1',
+    channelId: 'C_WORK',
+  };
+  const tasks = [
+    { scope_key: scopeKey, repo, number: 52, kind: 'issue', title: 'Stalled occ', state: 'open', labels: ['stage:work'], stage: 'stage:work' },
+    { scope_key: scopeKey, repo, number: 53, kind: 'issue', title: 'Healthy lease', state: 'open', labels: ['stage:work'], stage: 'stage:work' },
+  ];
+  const syntheticAgents = [
+    {
+      subscriptionId: workerSub.id,
+      repo,
+      unit: workerSub.unit,
+      role: 'worker',
+      status: 'stalled',
+      isStalled: true,
+      activeTasks: [
+        { number: 52, source: 'occupancy', isStalled: true, liveness: 'stalled' },
+        { number: 53, source: 'github_lease', isStalled: false, liveness: 'unknown' },
+      ],
+      memberStates: [
+        {
+          memberId: 'worker-a',
+          unit: 'Worker-A',
+          status: 'stalled',
+          isStalled: true,
+          activeTasks: [
+            { number: 52, source: 'occupancy', isStalled: true, liveness: 'stalled' },
+            { number: 53, source: 'github_lease', isStalled: false, liveness: 'unknown' },
+          ],
+        },
+      ],
+    },
+  ];
+  const clientState = {
+    scope: {
+      scopeKey,
+      subscriptions: subs,
+      tasks,
+      agentStates: { [scopeKey]: syntheticAgents },
+      taskChannelThreads: [
+        { scope_key: scopeKey, repo, number: 52, subscription_id: workerSub.id, provider: 'slack', channel_id: 'C_WORK', thread_id: 't-52', created_at: nowMs, updated_at: nowMs },
+        { scope_key: scopeKey, repo, number: 53, subscription_id: workerSub.id, provider: 'slack', channel_id: 'C_WORK', thread_id: 't-53', created_at: nowMs, updated_at: nowMs },
+      ],
+      pendingQuickReplyThreads: [],
+      channelInboxItems: [],
+    },
+  };
+
+  const gate52 = resolveReplyAuthTargetFromScope({ clientState, sub: workerSub, channelId: 'C_WORK', threadId: 't-52', repo });
+  const gate53 = resolveReplyAuthTargetFromScope({ clientState, sub: workerSub, channelId: 'C_WORK', threadId: 't-53', repo });
+  assert.equal(gate52.isBossTodoReply, true);
+  assert.equal(gate52.requiresControlGate, true);
+  assert.equal(gate53.isBossTodoReply, false);
+  assert.equal(gate53.requiresControlGate, false);
+});
+
+test('buildSanitizedScopeProjection emits sanitized github_lease entries without secret lease metadata', () => {
+  const env = makeTempDir('gtd-proj-lease-');
+  const repo = 'acme/proj-sanitized';
+  const scopeKey = `github.com|default|${repo}`;
+  const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+  const subs = buildPresetSubscriptions(repo, 'factory-v3');
+  const cfg = normalizeConfig({
+    repos: [{ repo, alias: 'proj-sanitized', enabled: true }],
+    subscriptions: subs,
+  });
+  saveConfig(cfg, env.cfgPath);
+
+  const db = new DispatchDb(env.dbPath);
+  try {
+    db.upsertRepoItem({
+      scopeKey,
+      repo,
+      number: 380,
+      kind: 'issue',
+      title: 'Sanitized lease projection',
+      state: 'open',
+      html_url: `https://github.com/${repo}/issues/380`,
+      labels: ['stage:work', 'P1'],
+      stage: 'stage:work',
+      priority: 'P1',
+      priority_rank: 1,
+      active_leases: {
+        default: {
+          issue: 380,
+          slot: 'default',
+          unit: 'Worker-A',
+          machine: 'private-host.local',
+          model: 'pro',
+          nonce: 'secret-nonce-abc',
+          acquiredAt: new Date(nowMs - 30_000).toISOString(),
+          expiresAt: new Date(nowMs + 30 * 60_000).toISOString(),
+          status: 'active',
+          commentId: 'comment:424242',
+          githubUser: 'octocat',
+        },
+      },
+      updated_at_ms: nowMs - 10_000,
+    });
+
+    const proj = buildSanitizedScopeProjection(db, env.cfgPath, scopeKey, nowMs, {
+      centerNodeId: 'node-center',
+      senderNodeId: 'node-center',
+      livenessProbe: 'none',
+    });
+    const worker = proj.agentStates[scopeKey].find((a) => a.role === 'worker');
+    assert.equal(worker.status, 'busy');
+    const projectedTask = worker.activeTasks.find((t) => t.number === 380);
+    assert.ok(projectedTask, 'expected #380 projected in buildSanitizedScopeProjection');
+    assert.equal(projectedTask.source, 'github_lease');
+    assert.equal(projectedTask.conversationId, '');
+    for (const forbidden of ['machine', 'nonce', 'commentId', 'githubUser']) {
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(projectedTask, forbidden),
+        false,
+        `projection must not expose ${forbidden}`
+      );
+    }
+  } finally {
+    db.close();
     env.cleanup();
   }
 });

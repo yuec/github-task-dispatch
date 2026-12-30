@@ -1,0 +1,803 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { buildPresetSubscriptions } from '../src/shared/factory-init.mjs';
+import { createUiTestHarness } from './helpers/ui-harness.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+const LEASE_MODULE_PATH = path.join(PROJECT_ROOT, 'src', 'shared', 'agent-state-leases.mjs');
+
+async function loadLeaseModule() {
+  return await import('../src/shared/agent-state-leases.mjs');
+}
+
+let cachedUiBundle = null;
+async function loadSharedUiBundle(t) {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-agent-state-leases-ui-' });
+  if (!cachedUiBundle) {
+    cachedUiBundle = await harness.loadBundle({
+      exports: [
+        `export { resolveRepoAgentStates } from '@/lib/status';`,
+        `export { TasksView } from '@/components/TasksView';`,
+        `export { TooltipProvider } from '@/components/ui/tooltip';`,
+      ],
+    });
+  }
+  return { harness, ui: cachedUiBundle };
+}
+
+function makeActiveLease(nowMs, overrides = {}) {
+  return {
+    issue: 380,
+    slot: 'default',
+    unit: 'Worker-A',
+    machine: 'dev-box.local',
+    model: 'pro',
+    nonce: 'nonce-1234',
+    acquiredAt: new Date(nowMs - 60_000).toISOString(),
+    expiresAt: new Date(nowMs + 30 * 60_000).toISOString(),
+    status: 'active',
+    commentId: 'comment:99001',
+    createdAt: new Date(nowMs - 55_000).toISOString(),
+    githubUser: 'octocat',
+    ...overrides,
+  };
+}
+
+function makeTask(repo, scopeKey, number, overrides = {}) {
+  return {
+    scope_key: scopeKey,
+    repo,
+    number,
+    kind: 'issue',
+    title: `Task #${number}`,
+    html_url: `https://github.com/${repo}/issues/${number}`,
+    state: 'open',
+    labels: ['stage:work', 'P1', 'track:full'],
+    stage: 'stage:work',
+    priority: 'P1',
+    priority_rank: 1,
+    track: 'track:full',
+    updated_at_ms: 1_798_600_000_000,
+    active_leases: {},
+    ...overrides,
+  };
+}
+
+test('agent-state-leases.mjs is browser-safe, <= 800 lines, and has zero U+00B7', () => {
+  assert.ok(fs.existsSync(LEASE_MODULE_PATH), 'src/shared/agent-state-leases.mjs must exist');
+  const src = fs.readFileSync(LEASE_MODULE_PATH, 'utf8');
+  const lines = src.replace(/\r?\n$/, '').split(/\r?\n/).length;
+  assert.ok(lines <= 800, `agent-state-leases.mjs must be <= 800 lines, got ${lines}`);
+  assert.equal(src.includes('\u00b7'), false, 'agent-state-leases.mjs must not contain U+00B7');
+  assert.equal(
+    /from\s+['"]node:|require\s*\(\s*['"]node:|from\s+['"](?:fs|path|os|crypto|child_process|http|https|net|sqlite)/i.test(src),
+    false,
+    'agent-state-leases.mjs must have zero Node built-in imports'
+  );
+});
+
+test('parseLivenessTimestampMs parses seconds, ms, ISO strings and rejects invalid inputs without NaN', async () => {
+  const { parseLivenessTimestampMs } = await loadLeaseModule();
+  const iso = '2026-12-30T12:00:00.000Z';
+  const expectedMs = Date.parse(iso);
+
+  assert.equal(parseLivenessTimestampMs(null), 0);
+  assert.equal(parseLivenessTimestampMs(undefined), 0);
+  assert.equal(parseLivenessTimestampMs(''), 0);
+  assert.equal(parseLivenessTimestampMs('   '), 0);
+  assert.equal(parseLivenessTimestampMs(0), 0);
+  assert.equal(parseLivenessTimestampMs(-1000), 0);
+  assert.equal(parseLivenessTimestampMs(Number.NaN), 0);
+  assert.equal(parseLivenessTimestampMs(Number.POSITIVE_INFINITY), 0);
+  assert.equal(parseLivenessTimestampMs('not-a-date'), 0);
+
+  assert.equal(parseLivenessTimestampMs(1_800_000_000), 1_800_000_000_000);
+  assert.equal(parseLivenessTimestampMs(1_800_000_000_123), 1_800_000_000_123);
+  assert.equal(parseLivenessTimestampMs('1800000000'), 1_800_000_000_000);
+  assert.equal(parseLivenessTimestampMs(' 1800000000123 '), 1_800_000_000_123);
+  assert.equal(parseLivenessTimestampMs('1800000000.5'), 1_800_000_000_500);
+  assert.equal(parseLivenessTimestampMs(iso), expectedMs);
+  assert.equal(parseLivenessTimestampMs(`  ${iso}  `), expectedMs);
+});
+
+test('parseStrictLeaseExpiryMs accepts only non-numeric date strings with finite positive Date.parse', async () => {
+  const { parseStrictLeaseExpiryMs } = await loadLeaseModule();
+  const iso = '2026-12-30T12:30:00.000Z';
+  const expectedMs = Date.parse(iso);
+
+  assert.equal(parseStrictLeaseExpiryMs(iso), expectedMs);
+  assert.equal(parseStrictLeaseExpiryMs(`  ${iso}  `), expectedMs);
+
+  const rejected = [
+    '',
+    '   ',
+    'invalid',
+    '0',
+    '1800000000',
+    '1800000000000',
+    '1800000000.5',
+    ' 1800000000 ',
+    0,
+    -1,
+    1_800_000_000,
+    1_800_000_000_000,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    null,
+    undefined,
+    true,
+    {},
+    [],
+    '1970-01-01T00:00:00.000Z',
+    '1969-12-31T23:59:59.000Z',
+  ];
+  for (const val of rejected) {
+    assert.equal(parseStrictLeaseExpiryMs(val), 0, `expected 0 for ${JSON.stringify(val)}`);
+  }
+});
+
+test('isLeaseRecordActive and hasActiveLease enforce plain object, exact active status, and strict > nowMs', async () => {
+  const { isLeaseRecordActive, hasActiveLease } = await loadLeaseModule();
+  const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+  const active = makeActiveLease(nowMs, {
+    expiresAt: new Date(nowMs + 1).toISOString(),
+  });
+  const exactNow = makeActiveLease(nowMs, {
+    expiresAt: new Date(nowMs).toISOString(),
+  });
+
+  assert.equal(isLeaseRecordActive(active, nowMs), true);
+  assert.equal(isLeaseRecordActive(exactNow, nowMs), false);
+
+  for (const badRecord of [
+    null,
+    undefined,
+    [],
+    'active',
+    42,
+    { ...active, status: 'released' },
+    { ...active, status: 'expired' },
+    { ...active, status: undefined },
+    { ...active, status: 'ACTIVE' },
+    { ...active, status: 'Active' },
+    { ...active, expiresAt: '' },
+    { ...active, expiresAt: 0 },
+    { ...active, expiresAt: 'invalid' },
+    { ...active, expiresAt: '1800000000' },
+    { ...active, expiresAt: 1_800_000_000_000 },
+  ]) {
+    assert.equal(isLeaseRecordActive(badRecord, nowMs), false);
+  }
+
+  assert.equal(hasActiveLease(null, nowMs), false);
+  assert.equal(hasActiveLease(undefined, nowMs), false);
+  assert.equal(hasActiveLease([], nowMs), false);
+  assert.equal(hasActiveLease('str', nowMs), false);
+  assert.equal(hasActiveLease({}, nowMs), false);
+  assert.equal(hasActiveLease({ default: 'bad' }, nowMs), false);
+  assert.equal(hasActiveLease({ default: exactNow }, nowMs), false);
+  assert.equal(
+    hasActiveLease(
+      {
+        'candidate-a': makeActiveLease(nowMs, { status: 'released' }),
+        'candidate-b': exactNow,
+      },
+      nowMs
+    ),
+    false
+  );
+  assert.equal(
+    hasActiveLease(
+      {
+        'candidate-a': exactNow,
+        'candidate-b': active,
+      },
+      nowMs
+    ),
+    true
+  );
+});
+
+test('resolveLeaseTarget enforces exact trim/lowercase match, pool preference, matchItemFn tie-break, no container match, and disabled veto', async () => {
+  const { resolveLeaseTarget } = await loadLeaseModule();
+  const repo = 'acme/target-repo';
+  const subs = buildPresetSubscriptions(repo, 'factory-v3');
+  const workerSub = subs.find((s) => s.role === 'worker');
+  const sensorSub = subs.find((s) => s.role === 'sensor');
+  const judgeSub = subs.find((s) => s.role === 'judge');
+
+  // Empty / whitespace / unknown / pool container unit must return null
+  assert.equal(resolveLeaseTarget({ unit: '' }, subs), null);
+  assert.equal(resolveLeaseTarget({ unit: '   ' }, subs), null);
+  assert.equal(resolveLeaseTarget({ unit: 'Ghost-Agent' }, subs), null);
+  assert.equal(resolveLeaseTarget({ unit: workerSub.unit }, subs), null);
+  assert.equal(resolveLeaseTarget({ unit: `  ${workerSub.unit.toUpperCase()}  ` }, subs), null);
+
+  // Trim + mixed-case exact match on pool member
+  const poolHit = resolveLeaseTarget({ unit: '  wOrKeR-a  ' }, subs);
+  assert.ok(poolHit);
+  assert.equal(poolHit.subscription.id, workerSub.id);
+  assert.equal(poolHit.memberId, 'worker-a');
+  assert.equal(poolHit.unit, 'Worker-A');
+  assert.equal(poolHit.member.memberId, 'worker-a');
+
+  // Pool member preferred over non-pool sub with the same unit name
+  const duplicateNonPool = {
+    id: 'sub:acme__target-repo:dup-worker-a',
+    repo,
+    name: 'Worker-A',
+    unit: 'Worker-A',
+    role: 'custom',
+    enabled: true,
+    routeMode: 'per-role',
+    conversationId: 'conv-dup',
+    rules: { itemKinds: ['issue'], allLabels: ['stage:work'] },
+    poolMembers: [],
+  };
+  const preferPool = resolveLeaseTarget({ unit: 'Worker-A' }, [duplicateNonPool, ...subs]);
+  assert.equal(preferPool.subscription.id, workerSub.id);
+  assert.equal(preferPool.memberId, 'worker-a');
+
+  // Disabled pool member does NOT block enabled non-pool sub with same unit name
+  const disabledPoolSub = {
+    ...workerSub,
+    poolMembers: workerSub.poolMembers.map((m) =>
+      m.unit === 'Worker-A' ? { ...m, enabled: false } : m
+    ),
+  };
+  const fallbackSameUnit = resolveLeaseTarget(
+    { unit: 'Worker-A' },
+    [disabledPoolSub, duplicateNonPool]
+  );
+  assert.equal(fallbackSameUnit.subscription.id, duplicateNonPool.id);
+  assert.equal(fallbackSameUnit.memberId, '');
+  assert.equal(fallbackSameUnit.member, null);
+
+  // Disabled-only exact match returns null and NEVER falls back to another role
+  assert.equal(
+    resolveLeaseTarget({ unit: 'Worker-A' }, [disabledPoolSub, sensorSub, judgeSub]),
+    null
+  );
+  const disabledSensorSub = { ...sensorSub, enabled: false };
+  assert.equal(
+    resolveLeaseTarget({ unit: 'Sensor' }, [disabledSensorSub, judgeSub]),
+    null
+  );
+
+  // Tie-break among multiple enabled non-pool matches: matchItemFn wins, then array order
+  const subFirst = {
+    id: 'sub:acme__target-repo:custom-1',
+    repo,
+    name: 'Reviewer',
+    unit: 'Reviewer',
+    role: 'judge',
+    enabled: true,
+    routeMode: 'ephemeral',
+    rules: { allLabels: ['stage:plan'] },
+    poolMembers: [],
+  };
+  const subSecond = {
+    id: 'sub:acme__target-repo:custom-2',
+    repo,
+    name: 'Reviewer',
+    unit: 'Reviewer',
+    role: 'judge',
+    enabled: true,
+    routeMode: 'ephemeral',
+    rules: { allLabels: ['stage:judge'] },
+    poolMembers: [],
+  };
+  const item = { labels: ['stage:judge'] };
+  const matchFn = (it, sub) =>
+    (sub.rules?.allLabels || []).every((lbl) => (it.labels || []).includes(lbl));
+  assert.equal(
+    resolveLeaseTarget({ unit: 'Reviewer' }, [subFirst, subSecond], item, matchFn).subscription.id,
+    subSecond.id
+  );
+  assert.equal(
+    resolveLeaseTarget({ unit: 'Reviewer' }, [subFirst, subSecond], item, () => false).subscription.id,
+    subFirst.id
+  );
+});
+
+test('projectActiveLeasesForSubscriptions enforces whitelist, slot key fallback, dual-key dedup, closed skip, and acquiredAt fallback', async () => {
+  const { projectActiveLeasesForSubscriptions } = await loadLeaseModule();
+  const repo = 'acme/proj-repo';
+  const scopeKey = `github.com|default|${repo}`;
+  const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+  const subs = buildPresetSubscriptions(repo, 'factory-v3');
+  const workerSub = subs.find((s) => s.role === 'worker');
+
+  const createdIso = '2026-12-30T11:50:00.000Z';
+  const expiresIso = '2026-12-30T12:45:00.000Z';
+
+  const openTasks = [
+    // #380: lease.slot is empty string -> must preserve map key 'candidate-b'; acquiredAt missing -> fallback to createdAt
+    makeTask(repo, scopeKey, 380, {
+      active_leases: {
+        'candidate-b': makeActiveLease(nowMs, {
+          issue: 380,
+          slot: '',
+          unit: 'Worker-B',
+          acquiredAt: '',
+          createdAt: createdIso,
+          expiresAt: expiresIso,
+        }),
+      },
+    }),
+    // #381: both acquiredAt and createdAt missing -> acquiredAt must be 0 (never NaN)
+    makeTask(repo, scopeKey, 381, {
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 381,
+          slot: 'default',
+          unit: 'Worker-A',
+          acquiredAt: undefined,
+          createdAt: undefined,
+          expiresAt: expiresIso,
+        }),
+      },
+    }),
+    // #382: CAS race - (subId, 382, 'default') already occupied by Worker-A; lease claims Worker-B -> must skip
+    makeTask(repo, scopeKey, 382, {
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 382,
+          slot: 'default',
+          unit: 'Worker-B',
+          expiresAt: expiresIso,
+        }),
+      },
+    }),
+    // #383: same (subId, 'worker-a', 383) with different slot 'candidate-b' -> must skip
+    makeTask(repo, scopeKey, 383, {
+      active_leases: {
+        'candidate-b': makeActiveLease(nowMs, {
+          issue: 383,
+          slot: 'candidate-b',
+          unit: 'Worker-A',
+          expiresAt: expiresIso,
+        }),
+      },
+    }),
+    // #384: closed task with leftover active lease -> must skip
+    makeTask(repo, scopeKey, 384, {
+      state: 'closed',
+      active_leases: {
+        default: makeActiveLease(nowMs, { issue: 384, unit: 'Worker-A', expiresAt: expiresIso }),
+      },
+    }),
+    // #385: malformed active_leases containers -> must not throw or project
+    makeTask(repo, scopeKey, 385, { active_leases: null }),
+    makeTask(repo, scopeKey, 386, { active_leases: [makeActiveLease(nowMs, { issue: 386 })] }),
+    // #387: duplicate map keys for same (subId, 'worker-a', 387) -> project only once
+    makeTask(repo, scopeKey, 387, {
+      active_leases: {
+        'slot-1': makeActiveLease(nowMs, {
+          issue: 387,
+          slot: 'slot-1',
+          unit: 'Worker-A',
+          expiresAt: expiresIso,
+        }),
+        'slot-2': makeActiveLease(nowMs, {
+          issue: 387,
+          slot: 'slot-2',
+          unit: 'Worker-A',
+          expiresAt: expiresIso,
+        }),
+      },
+    }),
+  ];
+
+  const activeTasksBySubId = new Map([
+    [
+      workerSub.id,
+      [
+        { number: 382, slot: 'default', unit: 'Worker-A', memberId: 'worker-a', source: 'occupancy' },
+        { number: 383, slot: 'default', unit: 'Worker-A', memberId: 'worker-a', source: 'occupancy' },
+      ],
+    ],
+  ]);
+
+  const dag = {
+    metaByNumber: new Map([
+      [380, { dependencyState: 'blocked', blockedByOpen: [{ number: 10 }], cyclePeers: [380, 389] }],
+    ]),
+  };
+
+  const projected = projectActiveLeasesForSubscriptions({
+    openTasks,
+    allRepoSubs: subs,
+    activeTasksBySubId,
+    taskByNumber: new Map(openTasks.map((t) => [t.number, t])),
+    dag,
+    nowMs,
+    normalizeAssigneesFn: (it) => (Array.isArray(it?.assignees) ? it.assignees : []),
+    resolveStageFn: (it) => it?.stage || '',
+    resolvePriorityFn: (it) => it?.priority || '',
+    computeProgressFn: (it) => ({
+      stepIndex: 1,
+      totalSteps: 6,
+      currentStage: it?.stage || '',
+      stageLabel: '实施',
+      isBlocked: false,
+      steps: [],
+    }),
+  });
+
+  const entries = projected.get(workerSub.id) || [];
+  assert.deepEqual(
+    entries.map((e) => [e.number, e.slot, e.unit, e.memberId]),
+    [
+      [380, 'candidate-b', 'Worker-B', 'worker-b'],
+      [381, 'default', 'Worker-A', 'worker-a'],
+      [387, 'slot-1', 'Worker-A', 'worker-a'],
+    ]
+  );
+
+  const e380 = entries[0];
+  assert.equal(e380.source, 'github_lease');
+  assert.equal(e380.conversationId, '');
+  assert.equal(e380.acquiredAt, Date.parse(createdIso));
+  assert.equal(e380.expiresAt, Date.parse(expiresIso));
+  assert.equal(e380.liveness, 'unknown');
+  assert.equal(e380.isStalled, false);
+  assert.equal(e380.conversationRunState, '');
+  assert.equal(e380.lastActiveAt, 0);
+  assert.equal(e380.inactiveSinceAt, 0);
+  assert.equal(e380.dependencyState, 'blocked');
+  assert.deepEqual(e380.cyclePeers, [380, 389]);
+
+  for (const forbidden of ['machine', 'nonce', 'commentId', 'githubUser']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(e380, forbidden), false, `must not leak ${forbidden}`);
+  }
+
+  const e381 = entries[1];
+  assert.equal(e381.acquiredAt, 0);
+  assert.equal(Number.isNaN(e381.acquiredAt), false);
+});
+
+test('resolveRepoAgentStates projects active github_lease with parity, best-of-2 split, dedup, disabled veto, and cross-repo isolation', async (t) => {
+  const { ui } = await loadSharedUiBundle(t);
+  const repo = 'acme/ui-lease-repo';
+  const scopeKey = `github.com|default|${repo}`;
+  const otherScopeKey = 'github.com|default|acme/other-repo';
+  const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+  const subs = buildPresetSubscriptions(repo, 'factory-v3');
+  const workerSub = subs.find((s) => s.role === 'worker');
+  const judgeSub = subs.find((s) => s.role === 'judge');
+  const sensorSub = subs.find((s) => s.role === 'sensor');
+  const disabledCustomSub = {
+    id: 'sub:acme__ui-lease-repo:legacy-dev',
+    scopeKey,
+    repo,
+    name: 'LegacyDev',
+    unit: 'LegacyDev',
+    role: 'custom',
+    enabled: false,
+    routeMode: 'per-role',
+    conversationId: '',
+    rules: { itemKinds: ['issue'], allLabels: ['legacy'] },
+    poolMembers: [],
+  };
+  const unboundWorkerSub = {
+    ...workerSub,
+    poolMembers: workerSub.poolMembers.map((m) =>
+      m.unit === 'Worker-A' ? { ...m, windowMode: 'bound', conversationId: '', windowBound: false } : m
+    ),
+  };
+
+  const tasks = [
+    makeTask(repo, scopeKey, 380, {
+      stage: 'stage:work',
+      labels: ['stage:work', 'P1', 'track:full'],
+      active_leases: {
+        default: makeActiveLease(nowMs, { issue: 380, unit: 'Worker-A' }),
+      },
+    }),
+    // Cross-stage leftover lease: task in stage:judge still held by Worker-B
+    makeTask(repo, scopeKey, 377, {
+      stage: 'stage:judge',
+      labels: ['stage:judge', 'P1', 'track:full'],
+      active_leases: {
+        default: makeActiveLease(nowMs, { issue: 377, unit: 'Worker-B' }),
+      },
+    }),
+    // best-of-2: candidate-a in occupancy, candidate-b in active_leases with empty lease.slot
+    makeTask(repo, scopeKey, 390, {
+      stage: 'stage:work',
+      labels: ['stage:work', 'mode:best-of-2', 'P1'],
+      active_leases: {
+        'candidate-b': makeActiveLease(nowMs, { issue: 390, slot: '', unit: 'Worker-B' }),
+      },
+    }),
+    // Non-pool per-role lease without occupancy
+    makeTask(repo, scopeKey, 391, {
+      stage: 'stage:sensor',
+      labels: ['stage:sensor', 'P1'],
+      active_leases: {
+        default: makeActiveLease(nowMs, { issue: 391, unit: 'Sensor' }),
+      },
+    }),
+    // Disabled subscription lease must NOT project or fall back
+    makeTask(repo, scopeKey, 392, {
+      stage: 'stage:work',
+      labels: ['legacy'],
+      active_leases: {
+        default: makeActiveLease(nowMs, { issue: 392, unit: 'LegacyDev' }),
+      },
+    }),
+    // Expired / numeric / exact-now / released leases must NOT project
+    makeTask(repo, scopeKey, 393, {
+      stage: 'stage:work',
+      labels: ['stage:work'],
+      active_leases: {
+        a: makeActiveLease(nowMs, { issue: 393, unit: 'Worker-A', expiresAt: '1800000000' }),
+        b: makeActiveLease(nowMs, { issue: 393, unit: 'Worker-A', expiresAt: 1_800_000_000_000 }),
+        c: makeActiveLease(nowMs, { issue: 393, unit: 'Worker-A', expiresAt: new Date(nowMs).toISOString() }),
+        d: makeActiveLease(nowMs, { issue: 393, unit: 'Worker-A', status: 'released' }),
+      },
+    }),
+    // Closed task and cross-repo task must NOT project
+    makeTask(repo, scopeKey, 394, {
+      state: 'closed',
+      active_leases: {
+        default: makeActiveLease(nowMs, { issue: 394, unit: 'Worker-A' }),
+      },
+    }),
+    makeTask('acme/other-repo', otherScopeKey, 395, {
+      active_leases: {
+        default: makeActiveLease(nowMs, { issue: 395, unit: 'Worker-A' }),
+      },
+    }),
+  ];
+
+  const occupancies = [
+    {
+      scope_key: scopeKey,
+      member_id: 'worker-a',
+      subscription_id: workerSub.id,
+      repo,
+      number: 390,
+      slot: 'candidate-a',
+      conversation_id: 'conv-wa-390',
+      unit: 'Worker-A',
+      acquired_at: nowMs - 10_000,
+      expires_at: nowMs + 600_000,
+      status: 'busy',
+    },
+  ];
+
+  const agentStates = ui.resolveRepoAgentStates({
+    repo,
+    scopeKey,
+    subscriptions: [
+      ...subs.filter((s) => s.id !== workerSub.id),
+      unboundWorkerSub,
+      disabledCustomSub,
+    ],
+    tasks,
+    occupancies,
+    nowMs,
+  });
+
+  const workerState = agentStates.find((a) => a.subscriptionId === workerSub.id);
+  const judgeState = agentStates.find((a) => a.subscriptionId === judgeSub.id);
+  const sensorState = agentStates.find((a) => a.subscriptionId === sensorSub.id);
+  const legacyState = agentStates.find((a) => a.subscriptionId === disabledCustomSub.id);
+
+  assert.equal(workerState.status, 'busy');
+  assert.equal(workerState.busyCount, 2);
+  // unbound Worker-A hitting active github_lease counts as busy and readyCount
+  assert.equal(workerState.readyCount, 2);
+
+  const workerA = workerState.memberStates.find((m) => m.unit === 'Worker-A');
+  const workerB = workerState.memberStates.find((m) => m.unit === 'Worker-B');
+  assert.equal(workerA.status, 'busy');
+  assert.equal(workerB.status, 'busy');
+
+  const occ390 = workerA.activeTasks.find((at) => at.number === 390);
+  const lease380 = workerA.activeTasks.find((at) => at.number === 380);
+  assert.equal(occ390.source, 'occupancy');
+  assert.equal(lease380.source, 'github_lease');
+  assert.equal(lease380.conversationId, '');
+  assert.equal(Object.prototype.hasOwnProperty.call(lease380, 'nonce'), false);
+
+  const lease377 = workerB.activeTasks.find((at) => at.number === 377);
+  const lease390b = workerB.activeTasks.find((at) => at.number === 390);
+  assert.equal(lease377.source, 'github_lease');
+  assert.equal(lease390b.source, 'github_lease');
+  assert.equal(lease390b.slot, 'candidate-b');
+
+  // Pending task exclusions match activeNumberSet per subscription
+  const workerPending = workerState.pendingTasks.map((pt) => pt.number);
+  assert.equal(workerPending.includes(380), false);
+  assert.equal(workerPending.includes(390), false);
+  assert.equal(workerPending.includes(393), true);
+  assert.equal(judgeState.pendingTasks.some((pt) => pt.number === 377), true);
+
+  // Non-pool per-role sub with active lease and no occupancy becomes busy
+  assert.equal(sensorState.status, 'busy');
+  assert.equal(sensorState.activeTasks.length, 1);
+  assert.equal(sensorState.activeTasks[0].source, 'github_lease');
+
+  // Disabled sub stays empty
+  assert.equal(legacyState.status, 'disabled');
+  assert.deepEqual(legacyState.activeTasks, []);
+  assert.deepEqual(legacyState.pendingTasks, []);
+
+  // Excluded invalid/closed/cross-repo tasks never appear in Worker activeTasks
+  const workerActiveNums = workerState.activeTasks.map((at) => at.number);
+  for (const excludedNum of [392, 393, 394, 395]) {
+    assert.equal(workerActiveNums.includes(excludedNum), false, `#${excludedNum} must not project`);
+  }
+});
+
+test('TasksView TaskSummary, isActiveTask, and matchesFilterCandidate use strict hasActiveLease and keep blocked priority', async (t) => {
+  const { harness, ui } = await loadSharedUiBundle(t);
+  const repo = 'acme/tasks-view-lease';
+  const scopeKey = `github.com|default|${repo}`;
+  const fixedNow = Date.parse('2026-12-30T12:00:00.000Z');
+  const origDateNow = Date.now;
+  Date.now = () => fixedNow;
+  t.after(() => {
+    Date.now = origDateNow;
+  });
+
+  const subs = buildPresetSubscriptions(repo, 'factory-v3');
+  const tasks = [
+    // #401: no stage + active valid ISO lease -> running & active
+    makeTask(repo, scopeKey, 401, {
+      stage: '',
+      labels: ['P1'],
+      active_leases: {
+        default: makeActiveLease(fixedNow, {
+          issue: 401,
+          unit: 'UnknownRole',
+          expiresAt: new Date(fixedNow + 60_000).toISOString(),
+        }),
+      },
+    }),
+    // #402: no stage + expired lease (=== nowMs) -> unassigned, NOT active
+    makeTask(repo, scopeKey, 402, {
+      stage: '',
+      labels: ['P1'],
+      active_leases: {
+        default: makeActiveLease(fixedNow, {
+          issue: 402,
+          unit: 'UnknownRole',
+          expiresAt: new Date(fixedNow).toISOString(),
+        }),
+      },
+    }),
+    // #403: no stage + numeric string expiresAt -> unassigned, NOT active
+    makeTask(repo, scopeKey, 403, {
+      stage: '',
+      labels: ['P1'],
+      active_leases: {
+        default: makeActiveLease(fixedNow, {
+          issue: 403,
+          unit: 'UnknownRole',
+          expiresAt: String(Math.floor(fixedNow / 1000) + 3600),
+        }),
+      },
+    }),
+    // #404: no stage + released status -> unassigned, NOT active
+    makeTask(repo, scopeKey, 404, {
+      stage: '',
+      labels: ['P1'],
+      active_leases: {
+        default: makeActiveLease(fixedNow, {
+          issue: 404,
+          unit: 'UnknownRole',
+          status: 'released',
+        }),
+      },
+    }),
+    // #405: stage:blocked + valid active lease -> blocked (human attention priority)
+    makeTask(repo, scopeKey, 405, {
+      stage: 'stage:blocked',
+      labels: ['stage:blocked', 'P0'],
+      active_leases: {
+        default: makeActiveLease(fixedNow, {
+          issue: 405,
+          unit: 'Worker-A',
+          expiresAt: new Date(fixedNow + 60_000).toISOString(),
+        }),
+      },
+    }),
+    // #406: 叫停 label + valid active lease -> blocked (human attention priority)
+    makeTask(repo, scopeKey, 406, {
+      stage: '',
+      labels: ['叫停', 'P0'],
+      active_leases: {
+        default: makeActiveLease(fixedNow, {
+          issue: 406,
+          unit: 'Worker-B',
+          expiresAt: new Date(fixedNow + 60_000).toISOString(),
+        }),
+      },
+    }),
+  ];
+
+  // 1. deskMode TaskSummary counts
+  const deskMount = await harness.mount(
+    (props) =>
+      ui.createElement(
+        ui.TooltipProvider,
+        null,
+        ui.createElement(ui.TasksView, props)
+      ),
+    {
+      repo,
+      scopeKey,
+      subscriptions: subs,
+      tasks,
+      occupancies: [],
+      officeActions: {},
+      onInspectTask: () => {},
+    },
+    { ui }
+  );
+  deskMount.settle();
+
+  const summaryButtons = deskMount.findAll(
+    (n) => /^(?:执行中|待办|阻塞|未分配) \d+ 项$/.test(n.props?.['aria-label'] || '')
+  );
+  const summaryLabels = summaryButtons.map((b) => b.props['aria-label']);
+  assert.ok(summaryLabels.includes('执行中 1 项'), `expected 执行中 1 项, got ${JSON.stringify(summaryLabels)}`);
+  assert.ok(summaryLabels.includes('阻塞 2 项'), `expected 阻塞 2 项, got ${JSON.stringify(summaryLabels)}`);
+  assert.ok(summaryLabels.includes('未分配 3 项'), `expected 未分配 3 项, got ${JSON.stringify(summaryLabels)}`);
+
+  // 2. Filter bar active count (isActiveTask) & filtered stages list
+  const filterMount = await harness.mount(
+    (props) =>
+      ui.createElement(
+        ui.TooltipProvider,
+        null,
+        ui.createElement(ui.TasksView, props)
+      ),
+    {
+      repo,
+      scopeKey,
+      subscriptions: subs,
+      tasks,
+      occupancies: [],
+      onInspectTask: () => {},
+    },
+    { ui }
+  );
+  filterMount.settle();
+
+  const allButtons = filterMount.findAll((n) => n.tag === 'button');
+  const activeTab = allButtons.find((b) => /^进行中 \d+$/.test(filterMount.textOf(b).trim()));
+  assert.ok(activeTab, 'expected 进行中 filter tab');
+  assert.equal(
+    filterMount.textOf(activeTab).trim(),
+    '进行中 1',
+    `expected only #401 active, got ${filterMount.textOf(activeTab).trim()}`
+  );
+
+  // Switch to 阶段列表 + 进行中 and verify only #401 renders
+  const stagesBtn = filterMount.findAll((n) => n.tag === 'button').find((b) => filterMount.textOf(b).trim() === '阶段列表');
+  assert.ok(stagesBtn, 'expected 阶段列表 button');
+  filterMount.clickElement(stagesBtn);
+  filterMount.settle();
+
+  const activeTabAfterSwitch = filterMount
+    .findAll((n) => n.tag === 'button')
+    .find((b) => /^进行中 \d+$/.test(filterMount.textOf(b).trim()));
+  filterMount.clickElement(activeTabAfterSwitch);
+  filterMount.settle();
+
+  const text = filterMount.textOf();
+  assert.ok(text.includes('#401'), 'active task #401 must remain visible');
+  for (const hiddenNum of ['#402', '#403', '#404', '#405', '#406']) {
+    assert.equal(text.includes(hiddenNum), false, `${hiddenNum} must not appear in 进行中 list`);
+  }
+});
