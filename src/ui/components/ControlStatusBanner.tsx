@@ -1,10 +1,13 @@
 import { AlertTriangle, RefreshCw, Settings2, WifiOff } from 'lucide-react';
 import type { AppState, ClusterConflictSummary, ClusterDiagnosticItem, ClusterRole, ControlConnectionState } from '@/types';
+import { isControlRevokedOfflineReason } from '@/lib/scope';
 import { formatTimeAgo } from '@/lib/utils';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ClusterGuardAlert } from '@/components/ClusterGuardAlert';
+
+export { isControlRevokedOfflineReason };
 
 export interface ControlStatusBannerProps {
   controlMode?: string;
@@ -37,16 +40,6 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
   salt_epoch_mismatch: '集群盐值轮换或节点配对已失效，请重新配对节点',
   ONE_WAY_UNREACHABLE: '已配对节点单向不可达，请排查 AP 隔离或改用手动 HTTPS 直连',
 };
-
-export function isControlRevokedOfflineReason(offlineReason?: string): boolean {
-  const code = String(offlineReason || '').trim().toUpperCase();
-  return (
-    code === 'PEER_REVOKED' ||
-    code === 'NODE_NOT_PAIRED' ||
-    code === 'FORBIDDEN' ||
-    code === 'SALT_EPOCH_MISMATCH'
-  );
-}
 
 export function ControlStatusBanner({
   controlMode = 'control',

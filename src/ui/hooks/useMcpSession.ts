@@ -17,6 +17,7 @@ import {
   resolveActiveRepoFromScope,
   resolveActiveScopeKey,
   resolveEntryScopeKey,
+  shouldKeepPrevOfflineSnapshot,
   shouldRejectStaleHealthySnapshot,
   shouldRetainScopeResyncSnapshot,
 } from '@/lib/scope';
@@ -83,11 +84,13 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
   activeRepoRef.current = activeRepo;
 
   const setActiveScopeKey = React.useCallback((next: React.SetStateAction<string>) => {
-    setActiveScopeKeyState((prev) => {
-      const resolved = typeof next === 'function' ? next(prev) : next;
-      activeScopeKeyRef.current = resolved;
-      return resolved;
-    });
+    const prev = activeScopeKeyRef.current;
+    const resolved = typeof next === 'function' ? next(prev) : next;
+    if (resolved !== prev) {
+      stateEpochRef.current += 1;
+    }
+    activeScopeKeyRef.current = resolved;
+    setActiveScopeKeyState(resolved);
   }, []);
 
   const setActiveRepo = React.useCallback(
@@ -295,16 +298,13 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
       const prevScopeKey = prevSnapshot
         ? resolveActiveScopeKey(prevSnapshot, activeScopeKeyRef.current)
         : '';
-      const keepPrevCachedSnapshot =
-        isOfflineSnapshot &&
-        Boolean(prevSnapshot?.config?.repos?.length) &&
-        ((!(next.config?.repos?.length) && !next.lastSyncedAt) ||
-          (next.controlMode === 'thin-client' &&
-            next.scope === null &&
-            !(next.config?.subscriptions?.length) &&
-            !next.activeScopeKey &&
-            Boolean(prevScopeKey) &&
-            prevScopeKey === activeScopeKeyRef.current));
+      const keepPrevCachedSnapshot = shouldKeepPrevOfflineSnapshot({
+        prevSnapshot,
+        next,
+        prevScopeKey,
+        currentActiveScopeKey: activeScopeKeyRef.current,
+        resetActiveRepo,
+      });
 
       const retainScopeResyncSnapshot =
         !keepPrevCachedSnapshot &&
@@ -325,12 +325,29 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
               ? {
                   config: prevSnapshot!.config,
                   tasks: prevSnapshot!.tasks,
+                  tasksTruncated: prevSnapshot!.tasksTruncated ?? next.tasksTruncated,
                   occupancies: prevSnapshot!.occupancies,
+                  stageSummary: prevSnapshot!.stageSummary ?? next.stageSummary,
+                  syncStates: prevSnapshot!.syncStates,
                   dispatchLogs: prevSnapshot!.dispatchLogs,
                   agentStates: prevSnapshot!.agentStates,
                   syncSummary: prevSnapshot!.syncSummary,
+                  dependencySummary: prevSnapshot!.dependencySummary,
+                  identityMismatches: prevSnapshot!.identityMismatches,
+                  channelCursors: prevSnapshot!.channelCursors,
+                  channelRuntimeStatus: prevSnapshot!.channelRuntimeStatus,
+                  channelPreview: next.channelPreview ?? prevSnapshot!.channelPreview ?? null,
+                  taskChannelThreads: prevSnapshot!.taskChannelThreads,
+                  pendingQuickReplyThreads: prevSnapshot!.pendingQuickReplyThreads,
+                  channelInboxItems: prevSnapshot!.channelInboxItems,
+                  channelInboxSummary: prevSnapshot!.channelInboxSummary,
+                  factoryConfigDrift: prevSnapshot!.factoryConfigDrift,
+                  pendingRebinds: prevSnapshot!.pendingRebinds,
                   lastSyncedAt: prevSnapshot!.lastSyncedAt || 0,
                   centerHostId: next.centerHostId || prevSnapshot!.centerHostId || '',
+                  centerNodeId: next.centerNodeId || prevSnapshot!.centerNodeId || '',
+                  controlNodeId: next.controlNodeId || prevSnapshot!.controlNodeId || '',
+                  clusterId: next.clusterId || prevSnapshot!.clusterId || '',
                   ...(prevSnapshot!.scope !== undefined ? { scope: prevSnapshot!.scope } : {}),
                 }
               : {}),
@@ -368,7 +385,8 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
 
       const resolvedScopeKey = resolveActiveScopeKey(
         mergedNext,
-        resetActiveRepo ? '' : activeScopeKeyRef.current
+        resetActiveRepo ? '' : activeScopeKeyRef.current,
+        { fromPoll }
       );
       const matchedRepoEntry = (mergedNext.config?.repos || []).find(
         (r) => resolveEntryScopeKey(r) === resolvedScopeKey
@@ -506,9 +524,9 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
               ...(paneNonceRef.current ? { identifyNonce: paneNonceRef.current } : {}),
             },
           });
-          if (!scopedSnap?.isError && followEpoch === stateEpochRef.current) {
+          if (!scopedSnap?.isError && followEpoch === stateEpochRef.current && resolvedSk === activeScopeKeyRef.current) {
             const scopedParsed = parseToolResponse<AppState>(scopedSnap);
-            if (scopedParsed?.config && followEpoch === stateEpochRef.current) {
+            if (scopedParsed?.config && followEpoch === stateEpochRef.current && resolvedSk === activeScopeKeyRef.current) {
               applyNextStateRef.current(scopedParsed);
             }
           }
@@ -583,15 +601,16 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
   }, [applyHostTheme, connectAndLoadInitialState]);
 
   const refreshState = React.useCallback(async (opts?: { scopeKey?: string }) => {
+    const startScopeKey = activeScopeKeyRef.current;
     const reqScopeKey =
-      opts?.scopeKey !== undefined ? String(opts.scopeKey || '').trim() : activeScopeKeyRef.current;
+      opts?.scopeKey !== undefined ? String(opts.scopeKey || '').trim() : startScopeKey;
     const reqEpoch = stateEpochRef.current;
     try {
       const res = await callUiTool(
         'ui_get_state',
         reqScopeKey ? { scopeKey: reqScopeKey } : {}
       );
-      if (reqEpoch !== stateEpochRef.current) {
+      if (reqEpoch !== stateEpochRef.current || activeScopeKeyRef.current !== startScopeKey) {
         return res;
       }
       if (res?.config) {
@@ -599,7 +618,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
       }
       return res;
     } catch (err: any) {
-      if (reqEpoch !== stateEpochRef.current) {
+      if (reqEpoch !== stateEpochRef.current || activeScopeKeyRef.current !== startScopeKey) {
         return stateRef.current;
       }
       const prev = stateRef.current;

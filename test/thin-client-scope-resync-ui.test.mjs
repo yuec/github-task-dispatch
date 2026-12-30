@@ -945,6 +945,7 @@ test('reverse AC-1..AC-5 (App): unreadyOnline Skeleton, cross-repo isolation, IN
         ),
       {}
     );
+    t.after(() => m.unmount());
     await new Promise((r) => setTimeout(r, 30));
     m.settle();
     return m;
@@ -1029,6 +1030,303 @@ test('reverse AC-1..AC-5 (App): unreadyOnline Skeleton, cross-repo isolation, IN
     assert.equal(/正在重新同步工作区/.test(revText), false);
     mRev.unmount();
   }
+});
+
+test('rework #401 finding 1: multi-frame revocation & center-switch offline frames never leak or replay old workspace, while same-center offline preserves readonly cache', async (t) => {
+  const ui = await bundleResyncUi(t);
+  const warm = makeRichWarmState();
+  const mountWarmWithResync = async () => {
+    ui.__mockAppControl.hostContext = { conversationId: CONV_ID, theme: 'dark' };
+    ui.__mockAppControl.toolHandler = async ({ name }) => {
+      if (name === 'ui_get_state') {
+        return { content: [{ type: 'text', text: JSON.stringify(warm) }] };
+      }
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+    };
+    const m = ui.__mount(
+      () =>
+        ui.createElement(
+          ui.ToastProvider,
+          null,
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+        ),
+      {}
+    );
+    t.after(() => m.unmount());
+    await new Promise((r) => setTimeout(r, 30));
+    m.settle();
+    ui.__mockAppControl.latestApp.ontoolresult({
+      content: [{ type: 'text', text: JSON.stringify(makeResyncingState()) }],
+    });
+    m.settle();
+    assert.match(m.textOf(), /Hello from ctrl-alpha/);
+    return m;
+  };
+
+  // 1. Multi-frame revocation (empty repos & kept repos with empty activeScopeKey) + subsequent online resync
+  const revokeVariants = [
+    ...['PEER_REVOKED', 'SALT_EPOCH_MISMATCH', 'NODE_NOT_PAIRED', 'FORBIDDEN'].map((reason) => ({
+      label: `${reason} empty dir`,
+      buildFrame: () =>
+        makeResyncingState({
+          connectionState: 'control_offline',
+          readonlySnapshot: true,
+          controlOnline: false,
+          offlineReason: reason,
+          scopeResyncing: false,
+          scope: null,
+          activeScopeKey: '',
+          scopeKey: '',
+          workspaceContext: null,
+          lastSyncedAt: 0,
+          config: { ...makeResyncingState().config, repos: [], subscriptions: [] },
+        }),
+      reason,
+    })),
+    {
+      label: 'PEER_REVOKED kept dir + empty activeScopeKey',
+      buildFrame: () =>
+        makeResyncingState({
+          connectionState: 'control_offline',
+          readonlySnapshot: true,
+          controlOnline: false,
+          offlineReason: 'PEER_REVOKED',
+          scopeResyncing: false,
+          scope: null,
+          activeScopeKey: '',
+          scopeKey: '',
+          workspaceContext: null,
+          lastSyncedAt: 0,
+        }),
+      reason: 'PEER_REVOKED',
+    },
+  ];
+
+  for (const tc of revokeVariants) {
+    const m = await mountWarmWithResync();
+    ui.__mockAppControl.latestApp.ontoolresult({
+      content: [{ type: 'text', text: JSON.stringify(tc.buildFrame()) }],
+    });
+    m.settle();
+    const revText = m.textOf();
+    assert.match(revText, /当前设备已被原 Control 撤销或移除/, `${tc.label}: must show revoked empty state`);
+    assert.match(revText, new RegExp(tc.reason));
+    assert.equal(m.findAll((n) => Boolean(n.props?.['data-desk'])).length, 0, `${tc.label}: must drop all old desks`);
+    assert.equal(m.findAll((n) => n.props?.['data-slot'] === 'boss-desk').length, 0, `${tc.label}: must drop BossDesk`);
+    assert.equal(/Task Alpha 101|Hello from ctrl-alpha|正在重新同步工作区/.test(revText), false, `${tc.label}: must drop old tasks and preview`);
+
+    // Next online resync frame must NOT replay old tasks or desks
+    ui.__mockAppControl.latestApp.ontoolresult({
+      content: [{ type: 'text', text: JSON.stringify(makeResyncingState({ scopeResyncing: true })) }],
+    });
+    m.settle();
+    const afterText = m.textOf();
+    assert.equal(m.findAll((n) => Boolean(n.props?.['data-desk'])).length, 0, `${tc.label} next frame: must NOT replay old desks`);
+    assert.equal(/Task Alpha 101|Hello from ctrl-alpha/.test(afterText), false, `${tc.label} next frame: must NOT replay old tasks or preview`);
+    m.unmount();
+  }
+
+  // 2. Center switch via offline empty frame (Center A -> Center B offline empty -> Center B online scopeResyncing)
+  const mSwitch = await mountWarmWithResync();
+  ui.__mockAppControl.latestApp.ontoolresult({
+    content: [{
+      type: 'text',
+      text: JSON.stringify(
+        makeResyncingState({
+          centerNodeId: CENTER_B,
+          clusterId: CLUSTER_B,
+          connectionState: 'control_offline',
+          readonlySnapshot: true,
+          controlOnline: false,
+          offlineReason: 'CONTROL_UNREACHABLE',
+          scopeResyncing: false,
+          scope: null,
+          activeScopeKey: '',
+          scopeKey: '',
+          workspaceContext: null,
+          lastSyncedAt: 0,
+          config: { ...makeResyncingState().config, repos: [], subscriptions: [] },
+        })
+      ),
+    }],
+  });
+  mSwitch.settle();
+  assert.match(mSwitch.textOf(), /Control 离线，暂无可用本地缓存/);
+  assert.equal(mSwitch.findAll((n) => Boolean(n.props?.['data-desk'])).length, 0, 'Center B offline empty must drop Center A desks');
+  assert.equal(/Task Alpha 101|Hello from ctrl-alpha/.test(mSwitch.textOf()), false);
+
+  ui.__mockAppControl.latestApp.ontoolresult({
+    content: [{
+      type: 'text',
+      text: JSON.stringify(
+        makeResyncingState({
+          centerNodeId: CENTER_B,
+          clusterId: CLUSTER_B,
+          activeScopeKey: SCOPE_A,
+          scopeKey: SCOPE_A,
+          scope: null,
+          scopeResyncing: true,
+        })
+      ),
+    }],
+  });
+  mSwitch.settle();
+  const centerBOnlineText = mSwitch.textOf();
+  assert.match(centerBOnlineText, /正在同步\s+acme\/alpha\s+工作区状态/, 'Center B online resync without prior B snapshot must show Skeleton');
+  assert.equal(mSwitch.findAll((n) => Boolean(n.props?.['data-desk'])).length, 0, 'Center B must NOT replay Center A desks');
+  assert.equal(/Task Alpha 101|Hello from ctrl-alpha/.test(centerBOnlineText), false, 'Center B must NOT replay Center A tasks or preview');
+  mSwitch.unmount();
+
+  // 3. Positive control: same-center normal offline preserves readonly cache
+  const mSameOff = await mountWarmWithResync();
+  ui.__mockAppControl.latestApp.ontoolresult({
+    content: [{
+      type: 'text',
+      text: JSON.stringify(
+        makeResyncingState({
+          centerNodeId: CENTER_A,
+          clusterId: CLUSTER_A,
+          connectionState: 'control_offline',
+          readonlySnapshot: true,
+          controlOnline: false,
+          offlineReason: 'CONTROL_UNREACHABLE',
+          scopeResyncing: false,
+          scope: null,
+          activeScopeKey: '',
+          scopeKey: '',
+          workspaceContext: null,
+          lastSyncedAt: 0,
+          config: { ...makeResyncingState().config, repos: [], subscriptions: [] },
+        })
+      ),
+    }],
+  });
+  mSameOff.settle();
+  const sameOffText = mSameOff.textOf();
+  assert.match(sameOffText, /只读快照/);
+  assert.match(sameOffText, /Control 离线，自动重连中/);
+  assert.match(sameOffText, /Hello from ctrl-alpha/, 'Same-center ordinary offline must preserve cached BossDesk');
+  assert.equal(mSameOff.findAll((n) => n.props?.['data-desk'] === SUB_WORKER_A).length, 1, 'Same-center ordinary offline must preserve worker desk');
+  assert.equal(/暂无可用本地缓存/.test(sameOffText), false);
+  mSameOff.unmount();
+});
+
+test('rework #401 finding 2: cross-repo switch without initialFocus updates Skeleton, header, and 4s polling RPC scopeKey, and rejects stale in-flight poll/refresh', async (t) => {
+  const ui = await bundleResyncUi(t);
+  const warm = makeRichWarmState();
+
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const intervals = [];
+  let nextIntervalId = 1;
+  globalThis.setInterval = (fn, ms, ...args) => {
+    const id = nextIntervalId++;
+    intervals.push({ id, fn: () => fn(...args), ms: Number(ms), cleared: false });
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    const hit = intervals.find((x) => x.id === id);
+    if (hit) hit.cleared = true;
+  };
+  t.after(() => {
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+  });
+
+  const getStateArgs = [];
+  ui.__mockAppControl.hostContext = { conversationId: CONV_ID, theme: 'dark' };
+  ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+    if (name === 'ui_get_state') {
+      getStateArgs.push(args || {});
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify(args?.scopeKey === SCOPE_B ? makeResyncingState({
+            activeScopeKey: SCOPE_B,
+            scopeKey: SCOPE_B,
+            workspaceContext: { scopeKey: SCOPE_B, repo: 'acme/beta', localPath: '/tmp/beta' },
+          }) : warm),
+        }],
+      };
+    }
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+
+  const m = ui.__mount(
+    () =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+      ),
+    {}
+  );
+  t.after(() => m.unmount());
+
+  await new Promise((r) => setTimeout(r, 30));
+  m.settle();
+  assert.match(m.textOf(), /acme\/alpha/);
+
+  // Push switch to beta WITHOUT initialFocus
+  ui.__mockAppControl.latestApp.ontoolresult({
+    content: [{
+      type: 'text',
+      text: JSON.stringify(
+        makeResyncingState({
+          activeScopeKey: SCOPE_B,
+          scopeKey: SCOPE_B,
+          workspaceContext: { scopeKey: SCOPE_B, repo: 'acme/beta', localPath: '/tmp/beta' },
+        })
+      ),
+    }],
+  });
+  m.settle();
+
+  const switchedText = m.textOf();
+  assert.match(switchedText, /正在同步\s+acme\/beta\s+工作区状态/, 'Skeleton must target acme/beta without initialFocus');
+  assert.equal(/正在同步\s+acme\/alpha\s+工作区状态/.test(switchedText), false, 'Skeleton must NOT remain on acme/alpha');
+  assert.equal(/acme\/alpha/.test(switchedText), false, 'Header and body must switch away from acme/alpha');
+  assert.equal(m.findAll((n) => Boolean(n.props?.['data-desk'])).length, 0);
+
+  // Trigger natural 4s interval poll and verify RPC uses SCOPE_B
+  const pollTimer = intervals.find((x) => !x.cleared && x.ms === 4000);
+  assert.ok(pollTimer, '4000ms workspace polling interval must be registered');
+  const countBeforePoll = getStateArgs.length;
+  await pollTimer.fn();
+  m.settle();
+  assert.equal(getStateArgs.length, countBeforePoll + 1);
+  assert.equal(getStateArgs[getStateArgs.length - 1]?.scopeKey, SCOPE_B, '4s poll RPC must request SCOPE_B');
+
+  // Stale in-flight refreshState/poll for SCOPE_A must be discarded after switching to SCOPE_B
+  let session = null;
+  let resolveStaleA = null;
+  ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+    if (name === 'ui_get_state') {
+      if (args?.scopeKey === SCOPE_A && !resolveStaleA) {
+        return await new Promise((resolve) => {
+          resolveStaleA = (payload) => resolve({ content: [{ type: 'text', text: JSON.stringify(payload) }] });
+        });
+      }
+      return { content: [{ type: 'text', text: JSON.stringify(warm) }] };
+    }
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+  const sm = ui.__mount(() => {
+    session = ui.useMcpSession({ onInitialFocus: () => false, toast: () => {} });
+    return null;
+  }, {});
+  t.after(() => sm.unmount());
+  await new Promise((r) => setTimeout(r, 30));
+  sm.settle();
+
+  const pendingA = session.refreshState({ scopeKey: SCOPE_A });
+  assert.ok(resolveStaleA);
+  session.setActiveScopeKey(SCOPE_B);
+  sm.settle();
+  resolveStaleA(warm);
+  await pendingA;
+  sm.settle();
+  assert.equal(session.activeScopeKeyRef.current, SCOPE_B, 'Stale SCOPE_A refresh receipt must NOT overwrite user selection SCOPE_B');
 });
 
 test('boundary contracts: AppState fields, banner order, line budgets, and zero U+00B7', () => {
