@@ -14,7 +14,7 @@ import { collectBoundRolesForNode } from '../../shared/cluster/peer-revoke.mjs';
 import { NODE_ID_RE } from '../../shared/cluster/target-binding.mjs';
 import { applyGlobalConfigPatch, loadConfig, saveConfig, withConfigLock } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
-import { isProcessAlive, readSidecarLockMetadata } from '../../shared/hosts/sidecar-launcher.mjs';
+import { isProcessAlive, readSidecarLockMetadata, stopManagedSidecarWithWait } from '../../shared/hosts/sidecar-launcher.mjs';
 import { getSidecarHealth } from '../../shared/operations.mjs';
 import { getPendingRebindsMap, promoteReadyPendingRebinds } from '../../shared/operations/pending-rebinds.mjs';
 import { getConfigPath, getDataDir } from '../../shared/paths.mjs';
@@ -412,13 +412,17 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
         });
       }
 
+      let localDispatchDisabled = false;
       const saved = await withConfigLock(async () => {
         const latest = loadConfig();
+        localDispatchDisabled = latest.dispatchEnabled === true;
         const patch = {
+          dispatchEnabled: false,
           controlClient: {
             discoveryMode: latest.controlClient?.discoveryMode || 'lan',
             manualUrl: url,
             expectedPubKeyFp: centerPubKeyFp,
+            registryUrl: latest.controlClient?.registryUrl || '',
             remoteDispatchEnabled: latest.controlClient?.remoteDispatchEnabled !== false,
             scopeMappings: Array.isArray(latest.controlClient?.scopeMappings)
               ? latest.controlClient.scopeMappings
@@ -430,6 +434,19 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
       });
 
       await detachThinClient?.();
+      let stopRes = null;
+      try {
+        stopRes = await stopManagedSidecarWithWait({ dataDir, skipModes: ['standalone-control'] });
+      } catch (err) {
+        console.warn('[control] failed stopping local host-managed Sidecar after pairing:', err?.message || err);
+        stopRes = { attempted: true, stopped: false, reason: String(err?.code || 'stop_failed') };
+      }
+      const localSidecarStop = {
+        attempted: Boolean(stopRes?.attempted),
+        stopped: Boolean(stopRes?.stopped),
+        reason: String(stopRes?.reason || 'unknown'),
+        ...(stopRes?.pid ? { pid: stopRes.pid } : {}),
+      };
       const lockMeta = readSidecarLockMetadata(path.join(dataDir, 'sidecar.lock'));
       const standaloneControlActive = Boolean(lockMeta?.mode === 'standalone-control' && isProcessAlive(lockMeta.pid));
       const state = await stateRuntime.buildStateForCall(null, saved, extra, {
@@ -446,6 +463,8 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
         ok: true, pairingAccepted: !confirmMissing, confirmedMissingRepos: confirmMissing,
         nodeId: identity.nodeId, centerNodeId, controlEpoch, centerDisplayName, url, pubKeyFp: centerPubKeyFp,
         missingScopeKeys: scopeCheckRes.missingScopeKeys, missingCount: scopeCheckRes.missingScopeKeys.length,
+        localDispatchDisabled,
+        localSidecarStop,
         ...(standaloneControlActive ? { standaloneControlActive: true, hint: 'Standalone control daemon is still running; stop it with "dispatch control daemon stop" if needed.' } : {}),
         state,
       });

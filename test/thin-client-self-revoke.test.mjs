@@ -2677,7 +2677,10 @@ test('MCP stdio regression(#369) AC-3: PAIRING_CHANGED_CONCURRENTLY and alreadyL
       })
     );
     assert.equal(pairB.body?.ok, true);
-    assert.equal(loadConfig(path.join(dir, 'config.json')).dispatchEnabled, true);
+    assert.equal(pairB.body?.localDispatchDisabled, true);
+    assert.equal(loadConfig(path.join(dir, 'config.json')).dispatchEnabled, false);
+    // Simulate a concurrent config write leaving dispatchEnabled=true on centerB so PAIRING_CHANGED_CONCURRENTLY proves it does not overwrite it.
+    saveConfig({ ...loadConfig(path.join(dir, 'config.json')), dispatchEnabled: true }, path.join(dir, 'config.json'));
 
     finishRevoke();
     const revOut = await revokePromise;

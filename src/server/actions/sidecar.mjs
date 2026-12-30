@@ -1,5 +1,9 @@
 import { z } from 'zod';
 import {
+  hasControlClientPairing,
+  isThinClientConfig,
+} from '../../shared/cluster/discovery-config.mjs';
+import {
   applyGlobalConfigPatch,
   EPHEMERAL_SESSION_CLEANUP_MODES,
   loadConfig,
@@ -8,6 +12,7 @@ import {
 } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
 import { checkGhAuth } from '../../shared/github-sync.mjs';
+import { stopManagedSidecarWithWait } from '../../shared/hosts/sidecar-launcher.mjs';
 import {
   cleanupFinishedEphemeralSessions,
   syncEphemeralDeleteBaseline,
@@ -18,6 +23,7 @@ import {
   readSidecarPauseState,
   readUnconfirmedDeliveries,
 } from '../../shared/operations.mjs';
+import { getDataDir } from '../../shared/paths.mjs';
 import { APP_ONLY_META, jsonToolResponse } from '../mcp-utils.mjs';
 
 export function registerSidecarActions(
@@ -31,18 +37,65 @@ export function registerSidecarActions(
   ) => {
     const db = getSharedDb();
     const nowMs = savedAtMs || Date.now();
-    const saved =
-      preSavedConfig ||
-      (await withConfigLock(async () => {
+    let transitionedToThinClient = false;
+    let saved = preSavedConfig;
+    if (saved) {
+      if (saved.controlServer?.enabled === true && hasControlClientPairing(saved)) {
+        throw new Error(
+          'Cannot save controlClient pairing while controlServer.enabled is true; use ui_control_pair_accept or disable controlServer first.'
+        );
+      }
+      if (isThinClientConfig(saved) && args?.dispatchEnabled === true) {
+        throw new Error(
+          'Cannot enable local dispatchEnabled while configured as a Thin Client; disconnect from Control Center first.'
+        );
+      }
+    } else {
+      saved = await withConfigLock(async () => {
+        transitionedToThinClient = false;
         const cfg = loadConfig();
-        return saveConfig(applyGlobalConfigPatch(cfg, args, { nowMs }));
-      }));
+        const wasThinClient = isThinClientConfig(cfg);
+        let nextCfg = applyGlobalConfigPatch(cfg, args, { nowMs });
+        if (nextCfg.controlServer?.enabled === true && hasControlClientPairing(nextCfg)) {
+          throw new Error(
+            'Cannot save controlClient pairing while controlServer.enabled is true; use ui_control_pair_accept or disable controlServer first.'
+          );
+        }
+        const willBeThinClient = isThinClientConfig(nextCfg);
+        if (willBeThinClient && args?.dispatchEnabled === true) {
+          throw new Error(
+            'Cannot enable local dispatchEnabled while configured as a Thin Client; disconnect from Control Center first.'
+          );
+        }
+        if (!wasThinClient && willBeThinClient) {
+          transitionedToThinClient = true;
+          if (nextCfg.dispatchEnabled !== false) {
+            nextCfg = applyGlobalConfigPatch(nextCfg, { dispatchEnabled: false }, { nowMs });
+          }
+        }
+        return saveConfig(nextCfg);
+      });
+    }
     syncEphemeralDeleteBaseline(db, saved, {
       nowMs,
       cutoffMs: saved.ephemeralSessionCleanupUpdatedAt,
       includeCutoffEquality: true,
     });
-    if (args.dispatchEnabled === true) void sidecarWatch.check();
+    if (transitionedToThinClient) {
+      try {
+        await stopManagedSidecarWithWait({
+          dataDir: getDataDir(),
+          skipModes: ['standalone-control'],
+        });
+      } catch (err) {
+        console.warn(
+          '[sidecar] failed stopping managed Sidecar on Thin Client transition:',
+          err?.message || err
+        );
+      }
+    } else if (!isThinClientConfig(saved) && saved.dispatchEnabled === true) {
+      void sidecarWatch.check();
+    }
     return jsonToolResponse({ state: await stateRuntime.buildStateForCall(db, saved, extra) });
   };
 
@@ -113,7 +166,12 @@ export function registerSidecarActions(
     },
     async ({ startSidecar }, extra) => {
       const db = getSharedDb();
-      if (startSidecar) await startManagedSidecar(db, true);
+      if (startSidecar) {
+        if (isThinClientConfig(loadConfig())) {
+          throw new Error('当前处于 Thin Client 模式，禁止启动本地 Sidecar。');
+        }
+        await startManagedSidecar(db, true);
+      }
       const nowMs = Date.now();
       const auth = await checkGhAuth({ db, nowMs, force: true });
       const latestCfg = loadConfig();

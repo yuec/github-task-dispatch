@@ -786,6 +786,7 @@ if (!bootThinClient) {
 const transport = new StdioServerTransport();
 await server.connect(transport);
 if (bootThinClient) {
+  void sidecarLifecycle.stopOrphanedManagedSidecarOnThinClient();
   void resolveThinClientState(bootCfg, { hostAdapter }).catch(() => {});
 } else {
   sidecarLifecycle.resumeAfterConnect();

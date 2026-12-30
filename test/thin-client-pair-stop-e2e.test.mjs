@@ -419,6 +419,7 @@ test('AC-Pos-1: ui_control_pair_accept atomically disables local dispatch, prese
   assert.equal(hbLater?.updatedAt, hbAfterStop?.updatedAt, 'stopped Sidecar must not emit further heartbeats');
 
   // Re-pairing when dispatchEnabled is already false reports localDispatchDisabled=false and no_lock stop receipt.
+  center.db.revokePeerAndRotateSalt(pairRes.body.nodeId);
   const voucher2 = await center.createPairingCode();
   const rePairRes = await callAction('ui_control_pair_accept', { pairingCode: voucher2.pairingCode });
   assert.equal(rePairRes.body?.ok, true, rePairRes.text);
@@ -527,7 +528,6 @@ test('AC-Pos-3 & AC-Bnd-2: sidecarWatch stops launching after peer window pairs,
     path.join(dataDir, 'config.json')
   );
   const { callAction } = createActionHarness(t, { dataDir, hostId: 'codex' });
-  const db = getSharedDb();
   let startCount = 0;
   const watch = watchManagedSidecar(getHostAdapter('codex'), async () => {
     startCount += 1;
@@ -536,6 +536,7 @@ test('AC-Pos-3 & AC-Bnd-2: sidecarWatch stops launching after peer window pairs,
 
   // Window B completes pairing.
   const voucher = await center.createPairingCode();
+  const db = getSharedDb();
   const pairRes = await callAction('ui_control_pair_accept', { pairingCode: voucher.pairingCode });
   assert.equal(pairRes.body?.ok, true, pairRes.text);
 

@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { SIDECAR_BOOT_MS, watchManagedSidecar } from './managed-sidecar.mjs';
+import { isThinClientConfig } from '../shared/cluster/discovery-config.mjs';
 import { loadConfig } from '../shared/config.mjs';
 import {
   ensureManagedSidecarRunning,
@@ -10,7 +11,7 @@ import {
   setSidecarLifecyclePaused,
   setSidecarPaused,
   stopManagedSidecar,
-  waitForManagedSidecarStopped,
+  stopManagedSidecarWithWait,
 } from '../shared/hosts/index.mjs';
 import { getSidecarHealth } from '../shared/operations.mjs';
 import { getDataDir } from '../shared/paths.mjs';
@@ -30,6 +31,9 @@ export function createManagedSidecarLifecycle({ hostAdapter, pluginRoot }) {
       hostAdapter.capabilities.sidecarControl !== 'panel-managed'
     ) {
       throw new Error('当前宿主不支持从面板启动 Sidecar。');
+    }
+    if (isThinClientConfig(loadConfig())) {
+      throw new Error('当前处于 Thin Client 模式，禁止启动本地 Sidecar。');
     }
     if (manual) setSidecarPaused(getDataDir(), false);
     const { lockPath } = await ensureManagedSidecarRunning({
@@ -67,41 +71,32 @@ export function createManagedSidecarLifecycle({ hostAdapter, pluginRoot }) {
     setSidecarLifecyclePaused(sidecarLifecycleDataDir, true);
     let stopRes = null;
     try {
-      stopRes = stopManagedSidecar({ dataDir: sidecarLifecycleDataDir });
+      stopRes = await stopManagedSidecarWithWait({
+        dataDir: sidecarLifecycleDataDir,
+        skipModes: ['standalone-control'],
+      });
     } catch {
       // A concurrent shutdown can remove the lock before the signal is sent.
     }
-    if (!stopRes?.stopped) {
-      sidecarWatch.resetBackoff();
-      return;
-    }
-    let stopped = await waitForManagedSidecarStopped({
-      dataDir: sidecarLifecycleDataDir,
-      pid: stopRes.pid,
-    });
-    if (!stopped) {
-      try {
-        stopManagedSidecar({
-          dataDir: sidecarLifecycleDataDir,
-          signal: 'SIGKILL',
-          expectedInstance: {
-            pid: stopRes.pid,
-            startedAt: stopRes.startedAt,
-            dataDir: sidecarLifecycleDataDir,
-          },
-        });
-      } catch {
-        // The follow-up wait below reports whether the process actually exited.
-      }
-      stopped = await waitForManagedSidecarStopped({
-        dataDir: sidecarLifecycleDataDir,
-        pid: stopRes.pid,
-      });
-    }
-    if (!stopped) {
+    if (stopRes && !stopRes.stopped && (stopRes.reason === 'timeout' || stopRes.reason === 'sigkill_failed')) {
       throw new Error('旧 Sidecar 未能退出，已保留生命周期暂停状态');
     }
     sidecarWatch.resetBackoff();
+  }
+
+  async function stopOrphanedManagedSidecarOnThinClient() {
+    if (!panelManagedSidecar) return;
+    try {
+      await stopManagedSidecarWithWait({
+        dataDir: sidecarLifecycleDataDir,
+        skipModes: ['standalone-control'],
+      });
+    } catch (err) {
+      console.error(
+        `[${hostAdapter.id}-sidecar] failed stopping orphaned Sidecar in Thin Client mode:`,
+        err?.message || err
+      );
+    }
   }
 
   function releaseManagedSidecarLifecycle() {
@@ -131,6 +126,7 @@ export function createManagedSidecarLifecycle({ hostAdapter, pluginRoot }) {
     sidecarWatch,
     startManagedSidecar,
     prepareManagedSidecarLifecycle,
+    stopOrphanedManagedSidecarOnThinClient,
     releaseManagedSidecarLifecycle,
     resumeAfterConnect,
   };
