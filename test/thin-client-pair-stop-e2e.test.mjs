@@ -2272,6 +2272,28 @@ test('Judge-6c: stopOrphanedManagedSidecarOnThinClient re-verifies config owners
   assert.equal(isPidAlive(slowDaemon.pid), true, 'slowDaemon must NOT receive SIGKILL after config changed to standalone');
 });
 
+function writeIgnoreSigtermPreload(dir, markerPath) {
+  const preloadPath = path.join(dir, 'ignore-sigterm.mjs');
+  fs.writeFileSync(
+    preloadPath,
+    [
+      `import fs from 'node:fs';`,
+      `const marker = ${JSON.stringify(markerPath)};`,
+      `const origOn = process.on.bind(process);`,
+      `process.on = (ev, handler) => {`,
+      `  if (ev === 'SIGTERM') {`,
+      `    return origOn(ev, () => {`,
+      `      fs.writeFileSync(marker, String(Date.now()));`,
+      `    });`,
+      `  }`,
+      `  return origOn(ev, handler);`,
+      `};`,
+    ].join('\n'),
+    'utf8'
+  );
+  return preloadPath;
+}
+
 function createGatedPsWrapper(t, { dir, targetPid, gateOccurrence }) {
   const realPs = fs.existsSync('/bin/ps') ? '/bin/ps' : execFileSync('which', ['ps'], { encoding: 'utf8' }).trim();
   const wrapperBinDir = path.join(dir, 'ps-wrapper-bin');
@@ -2280,6 +2302,12 @@ function createGatedPsWrapper(t, { dir, targetPid, gateOccurrence }) {
   const enteredFile = path.join(dir, `ps-entered-${gateOccurrence}.txt`);
   const releaseFile = path.join(dir, `ps-release-${gateOccurrence}.txt`);
   const wrapperPath = path.join(wrapperBinDir, 'ps');
+  // Linux inspects /proc/<pid>/cmdline first and only invokes `ps -p <pid> -o lstart=` unconditionally;
+  // macOS always invokes `ps -ww -p <pid> -o command=` first.
+  const matchCondition =
+    process.platform === 'linux'
+      ? 'if [ "$1" = "-p" ] && [ "$2" = "$TARGET_PID" ] && [ "$3" = "-o" ] && [ "$4" = "lstart=" ]; then'
+      : 'if [ "$1" = "-ww" ] && [ "$2" = "-p" ] && [ "$3" = "$TARGET_PID" ] && [ "$4" = "-o" ] && [ "$5" = "command=" ]; then';
   fs.writeFileSync(
     wrapperPath,
     [
@@ -2290,7 +2318,7 @@ function createGatedPsWrapper(t, { dir, targetPid, gateOccurrence }) {
       `ENTERED_FILE=${JSON.stringify(enteredFile)}`,
       `RELEASE_FILE=${JSON.stringify(releaseFile)}`,
       `REAL_PS=${JSON.stringify(realPs)}`,
-      'if [ "$1" = "-ww" ] && [ "$2" = "-p" ] && [ "$3" = "$TARGET_PID" ] && [ "$4" = "-o" ] && [ "$5" = "command=" ]; then',
+      matchCondition,
       '  count=0',
       '  if [ -f "$COUNT_FILE" ]; then',
       '    count=$(cat "$COUNT_FILE")',
@@ -2318,8 +2346,8 @@ function createGatedPsWrapper(t, { dir, targetPid, gateOccurrence }) {
   return { wrapperBinDir, countFile, enteredFile, releaseFile };
 }
 
-test('AC-r2: slow 1st/2nd ps -ww queries never block MCP initialize or main event loop and cleanly stop orphaned Sidecar after release', { skip: process.platform === 'win32' }, async (t) => {
-  // r2-1: Gate the 1st `ps -ww -p <pid> -o command=` query during real Thin Client MCP stdio boot.
+test('AC-r2: slow 1st/2nd ps queries never block MCP initialize/tools/list or main event loop and cleanly stop orphaned Sidecar after release', { skip: process.platform === 'win32' }, async (t) => {
+  // r2-1: Gate the 1st target ps query during real Thin Client MCP stdio boot; enter gate BEFORE initialize + tools/list.
   const dir1 = makeTmpDir(t, 'gtd-s3-r2-ps1-');
   saveConfig(
     { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
@@ -2342,29 +2370,48 @@ test('AC-r2: slow 1st/2nd ps -ww queries never block MCP initialize or main even
     hostId: 'codex',
     extraEnv: { PATH: `${gate1.wrapperBinDir}:${process.env.PATH || ''}` },
   });
-  await mcp1.init();
-  assert.equal(fs.existsSync(gate1.releaseFile), false, 'MCP initialize must succeed BEFORE releasing gated 1st ps query');
-  await waitFor(() => fs.existsSync(gate1.enteredFile), {
-    timeoutMs: 4000,
-    message: 'background worker must enter gated 1st ps query',
-  });
-  assert.equal(isPidAlive(daemon1.pid), true, 'orphaned Sidecar stays alive while 1st ps query is gated');
-  fs.writeFileSync(gate1.releaseFile, 'release\n');
+  try {
+    await waitFor(() => fs.existsSync(gate1.enteredFile), {
+      timeoutMs: 6000,
+      message: 'background worker must enter gated 1st ps query',
+    });
+    assert.equal(fs.existsSync(gate1.releaseFile), false);
+    assert.equal(isPidAlive(daemon1.pid), true, 'orphaned Sidecar stays alive while 1st ps query is gated');
+    await mcp1.init();
+    const tools1 = await mcp1.rpc('tools/list', {});
+    assert.equal(tools1?.result?.tools?.length, 5, 'tools/list must return 5 tools while 1st ps query is gated');
+    assert.equal(fs.existsSync(gate1.releaseFile), false, 'MCP initialize + tools/list must succeed BEFORE releasing gated 1st ps query');
+    assert.equal(isPidAlive(daemon1.pid), true, 'orphaned Sidecar stays alive until gated 1st ps query is released');
+  } finally {
+    if (!fs.existsSync(gate1.releaseFile)) {
+      fs.writeFileSync(gate1.releaseFile, 'release\n');
+    }
+  }
   await waitFor(() => !isPidAlive(daemon1.pid), {
-    timeoutMs: 2500,
+    timeoutMs: 4000,
     message: 'orphaned Sidecar must be stopped by SIGTERM after releasing 1st ps query',
   });
+  assert.equal(Number(fs.readFileSync(gate1.countFile, 'utf8').trim()), 1);
   assert.equal(readHeartbeat(dir1)?.stoppedReason, 'SIGTERM');
   assert.equal(sidecarPaused(dir1), false);
   await mcp1.close();
 
-  // r2-2a: Gate the 2nd `ps -ww -p <pid> -o command=` query on real MCP stdio boot (unblocked 1st ps still succeeds immediately).
-  const dir2a = makeTmpDir(t, 'gtd-s3-r2-ps2-mcp-');
+  // r2-2: Gate the 2nd target ps query during SIGKILL escalation on real MCP stdio boot; enter gate BEFORE initialize + tools/list.
+  const dir2 = makeTmpDir(t, 'gtd-s3-r2-ps2-mcp-');
   saveConfig(
     { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
-    path.join(dir2a, 'config.json')
+    path.join(dir2, 'config.json')
   );
-  const daemon2a = await startRealHostManagedDaemon(t, dir2a);
+  const daemon2 = await startRealHostManagedDaemon(t, dir2);
+  // Pause the verified live daemon with SIGSTOP so neither SIGTERM nor its 3s thin_client_mode loop exits before 5s SIGKILL escalation.
+  process.kill(daemon2.pid, 'SIGSTOP');
+  onCleanup(t, () => {
+    try {
+      process.kill(daemon2.pid, 'SIGCONT');
+    } catch (err) {
+      if (err?.code !== 'ESRCH') throw err;
+    }
+  });
   saveConfig(
     {
       version: 1,
@@ -2373,45 +2420,44 @@ test('AC-r2: slow 1st/2nd ps -ww queries never block MCP initialize or main even
       subscriptions: [],
       controlClient: { discoveryMode: 'manual', manualUrl: TEST_UNREACHABLE_URL, expectedPubKeyFp: TEST_FP },
     },
-    path.join(dir2a, 'config.json')
+    path.join(dir2, 'config.json')
   );
-  const gate2a = createGatedPsWrapper(t, { dir: dir2a, targetPid: daemon2a.pid, gateOccurrence: 2 });
-  const mcp2a = startMcpStdioClient(t, {
-    dataDir: dir2a,
+  const gate2 = createGatedPsWrapper(t, { dir: dir2, targetPid: daemon2.pid, gateOccurrence: 2 });
+  const mcp2 = startMcpStdioClient(t, {
+    dataDir: dir2,
     hostId: 'codex',
-    extraEnv: { PATH: `${gate2a.wrapperBinDir}:${process.env.PATH || ''}` },
+    extraEnv: { PATH: `${gate2.wrapperBinDir}:${process.env.PATH || ''}` },
   });
-  await mcp2a.init();
-  await waitFor(() => !isPidAlive(daemon2a.pid), {
-    timeoutMs: 2500,
-    message: 'orphaned Sidecar must stop on 1st ps when 2nd ps is gated',
+  try {
+    await waitFor(() => fs.existsSync(gate2.enteredFile), {
+      timeoutMs: 12000,
+      message: 'real MCP stdio SIGKILL escalation must enter gated 2nd ps query',
+    });
+    assert.equal(fs.existsSync(gate2.releaseFile), false);
+    assert.equal(isPidAlive(daemon2.pid), true, 'daemon2 stays alive while 2nd ps query is gated');
+    await mcp2.init();
+    const tools2 = await mcp2.rpc('tools/list', {});
+    assert.equal(tools2?.result?.tools?.length, 5, 'tools/list must return 5 tools while 2nd ps query is gated');
+    assert.equal(fs.existsSync(gate2.releaseFile), false, 'MCP initialize + tools/list must succeed BEFORE releasing gated 2nd ps query');
+    assert.equal(isPidAlive(daemon2.pid), true, 'daemon2 stays alive until gated 2nd ps query is released');
+  } finally {
+    if (!fs.existsSync(gate2.releaseFile)) {
+      fs.writeFileSync(gate2.releaseFile, 'release\n');
+    }
+  }
+  await waitFor(() => !isPidAlive(daemon2.pid), {
+    timeoutMs: 4000,
+    message: 'orphaned Sidecar must exit by SIGKILL after releasing gated 2nd ps query',
   });
-  assert.equal(readHeartbeat(dir2a)?.stoppedReason, 'SIGTERM');
-  assert.equal(sidecarPaused(dir2a), false);
-  await mcp2a.close();
+  assert.equal(Number(fs.readFileSync(gate2.countFile, 'utf8').trim()), 2);
+  assert.equal(sidecarPaused(dir2), false);
+  await mcp2.close();
 
-  // r2-2b: Deterministic slow 2nd `ps -ww -p <pid> -o command=` query during SIGKILL escalation runs off-main-thread.
+  // r2-3: Deterministic slow 2nd target ps query during SIGKILL escalation also verifies return receipt and main event loop.
   const dir2b = makeTmpDir(t, 'gtd-s3-r2-ps2-kill-');
   const cfgPath2b = path.join(dir2b, 'config.json');
   const sigtermMarker2b = path.join(dir2b, 'sigterm-seen.txt');
-  const preload2b = path.join(dir2b, 'ignore-sigterm.mjs');
-  fs.writeFileSync(
-    preload2b,
-    [
-      `import fs from 'node:fs';`,
-      `const marker = ${JSON.stringify(sigtermMarker2b)};`,
-      `const origOn = process.on.bind(process);`,
-      `process.on = (ev, handler) => {`,
-      `  if (ev === 'SIGTERM') {`,
-      `    return origOn(ev, () => {`,
-      `      fs.writeFileSync(marker, String(Date.now()));`,
-      `    });`,
-      `  }`,
-      `  return origOn(ev, handler);`,
-      `};`,
-    ].join('\n'),
-    'utf8'
-  );
+  const preload2b = writeIgnoreSigtermPreload(dir2b, sigtermMarker2b);
   saveConfig({ version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] }, cfgPath2b);
   const daemon2b = await startRealHostManagedDaemon(t, dir2b, { nodeArgs: ['--import', preload2b] });
   const thinCfg2b = {
@@ -2446,17 +2492,21 @@ test('AC-r2: slow 1st/2nd ps -ww queries never block MCP initialize or main even
     preSnapshot: snap2b,
     timeoutMs: 300,
   });
-  await waitFor(() => fs.existsSync(sigtermMarker2b) && fs.existsSync(gate2b.enteredFile), {
-    timeoutMs: 4000,
-    message: 'SIGKILL escalation must enter gated 2nd ps query',
-  });
-  assert.equal(fs.existsSync(gate2b.releaseFile), false);
-  assert.equal(isPidAlive(daemon2b.pid), true, 'daemon2b stays alive while 2nd ps query is gated');
-  const tickStart = Date.now();
-  await sleep(20);
-  assert.ok(Date.now() - tickStart < 200, 'main event loop must remain unblocked while 2nd ps query is gated');
-
-  fs.writeFileSync(gate2b.releaseFile, 'release\n');
+  try {
+    await waitFor(() => fs.existsSync(sigtermMarker2b) && fs.existsSync(gate2b.enteredFile), {
+      timeoutMs: 4000,
+      message: 'SIGKILL escalation must enter gated 2nd ps query',
+    });
+    assert.equal(fs.existsSync(gate2b.releaseFile), false);
+    assert.equal(isPidAlive(daemon2b.pid), true, 'daemon2b stays alive while 2nd ps query is gated');
+    const tickStart = Date.now();
+    await sleep(20);
+    assert.ok(Date.now() - tickStart < 200, 'main event loop must remain unblocked while 2nd ps query is gated');
+  } finally {
+    if (!fs.existsSync(gate2b.releaseFile)) {
+      fs.writeFileSync(gate2b.releaseFile, 'release\n');
+    }
+  }
   const stopRes2b = await stopPromise2b;
   assert.equal(stopRes2b?.stopped, true, `expected stopped after releasing 2nd ps: ${JSON.stringify(stopRes2b)}`);
   assert.equal(stopRes2b?.reason, 'stopped');
