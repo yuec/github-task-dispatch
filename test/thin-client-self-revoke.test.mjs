@@ -10,11 +10,12 @@ import { createControlClientMutations } from '../src/client/control-client-mutat
 import { createControlServer } from '../src/control/server.mjs';
 import { pinnedHttpsRequest } from '../src/control/tls-pin.mjs';
 import { detachActiveThinClient, resolveThinClientState } from '../src/server/thin-client-runtime.mjs';
+import { handleThinClientSelfRevoke } from '../src/server/thin-client-self-revoke.mjs';
 import { signEnvelope } from '../src/shared/cluster/envelope.mjs';
 import { createSelfSignedTlsCert, loadOrCreateNodeIdentity } from '../src/shared/cluster/identity.mjs';
 import { createPairingVoucher, encodePairingCode, signPairingProof } from '../src/shared/cluster/pairing.mjs';
 import { loadConfig, saveConfig } from '../src/shared/config.mjs';
-import { DispatchDb } from '../src/shared/db.mjs';
+import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import { getHostAdapter } from '../src/shared/hosts/index.mjs';
 import { makeTmpDir, onCleanup, startMcpStdioClient } from './helpers/sidecar-cleanup.mjs';
 
@@ -346,13 +347,26 @@ function makeFreshPairingCode(center) {
   });
 }
 
-function writeThinClientConfig(dataDir, { manualUrl, expectedPubKeyFp, discoveryMode = 'manual', registryUrl = 'https://registry.example.test', remoteDispatchEnabled = false, scopeMappings = BASE_SCOPE_MAPPINGS } = {}) {
+function writeThinClientConfig(
+  dataDir,
+  {
+    manualUrl,
+    expectedPubKeyFp,
+    discoveryMode = 'manual',
+    registryUrl = 'https://registry.example.test',
+    remoteDispatchEnabled = false,
+    scopeMappings = BASE_SCOPE_MAPPINGS,
+    dispatchEnabled = false,
+    repos = [],
+    subscriptions = [],
+  } = {}
+) {
   saveConfig(
     {
       version: 1,
-      dispatchEnabled: false,
-      repos: [],
-      subscriptions: [],
+      dispatchEnabled,
+      repos,
+      subscriptions,
       controlClient: {
         discoveryMode,
         manualUrl,
@@ -2309,6 +2323,488 @@ test('MCP stdio regression(#360): remote HTTP 500 or 200 carrying PAIRING_CHANGE
     assert.equal(mock.hits('/v1/dispatches/claim', 'POST').length, claimsAfter, 'worker must stay stopped');
     assert.equal(mock.hits('/v1/clients/heartbeat', 'POST').length, hbAfter, 'heartbeats must stay stopped');
 
+    await mcp.close();
+  }
+});
+
+test('MCP stdio regression(#369) AC-1: online self-revoke closes legacy dispatchEnabled=true, reports localDispatchDisabled=true, and preserves local config & dispatch.db', async (t) => {
+  const clientDir = makeTmpDir(t, 'gtd-sr369-ac1-');
+  const clientIdentity = loadOrCreateNodeIdentity(clientDir);
+  const sentinelPeer = loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-sr369-sentinel-'));
+  const localDbPath = path.join(clientDir, 'dispatch.db');
+  const localDb = new DispatchDb(localDbPath);
+  localDb.initOrGetClusterState({ clusterId: 'cluster-local-sentinel', centerNodeId: clientIdentity.nodeId });
+  localDb.conn
+    .prepare(
+      `INSERT INTO trusted_peers (node_id, pub_key_pem, pub_key_fp, display_name, cluster_id, locality, paired_at, revoked_at)
+       VALUES (?, ?, ?, 'Local Sentinel Peer', 'cluster-local-sentinel', 'local', ?, NULL)`
+    )
+    .run(sentinelPeer.nodeId, sentinelPeer.pubKeyPem, sentinelPeer.pubKeyFp, Date.now());
+  localDb.close();
+
+  const center = await createRealCenter(t, { clusterId: 'cluster-sr-e2e' });
+  await pairClientToCenter(center, clientIdentity, 'Legacy Dispatch Client');
+
+  const localRepos = [
+    {
+      scopeKey: SCOPE_ALPHA,
+      gitHost: 'github.com',
+      accountId: 'default',
+      repo: 'acme/alpha',
+      localPath: SECRET_LOCAL_PATH,
+    },
+  ];
+  const localSubs = [
+    {
+      id: 'sub-sr369-keep',
+      scopeKey: SCOPE_ALPHA,
+      repo: 'acme/alpha',
+      unit: 'Worker-Local',
+      role: 'worker',
+      routeMode: 'ephemeral',
+    },
+  ];
+  writeThinClientConfig(clientDir, {
+    manualUrl: center.srv.url,
+    expectedPubKeyFp: center.identity.pubKeyFp,
+    discoveryMode: 'manual',
+    registryUrl: 'https://registry.example.test',
+    remoteDispatchEnabled: false,
+    scopeMappings: BASE_SCOPE_MAPPINGS,
+    dispatchEnabled: true,
+    repos: localRepos,
+    subscriptions: localSubs,
+  });
+
+  const mcp = startMcpStdioClient(t, {
+    dataDir: clientDir,
+    hostId: 'codex',
+    extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '1' },
+  });
+  await mcp.init();
+  await waitUntil(async () => {
+    const res = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+    return res.body?.connectionState === 'online' ? res.body : null;
+  }, 5000);
+
+  const revRes = parseToolPayload(
+    await mcp.rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } })
+  );
+  assert.equal(revRes.body?.ok, true);
+  assert.equal(revRes.body?.centerRevoked, true);
+  assert.equal(revRes.body?.alreadyRevoked, false);
+  assert.equal(revRes.body?.localDispatchDisabled, true, 'must return strict localDispatchDisabled=true when closing legacy dispatchEnabled');
+  assert.equal(revRes.body?.state?.config?.dispatchEnabled, false, 'returned state must reflect dispatchEnabled=false');
+
+  const savedAfter = loadConfig(path.join(clientDir, 'config.json'));
+  assert.equal(savedAfter.dispatchEnabled, false, 'persisted config.json must clear legacy dispatchEnabled to false');
+  assert.equal(savedAfter.controlClient.manualUrl, '');
+  assert.equal(savedAfter.controlClient.expectedPubKeyFp, '');
+  assert.equal(savedAfter.controlClient.discoveryMode, 'manual');
+  assert.equal(savedAfter.controlClient.registryUrl, 'https://registry.example.test');
+  assert.equal(savedAfter.controlClient.remoteDispatchEnabled, false);
+  assert.deepEqual(savedAfter.controlClient.scopeMappings, BASE_SCOPE_MAPPINGS);
+  assert.equal(savedAfter.subscriptions.length, 1, 'local subscriptions must be preserved');
+  assert.equal(savedAfter.subscriptions[0].id, 'sub-sr369-keep');
+
+  assert.equal(fs.existsSync(localDbPath), true, 'local dispatch.db must be preserved');
+  const checkDb = new DispatchDb(localDbPath);
+  onCleanup(t, () => checkDb.close());
+  const peers = checkDb.listTrustedPeers();
+  assert.equal(peers.length, 1, 'local dispatch.db rows must be preserved');
+  assert.equal(peers[0].nodeId, sentinelPeer.nodeId);
+
+  await mcp.close();
+});
+
+test('MCP stdio regression(#369) AC-2: offline and degraded self-revoke paths close legacy dispatchEnabled=true and report localDispatchDisabled=true', async (t) => {
+  // 1. Online 403 PEER_REVOKED race
+  {
+    const dir = makeTmpDir(t, 'gtd-sr369-ac2-403-');
+    loadOrCreateNodeIdentity(dir);
+    const mock = await createMockControlHttps(t, {
+      onSelfRevoke: (_req, res) => sendJsonRes(res, 403, { ok: false, code: 'PEER_REVOKED', error: 'already revoked' }),
+    });
+    writeThinClientConfig(dir, {
+      manualUrl: mock.url,
+      expectedPubKeyFp: mock.identity.pubKeyFp,
+      dispatchEnabled: true,
+    });
+    const mcp = startMcpStdioClient(t, {
+      dataDir: dir,
+      hostId: 'codex',
+      extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '1' },
+    });
+    await mcp.init();
+    await waitUntil(async () => {
+      const res = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+      return res.body?.connectionState === 'online' ? res.body : null;
+    }, 5000);
+    const out = parseToolPayload(
+      await mcp.rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } })
+    );
+    assert.equal(out.body?.ok, true);
+    assert.equal(out.body?.centerRevoked, true);
+    assert.equal(out.body?.alreadyRevoked, true);
+    assert.equal(out.body?.localDispatchDisabled, true);
+    assert.equal(loadConfig(path.join(dir, 'config.json')).dispatchEnabled, false);
+    assert.equal(loadConfig(path.join(dir, 'config.json')).controlClient.manualUrl, '');
+    await mcp.close();
+  }
+
+  // 2. Offline PEER_REVOKED via real Center revocation closing SSE
+  {
+    const dir = makeTmpDir(t, 'gtd-sr369-ac2-offrev-');
+    const clientId = loadOrCreateNodeIdentity(dir);
+    const center = await createRealCenter(t, { clusterId: 'cluster-sr369-offrev' });
+    await pairClientToCenter(center, clientId, 'Offline Revoked Legacy Client');
+    writeThinClientConfig(dir, {
+      manualUrl: center.srv.url,
+      expectedPubKeyFp: center.identity.pubKeyFp,
+      dispatchEnabled: true,
+    });
+    const mcp = startMcpStdioClient(t, {
+      dataDir: dir,
+      hostId: 'codex',
+      extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '1' },
+    });
+    await mcp.init();
+    await waitUntil(async () => {
+      const res = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+      return res.body?.connectionState === 'online' ? res.body : null;
+    }, 5000);
+    center.db.revokePeerAndRotateSalt(clientId.nodeId);
+    center.srv.events.closePeer(clientId.nodeId, 'PEER_REVOKED');
+    await waitUntil(async () => {
+      const res = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+      return res.body?.connectionState === 'control_offline' && res.body?.offlineReason === 'PEER_REVOKED'
+        ? res.body
+        : null;
+    }, 5000);
+    const out = parseToolPayload(
+      await mcp.rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } })
+    );
+    assert.equal(out.body?.ok, true);
+    assert.equal(out.body?.centerRevoked, true);
+    assert.equal(out.body?.alreadyRevoked, true);
+    assert.equal(out.body?.localDispatchDisabled, true);
+    assert.equal(loadConfig(path.join(dir, 'config.json')).dispatchEnabled, false);
+    assert.equal(loadConfig(path.join(dir, 'config.json')).controlClient.expectedPubKeyFp, '');
+    await mcp.close();
+  }
+
+  // 3. Offline SALT_EPOCH_MISMATCH degrade
+  {
+    const dir = makeTmpDir(t, 'gtd-sr369-ac2-salt-');
+    loadOrCreateNodeIdentity(dir);
+    const mock = await createMockControlHttps(t, {
+      onEvents: (_req, res) => sendJsonRes(res, 403, { ok: false, code: 'SALT_EPOCH_MISMATCH', error: 'salt mismatch' }),
+    });
+    writeThinClientConfig(dir, {
+      manualUrl: mock.url,
+      expectedPubKeyFp: mock.identity.pubKeyFp,
+      dispatchEnabled: true,
+    });
+    const mcp = startMcpStdioClient(t, {
+      dataDir: dir,
+      hostId: 'codex',
+      extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '1' },
+    });
+    await mcp.init();
+    await waitUntil(async () => {
+      const res = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+      return res.body?.connectionState === 'control_offline' && res.body?.offlineReason === 'SALT_EPOCH_MISMATCH'
+        ? res.body
+        : null;
+    }, 5000);
+    const out = parseToolPayload(
+      await mcp.rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } })
+    );
+    assert.equal(out.body?.ok, true);
+    assert.equal(out.body?.centerRevoked, false);
+    assert.equal(out.body?.alreadyRevoked, false);
+    assert.equal(out.body?.revokeErrorCode, 'SALT_EPOCH_MISMATCH');
+    assert.equal(out.body?.localDispatchDisabled, true);
+    assert.equal(loadConfig(path.join(dir, 'config.json')).dispatchEnabled, false);
+    assert.equal(loadConfig(path.join(dir, 'config.json')).controlClient.manualUrl, '');
+    await mcp.close();
+  }
+
+  // 4. Online guard / server error degrades (CONTROL_FENCED, HTTP 500)
+  for (const scenario of [
+    {
+      name: 'CONTROL_FENCED',
+      status: 409,
+      body: { ok: false, code: 'CONTROL_FENCED', error: 'fenced' },
+      expectedCode: 'CONTROL_FENCED',
+    },
+    {
+      name: 'HTTP_500',
+      status: 500,
+      body: { ok: false, error: 'boom' },
+      expectedCode: 'SELF_REVOKE_FAILED',
+    },
+  ]) {
+    const dir = makeTmpDir(t, `gtd-sr369-ac2-${scenario.name}-`);
+    loadOrCreateNodeIdentity(dir);
+    const mock = await createMockControlHttps(t, {
+      onSelfRevoke: (_req, res) => sendJsonRes(res, scenario.status, scenario.body),
+    });
+    writeThinClientConfig(dir, {
+      manualUrl: mock.url,
+      expectedPubKeyFp: mock.identity.pubKeyFp,
+      dispatchEnabled: true,
+    });
+    const mcp = startMcpStdioClient(t, {
+      dataDir: dir,
+      hostId: 'codex',
+      extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '1' },
+    });
+    await mcp.init();
+    await waitUntil(async () => {
+      const res = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+      return res.body?.connectionState === 'online' ? res.body : null;
+    }, 5000);
+    const out = parseToolPayload(
+      await mcp.rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } })
+    );
+    assert.equal(out.body?.ok, true, `${scenario.name} must disconnect locally`);
+    assert.equal(out.body?.centerRevoked, false);
+    assert.equal(out.body?.alreadyRevoked, false);
+    assert.equal(out.body?.revokeErrorCode, scenario.expectedCode);
+    assert.equal(out.body?.localDispatchDisabled, true, `${scenario.name} must report localDispatchDisabled=true`);
+    assert.equal(loadConfig(path.join(dir, 'config.json')).dispatchEnabled, false);
+    assert.equal(loadConfig(path.join(dir, 'config.json')).controlClient.manualUrl, '');
+    await mcp.close();
+  }
+
+  // 5. Cold-start offline (CONTROL_OFFLINE)
+  {
+    const dir = makeTmpDir(t, 'gtd-sr369-ac2-cold-');
+    const mock = await createMockControlHttps(t);
+    saveConfig({ version: 1, dispatchEnabled: false, repos: [], subscriptions: [] }, path.join(dir, 'config.json'));
+    const mcp = startMcpStdioClient(t, {
+      dataDir: dir,
+      hostId: 'antigravity',
+      extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '1' },
+    });
+    await mcp.init();
+    writeThinClientConfig(dir, {
+      manualUrl: mock.url,
+      expectedPubKeyFp: mock.identity.pubKeyFp,
+      discoveryMode: 'manual',
+      dispatchEnabled: true,
+    });
+    const out = parseToolPayload(
+      await mcp.rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } })
+    );
+    assert.equal(out.body?.ok, true);
+    assert.equal(out.body?.centerRevoked, false);
+    assert.equal(out.body?.alreadyRevoked, false);
+    assert.equal(out.body?.revokeErrorCode, 'CONTROL_OFFLINE');
+    assert.equal(out.body?.localDispatchDisabled, true);
+    assert.equal(loadConfig(path.join(dir, 'config.json')).dispatchEnabled, false);
+    assert.equal(loadConfig(path.join(dir, 'config.json')).controlClient.manualUrl, '');
+    await mcp.close();
+  }
+});
+
+test('MCP stdio regression(#369) AC-3: PAIRING_CHANGED_CONCURRENTLY and alreadyLocal (main + fallback) keep dispatchEnabled=true and omit localDispatchDisabled', async (t) => {
+  // 1. Concurrent re-pair conflict (clearedLocal === false)
+  {
+    const dir = makeTmpDir(t, 'gtd-sr369-ac3-pcc-');
+    const clientId = loadOrCreateNodeIdentity(dir);
+    let releaseRevoke = null;
+    const revokeArrived = new Promise((resolve) => {
+      releaseRevoke = resolve;
+    });
+    let finishRevoke = null;
+    const revokeGate = new Promise((resolve) => {
+      finishRevoke = resolve;
+    });
+    onCleanup(t, () => finishRevoke());
+
+    const centerA = await createMockControlHttps(t, {
+      clusterId: 'cluster-sr369-a',
+      onSelfRevoke: async (_req, res) => {
+        releaseRevoke();
+        await revokeGate;
+        if (res.writableEnded || res.destroyed) return undefined;
+        return sendJsonRes(res, 200, {
+          ok: true,
+          status: 'revoked',
+          nodeId: clientId.nodeId,
+          revokedAt: Date.now(),
+          saltEpoch: 2,
+          reconciledDispatchCount: 0,
+          promotedRebindCount: 0,
+          affectedBoundCount: 0,
+          affectedRoles: [],
+        });
+      },
+    });
+    const centerB = await createRealCenter(t, { clusterId: 'cluster-sr369-b' });
+    const codeB = makeFreshPairingCode(centerB);
+
+    writeThinClientConfig(dir, {
+      manualUrl: centerA.url,
+      expectedPubKeyFp: centerA.identity.pubKeyFp,
+      discoveryMode: 'manual',
+      remoteDispatchEnabled: false,
+      dispatchEnabled: true,
+    });
+
+    const mcp = startMcpStdioClient(t, {
+      dataDir: dir,
+      hostId: 'codex',
+      extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '1' },
+    });
+    await mcp.init();
+    await waitUntil(async () => {
+      const res = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+      return res.body?.connectionState === 'online' ? res.body : null;
+    }, 5000);
+
+    const revokePromise = mcp
+      .rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } }, 10_000)
+      .then(parseToolPayload);
+    await revokeArrived;
+
+    const pairB = parseToolPayload(
+      await mcp.rpc('tools/call', {
+        name: 'ui_action',
+        arguments: { action: 'ui_control_pair_accept', params: { pairingCode: codeB } },
+      })
+    );
+    assert.equal(pairB.body?.ok, true);
+    assert.equal(loadConfig(path.join(dir, 'config.json')).dispatchEnabled, true);
+
+    finishRevoke();
+    const revOut = await revokePromise;
+    assert.equal(revOut.body?.ok, false);
+    assert.equal(revOut.body?.code, 'PAIRING_CHANGED_CONCURRENTLY');
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(revOut.body || {}, 'localDispatchDisabled'),
+      false,
+      'PAIRING_CHANGED_CONCURRENTLY must omit localDispatchDisabled'
+    );
+    const savedAfter = loadConfig(path.join(dir, 'config.json'));
+    assert.equal(savedAfter.dispatchEnabled, true, 'PAIRING_CHANGED_CONCURRENTLY must keep dispatchEnabled=true');
+    assert.equal(savedAfter.controlClient.manualUrl, centerB.srv.url);
+    await mcp.close();
+  }
+
+  // 2. Standalone main entry (src/server/actions/control.mjs:571-589)
+  {
+    const standaloneDir = makeTmpDir(t, 'gtd-sr369-ac3-main-');
+    saveConfig({ version: 1, dispatchEnabled: true, repos: [], subscriptions: [] }, path.join(standaloneDir, 'config.json'));
+    const mcp = startMcpStdioClient(t, {
+      dataDir: standaloneDir,
+      hostId: 'antigravity',
+      extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '1' },
+    });
+    await mcp.init();
+    const out = parseToolPayload(
+      await mcp.rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } })
+    );
+    assert.equal(out.body?.ok, true);
+    assert.equal(out.body?.alreadyLocal, true);
+    assert.equal(out.body?.centerRevoked, false);
+    assert.equal(out.body?.alreadyRevoked, false);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(out.body || {}, 'localDispatchDisabled'),
+      false,
+      'alreadyLocal main entry must omit localDispatchDisabled'
+    );
+    assert.equal(loadConfig(path.join(standaloneDir, 'config.json')).dispatchEnabled, true);
+    await mcp.close();
+  }
+
+  // 3. Direct fallback branch (src/server/thin-client-self-revoke.mjs:196-206)
+  {
+    const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    const fallbackDir = makeTmpDir(t, 'gtd-sr369-ac3-fallback-');
+    process.env.GITHUB_TASK_DISPATCH_DATA_DIR = fallbackDir;
+    onCleanup(t, () => {
+      closeSharedDb();
+      if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+      else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    });
+    const cfg = { version: 1, dispatchEnabled: true, repos: [], subscriptions: [] };
+    saveConfig(cfg, path.join(fallbackDir, 'config.json'));
+    const rpcRes = await handleThinClientSelfRevoke({
+      args: {},
+      extra: {},
+      cfg,
+      hostAdapter: getHostAdapter('codex'),
+      stateRuntime: {
+        buildStateForCall: async () => ({ controlMode: 'control', config: { dispatchEnabled: true } }),
+      },
+    });
+    const out = parseToolPayload(rpcRes);
+    assert.equal(out.body?.ok, true);
+    assert.equal(out.body?.alreadyLocal, true);
+    assert.equal(out.body?.centerRevoked, false);
+    assert.equal(out.body?.alreadyRevoked, false);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(out.body || {}, 'localDispatchDisabled'),
+      false,
+      'alreadyLocal fallback branch must omit localDispatchDisabled'
+    );
+    assert.equal(loadConfig(path.join(fallbackDir, 'config.json')).dispatchEnabled, true);
+  }
+});
+
+test('MCP stdio regression(#369) AC-4: Thin Client with dispatchEnabled=false returns strict localDispatchDisabled=false (online and degraded)', async (t) => {
+  for (const scenario of [
+    {
+      name: 'online_revoked',
+      onSelfRevoke: (_req, res) =>
+        sendJsonRes(res, 200, {
+          ok: true,
+          status: 'revoked',
+          nodeId: 'node:0000000000000001',
+          revokedAt: Date.now(),
+          saltEpoch: 2,
+          reconciledDispatchCount: 0,
+          promotedRebindCount: 0,
+          affectedBoundCount: 0,
+          affectedRoles: [],
+        }),
+      expectCenterRevoked: true,
+    },
+    {
+      name: 'degraded_500',
+      onSelfRevoke: (_req, res) => sendJsonRes(res, 500, { ok: false, error: 'boom' }),
+      expectCenterRevoked: false,
+    },
+  ]) {
+    const dir = makeTmpDir(t, `gtd-sr369-ac4-${scenario.name}-`);
+    loadOrCreateNodeIdentity(dir);
+    const mock = await createMockControlHttps(t, { onSelfRevoke: scenario.onSelfRevoke });
+    writeThinClientConfig(dir, {
+      manualUrl: mock.url,
+      expectedPubKeyFp: mock.identity.pubKeyFp,
+      dispatchEnabled: false,
+    });
+    const mcp = startMcpStdioClient(t, {
+      dataDir: dir,
+      hostId: 'codex',
+      extraEnv: { GTD_DISABLE_REMOTE_DISPATCH: '1' },
+    });
+    await mcp.init();
+    await waitUntil(async () => {
+      const res = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+      return res.body?.connectionState === 'online' ? res.body : null;
+    }, 5000);
+    const out = parseToolPayload(
+      await mcp.rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } })
+    );
+    assert.equal(out.body?.ok, true);
+    assert.equal(out.body?.centerRevoked, scenario.expectCenterRevoked);
+    assert.equal(out.body?.localDispatchDisabled, false, `${scenario.name} must return strict localDispatchDisabled=false`);
+    assert.equal(loadConfig(path.join(dir, 'config.json')).dispatchEnabled, false);
+    assert.equal(loadConfig(path.join(dir, 'config.json')).controlClient.manualUrl, '');
     await mcp.close();
   }
 });
