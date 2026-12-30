@@ -122,6 +122,7 @@ export async function promotePendingRebind({
   nowMs = Date.now(),
   emitSignal = true,
   dataDir = '',
+  shouldAbort = null,
 } = {}) {
   const dbTarget = db || conn;
   const sqlConn = resolveConn(dbTarget);
@@ -135,6 +136,9 @@ export async function promotePendingRebind({
   const cleanCenterHostId = String(centerHostId || '').trim();
 
   const lockRes = await runWithOptionalConfigLock(targetConfigPath, () => {
+    if (typeof shouldAbort === 'function' && shouldAbort()) {
+      return { promoted: false, deferred: false, aborted: true, reason: 'aborted' };
+    }
     const currentCfg = loadConfigForBind(targetConfigPath, cfg, { strictConfig: false });
     const subScopeById = new Map(
       (currentCfg.subscriptions || []).map((s) => [s.id, resolveSubscriptionScopeKey(s)])
@@ -370,6 +374,10 @@ export async function promotePendingRebind({
       }
     }
 
+    if (typeof shouldAbort === 'function' && shouldAbort()) {
+      return { promoted: false, deferred: false, aborted: true, reason: 'aborted' };
+    }
+
     const committed = commitBindConfigAndKv({
       dbTarget,
       kvTarget,
@@ -513,6 +521,7 @@ export async function promoteReadyPendingRebinds({
   dataDir = '',
   scopeKeys = null,
   onControlSettled = null,
+  shouldAbort = null,
 } = {}) {
   const dbTarget = db || conn;
   if (!dbTarget) {
@@ -546,6 +555,9 @@ export async function promoteReadyPendingRebinds({
   const settledControlEvents = [];
 
   for (const entry of entries) {
+    if (typeof shouldAbort === 'function' && shouldAbort()) {
+      break;
+    }
     const entryScope = String(entry.scopeKey || '').trim();
     if (scopeFilter && scopeFilter.size > 0 && entryScope && !scopeFilter.has(entryScope)) {
       continue;
@@ -569,6 +581,7 @@ export async function promoteReadyPendingRebinds({
         nowMs,
         emitSignal,
         dataDir,
+        shouldAbort,
       });
     } catch (err) {
       console.warn(
@@ -576,6 +589,9 @@ export async function promoteReadyPendingRebinds({
         err?.message || err
       );
       continue;
+    }
+    if (res?.aborted) {
+      break;
     }
     if (res?.promoted) {
       promoted.push(res);
@@ -615,7 +631,11 @@ export async function promoteReadyPendingRebinds({
     }
   }
 
-  if (settledControlEvents.length > 0 && typeof onControlSettled === 'function') {
+  if (
+    settledControlEvents.length > 0 &&
+    typeof onControlSettled === 'function' &&
+    !(typeof shouldAbort === 'function' && shouldAbort())
+  ) {
     for (const evt of settledControlEvents) {
       await onControlSettled(evt);
     }

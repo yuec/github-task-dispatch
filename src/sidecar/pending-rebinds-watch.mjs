@@ -1,3 +1,4 @@
+import { isThinClientConfig } from '../shared/cluster/discovery-config.mjs';
 import { promoteReadyPendingRebinds } from '../shared/operations/pending-rebinds.mjs';
 import { buildPendingRebindBucketKey, getPendingRebindsMap } from '../shared/pending-rebinds-store.mjs';
 
@@ -108,13 +109,34 @@ export function createSidecarPendingRebindsWatcher({
   controlHost = null,
   nowFn = () => Date.now(),
   onControlSettled = null,
+  shouldAbortFn = null,
+  onThinClientMode = null,
 } = {}) {
   let lastSnapshotMap = new Map();
   let initialized = false;
   let inFlight = Promise.resolve();
   let selfPublishing = false;
+  let stopped = false;
   const publishedPendingRevByKey = new Map();
   const settledRevByKey = new Map();
+
+  const readWatchConfig = () => {
+    if (stopped || shouldAbortFn?.()) return null;
+    let cfg;
+    try {
+      cfg = loadConfigFn();
+    } catch (err) {
+      console.warn('[sidecar] pending-rebinds watch config read failed:', err?.message || err);
+      return null;
+    }
+    if (!cfg) return null;
+    if (isThinClientConfig(cfg)) {
+      onThinClientMode?.(cfg);
+      return null;
+    }
+    if (stopped || shouldAbortFn?.()) return null;
+    return cfg;
+  };
 
   const buildEventBus = () =>
     controlHost && typeof controlHost.publishEvent === 'function'
@@ -303,9 +325,11 @@ export function createSidecarPendingRebindsWatcher({
   };
 
   function init() {
+    stopped = false;
     try {
       const db = getDbFn();
-      const cfg = loadConfigFn();
+      const cfg = readWatchConfig();
+      if (!cfg) return;
       lastSnapshotMap = readSnapshotMap(db, cfg);
       for (const [key, rec] of lastSnapshotMap.entries()) {
         if (rec.revision > 0) {
@@ -324,7 +348,8 @@ export function createSidecarPendingRebindsWatcher({
       if (!db || typeof db.getKv !== 'function' || db.conn?.open === false || db.conn?.isOpen === false) {
         return { promoted: [], deferred: [] };
       }
-      const cfg = loadConfigFn();
+      const cfg = readWatchConfig();
+      if (!cfg) return { promoted: [], deferred: [] };
       const preMap = readSnapshotMap(db, cfg);
       if (!initialized) {
         lastSnapshotMap = preMap;
@@ -333,9 +358,11 @@ export function createSidecarPendingRebindsWatcher({
         await emitWatchDiffSse(lastSnapshotMap, preMap);
         lastSnapshotMap = preMap;
       }
+      const activeCfg = readWatchConfig();
+      if (!activeCfg) return { promoted: [], deferred: [] };
       const res = await promoteReadyPendingRebinds({
         db,
-        cfg,
+        cfg: activeCfg,
         configPath,
         centerNodeId: String(db?.getClusterState?.()?.centerNodeId || '').trim(),
         centerHostId: hostAdapter?.id || '',
@@ -345,6 +372,7 @@ export function createSidecarPendingRebindsWatcher({
         events: buildEventBus(),
         nowMs,
         onControlSettled,
+        shouldAbort: () => !readWatchConfig(),
       });
       markPromoteOutcomesSettled(res);
       return res;
@@ -355,7 +383,8 @@ export function createSidecarPendingRebindsWatcher({
     return runSerialized(async () => {
       const db = getDbFn();
       if (!db || typeof db.getKv !== 'function' || db.conn?.open === false || db.conn?.isOpen === false) return;
-      const cfg = loadConfigFn();
+      const cfg = readWatchConfig();
+      if (!cfg) return;
       const curMap = readSnapshotMap(db, cfg);
       if (!initialized) {
         lastSnapshotMap = curMap;
@@ -365,6 +394,8 @@ export function createSidecarPendingRebindsWatcher({
         lastSnapshotMap = curMap;
       }
       if (lastSnapshotMap.size > 0) {
+        const preProbeCfg = readWatchConfig();
+        if (!preProbeCfg) return;
         const isApi = hostAdapter?.capabilities?.livenessProbe === 'api';
         const snap = isApi
           ? await fetchDaemonConversationsSnapshot({
@@ -374,9 +405,11 @@ export function createSidecarPendingRebindsWatcher({
               fetchFn,
             })
           : { livenessAvailable: true, conversationsSnapshot: [] };
+        const activeCfg = readWatchConfig();
+        if (!activeCfg) return;
         const res = await promoteReadyPendingRebinds({
           db,
-          cfg,
+          cfg: activeCfg,
           configPath,
           centerNodeId: String(db?.getClusterState?.()?.centerNodeId || '').trim(),
           centerHostId: hostAdapter?.id || '',
@@ -386,6 +419,7 @@ export function createSidecarPendingRebindsWatcher({
           events: buildEventBus(),
           nowMs: nowFn(),
           onControlSettled,
+          shouldAbort: () => !readWatchConfig(),
         });
         markPromoteOutcomesSettled(res);
       }
@@ -397,6 +431,7 @@ export function createSidecarPendingRebindsWatcher({
   }
 
   function stop() {
+    stopped = true;
     unsubControlEvents?.();
   }
 

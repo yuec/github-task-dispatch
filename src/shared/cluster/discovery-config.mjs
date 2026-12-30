@@ -125,6 +125,31 @@ export function createDefaultControlClientConfig() {
 }
 
 /**
+ * Determine whether `cfg.controlClient` contains any active pairing target
+ * (`manualUrl` or `expectedPubKeyFp`), ignoring `controlServer.enabled`.
+ * Half-paired states still return `true` so callers fail closed.
+ */
+export function hasControlClientPairing(cfg) {
+  if (!cfg || typeof cfg !== 'object') return false;
+  const cc = cfg.controlClient;
+  if (!cc || typeof cc !== 'object') return false;
+  return Boolean(
+    String(cc.manualUrl || '').trim() ||
+      String(cc.expectedPubKeyFp || '').trim()
+  );
+}
+
+/**
+ * Determine whether a normalized config runs this host in Thin Client mode.
+ */
+export function isThinClientConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object' || cfg.controlServer?.enabled === true) {
+    return false;
+  }
+  return hasControlClientPairing(cfg);
+}
+
+/**
  * Validate and normalize an HTTPS Control or Registry URL fail-closed.
  * Rejects non-HTTPS schemes, embedded credentials, query strings, fragments,
  * control characters, and U+00B7 middle-dot. Empty input normalizes to `''`.

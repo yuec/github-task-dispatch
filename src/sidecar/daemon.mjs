@@ -1,7 +1,7 @@
 import { refreshHostDeliveries } from '../shared/host-delivery.mjs';
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isThinClientConfig } from '../shared/cluster/discovery-config.mjs';
 import {
   acquireManagedSidecarLock,
   releaseManagedSidecarLock,
@@ -24,10 +24,7 @@ import {
 } from '../shared/channels/index.mjs';
 import {
   loadConfig,
-  saveConfig,
   selectActiveControlChannelSubs,
-  upsertChannelAccount,
-  withConfigLock,
 } from '../shared/config.mjs';
 import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
 import { checkFactoryConfigDrift } from '../shared/github-sync.mjs';
@@ -40,6 +37,23 @@ import {
   createSidecarPendingRebindsWatcher,
   fetchDaemonConversationsSnapshot,
 } from './pending-rebinds-watch.mjs';
+import {
+  buildChannelPollContext,
+  createSingleFlightShutdown,
+  drainAndReleaseCoordinator,
+  getChannelDelayMs,
+  getGithubDelayMs,
+  loadConfigAtDataDir,
+  persistSlackBotAvatar,
+  readMtimeMs,
+  recordChannelTickErrorHeartbeat,
+  recordConfigErrorHeartbeat,
+  recordGithubTickErrorHeartbeat,
+  refreshSidecarHeartbeatRecord,
+  shouldBlockSidecarStart,
+  writeStartingSidecarHeartbeat,
+  writeStoppedSidecarHeartbeat,
+} from './thin-client-guard.mjs';
 
 export function getSidecarLockPath(dataDirOverride = '') {
   return path.join(dataDirOverride || getDataDir(), 'sidecar.lock');
@@ -62,27 +76,6 @@ export function releaseSidecarLock(lockHandle) {
 
 export function hasActiveControlChannel(cfg) {
   return selectActiveControlChannelSubs(cfg).length > 0;
-}
-
-function getGithubDelayMs(cfg) {
-  const raw = Number(cfg?.pollIntervalSec ?? 30);
-  const sec = Number.isFinite(raw) ? Math.max(10, Math.min(3600, raw)) : 30;
-  return sec * 1000;
-}
-
-function getChannelDelayMs(cfg) {
-  const raw = Number(cfg?.channelPollIntervalSec ?? 3);
-  const sec = Number.isFinite(raw) ? Math.max(3, Math.min(300, Math.round(raw))) : 3;
-  return sec * 1000;
-}
-
-function readMtimeMs(filePath) {
-  if (!filePath) return null;
-  try {
-    return fs.statSync(filePath).mtimeMs;
-  } catch {
-    return null;
-  }
 }
 
 export function createSidecarRunner({
@@ -121,6 +114,7 @@ export function createSidecarRunner({
   unrefTimers = false,
   stopGraceMs = 2000,
   controlHost = null,
+  onThinClientMode = null,
 } = {}) {
   const activeHostAdapter = hostAdapter || resolveActiveHostAdapter(process.env);
   const hasExplicitConfigPath = Boolean(String(configPath || '').trim());
@@ -132,6 +126,7 @@ export function createSidecarRunner({
       : '');
   let running = false;
   let stopping = false;
+  let thinClientTriggered = false;
   let githubTimer = null;
   let channelTimer = null;
   let configWatchTimer = null;
@@ -144,6 +139,11 @@ export function createSidecarRunner({
   let lastConfigMtimeMs = null;
   let currentChannelIntervalMs = 3000;
   let activeSocketManager = socketManager;
+  let configReadError = null;
+  let lastConfigErrorLogged = '';
+
+  const readEffectiveConfig = () =>
+    loadConfigFn === loadConfig ? loadConfig(effectiveConfigPath) : loadConfigFn();
 
   function clearPollingTimers() {
     if (githubTimer) { clearTimeout(githubTimer); githubTimer = null; }
@@ -152,15 +152,102 @@ export function createSidecarRunner({
     busyReleaseDrainQueued = false;
   }
 
+  function pauseForConfigReadError(source, err) {
+    const rawErr = String(err?.message || err || 'Unknown config error');
+    const errMsg = `Config read failed (${source}): ${rawErr}`;
+    configReadError = errMsg;
+    clearPollingTimers();
+    activeSocketManager?.stop?.();
+    if (lastConfigErrorLogged !== rawErr) {
+      lastConfigErrorLogged = rawErr;
+      console.error(`[sidecar] ${errMsg}`);
+    }
+    if (!stopping && running) {
+      recordConfigErrorHeartbeat(getDbFn(), process.pid, errMsg, Date.now());
+    }
+  }
+
+  function recoverFromConfigError(cfg) {
+    configReadError = null;
+    lastConfigErrorLogged = '';
+    lastConfigMtimeMs = readMtimeMs(effectiveConfigPath);
+    lastHeartbeatRefreshAt = Date.now();
+    refreshSidecarHeartbeatRecord(getDbFn(), process.pid, lastHeartbeatRefreshAt, {
+      clearError: true,
+    });
+    if (stopping || !running || epochFence.isFenced()) return;
+    try {
+      reconcileChannelServices(cfg);
+    } catch (reconcileErr) {
+      console.warn('[sidecar] channel reconcile failed during config recovery:', reconcileErr?.message || reconcileErr);
+    }
+    if (!githubTimer && !githubTickInFlight && !stopping && running && !epochFence.isFenced()) {
+      void runGithubTick();
+    }
+    if (typeof controlHost?.syncWithConfig === 'function') {
+      void controlHost.syncWithConfig().catch((syncErr) => {
+        console.error('[sidecar] control-host config sync failed:', syncErr?.message || syncErr);
+      });
+    }
+  }
+
+  function readRuntimeConfigOrPause(source = 'runtime') {
+    if (stopping || !running) return null;
+    try {
+      const cfg = readEffectiveConfig();
+      if (abortIfThinClient(cfg)) return null;
+      if (configReadError) {
+        recoverFromConfigError(cfg);
+      }
+      return cfg;
+    } catch (err) {
+      pauseForConfigReadError(source, err);
+      return null;
+    }
+  }
+
+  function readActiveGuardCfg(source, { checkFence = true } = {}) {
+    if (stopping || !running) return null;
+    if (checkFence && epochFence.isFenced()) return null;
+    return readRuntimeConfigOrPause(source);
+  }
+
+  function abortIfThinClient(cfg) {
+    if (!isThinClientConfig(cfg)) return false;
+    stopping = true;
+    running = false;
+    clearPollingTimers();
+    if (configWatchTimer) {
+      clearInterval(configWatchTimer);
+      configWatchTimer = null;
+    }
+    if (sleepWatchTimer) {
+      clearInterval(sleepWatchTimer);
+      sleepWatchTimer = null;
+    }
+    activeSocketManager?.stop?.();
+    pendingWatcher?.stop?.();
+    if (!thinClientTriggered) {
+      thinClientTriggered = true;
+      onThinClientMode?.();
+    }
+    return true;
+  }
+
   const epochFence = createEpochFence({
     getDbFn,
     onEnterFence: () => { clearPollingTimers(); activeSocketManager?.stop?.(); },
-    onRecoverCenter: () => { if (running && !stopping) { reconcileChannelServices(loadConfigFn()); void runGithubTick(); } },
+    onRecoverCenter: () => {
+      const cfg = readActiveGuardCfg('onRecoverCenter', { checkFence: false });
+      if (!cfg) return;
+      reconcileChannelServices(cfg);
+      void runGithubTick();
+    },
   });
   controlHost?.setOnFenceChanged?.(() => { epochFence.isFenced(); });
 
   function scheduleBusyReleaseDrain() {
-    if (stopping || !running || epochFence.isFenced()) return;
+    if (!readActiveGuardCfg('scheduleBusyReleaseDrain')) return;
     if (busyReleaseDrainPromise) {
       busyReleaseDrainQueued = true;
       return;
@@ -169,10 +256,9 @@ export function createSidecarRunner({
       .then(async () => {
         do {
           busyReleaseDrainQueued = false;
-          if (stopping || !running) break;
-          const db = getDbFn();
-          const cfg = loadConfigFn === loadConfig ? loadConfig(effectiveConfigPath) : loadConfigFn();
-          await drainChannelsFn(db, cfg, {
+          const cfg = readActiveGuardCfg('scheduleBusyReleaseDrain:loop');
+          if (!cfg) break;
+          await drainChannelsFn(getDbFn(), cfg, {
             nowMs: nowFn(),
             fetchFn,
             execFn,
@@ -181,7 +267,7 @@ export function createSidecarRunner({
             coordinator: activeDispatchCoordinator,
             awaitInboxDrain,
           });
-        } while (busyReleaseDrainQueued && !stopping && running && !epochFence.isFenced());
+        } while (busyReleaseDrainQueued && !stopping && running && !configReadError && !epochFence.isFenced());
       })
       .catch(() => {
         // ignore re-drain errors so coordinator and daemon remain healthy
@@ -196,11 +282,9 @@ export function createSidecarRunner({
     createChannelDispatchCoordinator({
       onBusyReleased: scheduleBusyReleaseDrain,
     });
-  const readEffectiveConfig = () =>
-    loadConfigFn === loadConfig ? loadConfig(effectiveConfigPath) : loadConfigFn();
   const pendingWatcher = createSidecarPendingRebindsWatcher({
     getDbFn,
-    loadConfigFn: readEffectiveConfig,
+    loadConfigFn: () => readRuntimeConfigOrPause('pendingRebindsWatch'),
     configPath: effectiveConfigPath,
     hostAdapter: activeHostAdapter,
     listLocalConversationsFn,
@@ -208,6 +292,8 @@ export function createSidecarRunner({
     fetchFn,
     controlHost,
     nowFn,
+    shouldAbortFn: () => stopping || !running || Boolean(configReadError) || epochFence.isFenced(),
+    onThinClientMode: (cfg) => abortIfThinClient(cfg),
     onControlSettled: () => scheduleBusyReleaseDrain(),
   });
   controlHost?.setOnRebindSettled?.((evt) => {
@@ -226,36 +312,17 @@ export function createSidecarRunner({
     if (stopping || !running) return;
     if (!force && nowMs - lastHeartbeatRefreshAt < 20_000) return;
     lastHeartbeatRefreshAt = nowMs;
-    try {
-      const db = getDbFn();
-      if (typeof db?.getKv !== 'function' || typeof db?.setKv !== 'function') return;
-      const prev = db.getKv('sidecar_heartbeat', null);
-      if (prev?.status === 'stopped') return;
-      db.setKv(
-        'sidecar_heartbeat',
-        {
-          ...(prev && typeof prev === 'object' ? prev : {}),
-          pid: process.pid,
-          running: true,
-          status: prev?.status || 'ok',
-          lastTickAt: Number(prev?.lastTickAt || 0),
-          lastError: String(prev?.lastError || ''),
-          updatedAt: nowMs,
-        },
-        nowMs
-      );
-    } catch {
-      // ignore heartbeat refresh failure
-    }
+    refreshSidecarHeartbeatRecord(getDbFn(), process.pid, nowMs);
   }
 
   function ensureSocketManager() {
     if (activeSocketManager) return activeSocketManager;
     const db = getDbFn();
+    const safeSocketLoadConfigFn = () => readRuntimeConfigOrPause('socketManager');
     if (typeof socketManagerFactory === 'function') {
       activeSocketManager = socketManagerFactory({
         db,
-        loadConfigFn,
+        loadConfigFn: safeSocketLoadConfigFn,
         secretsPath: effectiveSecretsPath,
         WebSocketCtor,
         fetchFn,
@@ -268,7 +335,7 @@ export function createSidecarRunner({
     } else if (SocketManagerClass) {
       activeSocketManager = new SocketManagerClass({
         db,
-        loadConfigFn,
+        loadConfigFn: safeSocketLoadConfigFn,
         secretsPath: effectiveSecretsPath,
         WebSocketCtor,
         fetchFn,
@@ -330,7 +397,9 @@ export function createSidecarRunner({
   }
 
   function reconcileChannelServices(cfg) {
-    if (stopping || !running || epochFence.isFenced()) return;
+    if (stopping || !running) return;
+    if (abortIfThinClient(cfg)) return;
+    if (epochFence.isFenced()) return;
 
     const active = hasActiveControlChannel(cfg);
     reconcileSocketManager(cfg);
@@ -375,10 +444,14 @@ export function createSidecarRunner({
     let nextDelayMs = currentChannelIntervalMs;
     let stillActive = false;
 
-    const work = (async () => {
+    let work = null;
+    work = (async () => {
       try {
+        await Promise.resolve();
+        if (stopping || !running || epochFence.isFenced()) return;
         const db = getDbFn();
-        const cfg = loadConfigFn();
+        const cfg = readActiveGuardCfg('runChannelTick');
+        if (!cfg) return;
         nextDelayMs = getChannelDelayMs(cfg);
         currentChannelIntervalMs = nextDelayMs;
 
@@ -402,12 +475,14 @@ export function createSidecarRunner({
           lastFactoryRefreshAt = nowMs;
           const options = { db, secretsPath: effectiveSecretsPath, bufferMs: 30 * 60 * 1000 };
           for (const teamId of listSlackFactoryRefreshTargets(options)) {
+            if (!readActiveGuardCfg('runChannelTick:tokenRefresh')) return;
             await ensureFreshConfigTokenFn({
               ...options,
               teamId,
               fetchFn,
             }).catch(() => {});
           }
+          if (!readActiveGuardCfg('runChannelTick:afterTokenRefresh')) return;
         }
 
         // Background Slack workspace user directory sync (powers @mention resolution)
@@ -421,12 +496,15 @@ export function createSidecarRunner({
           for (const acctId of activeSlackAcctIds) {
             const prevSync = lastUserSyncAt.get(acctId) || 0;
             if (nowMs - prevSync < Number(userSyncIntervalMs)) continue;
+            if (!readActiveGuardCfg('runChannelTick:beforeUserSync')) return;
             lastUserSyncAt.set(acctId, nowMs);
             const secret = getChannelSecretFn(acctId, effectiveSecretsPath);
             if (!secret?.botToken) continue;
             const users = await syncWorkspaceUsersFn(secret, { maxPages: 3, fetchFn }).catch(
               () => []
             );
+            const postSyncCfg = readActiveGuardCfg('runChannelTick:afterUserSync');
+            if (!postSyncCfg) return;
             if (Array.isArray(users) && users.length > 0) {
               try {
                 db.upsertChannelUsers(acctId, users, nowMs);
@@ -434,9 +512,7 @@ export function createSidecarRunner({
                 // ignore DB user cache failure
               }
             }
-            const initialCfg =
-              loadConfigFn === loadConfig ? loadConfig(effectiveConfigPath) : loadConfigFn();
-            const slackAcct = (initialCfg?.channelAccounts || []).find((a) => a.id === acctId);
+            const slackAcct = (postSyncCfg?.channelAccounts || []).find((a) => a.id === acctId);
             if (slackAcct && slackAcct.provider === 'slack') {
               const fromUsers = Array.isArray(users)
                 ? users.find((u) => u.id === slackAcct.accountId)?.avatar_url || ''
@@ -449,74 +525,46 @@ export function createSidecarRunner({
                   userId: slackAcct.accountId,
                   fetchFn,
                 }).catch(() => ''));
+              if (!readActiveGuardCfg('runChannelTick:afterBotAvatar')) return;
               if (botAvatarUrl && isAllowedSlackAvatarUrl(botAvatarUrl)) {
                 const canPersist =
                   typeof saveConfigFn === 'function' ||
                   loadConfigFn === loadConfig ||
                   hasExplicitConfigPath;
                 if (canPersist) {
-                  try {
-                    const lockCfgPath = effectiveConfigPath;
-                    await withConfigLock(
-                      () => {
-                        const freshCfg =
-                          loadConfigFn === loadConfig
-                            ? loadConfig(effectiveConfigPath)
-                            : loadConfigFn();
-                        const freshAcct = (freshCfg?.channelAccounts || []).find(
-                          (a) => a.id === acctId
-                        );
-                        if (
-                          !freshAcct ||
-                          freshAcct.provider !== 'slack' ||
-                          botAvatarUrl === freshAcct.avatarUrl
-                        ) {
-                          return;
-                        }
-                        const { config: nextCfg } = upsertChannelAccount(freshCfg, {
-                          ...freshAcct,
-                          avatarUrl: botAvatarUrl,
-                        });
-                        if (typeof saveConfigFn === 'function') {
-                          saveConfigFn(nextCfg);
-                        } else {
-                          saveConfig(nextCfg, effectiveConfigPath);
-                        }
-                      },
-                      { configPath: lockCfgPath }
-                    );
-                  } catch {
-                    // non-fatal config avatar save failure
-                  }
+                  await persistSlackBotAvatar({
+                    acctId,
+                    botAvatarUrl,
+                    configPath: effectiveConfigPath,
+                    readActiveCfgFn: () => readActiveGuardCfg('runChannelTick:avatarSaveLock'),
+                    saveConfigFn,
+                  });
                 }
+                if (!readActiveGuardCfg('runChannelTick:beforeAvatarFetch')) return;
                 await fetchSlackAvatarDataUrl(botAvatarUrl, { fetchFn }).catch(() => '');
               }
             }
           }
         }
 
+        const activeCfg = readActiveGuardCfg('runChannelTick:beforePoll');
+        if (!activeCfg) return;
+        nextDelayMs = getChannelDelayMs(activeCfg);
+        currentChannelIntervalMs = nextDelayMs;
+        if (!hasActiveControlChannel(activeCfg)) {
+          stillActive = false;
+          updatePollingRuntimeStatus(db, activeCfg, [], Date.now());
+          return;
+        }
+
         const pollStartSeq = catchUpSignalSeq;
-        const prePollCatchUpSnapshot = new Map();
-        for (const s of cfg?.subscriptions || []) {
-          if (!s?.id) continue;
-          prePollCatchUpSnapshot.set(s.id, {
-            needs: Boolean(mgr?.needsCatchUp?.(s.id)),
-            epoch: mgr?.getCatchUpEpoch?.(s.id) ?? 0,
-          });
-        }
+        const {
+          prePollCatchUpSnapshot,
+          pollingAccountSubCounts,
+          activeSubById,
+        } = buildChannelPollContext(activeCfg, mgr);
 
-        const accountMap = new Map((cfg?.channelAccounts || []).map((a) => [a.id, a]));
-        const pollingAccountSubCounts = new Map();
-        const activeControlSubs = selectActiveControlChannelSubs(cfg);
-        const activeSubById = new Map(activeControlSubs.map((s) => [s.id, s]));
-        for (const sub of activeControlSubs) {
-          const acctId = sub.humanChannel.accountId;
-          const acct = accountMap.get(acctId);
-          if (acct?.transportMode === 'socket') continue;
-          pollingAccountSubCounts.set(acctId, (pollingAccountSubCounts.get(acctId) || 0) + 1);
-        }
-
-        const results = await pollChannelsFn(db, cfg, {
+        const results = await pollChannelsFn(db, activeCfg, {
           nowMs,
           fetchFn,
           execFn,
@@ -568,58 +616,25 @@ export function createSidecarRunner({
             accountRateLimitUntil.delete(acctId);
           }
         }
-        updatePollingRuntimeStatus(db, cfg, results, nowMs);
+        const postPollCfg = readActiveGuardCfg('runChannelTick:afterPoll', { checkFence: false });
+        if (!postPollCfg) return;
+        updatePollingRuntimeStatus(db, postPollCfg, results, nowMs);
         refreshSidecarHeartbeat(Date.now());
       } catch (err) {
-        const errMsg = String(err?.message || err || 'Unknown channel tick error').trim();
-        try {
-          const errDb = getDbFn();
-          const errNow = Date.now();
-          if (typeof errDb?.getKv === 'function' && typeof errDb?.setKv === 'function') {
-            const prevHb = errDb.getKv('sidecar_heartbeat', {});
-            errDb.setKv(
-              'sidecar_heartbeat',
-              {
-                ...(prevHb && typeof prevHb === 'object' ? prevHb : {}),
-                pid: process.pid,
-                running: true,
-                status: 'degraded',
-                lastChannelError: errMsg,
-                lastError: errMsg,
-                updatedAt: errNow,
-              },
-              errNow
-            );
-            const curRuntime = errDb.getKv('channel_runtime_status', {}) || {};
-            const nextRuntime = { ...curRuntime };
-            let runtimeChanged = false;
-            for (const [acctId, entry] of Object.entries(curRuntime)) {
-              if (entry?.transportMode === 'polling') {
-                nextRuntime[acctId] = {
-                  ...entry,
-                  status: 'error',
-                  lastError: errMsg,
-                  updatedAt: errNow,
-                };
-                runtimeChanged = true;
-              }
-            }
-            if (runtimeChanged) {
-              errDb.setKv('channel_runtime_status', nextRuntime, errNow);
-            }
-          }
-        } catch {
-          // ignore DB logging error during channel tick recovery
-        }
-        // keep non-overlapping channel polling loop alive across transient errors
-        try {
-          stillActive = hasActiveControlChannel(loadConfigFn());
-        } catch {
+        if (!stopping && running && !configReadError) {
+          const errMsg = String(err?.message || err || 'Unknown channel tick error').trim();
+          recordChannelTickErrorHeartbeat(getDbFn(), process.pid, errMsg, Date.now());
+          // keep non-overlapping channel polling loop alive across transient errors
+          const latestCfg = readRuntimeConfigOrPause('runChannelTick:catch');
+          stillActive = Boolean(latestCfg) && hasActiveControlChannel(latestCfg);
+        } else {
           stillActive = false;
         }
       } finally {
-        channelTickInFlight = null;
-        if (!stopping && running && stillActive && !epochFence.isFenced()) {
+        if (channelTickInFlight === work) {
+          channelTickInFlight = null;
+        }
+        if (!stopping && running && stillActive && !configReadError && !epochFence.isFenced()) {
           if (channelTickQueued) {
             channelTickQueued = false;
             scheduleChannelTick(0);
@@ -638,7 +653,7 @@ export function createSidecarRunner({
 
   function triggerChannelPollNow() {
     catchUpSignalSeq++;
-    if (stopping || !running || epochFence.isFenced()) return Promise.resolve();
+    if (!readActiveGuardCfg('triggerChannelPollNow')) return Promise.resolve();
     if (channelTickInFlight) {
       channelTickQueued = true;
       return channelTickInFlight;
@@ -660,10 +675,14 @@ export function createSidecarRunner({
     }
 
     let nextDelayMs = 30_000;
-    const work = (async () => {
-      const db = getDbFn();
+    let work = null;
+    work = (async () => {
       try {
-        const cfg = loadConfigFn();
+        await Promise.resolve();
+        if (stopping || !running || epochFence.isFenced()) return;
+        const db = getDbFn();
+        const cfg = readActiveGuardCfg('runGithubTick');
+        if (!cfg) return;
         nextDelayMs = getGithubDelayMs(cfg);
         await refreshHostDeliveries(db, activeHostAdapter, nowFn()).catch(() => {});
         const {
@@ -677,14 +696,14 @@ export function createSidecarRunner({
           fetchFn,
         });
         const tickNowMs = nowFn();
-        if (epochFence.isFenced()) return;
+        if (!readActiveGuardCfg('runGithubTick:beforePromote')) return;
         await pendingWatcher.promoteWithSnapshot({
           nowMs: tickNowMs,
           livenessAvailable,
           localConversations: conversationsSnapshot || [],
         });
-        if (epochFence.isFenced()) return;
-        const activeCfg = readEffectiveConfig();
+        const activeCfg = readActiveGuardCfg('runGithubTick:beforeTick');
+        if (!activeCfg) return;
         nextDelayMs = getGithubDelayMs(activeCfg);
         await runTickFn(db, activeCfg, {
           includeChannels: false,
@@ -699,41 +718,38 @@ export function createSidecarRunner({
           configPath: effectiveConfigPath,
           ...(livenessGraceMs !== undefined ? { livenessGraceMs } : {}),
         });
-        for (const repoCfg of cfg?.repos || []) {
-          if (repoCfg?.enabled === false || epochFence.isFenced()) continue;
+        const postTickCfg = readActiveGuardCfg('runGithubTick:afterTick', { checkFence: false });
+        if (!postTickCfg) return;
+        for (const repoCfg of postTickCfg?.repos || []) {
+          if (repoCfg?.enabled === false || stopping || !running || epochFence.isFenced()) continue;
           await checkFactoryConfigDrift(db, repoCfg, {
             nowMs: tickNowMs,
             ...(execFn ? { execFn } : {}),
           }).catch(() => {});
+          if (!readActiveGuardCfg('runGithubTick:driftLoop', { checkFence: false })) return;
         }
+        const finalCfg = readActiveGuardCfg('runGithubTick:afterDrift', { checkFence: false });
+        if (!finalCfg) return;
         lastHeartbeatRefreshAt = Date.now();
-        reconcileChannelServices(loadConfigFn());
+        reconcileChannelServices(finalCfg);
         if (!stopping && running && typeof controlHost?.syncWithConfig === 'function') {
           await controlHost.syncWithConfig().catch((syncErr) => {
             console.error('[sidecar] control-host sync failed:', syncErr?.message || syncErr);
           });
         }
       } catch (err) {
-        try {
-          const nowMs = Date.now();
-          db.setKv(
-            'sidecar_heartbeat',
-            {
-              pid: process.pid,
-              running: true,
-              status: 'error',
-              lastTickAt: nowMs,
-              lastError: String(err?.message || err || 'Unknown daemon error'),
-              updatedAt: nowMs,
-            },
-            nowMs
-          );
-        } catch {
-          // ignore logging error
+        if (!stopping && running && !configReadError) {
+          recordGithubTickErrorHeartbeat(getDbFn(), process.pid, err, Date.now());
         }
       } finally {
-        githubTickInFlight = null;
-        if (!stopping && running && !epochFence.isFenced()) {
+        if (githubTickInFlight === work) {
+          githubTickInFlight = null;
+        }
+        if (!stopping && running && !configReadError && !epochFence.isFenced()) {
+          if (githubTimer) {
+            clearTimeout(githubTimer);
+            githubTimer = null;
+          }
           githubTimer = setTimeout(() => {
             githubTimer = null;
             void runGithubTick();
@@ -748,25 +764,32 @@ export function createSidecarRunner({
   }
 
   function checkConfigChange() {
-    if (stopping || !running || epochFence.isFenced()) return;
+    if (stopping || !running) return;
+    const hadConfigError = Boolean(configReadError);
+    const cfg = readRuntimeConfigOrPause('checkConfigChange');
+    if (!cfg) return;
+    if (epochFence.isFenced()) return;
     const mtimeMs = readMtimeMs(effectiveConfigPath);
-    if (mtimeMs !== lastConfigMtimeMs) {
+    if (!hadConfigError && mtimeMs !== lastConfigMtimeMs) {
       lastConfigMtimeMs = mtimeMs;
       try {
-        reconcileChannelServices(loadConfigFn());
+        reconcileChannelServices(cfg);
       } catch {
         // ignore config reload errors during watch
       }
     }
-    if (typeof controlHost?.syncWithConfig === 'function') {
+    if (!hadConfigError && typeof controlHost?.syncWithConfig === 'function') {
       void controlHost.syncWithConfig().catch((syncErr) => {
         console.error('[sidecar] control-host config sync failed:', syncErr?.message || syncErr);
       });
     }
-    void pendingWatcher.checkWatchTick();
+    void pendingWatcher.checkWatchTick().catch(() => {});
   }
 
   function checkSleepDrift() {
+    if (stopping || !running) return false;
+    const cfg = readRuntimeConfigOrPause('checkSleepDrift');
+    if (!cfg) return false;
     const currentMs = nowFn();
     const elapsedMs = currentMs - lastSleepWatchAt;
     lastSleepWatchAt = currentMs;
@@ -777,7 +800,7 @@ export function createSidecarRunner({
     const fenced = epochFence.isFenced();
     if (elapsedMs > thresholdMs && !fenced) {
       try {
-        if (hasActiveControlChannel(loadConfigFn())) {
+        if (hasActiveControlChannel(cfg)) {
           activeSocketManager?.forceReconnectAll?.('sleep_wake_detected');
           void triggerChannelPollNow();
         }
@@ -793,6 +816,11 @@ export function createSidecarRunner({
     if (running) return;
     stopping = false;
     running = true;
+    thinClientTriggered = false;
+    configReadError = null;
+    lastConfigErrorLogged = '';
+    const initialCfg = readEffectiveConfig();
+    if (abortIfThinClient(initialCfg)) return;
     if (controlHost) {
       getDbFn()?.setDispatchQueuedListener?.((evt) => {
         if (epochFence.isFenced()) return;
@@ -805,7 +833,6 @@ export function createSidecarRunner({
     pendingWatcher.init();
     ensureSocketManager();
 
-    const initialCfg = loadConfigFn();
     if (!epochFence.isFenced()) {
       reconcileChannelServices(initialCfg);
       void runGithubTick();
@@ -840,6 +867,7 @@ export function createSidecarRunner({
     }
 
     activeSocketManager?.stop?.();
+    pendingWatcher?.stop?.();
 
     const pending = [
       githubTickInFlight,
@@ -851,58 +879,14 @@ export function createSidecarRunner({
       await Promise.allSettled(pending);
     }
 
-    if (activeDispatchCoordinator.activeCount() > 0) {
-      const effectiveGraceMs = Math.max(
-        0,
-        Number(stopGraceOverride !== undefined ? stopGraceOverride : stopGraceMs) || 0
-      );
-      if (effectiveGraceMs > 0) {
-        let graceTimer = null;
-        const gracePromise = new Promise((resolve) => {
-          graceTimer = setTimeout(resolve, effectiveGraceMs);
-        });
-        try {
-          await Promise.race([activeDispatchCoordinator.waitForIdle(), gracePromise]);
-        } finally {
-          if (graceTimer) clearTimeout(graceTimer);
-        }
-      }
-    }
-
-    try {
-      const db = getDbFn();
-      const releaseNowMs = Date.now();
-      const activeIds = activeDispatchCoordinator.activeItemIds?.() || [];
-      const activeEventKeys = activeIds
-        .map((id) => db.getChannelInboxById?.(id)?.event_key)
-        .filter(Boolean);
-      activeDispatchCoordinator.releaseAll(db, releaseNowMs);
-      if (activeEventKeys.length > 0 && typeof db.releaseClaimedDispatches === 'function') {
-        db.releaseClaimedDispatches(activeEventKeys, releaseNowMs);
-      }
-    } catch {
-      // ignore claim release cleanup errors during shutdown
-    }
+    const effectiveGraceMs = Math.max(
+      0,
+      Number(stopGraceOverride !== undefined ? stopGraceOverride : stopGraceMs) || 0
+    );
+    await drainAndReleaseCoordinator(activeDispatchCoordinator, getDbFn, effectiveGraceMs);
 
     if (writeStoppedHeartbeat) {
-      try {
-        const db = getDbFn();
-        const nowMs = Date.now();
-        const prev = db.getKv('sidecar_heartbeat', {});
-        db.setKv(
-          'sidecar_heartbeat',
-          {
-            ...prev,
-            running: false,
-            status: 'stopped',
-            stoppedReason,
-            updatedAt: nowMs,
-          },
-          nowMs
-        );
-      } catch {
-        // ignore shutdown cleanup errors
-      }
+      writeStoppedSidecarHeartbeat(getDbFn(), stoppedReason, Date.now());
     }
 
     try {
@@ -928,7 +912,10 @@ export function createSidecarRunner({
     getDispatchCoordinator: () => activeDispatchCoordinator,
     triggerChannelPollNow,
     checkSleepDriftNow: checkSleepDrift,
-    reconcileNow: (cfg = null) => reconcileChannelServices(cfg || loadConfigFn()),
+    reconcileNow: (cfg = null) => {
+      const effectiveCfg = cfg || readRuntimeConfigOrPause('reconcileNow');
+      if (effectiveCfg) reconcileChannelServices(effectiveCfg);
+    },
   };
 }
 
@@ -947,6 +934,11 @@ export function startDaemonProcess({
 } = {}) {
   const activeHost = resolveHostFn(env);
   const dataDir = getDataDirFn();
+  const bootCfg = typeof loadConfigFn === 'function' ? loadConfigFn() : loadConfigAtDataDir(dataDir);
+  if (shouldBlockSidecarStart(bootCfg)) {
+    processObj.exit(0);
+    return { started: false, reason: 'thin_client_mode', code: 'THIN_CLIENT_MODE' };
+  }
   const daemonLock =
     acquireLockFn === acquireSidecarLock
       ? acquireSidecarLock(getSidecarLockPath(dataDir), { mode: 'host-managed' })
@@ -982,35 +974,28 @@ export function startDaemonProcess({
       mode: 'host-managed',
       pid: processObj.pid,
     });
-    const runner = createRunnerFn({ hostAdapter: activeHost, controlHost });
-
-    async function shutdown(signal) {
+    let runner = null;
+    const shutdown = createSingleFlightShutdown(async (signal) => {
       await controlHost.stop();
-      await runner.stop({
+      await runner?.stop({
         closeDb: true,
         writeStoppedHeartbeat: true,
         stoppedReason: signal,
       });
       releaseLockFn(daemonLock);
       processObj.exit(0);
-    }
+    });
+    runner = createRunnerFn({
+      hostAdapter: activeHost,
+      controlHost,
+      ...(typeof loadConfigFn === 'function' ? { loadConfigFn } : {}),
+      onThinClientMode: () => void shutdown('thin_client_mode'),
+    });
 
     processObj.on('SIGINT', () => void shutdown('SIGINT'));
     processObj.on('SIGTERM', () => void shutdown('SIGTERM'));
 
-    const bootDb = getDbFn();
-    bootDb.setKv(
-      'sidecar_heartbeat',
-      {
-        pid: processObj.pid,
-        running: true,
-        status: 'starting',
-        lastTickAt: 0,
-        lastError: '',
-        updatedAt: Date.now(),
-      },
-      Date.now()
-    );
+    writeStartingSidecarHeartbeat(getDbFn(), processObj.pid, Date.now());
 
     runner.start();
     void controlHost.start().catch((err) => {
