@@ -14,7 +14,8 @@ import { collectBoundRolesForNode } from '../../shared/cluster/peer-revoke.mjs';
 import { NODE_ID_RE } from '../../shared/cluster/target-binding.mjs';
 import { applyGlobalConfigPatch, loadConfig, saveConfig, withConfigLock } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
-import { isProcessAlive, readSidecarLockMetadata, stopManagedSidecarWithWait } from '../../shared/hosts/sidecar-launcher.mjs';
+import { isProcessAlive, readSidecarLockMetadata, stopManagedSidecarWithWait, waitForManagedSidecarStopped } from '../../shared/hosts/sidecar-launcher.mjs';
+import { canonicalizePath, inspectManagedSidecarProcess } from '../../shared/hosts/sidecar-process-inspect.mjs';
 import { getSidecarHealth } from '../../shared/operations.mjs';
 import { getPendingRebindsMap, promoteReadyPendingRebinds } from '../../shared/operations/pending-rebinds.mjs';
 import { getConfigPath, getDataDir } from '../../shared/paths.mjs';
@@ -138,7 +139,36 @@ async function runChunkedScopesCheck({ url, centerPubKeyFp, centerNodeId, identi
   return { ok: true, missingScopeKeys };
 }
 
-export function registerControlActions(registerUiAction, { hostAdapter, startManagedSidecar, stateRuntime, detachThinClient, listInterfacesFn }) {
+function inspectVerifiedHostManagedInstance(dataDir) {
+  const resolvedDataDir = path.resolve(dataDir);
+  const canonicalTarget = canonicalizePath(resolvedDataDir);
+  const lockMeta = readSidecarLockMetadata(path.join(resolvedDataDir, 'sidecar.lock'));
+  const pid = Number(lockMeta?.pid);
+  if (!lockMeta || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) return null;
+  if (lockMeta.mode === 'standalone-control') return null;
+  if (typeof lockMeta.dataDir !== 'string' || !lockMeta.dataDir.trim()) return null;
+  if (canonicalizePath(lockMeta.dataDir) !== canonicalTarget) return null;
+  const startedAt = Number(lockMeta.startedAt);
+  if (!Number.isFinite(startedAt) || startedAt <= 0) return null;
+  if (!isProcessAlive(pid)) return null;
+  const proc = inspectManagedSidecarProcess(pid, { dataDir: resolvedDataDir });
+  if (!proc?.verified) return null;
+  if (Number.isFinite(proc.startedAtMs) && proc.startedAtMs > 0) {
+    if (proc.startedAtMs > startedAt + 2000 || startedAt - proc.startedAtMs > 15_000) return null;
+  }
+  return { pid, startedAt, dataDir: resolvedDataDir };
+}
+
+function isReplacedLiveLock(lockMeta, expected) {
+  if (!lockMeta?.pid || !isProcessAlive(lockMeta.pid)) return false;
+  return (
+    lockMeta.mode === 'standalone-control' ||
+    Number(lockMeta.pid) !== expected.pid ||
+    Number(lockMeta.startedAt) !== expected.startedAt
+  );
+}
+
+export function registerControlActions(registerUiAction, { hostAdapter, startManagedSidecar, stateRuntime, detachThinClient, ensureStandaloneLifecycleActive, listInterfacesFn }) {
   registerUiAction(
     'ui_control_server_toggle',
     { title: 'UI Toggle Control Server', description: 'Enable or disable the local proto: 1 Control HTTPS server.', inputSchema: { enabled: z.boolean(), scope: z.enum(['local', 'lan']).optional(), host: z.string().optional(), port: z.union([z.number(), z.string()]).optional(), displayName: z.string().optional() }, _meta: APP_ONLY_META },
@@ -197,7 +227,10 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
         return saveConfig(applyGlobalConfigPatch(cfg, patch, { nowMs: toggleStartedAt }));
       });
 
-      if (wasThinClient) await detachThinClient?.();
+      if (wasThinClient) {
+        await detachThinClient?.();
+        ensureStandaloneLifecycleActive?.();
+      }
       const reply = async (payload) => jsonToolResponse({ ...payload, configSaved: true, state: await stateRuntime.buildStateForCall(db, saved, extra) });
 
       const lockMeta = readSidecarLockMetadata(path.join(dataDir, 'sidecar.lock'));
@@ -413,8 +446,10 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
       }
 
       let localDispatchDisabled = false;
+      let prePairInstance = null;
       const saved = await withConfigLock(async () => {
         const latest = loadConfig();
+        prePairInstance = inspectVerifiedHostManagedInstance(dataDir);
         localDispatchDisabled = latest.dispatchEnabled === true;
         const patch = {
           dispatchEnabled: false,
@@ -440,6 +475,21 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
       } catch (err) {
         console.warn('[control] failed stopping local host-managed Sidecar after pairing:', err?.message || err);
         stopRes = { attempted: true, stopped: false, reason: String(err?.code || 'stop_failed') };
+      }
+      if (prePairInstance && !stopRes?.stopped && stopRes?.reason !== 'mode_skipped') {
+        const curLock = readSidecarLockMetadata(path.join(dataDir, 'sidecar.lock'));
+        if (!isReplacedLiveLock(curLock, prePairInstance)) {
+          const exited = await waitForManagedSidecarStopped({ dataDir, pid: prePairInstance.pid, timeoutMs: 300 });
+          const postLock = readSidecarLockMetadata(path.join(dataDir, 'sidecar.lock'));
+          if (exited && !isReplacedLiveLock(postLock, prePairInstance)) {
+            stopRes = {
+              attempted: Boolean(stopRes?.attempted),
+              stopped: true,
+              reason: 'already_exited',
+              pid: prePairInstance.pid,
+            };
+          }
+        }
       }
       const localSidecarStop = {
         attempted: Boolean(stopRes?.attempted),

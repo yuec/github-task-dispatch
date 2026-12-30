@@ -12,13 +12,15 @@ import { createManagedSidecarLifecycle } from '../src/server/sidecar-lifecycle.m
 import { createStateRuntime } from '../src/server/state.mjs';
 import { handleThinClientSelfRevoke } from '../src/server/thin-client-self-revoke.mjs';
 import { loadOrCreateNodeIdentity } from '../src/shared/cluster/identity.mjs';
-import { loadConfig, saveConfig } from '../src/shared/config.mjs';
+import { loadConfig, saveConfig, withConfigLock } from '../src/shared/config.mjs';
 import { DispatchDb, closeSharedDb, getSharedDb } from '../src/shared/db.mjs';
 import { getHostAdapter } from '../src/shared/hosts/index.mjs';
 import {
   acquireManagedSidecarLock,
   releaseManagedSidecarLock,
+  setSidecarLifecyclePaused,
   setSidecarPaused,
+  sidecarLifecyclePaused,
   sidecarPaused,
   stopManagedSidecarWithWait,
 } from '../src/shared/hosts/sidecar-launcher.mjs';
@@ -1029,4 +1031,399 @@ test('AC-Bnd-1 & Gates: pair_accept -> self_revoke -> re-enable dispatchEnabled=
     const content = fs.readFileSync(path.join(WORKTREE_ROOT, rel), 'utf8');
     assert.equal(content.includes(MIDDLE_DOT), false, `${rel} must not contain U+00B7`);
   }
+});
+
+test('Judge-1 (AC-Neg-3): concurrent ui_save_config under withConfigLock switching to Center rejects without writing pairing fields or touching Sidecar', async (t) => {
+  const center = await createCenterServer(t, { repos: [] });
+  const dataDir = makeTmpDir(t, 'gtd-s3-j1-conc-');
+  const cfgPath = path.join(dataDir, 'config.json');
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: false,
+      controlServer: { enabled: false },
+      repos: [],
+      subscriptions: [],
+    },
+    cfgPath
+  );
+
+  const mcp = startMcpStdioClient(t, {
+    dataDir,
+    hostId: 'codex',
+    extraEnv: { GTD_NO_SIDECAR_AUTOSTART: '0' },
+  });
+  await mcp.init();
+  const voucher = await center.createPairingCode();
+  const pairRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_control_pair_accept', params: { pairingCode: voucher.pairingCode } },
+    })
+  );
+  assert.equal(pairRes.body?.ok, true, pairRes.text);
+  await waitFor(
+    () =>
+      mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }).then((r) => {
+        return parseToolPayload(r).body?.connectionState === 'online';
+      }),
+    { timeoutMs: 8000, message: 'Thin Client MCP must come online' }
+  );
+
+  // Hold withConfigLock while issuing ui_save_config with controlClient pairing fields; switch to Center inside lock.
+  let rpcPromise = null;
+  await withConfigLock(
+    async () => {
+      rpcPromise = mcp.rpc('tools/call', {
+        name: 'ui_action',
+        arguments: {
+          action: 'ui_save_config',
+          params: {
+            controlClient: {
+              manualUrl: 'https://127.0.0.1:49999',
+              expectedPubKeyFp: 'd'.repeat(64),
+            },
+          },
+        },
+      });
+      await sleep(120);
+      saveConfig(
+        {
+          ...loadConfig(cfgPath),
+          controlServer: { enabled: true, host: '127.0.0.1', port: 0, displayName: 'Center Concurrent' },
+          controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '' },
+        },
+        cfgPath
+      );
+    },
+    { configPath: cfgPath, timeoutMs: 8000 }
+  );
+
+  const concRes = parseToolPayload(await rpcPromise);
+  assert.equal(concRes.raw?.isError, true, `Expected isError=true on concurrent Center conflict: ${concRes.text}`);
+  assert.match(concRes.text, /controlServer\.enabled|ui_control_pair_accept/i);
+
+  const afterConc = loadConfig(cfgPath);
+  assert.equal(afterConc.controlServer?.enabled, true, 'Center mode must remain enabled');
+  assert.equal(afterConc.controlClient?.manualUrl, '', 'rejected concurrent save must not write manualUrl');
+  assert.equal(afterConc.controlClient?.expectedPubKeyFp, '', 'rejected concurrent save must not write expectedPubKeyFp');
+  assert.equal(fs.existsSync(path.join(dataDir, 'sidecar.lock')), false, 'rejected concurrent save must not start Sidecar');
+
+  // Non-concurrent control after Center switch behaves identically.
+  const seqRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_save_config',
+        params: {
+          controlClient: {
+            manualUrl: 'https://127.0.0.1:49998',
+            expectedPubKeyFp: 'e'.repeat(64),
+          },
+        },
+      },
+    })
+  );
+  assert.equal(seqRes.raw?.isError, true, `Expected isError=true on sequential Center conflict: ${seqRes.text}`);
+  const afterSeq = loadConfig(cfgPath);
+  assert.equal(afterSeq.controlServer?.enabled, true);
+  assert.equal(afterSeq.controlClient?.manualUrl, '');
+  assert.equal(afterSeq.controlClient?.expectedPubKeyFp, '');
+  await mcp.close();
+});
+
+test('Judge-2 (AC-Neg-4): online Thin Client MCP rejects ui_check_health({ startSidecar: true }) while keeping normal health checks ok', async (t) => {
+  const center = await createCenterServer(t, { repos: [] });
+  const dataDir = makeTmpDir(t, 'gtd-s3-j2-health-');
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: false,
+      controlServer: { enabled: false },
+      repos: [],
+      subscriptions: [],
+    },
+    path.join(dataDir, 'config.json')
+  );
+
+  const mcp = startMcpStdioClient(t, {
+    dataDir,
+    hostId: 'codex',
+    extraEnv: { GTD_NO_SIDECAR_AUTOSTART: '0' },
+  });
+  await mcp.init();
+  const voucher = await center.createPairingCode();
+  const pairRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_control_pair_accept', params: { pairingCode: voucher.pairingCode } },
+    })
+  );
+  assert.equal(pairRes.body?.ok, true, pairRes.text);
+  setSidecarPaused(dataDir, true);
+  await waitFor(
+    () =>
+      mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }).then((r) => {
+        return parseToolPayload(r).body?.connectionState === 'online';
+      }),
+    { timeoutMs: 8000, message: 'Thin Client MCP must come online for ui_check_health tests' }
+  );
+
+  // Positive control 1: empty params
+  const healthEmpty = parseToolPayload(
+    await mcp.rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_check_health', params: {} } })
+  );
+  assert.notEqual(healthEmpty.raw?.isError, true, healthEmpty.text);
+  assert.equal(healthEmpty.body?.ok, true);
+  assert.equal(healthEmpty.body?.connectionState, 'online');
+
+  // Positive control 2: startSidecar: false
+  const healthFalse = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_check_health', params: { startSidecar: false } },
+    })
+  );
+  assert.notEqual(healthFalse.raw?.isError, true, healthFalse.text);
+  assert.equal(healthFalse.body?.ok, true);
+  assert.equal(healthFalse.body?.connectionState, 'online');
+
+  // Negative: startSidecar: true must fail with isError=true without clearing sidecar.paused or starting Sidecar
+  const healthStart = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_check_health', params: { startSidecar: true } },
+    })
+  );
+  assert.equal(healthStart.raw?.isError, true, `online ui_check_health({ startSidecar: true }) must reject: ${healthStart.text}`);
+  assert.match(healthStart.text, /Thin Client|禁止启动/);
+  assert.equal(sidecarPaused(dataDir), true, 'rejected startSidecar must preserve sidecar.paused');
+  assert.equal(fs.existsSync(path.join(dataDir, 'sidecar.lock')), false, 'rejected startSidecar must not start Sidecar');
+  await mcp.close();
+});
+
+test('Judge-3 (AC-Bnd-1): pair -> close last MCP -> restart as Thin Client -> self-revoke -> enable dispatch auto-recovers standalone Sidecar, preserves manual pause & multi-window', async (t) => {
+  const center = await createCenterServer(t, { repos: [] });
+  const dataDir = makeTmpDir(t, 'gtd-s3-j3-restart-');
+  const cfgPath = path.join(dataDir, 'config.json');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
+    cfgPath
+  );
+
+  // 1. Start standalone MCP #1 and wait for real host-managed Sidecar PID #1 + heartbeat.
+  const mcp1 = startMcpStdioClient(t, {
+    dataDir,
+    hostId: 'codex',
+    extraEnv: { GTD_NO_SIDECAR_AUTOSTART: '0' },
+  });
+  await mcp1.init();
+  const lockPath = path.join(dataDir, 'sidecar.lock');
+  const pid1 = await waitFor(
+    () => {
+      if (!fs.existsSync(lockPath)) return 0;
+      const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      const hb = readHeartbeat(dataDir);
+      return Number(meta?.pid) > 0 && isPidAlive(meta.pid) && hb?.running === true && Number(hb?.lastTickAt || 0) > 0
+        ? Number(meta.pid)
+        : 0;
+    },
+    { timeoutMs: 8000, message: 'standalone MCP #1 did not start initial Sidecar' }
+  );
+
+  // 2. Pair via MCP #1 stdio -> old Sidecar exits.
+  const voucher1 = await center.createPairingCode();
+  const pairRes = parseToolPayload(
+    await mcp1.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_control_pair_accept', params: { pairingCode: voucher1.pairingCode } },
+    })
+  );
+  assert.equal(pairRes.body?.ok, true, pairRes.text);
+  assert.equal(pairRes.body?.localSidecarStop?.stopped, true);
+  assert.equal(isPidAlive(pid1), false);
+  assert.equal(sidecarPaused(dataDir), false);
+
+  // 3. Close last MCP #1 -> sidecar.lifecycle.paused is written.
+  await mcp1.close();
+  assert.equal(sidecarLifecyclePaused(dataDir), true, 'closing last MCP must set sidecar.lifecycle.paused');
+
+  // 4. Restart MCP #2 in Thin Client mode on the same dataDir -> self-revoke -> enable dispatchEnabled=true.
+  const mcp2 = startMcpStdioClient(t, {
+    dataDir,
+    hostId: 'codex',
+    extraEnv: { GTD_NO_SIDECAR_AUTOSTART: '0' },
+  });
+  await mcp2.init();
+  assert.equal(sidecarLifecyclePaused(dataDir), true, 'Thin Client boot keeps sidecar.lifecycle.paused until standalone return');
+
+  const revokeRes = parseToolPayload(
+    await mcp2.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_control_self_revoke', params: {} },
+    })
+  );
+  assert.equal(revokeRes.body?.ok, true, revokeRes.text);
+  assert.equal(loadConfig(cfgPath).controlClient?.manualUrl, '');
+  assert.equal(sidecarLifecyclePaused(dataDir), false, 'self-revoke must clear stale sidecar.lifecycle.paused');
+  assert.equal(sidecarPaused(dataDir), false);
+
+  const enableRes = parseToolPayload(
+    await mcp2.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_save_config', params: { dispatchEnabled: true } },
+    })
+  );
+  assert.notEqual(enableRes.raw?.isError, true, enableRes.text);
+  assert.equal(loadConfig(cfgPath).dispatchEnabled, true);
+
+  // Verify standalone Sidecar recovers automatically via MCP lifecycle (no manual startManagedSidecar call).
+  const pid2 = await waitFor(
+    () => {
+      if (!fs.existsSync(lockPath)) return 0;
+      const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      const hb = readHeartbeat(dataDir);
+      return Number(meta?.pid) > 0 &&
+        Number(meta.pid) !== pid1 &&
+        isPidAlive(meta.pid) &&
+        hb?.running === true &&
+        Number(hb?.pid) === Number(meta.pid) &&
+        Number(hb?.lastTickAt || 0) > 0
+        ? Number(meta.pid)
+        : 0;
+    },
+    { timeoutMs: 8000, message: 'standalone Sidecar must recover automatically via stdio after Thin Client restart + self-revoke' }
+  );
+
+  // Multi-window check: pair again, close MCP #2, start two Thin Client MCPs (#3 & #4),
+  // #3 returns to standalone and starts pid3, #4 observes standalone state; closing #3 keeps pid3 alive; closing #4 stops pid3.
+  const voucher2 = await center.createPairingCode();
+  const pair2Res = parseToolPayload(
+    await mcp2.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_control_pair_accept', params: { pairingCode: voucher2.pairingCode } },
+    })
+  );
+  assert.equal(pair2Res.body?.ok, true, pair2Res.text);
+  assert.equal(isPidAlive(pid2), false);
+  await mcp2.close();
+  assert.equal(sidecarLifecyclePaused(dataDir), true);
+
+  const mcp3 = startMcpStdioClient(t, { dataDir, hostId: 'codex', extraEnv: { GTD_NO_SIDECAR_AUTOSTART: '0' } });
+  const mcp4 = startMcpStdioClient(t, { dataDir, hostId: 'codex', extraEnv: { GTD_NO_SIDECAR_AUTOSTART: '0' } });
+  await mcp3.init();
+  await mcp4.init();
+
+  const rev3 = parseToolPayload(await mcp3.rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } }));
+  assert.equal(rev3.body?.ok, true, rev3.text);
+  // Window #4 observes standalone state and joins owner set.
+  const state4 = parseToolPayload(await mcp4.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+  assert.notEqual(state4.body?.controlMode, 'thin-client');
+  assert.equal(state4.body?.config?.controlClient?.manualUrl, '');
+  await mcp3.rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_save_config', params: { dispatchEnabled: true } } });
+
+  const pid3 = await waitFor(
+    () => {
+      if (!fs.existsSync(lockPath)) return 0;
+      const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      return Number(meta?.pid) > 0 && isPidAlive(meta.pid) ? Number(meta.pid) : 0;
+    },
+    { timeoutMs: 8000, message: 'multi-window standalone Sidecar did not start' }
+  );
+
+  await mcp3.close();
+  await sleep(300);
+  assert.equal(isPidAlive(pid3), true, 'closing one owner while #4 remains open must keep Sidecar alive');
+  assert.equal(sidecarLifecyclePaused(dataDir), false, 'non-last owner exit must not set sidecar.lifecycle.paused');
+
+  await mcp4.close();
+  await waitFor(() => !isPidAlive(pid3), { timeoutMs: 6000, message: 'closing last owner #4 must stop Sidecar' });
+  assert.equal(sidecarLifecyclePaused(dataDir), true);
+
+  // Manual user pause (sidecar.paused) must still block auto-start across Thin Client restart + self-revoke.
+  const manualDir = makeTmpDir(t, 'gtd-s3-j3-manual-pause-');
+  saveConfig(
+    {
+      version: 1,
+      dispatchEnabled: false,
+      controlServer: { enabled: false },
+      controlClient: { discoveryMode: 'manual', manualUrl: center.srv.url, expectedPubKeyFp: center.center.pubKeyFp },
+      repos: [],
+      subscriptions: [],
+    },
+    path.join(manualDir, 'config.json')
+  );
+  setSidecarLifecyclePaused(manualDir, true);
+  setSidecarPaused(manualDir, true);
+  const mcpManual = startMcpStdioClient(t, {
+    dataDir: manualDir,
+    hostId: 'codex',
+    extraEnv: { GTD_NO_SIDECAR_AUTOSTART: '0' },
+  });
+  await mcpManual.init();
+  await mcpManual.rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_control_self_revoke', params: {} } });
+  await mcpManual.rpc('tools/call', { name: 'ui_action', arguments: { action: 'ui_save_config', params: { dispatchEnabled: true } } });
+  await sleep(600);
+  assert.equal(sidecarLifecyclePaused(manualDir), false, 'lifecycle pause cleared on standalone return');
+  assert.equal(sidecarPaused(manualDir), true, 'manual sidecar.paused must stay preserved');
+  assert.equal(fs.existsSync(path.join(manualDir, 'sidecar.lock')), false, 'manual pause must keep Sidecar stopped');
+  await mcpManual.close();
+});
+
+test('Judge-4 (AC-Pos-1): ui_control_pair_accept reconciles verified host-managed Sidecar that self-exits during detach without masking spoofed or standalone locks', async (t) => {
+  const center = await createCenterServer(t, { repos: [] });
+
+  // 4a: Verified host-managed daemon exits via thin_client_mode during a 3.5s detachThinClient -> attempted=false, stopped=true, reason='already_exited'.
+  const exitDir = makeTmpDir(t, 'gtd-s3-j4-self-exit-');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
+    path.join(exitDir, 'config.json')
+  );
+  const daemon = await startRealHostManagedDaemon(t, exitDir);
+  const voucher = await center.createPairingCode();
+  const harness = createActionHarness(t, {
+    dataDir: exitDir,
+    hostId: 'codex',
+    detachThinClient: async () => {
+      await sleep(3600);
+    },
+  });
+  const pairRes = await harness.callAction('ui_control_pair_accept', { pairingCode: voucher.pairingCode });
+  assert.equal(pairRes.body?.ok, true, pairRes.text);
+  assert.equal(isPidAlive(daemon.pid), false, 'daemon should have self-exited during 3.6s detach');
+  assert.equal(pairRes.body?.localSidecarStop?.attempted, false, 'truthful attempted=false when stop ran after self-exit');
+  assert.equal(pairRes.body?.localSidecarStop?.stopped, true, 'verified pre-pair instance that self-exited must report stopped=true');
+  assert.equal(pairRes.body?.localSidecarStop?.reason, 'already_exited');
+  assert.equal(pairRes.body?.localSidecarStop?.pid, daemon.pid);
+
+  // 4b: Spoofed non-sidecar live process in sidecar.lock must NOT be reported as stopped=true (negative control).
+  const spoofDir = makeTmpDir(t, 'gtd-s3-j4-spoof-');
+  saveConfig(
+    { version: 1, dispatchEnabled: true, pollIntervalSec: 300, repos: [], subscriptions: [] },
+    path.join(spoofDir, 'config.json')
+  );
+  const spoofChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+  onCleanup(t, async () => {
+    if (spoofChild.exitCode === null && spoofChild.signalCode === null) {
+      try {
+        process.kill(spoofChild.pid, 'SIGKILL');
+      } catch (err) {
+        if (err?.code !== 'ESRCH') throw err;
+      }
+    }
+  });
+  const spoofLock = acquireManagedSidecarLock(path.join(spoofDir, 'sidecar.lock'), {
+    pid: spoofChild.pid,
+    dataDir: spoofDir,
+    startedAt: Date.now(),
+    mode: 'host-managed',
+  });
+  onCleanup(t, () => releaseManagedSidecarLock(spoofLock));
+  const spoofVoucher = await center.createPairingCode();
+  const spoofHarness = createActionHarness(t, { dataDir: spoofDir, hostId: 'codex' });
+  const spoofRes = await spoofHarness.callAction('ui_control_pair_accept', { pairingCode: spoofVoucher.pairingCode });
+  assert.equal(spoofRes.body?.ok, true, spoofRes.text);
+  assert.equal(spoofRes.body?.localSidecarStop?.stopped, false, 'spoofed non-sidecar process must not report stopped=true');
+  assert.equal(spoofRes.body?.localSidecarStop?.reason, 'not_sidecar_process');
+  assert.equal(isPidAlive(spoofChild.pid), true, 'spoofed process must receive 0 signals');
 });

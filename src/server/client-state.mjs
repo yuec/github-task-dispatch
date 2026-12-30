@@ -1,7 +1,7 @@
 import { getPluginVersion, buildHostInfo } from '../shared/operations.mjs';
-import { getToolchainStatus } from '../shared/paths.mjs';
-import { getDefaultHostRegistry, listHostAdapters } from '../shared/hosts/index.mjs';
-import { isThinClientConfig, normalizeScopeMappingEntry } from '../shared/cluster/discovery-config.mjs';
+import { getDataDir, getToolchainStatus } from '../shared/paths.mjs';
+import { getDefaultHostRegistry, listHostAdapters, stopManagedSidecarWithWait } from '../shared/hosts/index.mjs';
+import { hasControlClientPairing, isThinClientConfig, normalizeScopeMappingEntry } from '../shared/cluster/discovery-config.mjs';
 import { parseScopeKey, resolveScopeComponents } from '../shared/scope-key.mjs';
 import { applyGlobalConfigPatch, loadConfig, resolveEphemeralSessionCleanup, saveConfig, withConfigLock } from '../shared/config.mjs';
 import { listChannelProviders } from '../shared/channels/index.mjs';
@@ -434,6 +434,55 @@ export function buildClientUiState({
 }
 
 /**
+ * Validate and persist a global config patch atomically under withConfigLock.
+ */
+export async function saveValidatedGlobalConfigPatch(patch, { nowMs = Date.now() } = {}) {
+  let transitionedToThinClient = false;
+  const saved = await withConfigLock(async () => {
+    transitionedToThinClient = false;
+    const latest = loadConfig();
+    const wasThinClient = isThinClientConfig(latest);
+    let nextCfg = applyGlobalConfigPatch(latest, patch, { nowMs });
+    if (nextCfg.controlServer?.enabled === true && hasControlClientPairing(nextCfg)) {
+      throw new Error(
+        'Cannot save controlClient pairing while controlServer.enabled is true; use ui_control_pair_accept or disable controlServer first.'
+      );
+    }
+    const willBeThinClient = isThinClientConfig(nextCfg);
+    if (willBeThinClient && patch?.dispatchEnabled === true) {
+      throw new Error(
+        'Cannot enable local dispatchEnabled while configured as a Thin Client; disconnect from Control Center first.'
+      );
+    }
+    if (!wasThinClient && willBeThinClient) {
+      transitionedToThinClient = true;
+      if (nextCfg.dispatchEnabled !== false) {
+        nextCfg = applyGlobalConfigPatch(nextCfg, { dispatchEnabled: false }, { nowMs });
+      }
+    }
+    return saveConfig(nextCfg);
+  });
+  return { saved, transitionedToThinClient };
+}
+
+/**
+ * Stop any panel-managed Sidecar after a config switch into Thin Client mode.
+ */
+export async function stopManagedSidecarOnThinClientTransition() {
+  try {
+    await stopManagedSidecarWithWait({
+      dataDir: getDataDir(),
+      skipModes: ['standalone-control'],
+    });
+  } catch (err) {
+    console.warn(
+      '[sidecar] failed stopping managed Sidecar on Thin Client transition:',
+      err?.message || err
+    );
+  }
+}
+
+/**
  * Persist Thin Client cluster connection changes (`controlClient` / `controlServer` only)
  * without modifying non-cluster settings or touching local SQLite.
  */
@@ -460,10 +509,10 @@ export async function saveThinClientConfigPatch({
   }
   const allowedPatch = Object.fromEntries(entries);
   const nowMs = Date.now();
-  const saved = await withConfigLock(async () => {
-    const latest = loadConfig();
-    return saveConfig(applyGlobalConfigPatch(latest, allowedPatch, { nowMs }));
-  });
+  const { saved, transitionedToThinClient } = await saveValidatedGlobalConfigPatch(allowedPatch, { nowMs });
+  if (transitionedToThinClient) {
+    await stopManagedSidecarOnThinClientTransition();
+  }
   if (!isThinClientConfig(saved)) {
     await detachActiveThinClient();
     return { thinClient: false, saved, nowMs };

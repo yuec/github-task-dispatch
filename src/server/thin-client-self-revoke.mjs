@@ -191,9 +191,11 @@ export async function handleThinClientSelfRevoke({
   cfg,
   hostAdapter,
   stateRuntime,
+  ensureStandaloneLifecycleActive = null,
 }) {
   const scopedExtra = buildScopedExtra(extra, args, hostAdapter);
   if (!isThinClientConfig(cfg)) {
+    ensureStandaloneLifecycleActive?.();
     const db = getSharedDb();
     const state = await stateRuntime.buildStateForCall(db, cfg, scopedExtra);
     return jsonToolResponse({
@@ -344,6 +346,7 @@ export async function handleThinClientSelfRevoke({
   });
 
   if (clearedLocal) {
+    ensureStandaloneLifecycleActive?.();
     const state = await stateRuntime.buildStateForCall(getSharedDb(), latestAfter, scopedExtra);
     return jsonToolResponse({
       ok: true,

@@ -4,15 +4,11 @@ import {
   isThinClientConfig,
 } from '../../shared/cluster/discovery-config.mjs';
 import {
-  applyGlobalConfigPatch,
   EPHEMERAL_SESSION_CLEANUP_MODES,
   loadConfig,
-  saveConfig,
-  withConfigLock,
 } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
 import { checkGhAuth } from '../../shared/github-sync.mjs';
-import { stopManagedSidecarWithWait } from '../../shared/hosts/sidecar-launcher.mjs';
 import {
   cleanupFinishedEphemeralSessions,
   syncEphemeralDeleteBaseline,
@@ -23,12 +19,15 @@ import {
   readSidecarPauseState,
   readUnconfirmedDeliveries,
 } from '../../shared/operations.mjs';
-import { getDataDir } from '../../shared/paths.mjs';
+import {
+  saveValidatedGlobalConfigPatch,
+  stopManagedSidecarOnThinClientTransition,
+} from '../client-state.mjs';
 import { APP_ONLY_META, jsonToolResponse } from '../mcp-utils.mjs';
 
 export function registerSidecarActions(
   registerUiAction,
-  { hostAdapter, sidecarWatch, startManagedSidecar, stateRuntime }
+  { hostAdapter, sidecarWatch, startManagedSidecar, stateRuntime, ensureStandaloneLifecycleActive }
 ) {
   const handleSaveGlobalConfig = async (
     args,
@@ -51,30 +50,7 @@ export function registerSidecarActions(
         );
       }
     } else {
-      saved = await withConfigLock(async () => {
-        transitionedToThinClient = false;
-        const cfg = loadConfig();
-        const wasThinClient = isThinClientConfig(cfg);
-        let nextCfg = applyGlobalConfigPatch(cfg, args, { nowMs });
-        if (nextCfg.controlServer?.enabled === true && hasControlClientPairing(nextCfg)) {
-          throw new Error(
-            'Cannot save controlClient pairing while controlServer.enabled is true; use ui_control_pair_accept or disable controlServer first.'
-          );
-        }
-        const willBeThinClient = isThinClientConfig(nextCfg);
-        if (willBeThinClient && args?.dispatchEnabled === true) {
-          throw new Error(
-            'Cannot enable local dispatchEnabled while configured as a Thin Client; disconnect from Control Center first.'
-          );
-        }
-        if (!wasThinClient && willBeThinClient) {
-          transitionedToThinClient = true;
-          if (nextCfg.dispatchEnabled !== false) {
-            nextCfg = applyGlobalConfigPatch(nextCfg, { dispatchEnabled: false }, { nowMs });
-          }
-        }
-        return saveConfig(nextCfg);
-      });
+      ({ saved, transitionedToThinClient } = await saveValidatedGlobalConfigPatch(args, { nowMs }));
     }
     syncEphemeralDeleteBaseline(db, saved, {
       nowMs,
@@ -82,19 +58,12 @@ export function registerSidecarActions(
       includeCutoffEquality: true,
     });
     if (transitionedToThinClient) {
-      try {
-        await stopManagedSidecarWithWait({
-          dataDir: getDataDir(),
-          skipModes: ['standalone-control'],
-        });
-      } catch (err) {
-        console.warn(
-          '[sidecar] failed stopping managed Sidecar on Thin Client transition:',
-          err?.message || err
-        );
+      await stopManagedSidecarOnThinClientTransition();
+    } else if (!isThinClientConfig(saved)) {
+      ensureStandaloneLifecycleActive?.();
+      if (saved.dispatchEnabled === true) {
+        void sidecarWatch.check();
       }
-    } else if (!isThinClientConfig(saved) && saved.dispatchEnabled === true) {
-      void sidecarWatch.check();
     }
     return jsonToolResponse({ state: await stateRuntime.buildStateForCall(db, saved, extra) });
   };

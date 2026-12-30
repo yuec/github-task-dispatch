@@ -120,6 +120,16 @@ export function createManagedSidecarLifecycle({ hostAdapter, pluginRoot }) {
     sidecarWatch.begin();
   }
 
+  function ensureStandaloneLifecycleActive() {
+    if (!panelManagedSidecar || sidecarLifecycleReleased || sidecarOwner) return;
+    sidecarOwner = registerManagedSidecarOwner(sidecarLifecycleDataDir, { hostId: hostAdapter.id });
+    if (!sidecarOwner.hadActiveOwners) {
+      setSidecarLifecyclePaused(sidecarLifecycleDataDir, false);
+    }
+    sidecarWatch.resetBackoff();
+    sidecarWatch.begin();
+  }
+
   return {
     panelManagedSidecar,
     sidecarLifecycleDataDir,
@@ -129,5 +139,6 @@ export function createManagedSidecarLifecycle({ hostAdapter, pluginRoot }) {
     stopOrphanedManagedSidecarOnThinClient,
     releaseManagedSidecarLifecycle,
     resumeAfterConnect,
+    ensureStandaloneLifecycleActive,
   };
 }
