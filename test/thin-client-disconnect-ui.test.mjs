@@ -1883,3 +1883,84 @@ test('Slice C Judge Round 3 regression: SheetContent close focus restoration sup
   assert.equal(findButtonByAriaLabel(m, '关闭断开提示'), undefined, 'Single click on dismiss button must remove DisconnectNoticeBanner');
   assert.match(m.textOf(), /acme\/beta/, 'Center B must remain preserved after dismissing banner');
 });
+
+test('Issue #368: ThinClientDisconnectDialog & alert-dialog layout invariants place Alert outside AlertDialogHeader with shrink-0 and wrap guards', async (t) => {
+  const alertDialogSrc = readSrc('src/ui/components/ui/alert-dialog.tsx');
+  assert.match(alertDialogSrc, /AlertDialogHeader[\s\S]*?shrink-0/);
+  assert.match(alertDialogSrc, /AlertDialogFooter[\s\S]*?shrink-0/);
+  assert.match(alertDialogSrc, /AlertDialogTitle[\s\S]*?shrink-0[\s\S]*?\[overflow-wrap:anywhere\]/);
+  assert.match(alertDialogSrc, /AlertDialogDescription[\s\S]*?shrink-0[\s\S]*?\[overflow-wrap:anywhere\]/);
+
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react';
+     export { ThinClientDisconnectDialog } from '@/components/settings/ThinClientDisconnectDialog';`
+  );
+
+  const affectedRoles = [
+    { repo: 'acme/alpha', unit: 'Judge', role: 'judge' },
+    { repo: 'acme/beta', unit: 'Worker-A', role: 'worker', memberId: 'w-a' },
+  ];
+
+  const m = ui.__mount(
+    (p) => ui.createElement(ui.ThinClientDisconnectDialog, p),
+    {
+      open: true,
+      onOpenChange: () => {},
+      isOffline: false,
+      offlineReason: '',
+      previewAffectedRoles: affectedRoles,
+      onConfirmDisconnect: () => {},
+    }
+  );
+  t.after(() => m.unmount());
+
+  const content = m.findAll((n) => n.tag === 'div' && n.props?.['data-stub-content'] === '1')[0];
+  assert.ok(content, 'Expected AlertDialogContent');
+  const directChildren = (content.children || []).filter((c) => c && typeof c === 'object');
+  assert.equal(directChildren.length, 3, 'AlertDialogContent must have Header, Alert, and Footer as direct children');
+
+  const [headerNode, bodyAlertNode, footerNode] = directChildren;
+  assert.match(String(headerNode.props?.className || ''), /\bshrink-0\b/);
+  assert.equal(
+    (headerNode.children || []).filter((c) => c && typeof c === 'object').map((c) => c.tag).join(','),
+    'h2,p',
+    'AlertDialogHeader must contain only Title (h2) and Description (p)'
+  );
+  assert.equal(
+    m.findAll((n) => n === bodyAlertNode || (n.props?.role === 'alert' && headerNode.children?.includes(n))).length > 0 &&
+      headerNode.children?.includes(bodyAlertNode),
+    false,
+    'Alert must NOT be nested inside AlertDialogHeader'
+  );
+  assert.equal(bodyAlertNode.props?.role, 'alert');
+  assert.match(String(bodyAlertNode.props?.className || ''), /\bshrink-0\b/);
+  assert.equal(/\bmt-2\b/.test(String(bodyAlertNode.props?.className || '')), false, 'Direct-child Alert must rely on content gap-3 instead of mt-2');
+  assert.match(String(footerNode.props?.className || ''), /\bshrink-0\b/);
+  assert.match(m.textOf(footerNode), /确认断开/);
+
+  // Boundary: empty previewAffectedRoles renders fallback notice as direct child outside AlertDialogHeader (without Alert or mt-1)
+  m.update({
+    open: true,
+    onOpenChange: () => {},
+    isOffline: false,
+    offlineReason: '',
+    previewAffectedRoles: [],
+    onConfirmDisconnect: () => {},
+  });
+  const contentEmpty = m.findAll((n) => n.tag === 'div' && n.props?.['data-stub-content'] === '1')[0];
+  const emptyChildren = (contentEmpty.children || []).filter((c) => c && typeof c === 'object');
+  assert.equal(emptyChildren.length, 3, 'Empty-roles dialog must keep Header, fallback div, and Footer as direct children');
+  assert.equal(m.findAll((n) => n.props?.role === 'alert').length, 0);
+  const [emptyHeader, fallbackNode, emptyFooter] = emptyChildren;
+  assert.equal(
+    (emptyHeader.children || []).filter((c) => c && typeof c === 'object').map((c) => c.tag).join(','),
+    'h2,p'
+  );
+  assert.equal(fallbackNode.tag, 'div');
+  assert.match(String(fallbackNode.props?.className || ''), /\bshrink-0\b/);
+  assert.match(String(fallbackNode.props?.className || ''), /\[overflow-wrap:anywhere\]/);
+  assert.equal(/\bmt-1\b/.test(String(fallbackNode.props?.className || '')), false);
+  assert.match(m.textOf(fallbackNode), /断开不会自动解绑角色/);
+  assert.match(m.textOf(emptyFooter), /确认断开/);
+});

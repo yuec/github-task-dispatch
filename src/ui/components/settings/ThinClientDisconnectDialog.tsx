@@ -47,24 +47,24 @@ export function ThinClientDisconnectDialog({
         <AlertDialogHeader>
           <AlertDialogTitle>确认断开并返回单机模式？</AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>
-          {previewAffectedRoles.length > 0 ? (
-            <Alert variant="warning" className="mt-2 py-2 text-left">
-              <AlertDescription className="space-y-1 text-[11px] [overflow-wrap:anywhere]">
-                <div className="font-medium">
-                  当前仓库内检测到 {previewAffectedRoles.length} 个固定绑窗角色：
-                  {formatAffectedRolesSummary(previewAffectedRoles)}
-                </div>
-                <div>
-                  其他仓库以断开时 Center 返回为准，断开不会自动解绑角色；断开后请前往工位详情二次确认解绑。
-                </div>
-              </AlertDescription>
-            </Alert>
-          ) : (
-            <div className="mt-1 text-left text-[11px] text-muted-foreground">
-              当前仓库本地快照外的作用域以断开时 Center 返回为准；断开不会自动解绑角色。
-            </div>
-          )}
         </AlertDialogHeader>
+        {previewAffectedRoles.length > 0 ? (
+          <Alert variant="warning" className="shrink-0 py-2 text-left">
+            <AlertDescription className="space-y-1 text-[11px] [overflow-wrap:anywhere]">
+              <div className="font-medium">
+                当前仓库内检测到 {previewAffectedRoles.length} 个固定绑窗角色：
+                {formatAffectedRolesSummary(previewAffectedRoles)}
+              </div>
+              <div>
+                其他仓库以断开时 Center 返回为准，断开不会自动解绑角色；断开后请前往工位详情二次确认解绑。
+              </div>
+            </AlertDescription>
+          </Alert>
+        ) : (
+          <div className="shrink-0 text-left text-[11px] leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+            当前仓库本地快照外的作用域以断开时 Center 返回为准；断开不会自动解绑角色。
+          </div>
+        )}
         <AlertDialogFooter>
           <AlertDialogCancel onClick={() => onOpenChange(false)}>取消</AlertDialogCancel>
           <AlertDialogAction onClick={onConfirmDisconnect}>确认断开</AlertDialogAction>

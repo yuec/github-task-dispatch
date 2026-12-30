@@ -38,11 +38,11 @@ export const AlertDialogContent = React.forwardRef<
 AlertDialogContent.displayName = AlertDialogPrimitive.Content.displayName;
 
 export function AlertDialogHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn('flex flex-col space-y-1.5', className)} {...props} />;
+  return <div className={cn('flex shrink-0 flex-col space-y-1.5', className)} {...props} />;
 }
 
 export function AlertDialogFooter({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn('flex items-center justify-end gap-2 pt-1', className)} {...props} />;
+  return <div className={cn('flex shrink-0 items-center justify-end gap-2 pt-1', className)} {...props} />;
 }
 
 export const AlertDialogTitle = React.forwardRef<
@@ -51,7 +51,7 @@ export const AlertDialogTitle = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <AlertDialogPrimitive.Title
     ref={ref}
-    className={cn('text-sm font-semibold leading-tight', className)}
+    className={cn('shrink-0 text-sm font-semibold leading-tight [overflow-wrap:anywhere]', className)}
     {...props}
   />
 ));
@@ -63,7 +63,10 @@ export const AlertDialogDescription = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <AlertDialogPrimitive.Description
     ref={ref}
-    className={cn('text-xs leading-relaxed text-muted-foreground', className)}
+    className={cn(
+      'shrink-0 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]',
+      className
+    )}
     {...props}
   />
 ));

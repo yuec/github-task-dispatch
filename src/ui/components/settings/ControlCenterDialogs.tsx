@@ -84,20 +84,22 @@ export function ControlCenterDialogs({
             <AlertDialogDescription>
               撤销「{revokeTarget?.displayName || formatShortFp(revokeTarget?.nodeId)}」后，该设备将立即失去集群访问权限，且集群盐值（saltEpoch）将轮换。撤销后，对方端仍会保留原连接配置并在下次启动时提示 PEER_REVOKED，需在对方端重新配对或断开返回单机。
             </AlertDialogDescription>
-            {previewAffectedRoles.length > 0 && (
-              <Alert variant="warning" className="mt-2 py-2 text-left">
-                <AlertDescription className="space-y-1 text-[11px] [overflow-wrap:anywhere]">
-                  <div className="font-medium">
-                    该设备名下仍有 {previewAffectedRoles.length} 个已绑定角色或池成员：
-                    {formatAffectedRolesSummary(previewAffectedRoles)}
-                  </div>
-                  <div>
-                    撤销不会自动解绑角色；撤销后请前往对应工位详情二次确认解绑，再改绑其他端。
-                  </div>
-                </AlertDescription>
-              </Alert>
-            )}
           </AlertDialogHeader>
+
+          {previewAffectedRoles.length > 0 && (
+            <Alert variant="warning" className="shrink-0 py-2 text-left">
+              <AlertDescription className="space-y-1 text-[11px] [overflow-wrap:anywhere]">
+                <div className="font-medium">
+                  该设备名下仍有 {previewAffectedRoles.length} 个已绑定角色或池成员：
+                  {formatAffectedRolesSummary(previewAffectedRoles)}
+                </div>
+                <div>
+                  撤销不会自动解绑角色；撤销后请前往对应工位详情二次确认解绑，再改绑其他端。
+                </div>
+              </AlertDescription>
+            </Alert>
+          )}
+
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
             <AlertDialogAction
@@ -131,7 +133,7 @@ export function ControlCenterDialogs({
           </AlertDialogHeader>
 
           {activePeers.length > 0 && (
-            <div className="max-h-36 space-y-1 overflow-y-auto rounded-md border border-border bg-muted/30 p-2 text-[11px]">
+            <div className="max-h-36 shrink-0 space-y-1 overflow-y-auto rounded-md border border-border bg-muted/30 p-2 text-[11px]">
               {activePeers.map((peer) => (
                 <div key={peer.nodeId} className="flex items-center justify-between gap-2">
                   <span className="truncate font-medium">
@@ -146,7 +148,7 @@ export function ControlCenterDialogs({
           )}
 
           {stopErrorMsg && (
-            <Alert variant="destructive" className="py-2">
+            <Alert variant="destructive" className="shrink-0 py-2">
               <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
                 {stopErrorMsg}
               </AlertDescription>
