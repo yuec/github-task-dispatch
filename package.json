@@ -19,7 +19,7 @@
   "scripts": {
     "build": "node scripts/build-ui.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --test --test-timeout=60000 test/*.test.mjs",
+    "test": "node --test --import ./test/helpers/global-host-isolation.mjs --test-timeout=60000 test/*.test.mjs",
     "install:local": "node scripts/install-local.mjs",
     "install:installed": "node scripts/install-local.mjs --host installed"
   },
