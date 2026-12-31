@@ -318,6 +318,8 @@ export async function reconcileStaleInFlightRounds(
     keepRoundKey = '',
     expectedPrSnapshotSeq = 0,
     expectedNowMs = 0,
+    specRev,
+    itemUpdatedAtMs = 0,
     cleanupPolicy = 'archive',
     env,
     execFn,
@@ -325,16 +327,20 @@ export async function reconcileStaleInFlightRounds(
     nowMs,
   }
 ) {
-  const { superseded } = supersedeStaleInFlightRounds(db, {
+  const { stale, superseded } = supersedeStaleInFlightRounds(db, {
     scopeKey,
     issueNumber,
     subscriptionId,
     keepRoundKey,
     expectedPrSnapshotSeq,
     expectedNowMs,
+    specRev,
+    itemUpdatedAtMs,
     nowMs,
   });
   const cleanups = [];
+  Object.defineProperty(cleanups, 'stale', { value: Boolean(stale), enumerable: false });
+  if (stale) return cleanups;
   for (const r of superseded) {
     if (!r.sessionId) continue;
     recordSpecialistSessionOwnership(
@@ -410,6 +416,8 @@ export async function handlePrGateSkip(
     keepRoundKey = '',
     expectedPrSnapshotSeq = 0,
     expectedNowMs = 0,
+    specRev,
+    itemUpdatedAtMs = 0,
     cleanupPolicy,
     env,
     execFn,
@@ -426,12 +434,23 @@ export async function handlePrGateSkip(
     keepRoundKey,
     expectedPrSnapshotSeq,
     expectedNowMs,
+    specRev,
+    itemUpdatedAtMs,
     cleanupPolicy,
     env,
     execFn,
     fetchFn,
     nowMs,
   });
+  if (staleCleanups.stale) {
+    const defer = hasActiveBlockingRound(db, {
+      scopeKey: ctx.scopeKey,
+      issueNumber: ctx.issueNumber,
+      subscriptionId: ctx.sub.id,
+      nowMs,
+    });
+    return { issueNumber: ctx.issueNumber, status: 'stale_snapshot', deferredJudge: defer };
+  }
   const hasArchFail = emitCleanupFailureReceipts(db, ctx, staleCleanups, nowMs);
   const staleCleanupStatus = hasArchFail ? 'archive_failed' : staleCleanups[0]?.cleanupStatus || '';
   emitSpecialistReceipt(

@@ -31,6 +31,7 @@ import {
   hasActiveBlockingRound,
   isPrSnapshotCurrent,
   listRoundsForIssueSub,
+  parseSpecRevOrder,
   recordSpecialistSessionOwnership,
   sanitizeSpecialistText,
   syncSpecialistIssueReset,
@@ -234,6 +235,7 @@ export async function evaluateEphemeralSpecialistsForRepo(
       const specRev = parseSpecRev(item.body).currentRev || '';
       const events = eventsByNumber.get(issueNum) || db.listRepoEvents(scopeKey, issueNum);
 
+      const itemUpdatedAtMs = Number(item.updated_at_ms || 0);
       const hasTriggerLabel = item.stage === triggerStage || itemLabels.has(triggerStage);
       const resetRes = syncSpecialistIssueReset(db, {
         scopeKey,
@@ -242,10 +244,14 @@ export async function evaluateEphemeralSpecialistsForRepo(
         isHumanGate,
         hasTriggerLabel,
         specRev,
-        itemUpdatedAtMs: Number(item.updated_at_ms || 0),
+        itemUpdatedAtMs,
         existingEvents: events,
         nowMs,
       });
+      if (resetRes.stale) {
+        pushOutcome(issueNum, sub.id, triggerStage, 'stale_snapshot');
+        continue;
+      }
       const resetCleanups = [];
       for (const cleared of resetRes.clearedEntries || []) {
         const res = await cleanupFinishedSpecialistSession(adapter, {
@@ -315,6 +321,8 @@ export async function evaluateEphemeralSpecialistsForRepo(
           issueNumber: issueNum,
           subscriptionId: sub.id,
           keepRoundKey: '',
+          specRev,
+          itemUpdatedAtMs,
           cleanupPolicy,
           env,
           execFn,
@@ -322,6 +330,9 @@ export async function evaluateEphemeralSpecialistsForRepo(
           nowMs,
         });
         emitCleanupFailureReceipts(db, ctx, staleCleanups, nowMs);
+        if (staleCleanups.stale) {
+          pushOutcome(issueNum, sub.id, triggerStage, 'stale_snapshot');
+        }
         continue;
       }
       if (!dispatchEnabled) {
@@ -385,6 +396,8 @@ export async function evaluateEphemeralSpecialistsForRepo(
         const skipRes = await handlePrGateSkip(db, adapter, ctx, {
           expectedPrSnapshotSeq: prSnapshotSeq,
           expectedNowMs: nowMs,
+          specRev,
+          itemUpdatedAtMs,
           cleanupPolicy,
           env,
           execFn,
@@ -404,6 +417,8 @@ export async function evaluateEphemeralSpecialistsForRepo(
         const skipRes = await handlePrGateSkip(db, adapter, ctx, {
           expectedPrSnapshotSeq: prSnapshotSeq,
           expectedNowMs: nowMs,
+          specRev,
+          itemUpdatedAtMs,
           cleanupPolicy,
           env,
           execFn,
@@ -425,6 +440,8 @@ export async function evaluateEphemeralSpecialistsForRepo(
         keepRoundKey: roundKey,
         expectedPrSnapshotSeq: prSnapshotSeq,
         expectedNowMs: nowMs,
+        specRev,
+        itemUpdatedAtMs,
         cleanupPolicy,
         env,
         execFn,
@@ -433,12 +450,16 @@ export async function evaluateEphemeralSpecialistsForRepo(
       });
       emitCleanupFailureReceipts(db, ctx, staleCleanups, nowMs);
 
-      if (!isPrSnapshotCurrent(db, scopeKey, prSnapshotSeq)) {
-        pushOutcome(issueNum, sub.id, triggerStage, 'stale_pr_snapshot');
+      if (!isPrSnapshotCurrent(db, scopeKey, prSnapshotSeq) || staleCleanups.stale) {
+        pushOutcome(issueNum, sub.id, triggerStage, staleCleanups.stale ? 'stale_snapshot' : 'stale_pr_snapshot');
         continue;
       }
 
       const currentEntry = listRoundsForIssueSub(db, scopeKey, issueNum, sub.id).find((r) => r.key === roundKey) || null;
+      if (currentEntry && parseSpecRevOrder(currentEntry.specRev) > parseSpecRevOrder(specRev)) {
+        pushOutcome(issueNum, sub.id, triggerStage, 'stale_snapshot');
+        continue;
+      }
       if (currentEntry) {
         if (currentEntry.status === 'circuit_break_pending') {
           addDeferred(issueNum, triggerStage);

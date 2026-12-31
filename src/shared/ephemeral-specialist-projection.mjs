@@ -8,11 +8,13 @@ import {
 } from './ephemeral-specialist.mjs';
 import { redactSensitiveText } from './github-projects-helpers.mjs';
 import { parseScopeKey, resolveScopeComponents, resolveSubscriptionScopeKey } from './scope-key.mjs';
+import { parseSpecRev } from './spec-rev.mjs';
 
 export const EPHEMERAL_SPECIALIST_RECEIPTS_KV = 'ephemeral_specialist_receipts';
 export const EPHEMERAL_SPECIALIST_ROUNDS_KV = 'ephemeral_specialist_rounds';
 export const EPHEMERAL_SPECIALIST_SESSIONS_KV = 'ephemeral_specialist_sessions';
 export const MAX_RECEIPTS_PER_SCOPE = 200;
+const MAX_RECEIPTS_GLOBAL = 1000;
 
 export const ALLOWED_SPECIALIST_ERROR_CODES = new Set([
   'offline',
@@ -49,6 +51,64 @@ export function normalizeSpecialistErrorCode(rawCode, fallback = 'unknown_error'
   const clean = cleanStr(rawCode).toLowerCase();
   if (!clean) return fallback === '' ? '' : fallback;
   return ALLOWED_SPECIALIST_ERROR_CODES.has(clean) ? clean : fallback;
+}
+
+/**
+ * Parse a short Spec-Rev token (`r1`, `r2`, ...) or body header into a numeric revision order.
+ */
+export function parseSpecRevOrder(specRev) {
+  const clean = cleanStr(specRev);
+  if (!clean) return 0;
+  const shortMatch = /^r(\d+)$/i.exec(clean);
+  if (shortMatch) {
+    const num = Number(shortMatch[1]);
+    return Number.isSafeInteger(num) ? num : 0;
+  }
+  return parseSpecRev(clean).currentRevNum;
+}
+
+/**
+ * Check whether an incoming `(specRev, itemUpdatedAtMs)` snapshot is older than a persisted record.
+ */
+export function isSnapshotStaleAgainstRecord(
+  persisted,
+  { incomingRevNum = 0, incomingUpdatedAt = 0, checkRev = true } = {}
+) {
+  if (!isPlainObject(persisted)) return false;
+  const storedRevNum = parseSpecRevOrder(persisted.specRev);
+  if (checkRev) {
+    if (storedRevNum > incomingRevNum) return true;
+    if (storedRevNum < incomingRevNum) return false;
+  }
+  return incomingUpdatedAt > 0 && Number(persisted.itemUpdatedAtMs || 0) > incomingUpdatedAt;
+}
+
+export function trimSpecialistReceipts(list) {
+  const items = (Array.isArray(list) ? list : []).filter(isPlainObject);
+  const byScopeCount = new Map();
+  const kept = [];
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    const sk = cleanStr(item.scopeKey) || '__global__';
+    const count = byScopeCount.get(sk) || 0;
+    if (count >= MAX_RECEIPTS_PER_SCOPE) continue;
+    byScopeCount.set(sk, count + 1);
+    kept.push(item);
+    if (kept.length >= MAX_RECEIPTS_GLOBAL) break;
+  }
+  kept.reverse();
+  return kept;
+}
+
+export function collectChallengerEventUids(events = []) {
+  const out = [];
+  for (const ev of Array.isArray(events) ? events : []) {
+    const body = String(ev?.body || '');
+    if (!body.includes('factory:challenger')) continue;
+    const uid = cleanStr(ev?.event_uid);
+    if (uid) out.push(uid);
+  }
+  return Array.from(new Set(out)).slice(-200);
 }
 
 export function sanitizeSpecialistText(raw = '', { extraPrefixes = [], knownSecretValues = [] } = {}) {

@@ -4,6 +4,7 @@ import { registerSidecarActions } from '../src/server/actions/sidecar.mjs';
 import { saveConfig } from '../src/shared/config.mjs';
 import { closeSharedDb, DispatchDb } from '../src/shared/db.mjs';
 import { cleanupFinishedEphemeralSessions } from '../src/shared/ephemeral-cleanup.mjs';
+import { evaluateEphemeralSpecialistsForRepo } from '../src/shared/ephemeral-specialist-runner.mjs';
 import { opCleanupSessions } from '../src/shared/operations/session.mjs';
 import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
 import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
@@ -504,5 +505,149 @@ test('recovery 6, 7, 8: external human-gate reset, post-deadline marker rejectio
     const receiptsReset = readReceipts(db);
     assert.equal(receiptsReset.filter((r) => r.issueNumber === 104 && r.errorCode === 'archive_failed').length >= 1, true);
     assertSanitized(receiptsReset, [RAW_CHALLENGER_CONV, `${RAW_CHALLENGER_CONV}-2`, RAW_TOKEN_SENTINEL]);
+  }
+});
+
+test('recovery 9 (Spec-Rev r2): sequential r1->r2->r3 upgrade advances reset watermark and starts r3 round 1 once', async (t) => {
+  const stateMod = await loadStateModule();
+  assert.equal(stateMod.parseSpecRevOrder('r10') > stateMod.parseSpecRevOrder('r2'), true);
+  const { db } = makeDbEnv(t, 'gtd-ephem-r1r2r3-');
+  const cfg = makeCfg();
+  const t0 = 1_700_880_000_000;
+  const spy = makeSpyAdapter();
+  const execFn = makeGhExec({ openPrs: [{ number: 201, state: 'OPEN', body: 'Closes #101', headRefOid: HEAD_SHA_1 }] });
+
+  // 1. r1 stage:judge spawns Challenger round 1 and posts an r1 comment that must remain excluded in r3
+  seedIssue(db, { number: 101, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r1', updatedAtMs: t0 });
+  const r1Tick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0, execFn, hostAdapter: spy.adapter });
+  assert.equal(spy.createCalls.length, 1);
+  assert.equal(r1Tick.dispatched.some((d) => d.subscriptionId === 'sub:acme__alpha:judge'), false);
+  seedComment(db, {
+    issueNumber: 101,
+    eventUid: 'comment:r1-old',
+    body: makeChallengerMarker({ verdict: 'pass', issue: 101, commit: HEAD_SHA_1, round: 1, maxRounds: 2, summary: 'r1 ok' }),
+    createdAtMs: t0 + 1_000,
+  });
+
+  // 2. r2 stage:work resets r1 and leaves only reset watermark (no round entry)
+  seedIssue(db, { number: 101, labels: ['stage:work'], stage: 'stage:work', body: 'Spec-Rev: r2', updatedAtMs: t0 + 2_000 });
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 3_000, execFn, hostAdapter: spy.adapter });
+  assert.equal(spy.createCalls.length, 1);
+  assert.equal(spy.archiveCalls.length, 1);
+
+  // 3. r3 stage:judge advances watermark to r3, keeps r1 exclusions, spawns Challenger round 1 once, defers Judge
+  seedIssue(db, { number: 101, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r3', updatedAtMs: t0 + 4_000 });
+  const r3Tick1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 5_000, execFn, hostAdapter: spy.adapter });
+  assert.equal(spy.createCalls.length, 2);
+  assert.match(spy.createCalls[1].prompt, /Round: 1\/2/);
+  assert.equal(r3Tick1.dispatched.some((d) => d.subscriptionId === 'sub:acme__alpha:judge'), false);
+  assert.equal(spy.archiveCalls.length, 1, 'r3 must NOT consume r1 comment');
+
+  // 4. Second r3 tick remains single-flight and still defers Judge
+  const r3Tick2 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 6_000, execFn, hostAdapter: spy.adapter });
+  assert.equal(spy.createCalls.length, 2);
+  assert.equal(r3Tick2.dispatched.some((d) => d.subscriptionId === 'sub:acme__alpha:judge'), false);
+  const r3Entry = readRoundEntries(db).find((r) => r.specRev === 'r3');
+  assert.equal(r3Entry?.status, 'in_flight');
+  assert.equal(r3Entry?.round, 1);
+  assert.equal(r3Entry?.excludedEventUids?.includes('comment:r1-old'), true);
+});
+
+test('recovery 10 (Spec-Rev r2): stale r1 reset and stale r1 stage:work snapshots (without and with reset watermark) preserve active r2 session', async (t) => {
+  const stateMod = await loadStateModule();
+  const t0 = 1_700_890_000_000;
+  const subId = 'sub:acme__alpha:challenger';
+
+  // Case A: Direct syncSpecialistIssueReset with stale r1 while r2 is in_flight (no prior reset watermark)
+  {
+    const { db } = makeDbEnv(t, 'gtd-ephem-staledir-');
+    const cfg = makeCfg();
+    const spy = makeSpyAdapter();
+    const execFn = makeGhExec({ openPrs: [{ number: 201, state: 'OPEN', body: 'Closes #101', headRefOid: HEAD_SHA_1 }] });
+    seedIssue(db, { number: 101, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r2', updatedAtMs: t0 + 2_000 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 2_000, execFn, hostAdapter: spy.adapter });
+
+    const directRes = stateMod.syncSpecialistIssueReset(db, {
+      scopeKey: SCOPE_ALPHA,
+      issueNumber: 101,
+      subscriptionId: subId,
+      isHumanGate: false,
+      hasTriggerLabel: false,
+      specRev: 'r1',
+      itemUpdatedAtMs: t0,
+      nowMs: t0 + 5_000,
+    });
+    assert.equal(directRes.stale, true);
+    assert.equal(directRes.reset, false);
+    assert.deepEqual(directRes.clearedSessions, []);
+    assert.equal(readRoundEntries(db).find((r) => r.specRev === 'r2')?.status, 'in_flight');
+    assert.deepEqual(stateMod.collectActiveSpecialistSessionIds(db, cfg, t0 + 5_000), [RAW_CHALLENGER_CONV]);
+  }
+
+  // Case B: Stale r1 stage:work snapshot via evaluateEphemeralSpecialistsForRepo WITHOUT prior reset watermark
+  {
+    const { db } = makeDbEnv(t, 'gtd-ephem-stalenowm-');
+    const cfg = makeCfg();
+    const spy = makeSpyAdapter();
+    const execFn = makeGhExec({ openPrs: [{ number: 202, state: 'OPEN', body: 'Closes #102', headRefOid: HEAD_SHA_1 }] });
+    const staleR1Work = {
+      scope_key: SCOPE_ALPHA, repo: 'acme/alpha', number: 102, kind: 'issue', state: 'open',
+      labels: ['stage:work'], stage: 'stage:work', body: 'Spec-Rev: r1', updated_at_ms: t0,
+    };
+    seedIssue(db, { number: 102, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r2', updatedAtMs: t0 + 2_000 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 2_000, execFn, hostAdapter: spy.adapter });
+    assert.equal(spy.archiveCalls.length, 0);
+
+    const staleEval = await evaluateEphemeralSpecialistsForRepo(db, cfg, cfg.repos[0], {
+      specialistSubs: cfg.subscriptions.filter((s) => s.id === subId),
+      residentSubs: cfg.subscriptions.filter((s) => s.id !== subId),
+      allRepoItems: [staleR1Work],
+      eventsByNumber: new Map([[102, []]]),
+      nowMs: t0 + 4_000,
+      execFn,
+      hostAdapter: spy.adapter,
+    });
+    assert.equal(spy.archiveCalls.length, 0, 'stale r1 snapshot without watermark must trigger zero extra archives');
+    assert.equal(staleEval.deferredIssues.get(102)?.has('stage:judge'), true);
+    const active = readRoundEntries(db).find((r) => r.specRev === 'r2');
+    assert.equal(active?.status, 'in_flight');
+    assert.equal(active?.sessionId, RAW_CHALLENGER_CONV);
+    assert.deepEqual(stateMod.collectActiveSpecialistSessionIds(db, cfg, t0 + 4_000), [RAW_CHALLENGER_CONV]);
+  }
+
+  // Case C: Stale r1 stage:work snapshot via evaluateEphemeralSpecialistsForRepo WITH prior reset watermark
+  {
+    const { db } = makeDbEnv(t, 'gtd-ephem-stalewm-');
+    const cfg = makeCfg();
+    const spy = makeSpyAdapter();
+    const execFn = makeGhExec({ openPrs: [{ number: 203, state: 'OPEN', body: 'Closes #103', headRefOid: HEAD_SHA_1 }] });
+    seedIssue(db, { number: 103, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r1', updatedAtMs: t0 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0, execFn, hostAdapter: spy.adapter });
+
+    const staleR1Work = {
+      scope_key: SCOPE_ALPHA, repo: 'acme/alpha', number: 103, kind: 'issue', state: 'open',
+      labels: ['stage:work'], stage: 'stage:work', body: 'Spec-Rev: r1', updated_at_ms: t0 + 500,
+    };
+    seedIssue(db, { number: 103, labels: ['stage:work'], stage: 'stage:work', body: 'Spec-Rev: r2', updatedAtMs: t0 + 2_000 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 2_000, execFn, hostAdapter: spy.adapter });
+    seedIssue(db, { number: 103, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r2', updatedAtMs: t0 + 3_000 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 3_000, execFn, hostAdapter: spy.adapter });
+    assert.equal(spy.archiveCalls.length, 1);
+
+    const staleEval = await evaluateEphemeralSpecialistsForRepo(db, cfg, cfg.repos[0], {
+      specialistSubs: cfg.subscriptions.filter((s) => s.id === subId),
+      residentSubs: cfg.subscriptions.filter((s) => s.id !== subId),
+      allRepoItems: [staleR1Work],
+      eventsByNumber: new Map([[103, []]]),
+      nowMs: t0 + 5_000,
+      execFn,
+      hostAdapter: spy.adapter,
+    });
+    assert.equal(spy.archiveCalls.length, 1, 'stale r1 snapshot with existing watermark must trigger zero extra archives');
+    assert.equal(staleEval.deferredIssues.get(103)?.has('stage:judge'), true);
+    const active = readRoundEntries(db).find((r) => r.specRev === 'r2');
+    assert.equal(active?.status, 'in_flight');
+    assert.equal(active?.sessionId, `${RAW_CHALLENGER_CONV}-2`);
+    assert.deepEqual(stateMod.collectActiveSpecialistSessionIds(db, cfg, t0 + 5_000), [`${RAW_CHALLENGER_CONV}-2`]);
   }
 });
