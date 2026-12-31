@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { prepareSubscriptionForSave } from '../src/control/mutation-helpers.mjs';
+import { buildSanitizedScopeProjection } from '../src/control/state-projection.mjs';
 import { createControlServer } from '../src/control/server.mjs';
 import { pinnedHttpsRequest } from '../src/control/tls-pin.mjs';
 import { cancelAllActiveHandshakeWaits } from '../src/server/actions/handshake-wait.mjs';
@@ -998,14 +1000,199 @@ test('architecture & hygiene: pure module constraints, no factory-init pre-seed,
     files: [
       'src/shared/ephemeral-specialist.mjs',
       'src/shared/config.mjs',
+      'src/shared/factory-protocol.mjs',
       'src/shared/role-bind-guard.mjs',
       'src/server/actions/role.mjs',
       'src/control/mutation-helpers.mjs',
       'src/control/mutations.mjs',
+      'src/control/state-projection.mjs',
       'test/ephemeral-specialist-contract.test.mjs',
     ],
     includeDist: false,
     checkGitFactory: false,
   });
   assert.equal(hygiene.ok, true, hygiene.violations.join('\n'));
+});
+
+test('rework regressions: omitted-ID CLI/upsert guards, factory customRoles, pre-sanitize convId, projection allowlist, and heterogeneity scope', async (t) => {
+  const mod = await loadSpecialistModule();
+  const dir = makeTmpDir(t, 'gtd-ephem-rework-');
+  useIsolatedDataDir(t, dir);
+  const cfgPath = path.join(dir, 'config.json');
+  const cliPath = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
+  const runCliExpectFail = (args) => {
+    let failed = null;
+    try {
+      execFileSync(process.execPath, [cliPath, ...args], {
+        cwd: PROJECT_ROOT,
+        env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: dir },
+        encoding: 'utf8',
+      });
+    } catch (err) {
+      failed = err;
+    }
+    assert.ok(failed, `expected CLI failure for: ${args.join(' ')}`);
+    assert.notEqual(failed.status, 0);
+    return `${failed.stdout || ''}\n${failed.stderr || ''}`;
+  };
+
+  // 1. Omitted ID on upsertSubscription / real CLI cannot overwrite saved Challenger or flip Judge <-> Challenger, while ensureUniqueId keeps new-create semantics
+  const tpl = mod.getBuiltinChallengerTemplate({ repo: 'acme/alpha' });
+  const seeded = upsertSubscription(seedBaseConfig(), tpl);
+  const judgeCanonical = upsertSubscription(seeded.config, {
+    repo: 'acme/alpha',
+    unit: 'Judge',
+    role: 'judge',
+    routeMode: 'per-role',
+    conversationId: SECRET_CONV_RESIDENT,
+  });
+  saveConfig(judgeCanonical.config, cfgPath);
+  const beforeCliRaw = fs.readFileSync(cfgPath, 'utf8');
+
+  const cliOut1 = runCliExpectFail([
+    'role', 'upsert', '--repo', 'acme/alpha', '--unit', 'Challenger',
+    '--route-mode', 'per-role', '--conversation', SECRET_CONV_ATTEMPT, '--no-sync-labels',
+  ]);
+  assert.ok(cliOut1.includes('EPHEMERAL_BIND_FORBIDDEN') || cliOut1.includes('cannot bind'));
+  assertNoConvLeak(cliOut1, [SECRET_CONV_ATTEMPT]);
+  assert.equal(fs.readFileSync(cfgPath, 'utf8'), beforeCliRaw);
+
+  assertErrorCode(
+    () => upsertSubscription(judgeCanonical.config, { repo: 'acme/alpha', unit: 'Challenger', lifecycle: 'resident' }),
+    'LIFECYCLE_IMMUTABLE',
+    { status: 409 }
+  );
+  assertErrorCode(
+    () => upsertSubscription(judgeCanonical.config, { repo: 'acme/alpha', unit: 'Judge', role: 'judge', lifecycle: 'ephemeral' }),
+    'LIFECYCLE_IMMUTABLE',
+    { status: 409, secrets: [SECRET_CONV_RESIDENT] }
+  );
+  assert.equal(fs.readFileSync(cfgPath, 'utf8'), beforeCliRaw);
+
+  const uniqueNew = upsertSubscription(
+    judgeCanonical.config,
+    { repo: 'acme/alpha', unit: 'Challenger', role: 'custom', routeMode: 'per-role', conversationId: SECRET_CONV_RESIDENT },
+    { ensureUniqueId: true }
+  );
+  assert.notEqual(uniqueNew.subscription.id, tpl.id);
+  assert.equal(uniqueNew.config.subscriptions.find((s) => s.id === tpl.id)?.lifecycle, 'ephemeral');
+
+  // 3. Non-empty conversationId with spaces or >128 chars rejected BEFORE normalizeConversationId clears it
+  const spaceConv = 'conv with spaces';
+  const longConv = 'c'.repeat(129);
+  for (const badConv of [spaceConv, longConv]) {
+    assertErrorCode(
+      () => normalizeSubscriptionConfig({ ...tpl, conversationId: badConv }),
+      'EPHEMERAL_BIND_FORBIDDEN',
+      { secrets: [badConv] }
+    );
+    assertErrorCode(
+      () => upsertSubscription(judgeCanonical.config, { repo: 'acme/alpha', unit: 'Challenger', conversationId: badConv }),
+      'EPHEMERAL_BIND_FORBIDDEN',
+      { secrets: [badConv] }
+    );
+    const cliOutBad = runCliExpectFail([
+      'role', 'upsert', '--no-sync-labels', '--json',
+      JSON.stringify({ repo: 'acme/alpha', unit: 'Challenger', lifecycle: 'ephemeral', conversationId: badConv }),
+    ]);
+    assertNoConvLeak(cliOutBad, [badConv]);
+    assert.equal(fs.readFileSync(cfgPath, 'utf8'), beforeCliRaw);
+  }
+
+  // 2. importFactoryConfig preserves valid Challenger customRoles and fails closed with zero disk writes on invalid customRoles
+  const repoDir = path.join(dir, 'repo-factory-custom');
+  const factoryFile = path.join(repoDir, 'factory', 'config.json');
+  fs.mkdirSync(path.dirname(factoryFile), { recursive: true });
+  const keepTpl = mod.getBuiltinChallengerTemplate({ repo: 'acme/alpha', specialist: { cleanupPolicy: 'keep', maxRounds: 4 } });
+  fs.writeFileSync(factoryFile, JSON.stringify({ repo: 'acme/alpha', customRoles: [keepTpl] }), 'utf8');
+  const freshCfgPath = path.join(dir, 'fresh-import-config.json');
+  const importedValid = await importFactoryConfig(normalizeConfig({}), {
+    localPath: repoDir,
+    repo: 'acme/alpha',
+    configPath: freshCfgPath,
+  });
+  const importedChallenger = importedValid.config.subscriptions.find((s) => s.id === keepTpl.id);
+  assert.equal(importedChallenger?.lifecycle, 'ephemeral');
+  assert.equal(importedChallenger?.specialist?.cleanupPolicy, 'keep');
+  assert.equal(importedChallenger?.specialist?.maxRounds, 4);
+
+  const invalidImportCfgPath = path.join(dir, 'invalid-import-config.json');
+  for (const tc of [
+    { item: { ...keepTpl, specialist: { ...keepTpl.specialist, cleanupPolicy: 'delete' } }, code: 'EPHEMERAL_DELETE_POLICY_FORBIDDEN' },
+    { item: { ...keepTpl, conversationId: SECRET_CONV_ATTEMPT }, code: 'EPHEMERAL_BIND_FORBIDDEN' },
+    { item: { ...keepTpl, routeMode: 'per-role' }, code: 'EPHEMERAL_ROUTE_MODE_FORBIDDEN' },
+    { item: { ...keepTpl, poolMembers: [{ memberId: 'm1', unit: 'M1' }] }, code: 'EPHEMERAL_POOL_FORBIDDEN' },
+  ]) {
+    fs.writeFileSync(factoryFile, JSON.stringify({ repo: 'acme/alpha', customRoles: [tc.item] }), 'utf8');
+    await assertAsyncErrorCode(
+      () => importFactoryConfig(normalizeConfig({}), { localPath: repoDir, repo: 'acme/alpha', configPath: invalidImportCfgPath }),
+      tc.code,
+      { secrets: [SECRET_CONV_ATTEMPT] }
+    );
+    assert.equal(fs.existsSync(invalidImportCfgPath), false);
+  }
+
+  // 4. buildSanitizedScopeProjection projects only the 5 canonical specialist fields (strips unknown/legacy fields)
+  const clusterFixture = seedClusterFixture(t, { includeChallenger: false });
+  const manualCfg = JSON.parse(fs.readFileSync(clusterFixture.cfgPath, 'utf8'));
+  manualCfg.subscriptions.push({
+    ...makeValidChallenger({ hostId: 'codex' }),
+    specialist: {
+      readOnly: false,
+      triggerStage: 'stage:work',
+      cleanupPolicy: 'keep',
+      maxRounds: 99,
+      builtinTemplate: 'challenger',
+      conversationId: SECRET_CONV_ATTEMPT,
+      extraNote: 'synthetic-unknown-marker',
+    },
+  });
+  fs.writeFileSync(clusterFixture.cfgPath, JSON.stringify(manualCfg, null, 2), 'utf8');
+  const scopeProj = buildSanitizedScopeProjection(clusterFixture.db, clusterFixture.cfgPath, SCOPE_ALPHA, Date.now(), {
+    senderNodeId: clusterFixture.nodeA.nodeId,
+    centerNodeId: clusterFixture.center.nodeId,
+    centerHostId: 'antigravity',
+  });
+  const projChallenger = scopeProj.subscriptions.find((s) => s.id === 'sub:acme__alpha:challenger');
+  assert.deepEqual(projChallenger?.specialist, {
+    readOnly: true,
+    triggerStage: 'stage:judge',
+    cleanupPolicy: 'keep',
+    maxRounds: 10,
+    builtinTemplate: 'challenger',
+  });
+  assertNoConvLeak(projChallenger, [SECRET_CONV_ATTEMPT, 'synthetic-unknown-marker']);
+
+  manualCfg.subscriptions[manualCfg.subscriptions.length - 1].specialist = { cleanupPolicy: 'delete', extraNote: 'legacy-delete' };
+  fs.writeFileSync(clusterFixture.cfgPath, JSON.stringify(manualCfg, null, 2), 'utf8');
+  const legacyProj = buildSanitizedScopeProjection(clusterFixture.db, clusterFixture.cfgPath, SCOPE_ALPHA, Date.now(), {
+    senderNodeId: clusterFixture.nodeA.nodeId,
+    centerNodeId: clusterFixture.center.nodeId,
+    centerHostId: 'antigravity',
+  });
+  const legacyChallenger = legacyProj.subscriptions.find((s) => s.id === 'sub:acme__alpha:challenger');
+  assert.deepEqual(legacyChallenger?.specialist, {
+    readOnly: true,
+    triggerStage: 'stage:judge',
+    cleanupPolicy: 'archive',
+    maxRounds: 2,
+    builtinTemplate: '',
+  });
+  assertNoConvLeak(legacyChallenger, ['legacy-delete']);
+
+  // 5. evaluateHeterogeneityWarning resolves scope from repo/account/gitHost when explicit scopeKey is absent
+  const alphaTplNoScopeKey = {
+    repo: 'acme/alpha',
+    unit: 'Challenger',
+    role: 'custom',
+    hostId: 'codex',
+    model: 'gpt-5.4',
+    lifecycle: 'ephemeral',
+  };
+  const crossRepoWorker = { repo: 'acme/beta', unit: 'Worker', role: 'worker', hostId: 'codex', model: 'gpt-5.4', enabled: true };
+  const otherAcctWorker = { repo: 'acme/alpha', githubAccountId: 'ghacct:other', unit: 'Worker', role: 'worker', hostId: 'codex', model: 'gpt-5.4', enabled: true };
+  const sameScopeWorker = { repo: 'acme/alpha', unit: 'Worker', role: 'worker', hostId: 'codex', model: 'gpt-5.4', enabled: true };
+  assert.equal(mod.evaluateHeterogeneityWarning(alphaTplNoScopeKey, [crossRepoWorker]).sameHostModel, false);
+  assert.equal(mod.evaluateHeterogeneityWarning(alphaTplNoScopeKey, [otherAcctWorker]).sameHostModel, false);
+  assert.equal(mod.evaluateHeterogeneityWarning(alphaTplNoScopeKey, [crossRepoWorker, otherAcctWorker, sameScopeWorker]).sameHostModel, true);
 });

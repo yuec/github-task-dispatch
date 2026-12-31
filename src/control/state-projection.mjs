@@ -20,6 +20,7 @@ import { redactSensitiveText } from '../shared/github-projects-helpers.mjs';
 import { matchesLabelCompoundRule } from '../shared/rule-engine.mjs';
 import { parseScopeKey, resolveScopeComponents } from '../shared/scope-key.mjs';
 import { resolveCenterOwnedConvScopes, selectCenterLocalConversations } from './session-liveness.mjs';
+import { isEphemeralSpecialist, projectSpecialistConfig } from '../shared/ephemeral-specialist.mjs';
 
 const MAX_SCOPE_TASKS = 250;
 const MAX_DISPATCH_LOGS = 40;
@@ -429,7 +430,7 @@ function buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effecti
       maxConcurrent: Math.max(1, Math.min(20, Number(sub.maxConcurrent) || 1)), model: String(sub.model || 'inherit').trim() || 'inherit',
       fallbackModels: Array.isArray(sub.fallbackModels) ? sub.fallbackModels.map(String) : [],
       cooldownSec: Math.max(0, Math.min(3600, Number(sub.cooldownSec ?? 20))), rules: normalizeSubscriptionRules(sub.rules),
-      githubAccountId: String(sub.githubAccountId || '').trim(), poolMembers, ...(hc ? { humanChannel: hc } : {}), ...(sub.lifecycle === 'ephemeral' ? { lifecycle: 'ephemeral', ...(isPlainObject(sub.specialist) ? { specialist: sub.specialist } : {}) } : {}), _ownerNode: ownerNode,
+      githubAccountId: String(sub.githubAccountId || '').trim(), poolMembers, ...(hc ? { humanChannel: hc } : {}), ...(isEphemeralSpecialist(sub) ? { lifecycle: 'ephemeral', specialist: projectSpecialistConfig(sub.specialist) } : {}), _ownerNode: ownerNode,
     });
   }
   const resolveOwner = (entry, subIdOverride = '', fallback = effectiveCenterNodeId) => {

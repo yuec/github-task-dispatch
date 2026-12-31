@@ -2,6 +2,11 @@ import { createHash } from 'node:crypto';
 import { normalizeHandleArray, normalizeRepoSlug, ROLES } from './config.mjs';
 import { stripMarkdownCodeRegions } from './factory-protocol-markdown.mjs';
 import { buildScopeId, parseScopeKey, resolveSubscriptionScopeKey } from './scope-key.mjs';
+import {
+  assertEphemeralSpecialistTransition,
+  assertEphemeralSpecialistValid,
+  normalizeSpecialistConfig,
+} from './ephemeral-specialist.mjs';
 
 export { stripMarkdownCodeRegions };
 
@@ -842,6 +847,10 @@ export function parseFactoryConfigToSubscriptions(
         (s) => s.role === role && s.unit.toLowerCase() === unit.toLowerCase()
       ) ||
       null;
+    const { lifecycle } = assertEphemeralSpecialistTransition(prev, cr);
+    if (lifecycle === 'ephemeral') {
+      assertEphemeralSpecialistValid({ ...cr, lifecycle });
+    }
 
     const rawRules = cr.rules && typeof cr.rules === 'object' ? cr.rules : {};
     const normalizeList = (arr) =>
@@ -903,8 +912,11 @@ export function parseFactoryConfigToSubscriptions(
       unit,
       role,
       enabled: cr.enabled !== false,
-      routeMode: prev?.routeMode || String(cr.routeMode || defaultRouteMode),
-      conversationId: prev?.conversationId || '',
+      routeMode:
+        lifecycle === 'ephemeral'
+          ? 'ephemeral'
+          : prev?.routeMode || String(cr.routeMode || defaultRouteMode),
+      conversationId: lifecycle === 'ephemeral' ? '' : prev?.conversationId || '',
       maxConcurrent: prev?.maxConcurrent || Number(cr.maxConcurrent) || 1,
       model: prev?.model || String(cr.model || 'inherit').trim() || 'inherit',
       fallbackModels: prev?.fallbackModels?.length
@@ -934,9 +946,15 @@ export function parseFactoryConfigToSubscriptions(
           : ['candidate-a', 'candidate-b'],
         ...mergeTerritoryRules(cr, prev),
       },
-      poolMembers,
+      poolMembers: lifecycle === 'ephemeral' ? [] : poolMembers,
       nodeId: cr.nodeId ?? prev?.nodeId ?? '',
       hostId: cr.hostId ?? prev?.hostId ?? '',
+      ...(lifecycle === 'ephemeral'
+        ? {
+            lifecycle: 'ephemeral',
+            specialist: normalizeSpecialistConfig(cr.specialist ?? prev?.specialist),
+          }
+        : {}),
     });
   }
 

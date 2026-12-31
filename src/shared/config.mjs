@@ -27,7 +27,7 @@ import { displaceConflictingBindings, normalizeTargetBinding, resolveTargetScope
 import { resolveUnbindModeState } from './role-bind-guard.mjs';
 import {
   assertEphemeralSpecialistBindForbidden, assertEphemeralSpecialistTransition,
-  assertEphemeralSpecialistValid, isEphemeralSpecialist, normalizeSpecialistConfig,
+  assertEphemeralSpecialistValid, isEphemeralSpecialist, normalizeSpecialistConfig, resolveTargetSubscriptionId,
 } from './ephemeral-specialist.mjs';
 
 export {
@@ -301,6 +301,7 @@ export function normalizeSubscriptionConfig(raw = {}) {
   const unitSlug = unit.toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
   const id = String(raw.id || `sub:${buildScopeId(scope.scopeKey)}:${unitSlug}`).trim();
   const ephemeral = isEphemeralSpecialist(raw);
+  if (ephemeral) assertEphemeralSpecialistValid(raw);
   const routeRaw = String(raw.routeMode || (ephemeral ? 'ephemeral' : 'per-role')).trim();
   const routeMode = ROUTE_MODES.includes(routeRaw) ? routeRaw : 'per-role';
   const poolMembers = Array.isArray(raw.poolMembers)
@@ -333,7 +334,6 @@ export function normalizeSubscriptionConfig(raw = {}) {
     ...normalizeTargetBinding(raw),
     ...(ephemeral ? { lifecycle: 'ephemeral', specialist: normalizeSpecialistConfig(raw.specialist) } : {}),
   };
-  if (ephemeral) assertEphemeralSpecialistValid(sub);
   return sub;
 }
 
@@ -924,7 +924,8 @@ export function upsertSubscription(
 ) {
   const next = normalizeConfig(cfg);
   const requestedId = String(subInput?.id || '').trim();
-  const existingIdx = requestedId ? next.subscriptions.findIndex((s) => s.id === requestedId) : -1;
+  const targetId = requestedId || (!ensureUniqueId ? resolveTargetSubscriptionId(subInput, ROLES) : '');
+  const existingIdx = targetId ? next.subscriptions.findIndex((s) => s.id === targetId) : -1;
   const existing = existingIdx >= 0 ? next.subscriptions[existingIdx] : null;
 
   let effectiveInput = subInput;

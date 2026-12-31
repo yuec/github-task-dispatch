@@ -1,4 +1,4 @@
-import { buildScopeId, resolveScopeComponents } from './scope-key.mjs';
+import { buildScopeId, resolveScopeComponents, resolveSubscriptionScopeKey } from './scope-key.mjs';
 
 export const LIFECYCLE_MODES = Object.freeze(['resident', 'ephemeral']);
 export const SPECIALIST_CLEANUP_POLICIES = Object.freeze(['archive', 'keep']);
@@ -39,10 +39,22 @@ export function isEphemeralSpecialist(sub) {
   return Boolean(sub && typeof sub === 'object' && normalizeLifecycle(sub.lifecycle) === 'ephemeral');
 }
 
-export function normalizeSpecialistConfig(raw = {}) {
+export function resolveTargetSubscriptionId(raw = {}, validRoles = []) {
+  const explicitId = cleanStr(raw?.id);
+  if (explicitId) return explicitId;
+  const scope = resolveScopeComponents(raw, { allowSubscriptionOverride: true });
+  if (!scope) return '';
+  const roleRaw = cleanStr(raw?.role || 'custom').toLowerCase();
+  const role = Array.isArray(validRoles) && validRoles.includes(roleRaw) ? roleRaw : 'custom';
+  const unit = cleanStr(raw?.unit || role || 'Agent');
+  const unitSlug = unit.toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+  return `sub:${buildScopeId(scope.scopeKey)}:${unitSlug}`;
+}
+
+export function normalizeSpecialistConfig(raw = {}, { allowDeleteFallback = false } = {}) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const rawPolicy = cleanStr(src.cleanupPolicy).toLowerCase();
-  if (rawPolicy === 'delete') {
+  if (rawPolicy === 'delete' && !allowDeleteFallback) {
     throw makeSpecialistError(
       400,
       'EPHEMERAL_DELETE_POLICY_FORBIDDEN',
@@ -69,6 +81,10 @@ export function normalizeSpecialistConfig(raw = {}) {
     maxRounds,
     builtinTemplate,
   };
+}
+
+export function projectSpecialistConfig(raw = {}) {
+  return normalizeSpecialistConfig(raw, { allowDeleteFallback: true });
 }
 
 export function getBuiltinChallengerTemplate(opts = {}) {
@@ -122,13 +138,14 @@ export function evaluateHeterogeneityWarning(challengerSub, residentSubs = [], {
     return emptyResult;
   }
 
-  const targetScope = cleanStr(challengerSub.scopeKey);
+  const targetScope = resolveSubscriptionScopeKey(challengerSub);
   const challengerModelLower = challengerModel.toLowerCase();
 
   for (const sub of Array.isArray(residentSubs) ? residentSubs : []) {
     if (!sub || typeof sub !== 'object' || sub.enabled === false || isEphemeralSpecialist(sub)) continue;
-    const subScope = cleanStr(sub.scopeKey);
-    if (targetScope && subScope && subScope !== targetScope) continue;
+    const subScope = resolveSubscriptionScopeKey(sub);
+    if (targetScope && (!subScope || subScope !== targetScope)) continue;
+    if (!targetScope && subScope) continue;
     const subRole = cleanStr(sub.role).toLowerCase();
     if (!AUTHOR_ROLES.has(subRole)) continue;
 
