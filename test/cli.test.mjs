@@ -1099,6 +1099,21 @@ test('opStatus and CLI status report schemaVersion, sidecarPause, unconfirmedDel
     assert.equal(globalStatus.schemaVersion, LATEST_SCHEMA_VERSION);
     assert.deepEqual(globalStatus.sidecarPause, { paused: true, lifecyclePaused: false });
     assert.equal(globalStatus.unconfirmedDeliveries, 3);
+    assert.deepEqual(globalStatus.unconfirmedDeliveriesSummary, {
+      total: 3,
+      last24h: 3,
+      byHost: { local: 3 },
+      byUnit: { 'Worker-A': 1, 'Worker-B': 2 },
+      byRuleReason: { other: 3 },
+      ageBuckets: { lt1h: 3, h1To24: 0, gt24h: 0 },
+      oldestAt: globalStatus.unconfirmedDeliveriesSummary.oldestAt,
+      latestAt: globalStatus.unconfirmedDeliveriesSummary.latestAt,
+    });
+    assert.equal(globalStatus.unconfirmedDeliveriesSummary.oldestAt > 0, true);
+    assert.equal(
+      globalStatus.unconfirmedDeliveriesSummary.latestAt >= globalStatus.unconfirmedDeliveriesSummary.oldestAt,
+      true
+    );
     assert.deepEqual(Object.keys(globalStatus.hostInfo?.capabilities || {}).sort(), [
       'dispatchTransport',
       'lifecycleHooks',
@@ -1119,6 +1134,33 @@ test('opStatus and CLI status report schemaVersion, sidecarPause, unconfirmedDel
     assert.equal(scopedStatus.schemaVersion, LATEST_SCHEMA_VERSION);
     assert.deepEqual(scopedStatus.sidecarPause, { paused: true, lifecyclePaused: true });
     assert.equal(scopedStatus.unconfirmedDeliveries, 1);
+    assert.deepEqual(scopedStatus.unconfirmedDeliveriesSummary, {
+      total: 1,
+      last24h: 1,
+      byHost: { local: 1 },
+      byUnit: { 'Worker-A': 1 },
+      byRuleReason: { other: 1 },
+      ageBuckets: { lt1h: 1, h1To24: 0, gt24h: 0 },
+      oldestAt: scopedStatus.unconfirmedDeliveriesSummary.oldestAt,
+      latestAt: scopedStatus.unconfirmedDeliveriesSummary.oldestAt,
+    });
+    assert.equal(scopedStatus.unconfirmedDeliveriesSummary.oldestAt > 0, true);
+    const scopedSummaryJson = JSON.stringify(scopedStatus.unconfirmedDeliveriesSummary);
+    for (const forbidden of [
+      'owner/repo-b',
+      'Worker-B',
+      'receipt timeout',
+      'evt-unconfirmed',
+      'detail',
+      'prompt_preview',
+      'target_conversation_id',
+      'conversation_id',
+      'delivery_id',
+      'event_key',
+      'scope_key',
+    ]) {
+      assert.equal(scopedSummaryJson.includes(forbidden), false, `scoped summary must not leak ${forbidden}`);
+    }
     assert.deepEqual(Object.keys(scopedStatus.hostInfo?.capabilities || {}).sort(), [
       'dispatchTransport',
       'lifecycleHooks',
@@ -1173,6 +1215,103 @@ test('ephemeralSessionCleanup config defaults to archive, supports archive/keep/
       () => runBin(['config', 'update', '--ephemeral-session-cleanup', 'invalid-mode'], { dataDir }),
       /Invalid ephemeralSessionCleanup|status 1/i
     );
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('CLI status unconfirmedDeliveriesSummary normalizes mention/custom rule_reason, separates hosts/ages, and isolates repos', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-cli-audit-'));
+  try {
+    const cfg = createDefaultConfig();
+    cfg.repos = [
+      { id: 'repo:owner/repo-a', repo: 'owner/repo-a', alias: 'repo-a', localPath: '', enabled: true },
+      { id: 'repo:owner/repo-b', repo: 'owner/repo-b', alias: 'repo-b', localPath: '', enabled: true },
+    ];
+    saveConfig(cfg, path.join(dataDir, 'config.json'));
+
+    const nowMs = Date.now();
+    const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
+    db.claimDispatchEvent({
+      eventKey: 'evt-audit-a1',
+      subscriptionId: 'sub:owner__repo-a:worker',
+      scopeKey: 'github.com|default|owner/repo-a',
+      repo: 'owner/repo-a',
+      number: 11,
+      unit: 'Worker-A',
+      targetHostId: 'codex',
+      ruleReason: 'mention:@private_handle',
+      promptPreview: 'secret-prompt-preview-a1',
+      nowMs: nowMs - 10_000,
+    });
+    db.updateDispatchStatus('evt-audit-a1', 'unconfirmed', {
+      detail: 'secret-detail-a1',
+      targetConversationId: 'conv-secret-a1',
+      deliveryId: 'deliv-secret-a1',
+    }, nowMs - 5_000);
+
+    db.claimDispatchEvent({
+      eventKey: 'evt-audit-a2',
+      subscriptionId: 'sub:owner__repo-a:control',
+      scopeKey: 'github.com|default|owner/repo-a',
+      repo: 'owner/repo-a',
+      number: 12,
+      unit: 'Control',
+      targetHostId: 'antigravity',
+      ruleReason: 'channel:slack:keyword:custom_matched_reason',
+      nowMs: nowMs - 90_000_000,
+    });
+    db.updateDispatchStatus('evt-audit-a2', 'unconfirmed', {
+      claimedHostId: 'deepseek-harness',
+      detail: 'secret-detail-a2',
+    }, nowMs - 1_000);
+
+    db.claimDispatchEvent({
+      eventKey: 'evt-audit-b1',
+      subscriptionId: 'sub:owner__repo-b:worker',
+      scopeKey: 'github.com|default|owner/repo-b',
+      repo: 'owner/repo-b',
+      number: 21,
+      unit: 'Worker-B',
+      ruleReason: 'stage_enter',
+      nowMs: nowMs - 5_000,
+    });
+    db.updateDispatchStatus('evt-audit-b1', 'unconfirmed', { detail: 'secret-detail-b1' }, nowMs - 4_000);
+    db.close();
+
+    const scopedRaw = runBin(['status', '--repo', 'owner/repo-a'], { dataDir });
+    const scopedStatus = JSON.parse(scopedRaw);
+    assert.equal(scopedStatus.unconfirmedDeliveries, 2);
+    assert.equal(scopedStatus.unconfirmedDeliveriesSummary.total, 2);
+    assert.equal(scopedStatus.unconfirmedDeliveriesSummary.last24h, 1);
+    assert.deepEqual(scopedStatus.unconfirmedDeliveriesSummary.ageBuckets, { lt1h: 1, h1To24: 0, gt24h: 1 });
+    assert.deepEqual(scopedStatus.unconfirmedDeliveriesSummary.byHost, { codex: 1, 'deepseek-harness': 1 });
+    assert.deepEqual(scopedStatus.unconfirmedDeliveriesSummary.byUnit, { Control: 1, 'Worker-A': 1 });
+    assert.deepEqual(scopedStatus.unconfirmedDeliveriesSummary.byRuleReason, { mention: 1, other: 1 });
+
+    const summaryStr = JSON.stringify(scopedStatus.unconfirmedDeliveriesSummary);
+    for (const secret of [
+      'private_handle',
+      'custom_matched_reason',
+      'secret-prompt-preview-a1',
+      'secret-detail-a1',
+      'secret-detail-a2',
+      'secret-detail-b1',
+      'conv-secret-a1',
+      'deliv-secret-a1',
+      'evt-audit-a1',
+      'owner/repo-b',
+      'Worker-B',
+      'scope_key',
+    ]) {
+      assert.equal(summaryStr.includes(secret), false, `CLI summary must not leak ${secret}`);
+    }
+
+    const globalStatus = JSON.parse(runBin(['status'], { dataDir }));
+    assert.equal(globalStatus.unconfirmedDeliveries, 3);
+    assert.equal(globalStatus.unconfirmedDeliveriesSummary.total, 3);
+    assert.equal(globalStatus.unconfirmedDeliveriesSummary.byHost.local, 1);
+    assert.equal(globalStatus.unconfirmedDeliveriesSummary.byRuleReason.stage_enter, 1);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

@@ -122,6 +122,41 @@ export function readUnconfirmedDeliveries(db, scopeOrRepo = '') {
   return 0;
 }
 
+function createEmptyUnconfirmedDeliveriesSummary() {
+  return {
+    total: 0,
+    last24h: 0,
+    byHost: {},
+    byUnit: {},
+    byRuleReason: {},
+    ageBuckets: { lt1h: 0, h1To24: 0, gt24h: 0 },
+    oldestAt: 0,
+    latestAt: 0,
+  };
+}
+
+export function readUnconfirmedDeliveriesSummary(db, scopeOrRepo = '', nowMs = Date.now()) {
+  if (!db || typeof db.summarizeUnconfirmedDeliveries !== 'function') {
+    return createEmptyUnconfirmedDeliveriesSummary();
+  }
+  const cleanInput = String(scopeOrRepo || '').trim();
+  try {
+    const opts = { nowMs };
+    if (cleanInput) {
+      const scope = resolveScopeComponents(
+        cleanInput.includes('|') ? { scopeKey: cleanInput } : { repo: cleanInput }
+      );
+      if (scope?.scopeKey) opts.scopeKey = scope.scopeKey;
+    }
+    const summary = db.summarizeUnconfirmedDeliveries(opts);
+    return summary && typeof summary === 'object'
+      ? summary
+      : createEmptyUnconfirmedDeliveriesSummary();
+  } catch {
+    return createEmptyUnconfirmedDeliveriesSummary();
+  }
+}
+
 function resolveStatusDataDir(db, explicitDataDir = '') {
   const explicit = String(explicitDataDir || '').trim();
   if (explicit) return path.resolve(explicit);
@@ -222,6 +257,7 @@ export async function opStatus(
       sidecar: getSidecarHealth(db, { cfg }),
       sidecarPause,
       unconfirmedDeliveries: readUnconfirmedDeliveries(db),
+      unconfirmedDeliveriesSummary: readUnconfirmedDeliveriesSummary(db, '', nowMs),
       auth,
       hostInfo,
       toolchain: getToolchainStatus({ env }),
@@ -475,6 +511,7 @@ export async function opStatus(
     sidecar,
     sidecarPause,
     unconfirmedDeliveries: readUnconfirmedDeliveries(db, targetScopeKey),
+    unconfirmedDeliveriesSummary: readUnconfirmedDeliveriesSummary(db, targetScopeKey, nowMs),
     scopeKey: targetScopeKey,
     auth,
     ...(scopedAccounts.length > 0 ? { scopedAccounts } : {}),
