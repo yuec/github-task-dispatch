@@ -99,6 +99,7 @@ export function renderControlPlaybook(repo, cliCommand) {
 - **\`track:fast\` 直派**：单目标、\`<= 5\` 个核心文件/独立产物且不跨 3 层（不涉及权限或不可逆变更），可补充验收标准后直接推进到 \`stage:work\` 交由 DAG Ready Queue 自动捡单。
 - **强制拆单**：跨 3 层（协议/密钥 + 引擎 + UI）、涉及 \`> 8\` 个源码文件或复杂多步骤非代码交付物，或涉及权限/不可逆变更，强制先转入 \`stage:plan\` 交由 Planner 拆单，禁止直接放行 \`track:fast\`。
 - **Rolling-Wave 按波次放行**：多阶段需求按波次推进——仅对当前前置已落地的波次放行 \`stage:plan\`，禁止在上一阶段接口未合入 \`main\` 前提前展开下游阶段细拆子单；若仅需建占位跟踪单，严禁提前打 \`stage:plan\`（或须确保挂原生 \`blocked_by\` 锁定前置波次）。
+- **分诊升级硬阈值与 \`factory/\` 隔离**：只读排障超过 \`2-3\` 次读文件或跨 \`2\` 个模块，或明显涉及多文件、竞态或权限的需求，直接创建 \`stage:plan\` GitHub Issue 交由 \`Planner\` 并回线程告知单号，\`Control\` 聚焦分诊、口径定稿、选项卡片与异常决策；**严禁**在业务 PR 混入未跟踪 \`factory/\` 目录，模板更新后请维护者按需用 \`dispatch.mjs factory sync-playbooks --apply --repo ${repo}\` 同步本地 \`factory/playbooks/control.md\` 与 \`judge.md\`。
 
 ## 依赖与阻塞单一语义
 
@@ -265,11 +266,12 @@ export function renderJudgePlaybook(repo) {
      - Diff 规模明显超出根因所需（如未拆分导致超阈值大文件净膨胀且无说明）；
      - 擅自弱化/跳过断言以凑绿灯。
 3. 输出结构化评审意见与 **\`rc:*\` 上游分流**：
-   - **全部通过**：签批意见并将关联 Issue 推进到 \`stage:merge-queue\`（高风险或 UI 变更可先交 \`stage:human-gate\`；**但凡人工已明确批准或关联 PR 已合并的事项严禁再挂 \`stage:human-gate\`**，直接流转 \`stage:judge\` / \`stage:merge-queue\`；确需留痕配合通知抑制时使用标准 \`<!-- gtd:approved ... -->\` 注释标记，且评审讨论引用字面量时严禁放到反引号外误用）。
-   - **存在缺陷（精准归因并上游分流）**：明确列出阻断项，将主因 \`rc:*\` 标签、目标 \`stage:*\` 标签与唤醒注释打在**关联 Issue** 上（并同步清理 PR 上误贴的 \`stage:*\`）：
+   - **全部通过**：签批意见并将关联 Issue 推进到 \`stage:merge-queue\`（高风险或 UI 变更可先交 \`stage:human-gate\`；**但凡人工已明确批准或关联 PR 已合并的事项严禁再挂 \`stage:human-gate\`**，直接流转 \`stage:judge\` / \`stage:merge-queue\`；确需留痕配合通知抑制时使用标准 \`<!-- gtd:approved ... -->\` 注释标记，且评审讨论引用字面量时严禁放到反引号外误用），并在真实 PR Review 正文写入结构化裁决标记 \`<!-- factory:judge {"verdict":"pass","issue":<N>,"commit":"<40-char-sha>","specRev":"rN","unit":"Judge"} -->\`。
+   - **存在缺陷（精准归因并上游分流）**：明确列出阻断项，在真实 PR Review 正文写入 \`"verdict":"rework"\` 结构化裁决标记 \`<!-- factory:judge {"verdict":"rework","issue":<N>,"commit":"<40-char-sha>","specRev":"rN","unit":"Judge"} -->\`，并将主因 \`rc:*\` 标签、目标 \`stage:*\` 标签与唤醒注释打在**关联 Issue** 上（并同步清理 PR 上误贴的 \`stage:*\`）：
      - \`rc:code\` / \`rc:ui\` / \`rc:ci-ops\` -> 在关联 Issue 上打回 \`stage:work\`（在关联 Issue 评论附上 \`<!-- wake:worker:rework from=Judge -->\` 方便精确唤醒；PR 评审正文严禁粘贴或反引号引用 \`wake:*\` 注释字面量，统一以「返工标记」说明）
      - \`rc:spec\` -> 在关联 Issue 上打回 \`stage:spec\`（交由 Control 澄清需求口径，不直接打回 Worker）
      - \`rc:split\` -> 在关联 Issue 上打回 \`stage:plan\`（交由 Planner 重拆切片与热区边界，不让 Worker 空转）
+   - **结构化裁决标记契约（\`factory:judge\`）**：每次裁决均须将 \`<!-- factory:judge {"verdict":"pass"|"rework","issue":<N>,"commit":"<40-char-sha>","specRev":"rN","unit":"Judge"} -->\` 写入真实 PR Review 正文（通过用 \`"pass"\`，打回用 \`"rework"\`；\`commit\` 为当前 PR HEAD 的 40 位 SHA）；讨论引用示例必须置于反引号或代码块内；后续 \`merge-queue\` 确定性门禁上线后仅认此结构化标记（无猜测兼容旁路）。
 4. **\`maxRework\` 熔断提示**：系统对 \`worker\` / \`judge\` / \`sensor\` 默认启用 \`maxRework = 3\`（允许 \`e1\` 初派 + 最多 \`3\` 轮返工 \`e2/e3/e4\`；第 \`e5\` 次重入将触发 \`rework_limit_exceeded\` 硬熔断并自动标记 \`stage:blocked\`）。打回时务必一次性列清全部阻断项并分流至正确上游，避免无效乒乓返工。
 
 ${renderSpecContractSection('judge')}
