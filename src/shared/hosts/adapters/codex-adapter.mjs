@@ -170,14 +170,17 @@ export const codexAdapter = Object.freeze({
     return withCodexStdio(runtime(env, timeoutMs), async ({ request }) => {
       for (const [threadId, items] of Map.groupBy(pending, (item) => item.conversationId)) {
         if (!UUID_RE.test(threadId)) continue;
+        const targetIds = new Set(items.map((item) => item.deliveryId).filter(Boolean));
+        if (targetIds.size === 0) continue;
+        const receipts = new Map();
         try {
-          const receipts = await readTurns(request, threadId);
-          for (const item of items) {
-            const status = receipts.get(item.deliveryId);
-            if (status) results.set(item.deliveryId, status);
-          }
+          await readTurns(request, threadId, targetIds, receipts);
         } catch {
           // A missing thread or a transient read failure is not a reason to resubmit.
+        }
+        for (const item of items) {
+          const status = receipts.get(item.deliveryId);
+          if (status) results.set(item.deliveryId, status);
         }
       }
       return results;
@@ -260,18 +263,41 @@ function runtime(env, timeoutMs) {
   return { bin, env, timeoutMs };
 }
 
-async function readTurns(request, threadId) {
-  const page = await request('thread/turns/list', { threadId, itemsView: 'summary', limit: 50 });
-  if (!Array.isArray(page?.data)) throw new Error('Codex 未返回有效回合列表');
-  const receipts = new Map();
-  for (const turn of page.data) {
-    // Another process may see an in-progress turn as interrupted on disk.
-    const status = turn.status === 'completed' ? 'sent' : turn.status === 'failed' ? 'failed' : 'started';
-    for (const item of turn.items || []) {
-      if (item.type === 'userMessage' && item.clientId && !receipts.has(item.clientId)) {
-        receipts.set(item.clientId, status);
+const MAX_TURN_PAGES = 5;
+
+async function readTurns(request, threadId, targetIds = null, receipts = new Map()) {
+  const remaining = targetIds instanceof Set ? new Set(targetIds) : null;
+  if (remaining && remaining.size === 0) return receipts;
+  const seenCursors = new Set();
+  let cursor;
+  for (let pageIndex = 0; pageIndex < MAX_TURN_PAGES; pageIndex += 1) {
+    const page = await request('thread/turns/list', {
+      threadId,
+      itemsView: 'summary',
+      limit: 50,
+      ...(cursor ? { cursor } : {}),
+    });
+    if (!Array.isArray(page?.data)) throw new Error('Codex 未返回有效回合列表');
+    for (const turn of page.data) {
+      // Another process may see an in-progress turn as interrupted on disk.
+      const status = turn.status === 'completed' ? 'sent' : turn.status === 'failed' ? 'failed' : 'started';
+      for (const item of turn?.items || []) {
+        if (
+          item.type === 'userMessage' &&
+          item.clientId &&
+          (!remaining || remaining.has(item.clientId)) &&
+          !receipts.has(item.clientId)
+        ) {
+          receipts.set(item.clientId, status);
+          remaining?.delete(item.clientId);
+        }
       }
     }
+    if (remaining && remaining.size === 0) break;
+    const nextCursor = typeof page.nextCursor === 'string' ? page.nextCursor : '';
+    if (!nextCursor || seenCursors.has(nextCursor)) break;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
   return receipts;
 }
@@ -285,7 +311,7 @@ async function lookupDelivery(request, threadId, deliveryId) {
     if (page.data.some((entry) => entry.clientUserMessageId === deliveryId)) return 'queued';
     cursor = page.nextCursor;
   } while (cursor);
-  return (await readTurns(request, threadId)).get(deliveryId);
+  return (await readTurns(request, threadId, new Set([deliveryId]))).get(deliveryId);
 }
 
 async function deliver({

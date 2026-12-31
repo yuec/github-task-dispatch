@@ -1766,3 +1766,288 @@ test('codexAdapter getSessionStatus, archiveSession, and deleteSession map threa
   assert.equal(errRes.status, 'error');
   assert.equal(errRes.error.includes('secret-canary'), false);
 });
+
+test('codexAdapter checkDeliveries paginates thread/turns/list with cycle and page caps without calling thread/queue/list (#420)', async (t) => {
+  const cli = mockCodex(t, { mode: 'busy' });
+  const threadId = cli.id;
+  const idPage1Sent = 'gtd-page1-completed';
+  const idPage3Sent = 'gtd-page3-completed';
+  const idPage3Failed = 'gtd-page3-failed';
+  const idInterrupted = 'gtd-interrupted-inprogress';
+
+  // 1. Multi-page hit across nextCursor/cursor, newest-page precedence, interrupted->started, and zero thread/queue/list calls
+  cli.configure({
+    turnsPages: [
+      {
+        data: [
+          { status: 'completed', items: [{ type: 'userMessage', clientId: idPage1Sent }] },
+          { status: 'interrupted', items: [{ type: 'userMessage', clientId: idInterrupted }] },
+        ],
+        nextCursor: 'p2',
+      },
+      {
+        cursor: 'p2',
+        data: [
+          { status: 'inProgress', items: [{ type: 'userMessage', clientId: idPage1Sent }] },
+        ],
+        nextCursor: 'p3',
+      },
+      {
+        cursor: 'p3',
+        data: [
+          { status: 'completed', items: [{ type: 'userMessage', clientId: idPage3Sent }] },
+          { status: 'failed', items: [{ type: 'userMessage', clientId: idPage3Failed }] },
+        ],
+        nextCursor: null,
+      },
+    ],
+  });
+
+  const receipts = await codexAdapter.checkDeliveries(
+    [
+      { conversationId: threadId, deliveryId: idPage1Sent },
+      { conversationId: threadId, deliveryId: idPage3Sent },
+      { conversationId: threadId, deliveryId: idPage3Failed },
+      { conversationId: threadId, deliveryId: idInterrupted },
+    ],
+    { env: cli.env }
+  );
+  assert.equal(receipts.get(idPage1Sent), 'sent', 'newest page status must take precedence');
+  assert.equal(receipts.get(idPage3Sent), 'sent', 'page 3 completed turn must be found');
+  assert.equal(receipts.get(idPage3Failed), 'failed', 'page 3 failed turn must be found');
+  assert.equal(receipts.get(idInterrupted), 'started', 'cross-process interrupted must remain mapped to started');
+  assert.equal(cli.requests('thread/queue/list').length, 0, 'checkDeliveries must not call thread/queue/list');
+  const turnReqs = cli.requests('thread/turns/list');
+  assert.equal(turnReqs.length, 3, 'expected 3 paginated thread/turns/list calls');
+  assert.equal(turnReqs[1].params.cursor, 'p2');
+  assert.equal(turnReqs[2].params.cursor, 'p3');
+
+  // lookupDelivery (via recovering sendMessage) shares readTurns pagination
+  const recovered = await codexAdapter.sendMessage({
+    conversationId: threadId,
+    prompt: 'recover',
+    eventKey: 'evt-recover-page3',
+    recovering: true,
+    env: cli.env,
+  });
+  // Seed a recovering lookup that matches page 3 directly via a fresh mock
+  const cliRecover = mockCodex(t, {
+    turnsPages: [
+      { data: [], nextCursor: 'r2' },
+      { cursor: 'r2', data: [], nextCursor: 'r3' },
+      { cursor: 'r3', data: [{ status: 'completed', items: [{ type: 'userMessage', clientId: recovered.deliveryId }] }], nextCursor: null },
+    ],
+  });
+  const matched = await codexAdapter.sendMessage({
+    conversationId: threadId,
+    prompt: 'recover',
+    eventKey: 'evt-recover-page3',
+    recovering: true,
+    env: cliRecover.env,
+  });
+  assert.equal(matched.status, 'sent', 'sendMessage(recovering) must reuse paginated readTurns');
+
+  // 2. Duplicate/cycle cursor guard stops immediately without spinning
+  const cliLoop = mockCodex(t, {
+    turnsPages: [
+      { data: [], nextCursor: 'loop-cursor' },
+      { cursor: 'loop-cursor', data: [], nextCursor: 'loop-cursor' },
+    ],
+  });
+  const loopRes = await codexAdapter.checkDeliveries(
+    [{ conversationId: threadId, deliveryId: 'gtd-missing-loop' }],
+    { env: cliLoop.env }
+  );
+  assert.equal(loopRes.size, 0);
+  assert.equal(cliLoop.requests('thread/turns/list').length, 2, 'repeating cursor must terminate immediately');
+
+  // 3. Bounded page cap (3-5 pages) on a 10-page chain
+  const cliCap = mockCodex(t, {
+    turnsPages: Array.from({ length: 10 }, (_, i) => ({
+      ...(i > 0 ? { cursor: `cap-${i}` } : {}),
+      data: [{ status: 'completed', items: [{ type: 'userMessage', clientId: `gtd-cap-${i}` }] }],
+      nextCursor: i < 9 ? `cap-${i + 1}` : null,
+    })),
+  });
+  const capRes = await codexAdapter.checkDeliveries(
+    [{ conversationId: threadId, deliveryId: 'gtd-cap-9' }],
+    { env: cliCap.env }
+  );
+  const capCount = cliCap.requests('thread/turns/list').length;
+  assert.equal(capRes.size, 0, 'page 10 must remain beyond bounded cap');
+  assert.ok(capCount >= 3 && capCount <= 5, `expected bounded page cap in [3, 5], got ${capCount}`);
+
+  // 3b. Early-exit when all target IDs are matched on page 1 even if page 2 is malformed (both checkDeliveries and recovering)
+  const hitId = 'gtd-page1-early-hit';
+  const cliEarly = mockCodex(t, {
+    mode: 'busy',
+    turnsPages: [
+      {
+        data: [{ status: 'completed', items: [{ type: 'userMessage', clientId: hitId }] }],
+        nextCursor: 'bad-p2',
+      },
+      {
+        cursor: 'bad-p2',
+        data: {},
+        nextCursor: null,
+      },
+    ],
+  });
+  const earlyReceipts = await codexAdapter.checkDeliveries(
+    [{ conversationId: threadId, deliveryId: hitId }],
+    { env: cliEarly.env }
+  );
+  assert.equal(earlyReceipts.get(hitId), 'sent', 'page 1 hit must not be lost to malformed page 2');
+  assert.equal(cliEarly.requests('thread/turns/list').length, 1, 'must stop paging once all target IDs are found');
+
+  // Recovering lookup sharing readTurns also stops early on page 1 hit
+  const recoverProbe = await codexAdapter.sendMessage({
+    conversationId: threadId,
+    prompt: 'recover-early',
+    eventKey: 'evt-recover-early',
+    recovering: true,
+    env: cliEarly.env,
+  }).catch(() => null);
+  assert.equal(recoverProbe, null, 'unfound ID still propagates malformed page 2 error');
+  const recoverDeliveryId = matched.deliveryId;
+  const cliRecoverEarly = mockCodex(t, {
+    turnsPages: [
+      {
+        data: [{ status: 'completed', items: [{ type: 'userMessage', clientId: recoverDeliveryId }] }],
+        nextCursor: 'bad-p2',
+      },
+      {
+        cursor: 'bad-p2',
+        data: {},
+        nextCursor: null,
+      },
+    ],
+  });
+  const recoverEarlyHit = await codexAdapter.sendMessage({
+    conversationId: threadId,
+    prompt: 'recover',
+    eventKey: 'evt-recover-page3',
+    recovering: true,
+    env: cliRecoverEarly.env,
+  });
+  assert.equal(recoverEarlyHit.status, 'sent', 'recovering must return page 1 hit when page 2 is malformed');
+  assert.equal(cliRecoverEarly.requests('thread/turns/list').length, 1);
+
+  // 3c. Partial batch hits on same thread must survive later-page failure (malformed data or RPC error)
+  const partialA = 'gtd-partial-a';
+  const partialB = 'gtd-partial-b';
+  const partialC = 'gtd-partial-c';
+
+  // Malformed page 2 (data: {})
+  const cliPartialMalformed = mockCodex(t, {
+    mode: 'busy',
+    turnsPages: [
+      {
+        data: [{ status: 'completed', items: [{ type: 'userMessage', clientId: partialA }] }],
+        nextCursor: 'p2',
+      },
+      {
+        cursor: 'p2',
+        data: {},
+        nextCursor: null,
+      },
+    ],
+  });
+  const partialMalformedRes = await codexAdapter.checkDeliveries(
+    [
+      { conversationId: threadId, deliveryId: partialA },
+      { conversationId: threadId, deliveryId: partialB },
+    ],
+    { env: cliPartialMalformed.env }
+  );
+  assert.equal(partialMalformedRes.get(partialA), 'sent', 'page 1 hit must survive malformed page 2');
+  assert.equal(partialMalformedRes.has(partialB), false, 'unhit item must remain unconfirmed');
+  assert.equal(cliPartialMalformed.requests('thread/turns/list').length, 2);
+
+  // RPC error on page 2
+  const cliPartialRpcErr = mockCodex(t, {
+    mode: 'busy',
+    turnsPages: [
+      {
+        data: [{ status: 'completed', items: [{ type: 'userMessage', clientId: partialA }] }],
+        nextCursor: 'p2',
+      },
+      {
+        cursor: 'p2',
+        error: 'transient turns rpc error',
+      },
+    ],
+  });
+  const partialRpcErrRes = await codexAdapter.checkDeliveries(
+    [
+      { conversationId: threadId, deliveryId: partialA },
+      { conversationId: threadId, deliveryId: partialB },
+    ],
+    { env: cliPartialRpcErr.env }
+  );
+  assert.equal(partialRpcErrRes.get(partialA), 'sent', 'page 1 hit must survive page 2 RPC error');
+  assert.equal(partialRpcErrRes.has(partialB), false, 'unhit item must remain unconfirmed after RPC error');
+  assert.equal(cliPartialRpcErr.requests('thread/turns/list').length, 2);
+
+  // Multi-page mixed hits + newest-page precedence before page 3 RPC error
+  const cliPartialMulti = mockCodex(t, {
+    mode: 'busy',
+    turnsPages: [
+      {
+        data: [{ status: 'completed', items: [{ type: 'userMessage', clientId: partialA }] }],
+        nextCursor: 'p2',
+      },
+      {
+        cursor: 'p2',
+        data: [
+          { status: 'inProgress', items: [{ type: 'userMessage', clientId: partialA }] },
+          { status: 'failed', items: [{ type: 'userMessage', clientId: partialB }] },
+        ],
+        nextCursor: 'p3',
+      },
+      {
+        cursor: 'p3',
+        error: 'page 3 rpc failure',
+      },
+    ],
+  });
+  const partialMultiRes = await codexAdapter.checkDeliveries(
+    [
+      { conversationId: threadId, deliveryId: partialA },
+      { conversationId: threadId, deliveryId: partialB },
+      { conversationId: threadId, deliveryId: partialC },
+    ],
+    { env: cliPartialMulti.env }
+  );
+  assert.equal(partialMultiRes.get(partialA), 'sent', 'newest page status must win across partial pages');
+  assert.equal(partialMultiRes.get(partialB), 'failed', 'page 2 hit must survive page 3 RPC error');
+  assert.equal(partialMultiRes.has(partialC), false, 'unhit item must stay absent after page 3 RPC error');
+  assert.equal(cliPartialMulti.requests('thread/turns/list').length, 3);
+
+  // Recovering single lookup still propagates error when unhit and later page fails via RPC error (no turn/start resubmit)
+  const cliRecoverRpcErr = mockCodex(t, {
+    turnsPages: [
+      { data: [], nextCursor: 'p2' },
+      { cursor: 'p2', error: 'transient turns rpc error' },
+    ],
+  });
+  const recoverRpcProbe = await codexAdapter.sendMessage({
+    conversationId: threadId,
+    prompt: 'recover-rpc-err',
+    eventKey: 'evt-recover-rpc-err',
+    recovering: true,
+    env: cliRecoverRpcErr.env,
+  }).catch(() => null);
+  assert.equal(recoverRpcProbe, null, 'unfound recovering lookup must still propagate RPC error');
+  assert.equal(cliRecoverRpcErr.requests('turn/start').length, 0, 'failed recovering lookup must not resubmit');
+
+  // 4. Preserve catch-allowlist comment in codex-adapter.mjs
+  const adapterSrc = fs.readFileSync(
+    path.join(PROJECT_ROOT, 'src', 'shared', 'hosts', 'adapters', 'codex-adapter.mjs'),
+    'utf8'
+  );
+  assert.ok(
+    adapterSrc.includes('// A missing thread or a transient read failure is not a reason to resubmit.'),
+    'must preserve catch-allowlist comment in codex-adapter.mjs'
+  );
+});

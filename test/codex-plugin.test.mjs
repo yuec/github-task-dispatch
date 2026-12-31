@@ -135,6 +135,8 @@ test('native Codex installation migrates once, refreshes five skills and preserv
     'src/shared/factory-spec-contract.mjs',
     'src/cli/spec-sync.mjs',
     'src/cli/playbook-sync.mjs',
+    'src/client/remote-dispatch-worker.mjs',
+    'src/client/remote-delivery-probe.mjs',
   ]) {
     assert.ok(
       fs.readFileSync(path.join(cache, rel)).equals(fs.readFileSync(path.join(root, rel))),
@@ -184,6 +186,8 @@ test('Codex installation fails closed and rolls back when handshake or spec-cont
     'src/shared/factory-spec-contract.mjs',
     'src/cli/spec-sync.mjs',
     'src/cli/playbook-sync.mjs',
+    'src/client/remote-dispatch-worker.mjs',
+    'src/client/remote-delivery-probe.mjs',
   ]) {
     const { run, env, market, root, cache, direct, legacy } = fixture(t);
     env.STALE_CACHE_REL = staleRel;

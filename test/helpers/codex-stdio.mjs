@@ -65,7 +65,13 @@ function fixtureMain() {
         if (cfg.pagination && !params.cursor) return ok({ data: [], nextCursor: 'page2' });
         return ok({ data: cfg.queue || [], nextCursor: null });
       case 'thread/turns/list':
-        return ok({ data: cfg.turns || [] });
+        if (Array.isArray(cfg.turnsPages)) {
+          const idx = params.cursor ? cfg.turnsPages.findIndex((p) => p.cursor === params.cursor) : 0;
+          const page = idx >= 0 ? cfg.turnsPages[idx] : { data: [], nextCursor: null };
+          if (page.error) return fail(page.error);
+          return ok({ data: page.data || [], nextCursor: page.nextCursor ?? null });
+        }
+        return ok({ data: cfg.turns || [], nextCursor: null });
       case 'thread/queue/add':
         if (cfg.queueExit) return process.exit(0);
         return ok({ queuedSubmission: { id: 'q1', clientUserMessageId: cfg.mismatch ? 'other' : params.clientUserMessageId } });
