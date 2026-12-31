@@ -186,6 +186,7 @@ function registerCodexPlugin(targetRoot, dataDir, { homeDir = os.homedir(), quie
       'src/control/server.mjs', 'src/control/scopes-check.mjs', 'src/control/tls-pin.mjs', 'src/control/events.mjs',
       'src/control/daemon.mjs', 'src/client/control-client.mjs', 'src/server/client-state.mjs',
       'src/server/actions/control.mjs',
+      'src/client/remote-dispatch-worker.mjs', 'src/client/remote-delivery-probe.mjs',
       ...SKILLS.map(s => 'skills/' + s + '/SKILL.md'),
     ]) {
       if (!fs.readFileSync(path.join(cache, rel)).equals(fs.readFileSync(path.join(targetRoot, rel)))) {

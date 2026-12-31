@@ -260,18 +260,33 @@ function runtime(env, timeoutMs) {
   return { bin, env, timeoutMs };
 }
 
+const MAX_TURN_PAGES = 5;
+
 async function readTurns(request, threadId) {
-  const page = await request('thread/turns/list', { threadId, itemsView: 'summary', limit: 50 });
-  if (!Array.isArray(page?.data)) throw new Error('Codex 未返回有效回合列表');
   const receipts = new Map();
-  for (const turn of page.data) {
-    // Another process may see an in-progress turn as interrupted on disk.
-    const status = turn.status === 'completed' ? 'sent' : turn.status === 'failed' ? 'failed' : 'started';
-    for (const item of turn.items || []) {
-      if (item.type === 'userMessage' && item.clientId && !receipts.has(item.clientId)) {
-        receipts.set(item.clientId, status);
+  const seenCursors = new Set();
+  let cursor;
+  for (let pageIndex = 0; pageIndex < MAX_TURN_PAGES; pageIndex += 1) {
+    const page = await request('thread/turns/list', {
+      threadId,
+      itemsView: 'summary',
+      limit: 50,
+      ...(cursor ? { cursor } : {}),
+    });
+    if (!Array.isArray(page?.data)) throw new Error('Codex 未返回有效回合列表');
+    for (const turn of page.data) {
+      // Another process may see an in-progress turn as interrupted on disk.
+      const status = turn.status === 'completed' ? 'sent' : turn.status === 'failed' ? 'failed' : 'started';
+      for (const item of turn.items || []) {
+        if (item.type === 'userMessage' && item.clientId && !receipts.has(item.clientId)) {
+          receipts.set(item.clientId, status);
+        }
       }
     }
+    const nextCursor = typeof page.nextCursor === 'string' ? page.nextCursor : '';
+    if (!nextCursor || seenCursors.has(nextCursor)) break;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
   return receipts;
 }

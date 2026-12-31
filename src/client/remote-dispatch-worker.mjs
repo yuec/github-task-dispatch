@@ -1,6 +1,7 @@
 import { sanitizeRemoteDispatchText } from '../shared/cluster/remote-task-envelope.mjs';
 import { prepareRemoteDispatchExecution } from '../shared/cluster/scope-mapping.mjs';
 import { normalizeScopeKeyInput } from './control-client-state.mjs';
+import { createRemoteDeliveryProbe } from './remote-delivery-probe.mjs';
 
 export const DEFAULT_FALLBACK_SCAN_MS = 30_000;
 export const DEFAULT_BACKOFF_STEPS_MS = Object.freeze([1000, 2000, 5000, 15_000]);
@@ -10,16 +11,9 @@ const ALLOWED_ACK_STATUSES = new Set(['sent', 'queued', 'started', 'unconfirmed'
 const COMPLETION_TERMINAL_STATUSES = new Set(['sent', 'failed', 'unconfirmed']);
 
 function normalizeCompletionOutcome(value) {
-  if (typeof value === 'string') {
-    const s = value.trim().toLowerCase();
-    return { status: COMPLETION_TERMINAL_STATUSES.has(s) ? s : 'unconfirmed', detail: '' };
-  }
-  if (value && typeof value === 'object') {
-    const s = String(value.status || '').trim().toLowerCase();
-    const rawDetail = value.detail || value.error || value.stderr || '';
-    return { status: COMPLETION_TERMINAL_STATUSES.has(s) ? s : 'unconfirmed', detail: rawDetail ? sanitizeWorkerDetail(rawDetail) : '' };
-  }
-  return { status: 'unconfirmed', detail: '' };
+  const s = String(typeof value === 'string' ? value : value?.status || '').trim().toLowerCase();
+  const rawDetail = value && typeof value === 'object' ? value.detail || value.error || value.stderr || '' : '';
+  return { status: COMPLETION_TERMINAL_STATUSES.has(s) ? s : 'unconfirmed', detail: rawDetail ? sanitizeWorkerDetail(rawDetail) : '' };
 }
 
 /**
@@ -46,18 +40,13 @@ export function buildEphemeralTitle(dispatch) {
 }
 
 function collectScopeKeys(state) {
-  const seen = new Set();
-  const list = [
+  const raw = [
     ...(Array.isArray(state?.configuredScopeKeys) ? state.configuredScopeKeys : []),
     ...(Array.isArray(state?.directory?.configuredScopeKeys) ? state.directory.configuredScopeKeys : []),
     ...(Array.isArray(state?.directory?.repos) ? state.directory.repos.map((r) => r?.scopeKey) : []),
     state?.activeScopeKey,
   ];
-  for (const raw of list) {
-    const sk = normalizeScopeKeyInput(raw);
-    if (sk) seen.add(sk);
-  }
-  return [...seen];
+  return [...new Set(raw.map(normalizeScopeKeyInput).filter(Boolean))];
 }
 
 const isAckRejectedError = (err) =>
@@ -85,7 +74,7 @@ export function createRemoteDispatchWorker({
   const effectiveFallbackMs = Number.isFinite(rawInterval) && rawInterval >= 0 ? Math.floor(rawInterval) : DEFAULT_FALLBACK_SCAN_MS;
   const effectiveBackoffSteps = normalizeBackoffSteps(backoffStepsMs);
 
-  let started = false, stopped = false, unsubscribe = null, draining = false, drainScheduled = false, scanAll = false;
+  let started = false, stopped = false, unsubscribe = null, draining = false, drainScheduled = false, scanAll = false, runGen = 0;
   let fallbackTimer = null, ackRetryTimer = null, failureBackoffTimer = null, failureBackoffAttempt = 0;
   const pendingScopes = new Set();
   const pendingAcks = new Map();
@@ -100,7 +89,7 @@ export function createRemoteDispatchWorker({
 
   function armFallbackTimer() {
     if (!isOnline() || effectiveFallbackMs <= 0 || fallbackTimer !== null) return;
-    const h = scheduleFn(() => { fallbackTimer = null; if (!isOnline()) return; scanAll = true; scheduleDrain(); armFallbackTimer(); }, effectiveFallbackMs);
+    const h = scheduleFn(() => { fallbackTimer = null; if (!isOnline()) return; scanAll = true; scheduleDrain(); void deliveryProbe.probeDue(); armFallbackTimer(); }, effectiveFallbackMs);
     h?.unref?.();
     fallbackTimer = h;
   }
@@ -109,8 +98,11 @@ export function createRemoteDispatchWorker({
     ackRetryTimer = clearTimer(ackRetryTimer);
     if (!isOnline() || pendingAcks.size === 0) return;
     let earliest = Infinity;
-    for (const entry of pendingAcks.values()) earliest = Math.min(earliest, entry.nextRetryAt);
-    const delayMs = Number.isFinite(earliest) ? Math.max(1, earliest - Date.now()) : effectiveBackoffSteps[0];
+    for (const entry of pendingAcks.values()) {
+      if (!entry.inFlight) earliest = Math.min(earliest, entry.nextRetryAt);
+    }
+    if (!Number.isFinite(earliest)) return;
+    const delayMs = Math.max(1, earliest - Date.now());
     const h = scheduleFn(() => { ackRetryTimer = null; if (isOnline()) scheduleDrain(); }, delayMs);
     h?.unref?.();
     ackRetryTimer = h;
@@ -133,23 +125,34 @@ export function createRemoteDispatchWorker({
     queueMicrotask(() => { drainScheduled = false; void runDrain(); });
   }
 
+  async function attemptAck(key, entry, initial = false) {
+    entry.inFlight = true;
+    try {
+      await client.ackPendingDispatch(entry.payload);
+      if (pendingAcks.get(key) === entry) pendingAcks.delete(key);
+      return 'ok';
+    } catch (err) {
+      const rejected = isAckRejectedError(err);
+      if (pendingAcks.get(key) === entry) {
+        if (rejected) pendingAcks.delete(key);
+        else {
+          entry.attempts = initial ? 1 : entry.attempts + 1;
+          entry.nextRetryAt = Date.now() + effectiveBackoffSteps[Math.min(entry.attempts - 1, effectiveBackoffSteps.length - 1)];
+        }
+      }
+      return rejected ? 'rejected' : 'queued';
+    } finally {
+      entry.inFlight = false;
+    }
+  }
+
   async function flushPendingAcks() {
     if (pendingAcks.size === 0) return true;
     if (!isOnline()) return false;
     const now = Date.now();
     for (const [key, entry] of [...pendingAcks.entries()]) {
       if (!isOnline()) return false;
-      if (entry.nextRetryAt > now) continue;
-      try {
-        await client.ackPendingDispatch(entry.payload);
-        pendingAcks.delete(key);
-      } catch (err) {
-        if (isAckRejectedError(err)) pendingAcks.delete(key);
-        else {
-          entry.attempts += 1;
-          entry.nextRetryAt = Date.now() + effectiveBackoffSteps[Math.min(entry.attempts - 1, effectiveBackoffSteps.length - 1)];
-        }
-      }
+      if (!entry.inFlight && entry.nextRetryAt <= now) await attemptAck(key, entry, false);
     }
     if (pendingAcks.size > 0) { if (isOnline()) armAckRetryTimer(); return false; }
     ackRetryTimer = clearTimer(ackRetryTimer);
@@ -158,33 +161,23 @@ export function createRemoteDispatchWorker({
 
   async function sendOrEnqueueAck(ackPayload) {
     const key = `${ackPayload.eventKey}\0${ackPayload.deliveryId}`;
-    pendingAcks.set(key, { payload: ackPayload, attempts: 0, nextRetryAt: 0 });
-    if (!isOnline()) return false;
-    try {
-      await client.ackPendingDispatch(ackPayload);
-      pendingAcks.delete(key);
-      return true;
-    } catch (err) {
-      if (isAckRejectedError(err)) { pendingAcks.delete(key); return true; }
-      const entry = pendingAcks.get(key);
-      if (entry) { entry.attempts = 1; entry.nextRetryAt = Date.now() + effectiveBackoffSteps[0]; }
-      if (isOnline()) armAckRetryTimer();
-      return false;
-    }
+    const entry = { payload: ackPayload, attempts: 0, nextRetryAt: 0, inFlight: false };
+    pendingAcks.set(key, entry);
+    if (!isOnline()) return 'queued';
+    const outcome = await attemptAck(key, entry, true);
+    if (outcome === 'queued' && pendingAcks.get(key) === entry && isOnline()) armAckRetryTimer();
+    else if (pendingAcks.size === 0 && isOnline() && (scanAll || pendingScopes.size > 0)) scheduleDrain();
+    return outcome;
   }
 
+  const deliveryProbe = createRemoteDeliveryProbe({
+    hostAdapter, env, isOnline, sendAck: sendOrEnqueueAck,
+    probeIntervalMs: effectiveFallbackMs > 0 ? effectiveFallbackMs : DEFAULT_FALLBACK_SCAN_MS,
+  });
+
   async function invokeHostAdapter(dispatch, routeMode, targetConvId) {
-    const recovering = Number(dispatch?.retryCount || 0) > 0;
     const repoPath = String(dispatch?.repoPath || '').trim();
-    const common = {
-      prompt: dispatch.prompt,
-      model: dispatch.modelRequested,
-      eventKey: dispatch.eventKey,
-      recovering,
-      ...(repoPath ? { repoPath } : {}),
-      env,
-      execFn,
-    };
+    const common = { prompt: dispatch.prompt, model: dispatch.modelRequested, eventKey: dispatch.eventKey, recovering: Number(dispatch?.retryCount || 0) > 0, ...(repoPath ? { repoPath } : {}), env, execFn };
     if (routeMode === 'ephemeral') return await hostAdapter.createSession({ ...common, title: buildEphemeralTitle(dispatch) });
     return await hostAdapter.sendMessage({ ...common, conversationId: targetConvId });
   }
@@ -211,11 +204,7 @@ export function createRemoteDispatchWorker({
         await sendOrEnqueueAck({ ...baseAck, ...(targetConvId ? { conversationId: targetConvId } : {}), status: 'failed', success: false, detail: prep.detail });
         return true;
       }
-      effectiveDispatch = {
-        ...dispatch,
-        prompt: prep.prompt,
-        ...(prep.localPath ? { repoPath: prep.localPath } : {}),
-      };
+      effectiveDispatch = { ...dispatch, prompt: prep.prompt, ...(prep.localPath ? { repoPath: prep.localPath } : {}) };
     }
     let res;
     try { res = await invokeHostAdapter(effectiveDispatch, routeMode, targetConvId); } catch (err) {
@@ -235,13 +224,16 @@ export function createRemoteDispatchWorker({
       : null;
     if (!completionPromise && res?.completion && typeof res.completion.catch === 'function') res.completion.catch(() => {});
     const ackBase = { ...baseAck, ...(targetConvId ? { conversationId: targetConvId } : {}), ...(sessionId ? { sessionId } : {}) };
-    await sendOrEnqueueAck({ ...ackBase, status, success: status !== 'failed', ...(safeDetail ? { detail: safeDetail } : {}) });
-    if (completionPromise && !stopped) {
+    const dispatchGen = runGen;
+    const ackOutcome = await sendOrEnqueueAck({ ...ackBase, status, success: status !== 'failed', ...(safeDetail ? { detail: safeDetail } : {}) });
+    if (completionPromise && dispatchGen === runGen && !stopped) {
       const task = completionPromise
-        .then((out) => (!stopped ? sendOrEnqueueAck({ ...ackBase, status: out.status, success: out.status !== 'failed', ...(out.detail ? { detail: out.detail } : {}) }) : undefined))
+        .then((out) => (!stopped && dispatchGen === runGen ? sendOrEnqueueAck({ ...ackBase, status: out.status, success: out.status !== 'failed', ...(out.detail ? { detail: out.detail } : {}) }) : undefined))
         .catch((err) => { if (process.env.GTD_DEBUG === '1') console.error('[remote-dispatch-worker] completion ack error:', err); })
         .finally(() => { pendingCompletions.delete(task); });
       pendingCompletions.add(task);
+    } else if (!hasCompletion && dispatchGen === runGen && !stopped && ackOutcome !== 'rejected') {
+      deliveryProbe.enqueue({ ackBase, status, adapterDeliveryId: res?.deliveryId, probeConvId: routeMode === 'ephemeral' ? sessionId : targetConvId });
     }
     return true;
   }
@@ -303,6 +295,7 @@ export function createRemoteDispatchWorker({
     scanAll = true;
     armFallbackTimer();
     scheduleDrain();
+    void deliveryProbe.probeDue();
   }
 
   function onClientEvent(evt) {
@@ -336,9 +329,11 @@ export function createRemoteDispatchWorker({
   }
 
   function stop() {
+    runGen += 1;
     stopped = true;
     started = false;
     clearAllTimers();
+    deliveryProbe.stop();
     pendingCompletions.clear();
     if (unsubscribe) {
       try { unsubscribe(); } catch (err) { if (process.env.GTD_DEBUG === '1') console.error('[remote-dispatch-worker] unsubscribe error:', err); }
