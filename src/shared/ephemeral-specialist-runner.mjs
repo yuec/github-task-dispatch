@@ -30,6 +30,7 @@ import {
   commitPrSnapshotIfCurrent,
   hasActiveBlockingRound,
   isPrSnapshotCurrent,
+  isSnapshotStaleAgainstRecord,
   listRoundsForIssueSub,
   parseSpecRevOrder,
   recordSpecialistSessionOwnership,
@@ -456,7 +457,7 @@ export async function evaluateEphemeralSpecialistsForRepo(
       }
 
       const currentEntry = listRoundsForIssueSub(db, scopeKey, issueNum, sub.id).find((r) => r.key === roundKey) || null;
-      if (currentEntry && parseSpecRevOrder(currentEntry.specRev) > parseSpecRevOrder(specRev)) {
+      if (currentEntry && isSnapshotStaleAgainstRecord(currentEntry, { incomingRevNum: parseSpecRevOrder(specRev), incomingUpdatedAt: itemUpdatedAtMs })) {
         pushOutcome(issueNum, sub.id, triggerStage, 'stale_snapshot');
         continue;
       }

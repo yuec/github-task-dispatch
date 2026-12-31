@@ -651,3 +651,116 @@ test('recovery 10 (Spec-Rev r2): stale r1 reset and stale r1 stage:work snapshot
     assert.deepEqual(stateMod.collectActiveSpecialistSessionIds(db, cfg, t0 + 5_000), [`${RAW_CHALLENGER_CONV}-2`]);
   }
 });
+
+test('recovery 11 (Spec-Rev r2): same-Spec-Rev delayed stage:work snapshot (overlapping ticks & direct replay with/without watermark) preserves in_flight round and Judge deferral while new-stage cleanup works', async (t) => {
+  const stateMod = await loadStateModule();
+  const t0 = 1_700_900_000_000;
+  const subId = 'sub:acme__alpha:challenger';
+  const isJudgeDispatched = (tick, num) =>
+    tick.dispatched.some((d) => d.subscriptionId === 'sub:acme__alpha:judge' && Number(d.number) === num);
+
+  // Case A: Exact overlapping evaluateAndDispatchRepo race (+1000 -> +1100 -> +2000 -> +2100 -> +2200 slow -> +3000 -> +3100 fast -> release slow -> +4000 -> +4500 real stage:work)
+  {
+    const { db } = makeDbEnv(t, 'gtd-ephem-same-rev-race-');
+    const cfg = makeCfg();
+    const spy = makeSpyAdapter();
+    const openPrs = [
+      { number: 201, state: 'OPEN', body: 'Closes #101', headRefOid: HEAD_SHA_1 },
+      { number: 202, state: 'OPEN', body: 'Closes #102', headRefOid: HEAD_SHA_1 },
+    ];
+    const baseExec = makeGhExec({ openPrs });
+    let holdPrEntered;
+    let releaseHoldPr;
+    const prEntered = new Promise((resolve) => { holdPrEntered = resolve; });
+    const prGate = new Promise((resolve) => { releaseHoldPr = resolve; });
+    const slowExec = async (bin, args = []) => {
+      if (args.join(' ').includes('pulls?state=open')) {
+        holdPrEntered();
+        await prGate;
+      }
+      return baseExec(bin, args);
+    };
+
+    seedIssue(db, { number: 101, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r2', updatedAtMs: t0 + 1_000 });
+    const t1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 1_100, execFn: baseExec, hostAdapter: spy.adapter });
+    assert.equal(spy.createCalls.length, 1);
+    assert.equal(isJudgeDispatched(t1, 101), false);
+
+    seedIssue(db, { number: 101, labels: ['stage:work'], stage: 'stage:work', body: 'Spec-Rev: r2', updatedAtMs: t0 + 2_000 });
+    seedIssue(db, { number: 102, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r2', updatedAtMs: t0 + 2_100 });
+    const slowPromise = evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 2_200, execFn: slowExec, hostAdapter: spy.adapter });
+    await prEntered;
+
+    seedIssue(db, { number: 101, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r2', updatedAtMs: t0 + 3_000 });
+    const fastTick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 3_100, execFn: baseExec, hostAdapter: spy.adapter });
+    assert.equal(isJudgeDispatched(fastTick, 101), false);
+    assert.equal(spy.archiveCalls.length, 0);
+
+    releaseHoldPr();
+    await slowPromise;
+    assert.equal(spy.archiveCalls.length, 0, 'slow tick delayed work snapshot must NOT archive active in_flight session');
+    const aAfterSlow = readRoundEntries(db).find((r) => r.issueNumber === 101);
+    assert.equal(aAfterSlow?.status, 'in_flight');
+    assert.equal(aAfterSlow?.sessionId, RAW_CHALLENGER_CONV);
+
+    const t4000 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 4_000, execFn: baseExec, hostAdapter: spy.adapter });
+    assert.equal(isJudgeDispatched(t4000, 101), false, 'Judge for A must remain deferred on next tick');
+    assert.equal(spy.createCalls.length, 2, 'only A(1) and B(1) should have been created');
+
+    seedIssue(db, { number: 101, labels: ['stage:work'], stage: 'stage:work', body: 'Spec-Rev: r2', updatedAtMs: t0 + 4_500 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 4_600, execFn: baseExec, hostAdapter: spy.adapter });
+    assert.equal(spy.archiveCalls.length, 1, 'real new stage:work must archive active session normally');
+    assert.equal(spy.archiveCalls[0].sessionId, RAW_CHALLENGER_CONV);
+    assert.equal(readRoundEntries(db).find((r) => r.issueNumber === 101)?.status, 'superseded');
+  }
+
+  // Case B & C: Direct replay of +2000 stage:work snapshot to runner WITHOUT and WITH reset watermark
+  for (const withWatermark of [false, true]) {
+    const { db } = makeDbEnv(t, withWatermark ? 'gtd-ephem-r2wm-' : 'gtd-ephem-r2nowm-');
+    const cfg = makeCfg();
+    const spy = makeSpyAdapter();
+    const execFn = makeGhExec({ openPrs: [{ number: 203, state: 'OPEN', body: 'Closes #103', headRefOid: HEAD_SHA_1 }] });
+    if (withWatermark) {
+      seedIssue(db, { number: 103, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r1', updatedAtMs: t0 + 500 });
+      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 600, execFn, hostAdapter: spy.adapter });
+      seedIssue(db, { number: 103, labels: ['stage:work'], stage: 'stage:work', body: 'Spec-Rev: r2', updatedAtMs: t0 + 800 });
+      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 900, execFn, hostAdapter: spy.adapter });
+    }
+    const baseArchiveCount = withWatermark ? 1 : 0;
+    const expectedSid = withWatermark ? `${RAW_CHALLENGER_CONV}-2` : RAW_CHALLENGER_CONV;
+
+    seedIssue(db, { number: 103, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r2', updatedAtMs: t0 + 1_000 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 1_100, execFn, hostAdapter: spy.adapter });
+    seedIssue(db, { number: 103, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r2', updatedAtMs: t0 + 3_000 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 3_100, execFn, hostAdapter: spy.adapter });
+    assert.equal(spy.archiveCalls.length, baseArchiveCount);
+
+    const delayedWorkSnap = {
+      scope_key: SCOPE_ALPHA, repo: 'acme/alpha', number: 103, kind: 'issue', state: 'open',
+      labels: ['stage:work'], stage: 'stage:work', body: 'Spec-Rev: r2', updated_at_ms: t0 + 2_000,
+    };
+    const replay = await evaluateEphemeralSpecialistsForRepo(db, cfg, cfg.repos[0], {
+      specialistSubs: cfg.subscriptions.filter((s) => s.id === subId),
+      residentSubs: cfg.subscriptions.filter((s) => s.id !== subId),
+      allRepoItems: [delayedWorkSnap],
+      eventsByNumber: new Map([[103, []]]),
+      nowMs: t0 + 3_500,
+      execFn,
+      hostAdapter: spy.adapter,
+    });
+    assert.equal(spy.archiveCalls.length, baseArchiveCount, 'replayed +2000 work snapshot must trigger zero extra archives');
+    assert.equal(replay.deferredIssues.get(103)?.has('stage:judge'), true);
+    const active = readRoundEntries(db).find((r) => r.specRev === 'r2');
+    assert.equal(active?.status, 'in_flight');
+    assert.equal(active?.sessionId, expectedSid);
+    assert.deepEqual(stateMod.collectActiveSpecialistSessionIds(db, cfg, t0 + 3_500), [expectedSid]);
+
+    const t4000 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 4_000, execFn, hostAdapter: spy.adapter });
+    assert.equal(isJudgeDispatched(t4000, 103), false, 'Judge must remain deferred on next tick after replay');
+
+    seedIssue(db, { number: 103, labels: ['stage:work'], stage: 'stage:work', body: 'Spec-Rev: r2', updatedAtMs: t0 + 4_500 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 4_600, execFn, hostAdapter: spy.adapter });
+    assert.equal(spy.archiveCalls.length, baseArchiveCount + 1, 'real new stage:work must still clean up normally');
+    assert.equal(spy.archiveCalls[baseArchiveCount].sessionId, expectedSid);
+  }
+});

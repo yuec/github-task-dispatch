@@ -83,6 +83,13 @@ export function isSnapshotStaleAgainstRecord(
   return incomingUpdatedAt > 0 && Number(persisted.itemUpdatedAtMs || 0) > incomingUpdatedAt;
 }
 
+export function advanceRecordSameRevTimestamp(record, incomingRevNum, incomingUpdatedAt) {
+  if (!(incomingUpdatedAt > 0) || !isPlainObject(record)) return null;
+  if (parseSpecRevOrder(record.specRev) !== incomingRevNum) return null;
+  if (incomingUpdatedAt <= Number(record.itemUpdatedAtMs || 0)) return null;
+  return { ...record, itemUpdatedAtMs: incomingUpdatedAt };
+}
+
 export function trimSpecialistReceipts(list) {
   const items = (Array.isArray(list) ? list : []).filter(isPlainObject);
   const byScopeCount = new Map();
