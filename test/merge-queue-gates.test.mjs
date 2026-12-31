@@ -65,36 +65,42 @@ test('spec-rev.mjs exports 4-key parseSpecRev re-exported by spec-sync.mjs, and 
   const rev9Res = parseSpecRev('**Spec-Rev**: r9\nBody');
   assert.deepEqual(Object.keys(rev9Res).sort(), expectedKeys);
   assert.deepEqual(rev9Res, { currentRevNum: 9, currentRev: 'r9', nextRevNum: 10, nextRev: 'r10' });
+  assert.deepEqual(parseSpecRev('Spec-Rev: r1.5'), { currentRevNum: 1, currentRev: 'r1', nextRevNum: 2, nextRev: 'r2' });
 
-  // Strict parsing positive cases (duplicate identical rev is valid)
+  // Strict parsing positive cases (duplicate identical rev & real non-quoted list item are valid)
   assert.deepEqual(parseSpecRevStrict('Spec-Rev: r2\n\n## Body'), { ok: true, rev: 'r2', revNum: 2 });
   assert.deepEqual(parseSpecRevStrict('**Spec-Rev**: r10\n\n## Body'), { ok: true, rev: 'r10', revNum: 10 });
   assert.deepEqual(parseSpecRevStrict('Spec-Rev: r2\n\nSpec-Rev: r2'), { ok: true, rev: 'r2', revNum: 2 });
+  assert.deepEqual(parseSpecRevStrict('- Spec-Rev: r3\n\n## Body'), { ok: true, rev: 'r3', revNum: 3 });
 
-  // Strict parsing missing & conflict cases
-  for (const body of ['', '## No version header', '> Spec-Rev: r2\n  > Spec-Rev: r3\n\nBody']) {
+  // Strict parsing missing & conflict cases (list-wrapped blockquotes & invalid versions)
+  for (const body of [
+    '',
+    '## No version header',
+    '> Spec-Rev: r2\n  > Spec-Rev: r3\n\nBody',
+    '- > Spec-Rev: r1',
+    '1. > quoted\n  Spec-Rev: r1',
+    'Spec-Rev: r1.5',
+    'Spec-Rev: r9007199254740992',
+  ]) {
     const res = parseSpecRevStrict(body);
     assert.equal(res.ok, false, `Expected SPEC_REV_MISSING for ${JSON.stringify(body)}`);
     assert.equal(res.code, 'SPEC_REV_MISSING');
     assert.ok(res.error);
   }
 
-  const conflict = parseSpecRevStrict('Spec-Rev: r1\n\nSpec-Rev: r2');
-  assert.equal(conflict.ok, false);
-  assert.equal(conflict.code, 'SPEC_REV_CONFLICT');
-  assert.ok(conflict.error);
-
-  const unsafeConflict = parseSpecRevStrict('Spec-Rev: r1\n\nSpec-Rev: r9007199254740992');
-  assert.equal(unsafeConflict.ok, false);
-  assert.equal(unsafeConflict.code, 'SPEC_REV_CONFLICT');
-
-  const unsafeSingle = parseSpecRevStrict('Spec-Rev: r9007199254740992');
-  assert.equal(unsafeSingle.ok, false);
-  assert.equal(unsafeSingle.code, 'SPEC_REV_INVALID');
+  for (const body of ['Spec-Rev: r1\n\nSpec-Rev: r2', 'Spec-Rev: r1\n\nSpec-Rev: r1.5', 'Spec-Rev: r1\n\nSpec-Rev: r9007199254740992']) {
+    const conflict = parseSpecRevStrict(body);
+    assert.equal(conflict.ok, false, `Expected SPEC_REV_CONFLICT for ${JSON.stringify(body)}`);
+    assert.equal(conflict.code, 'SPEC_REV_CONFLICT');
+    assert.ok(conflict.error);
+  }
 
   // Markdown-ignored fake Spec-Rev lines alongside real header must not conflict
   const ignoredVariants = [
     'Spec-Rev: r1\n\n> Spec-Rev: r2',
+    'Spec-Rev: r1\n\n- > Spec-Rev: r2',
+    'Spec-Rev: r1\n\n1. > Spec-Rev: r2',
     'Spec-Rev: r1\n\n```md\nSpec-Rev: r2\n```',
     'Spec-Rev: r1\n\n```md\nSpec-Rev: r2',
     'Spec-Rev: r1\n\n    Spec-Rev: r2',
@@ -114,8 +120,13 @@ test('stripMarkdownForMarkers strips blockquotes before strict code-region strip
     '> ' + makeJudgeComment(makePassPayload()),
     '  > Spec-Rev: r2',
     '>> Closes #407',
+    '- > Closes #413',
+    '1. > Closes #414',
+    '- Real list item > keeps non-quote text',
     '> ```',
     'Still real after quoted unclosed fence',
+    '- > ```',
+    'Still real after list-quoted unclosed fence',
     '```md',
     'Closes #408',
     '```',
@@ -128,11 +139,13 @@ test('stripMarkdownForMarkers strips blockquotes before strict code-region strip
   ].join('\n');
 
   const cleaned = stripMarkdownForMarkers(sample);
-  for (const hidden of ['Spec-Rev: r2', 'Closes #407', 'Closes #408', 'Closes #409', 'Closes #410', 'Closes #411', 'Closes #412']) {
+  for (const hidden of ['Spec-Rev: r2', 'Closes #407', 'Closes #408', 'Closes #409', 'Closes #410', 'Closes #411', 'Closes #412', 'Closes #413', 'Closes #414']) {
     assert.equal(cleaned.includes(hidden), false, `Must strip ${hidden}`);
   }
   assert.equal(cleaned.includes('Real line before'), true);
+  assert.equal(cleaned.includes('Real list item > keeps non-quote text'), true);
   assert.equal(cleaned.includes('Still real after quoted unclosed fence'), true, 'Stripping blockquotes first prevents quoted fence from swallowing subsequent text');
+  assert.equal(cleaned.includes('Still real after list-quoted unclosed fence'), true);
   assert.equal(cleaned.includes(realComment), true);
   assert.equal((cleaned.match(/factory:judge/g) || []).length, 1);
 });
@@ -155,12 +168,13 @@ test('findUniqueOpenPrForIssue enforces body-first anchoring, kind:pr injection,
   assert.equal(fallbackMatch.ok, true);
   assert.equal(fallbackMatch.pr.number, 502);
 
-  // Fake Closes #407 in blockquote / fenced / unclosed / indented / inline backticks are ignored
-  for (const body of ['> Closes #407', '```md\nCloses #407\n```', '```\nCloses #407', '    Closes #407', '`Closes #407`']) {
+  // Fake Closes #407 in blockquote (incl. list-wrapped) / fenced / unclosed / indented / inline backticks are ignored
+  for (const body of ['> Closes #407', '- > Closes #407', '1. > Closes #407', '- > quoted\n  Closes #407', '```md\nCloses #407\n```', '```\nCloses #407', '    Closes #407', '`Closes #407`']) {
     const res = findUniqueOpenPrForIssue([{ number: 503, state: 'OPEN', title: 'unrelated', body }], 407);
     assert.equal(res.ok, false, `Spoofed body must not match: ${JSON.stringify(body)}`);
     assert.equal(res.code, 'PR_NOT_FOUND');
   }
+  assert.equal(findUniqueOpenPrForIssue([{ number: 509, state: 'OPEN', title: 'list', body: '- Closes #407' }], 407).ok, true);
 
   // Multi-issue body -> PR_MULTI_ISSUE_LINKED; 2 OPEN PRs -> PR_AMBIGUOUS; 0 hits -> PR_NOT_FOUND
   const multiRes = findUniqueOpenPrForIssue([{ number: 504, state: 'OPEN', title: 'multi', body: 'Closes #407\nCloses #408' }], 407);
@@ -235,11 +249,16 @@ test('evaluateCiChecks fails closed on empty/truncated/failing/in-progress/all-s
     makeCheckRun('ci-test', { conclusion: 'FAILURE', startedAt: '2026-12-31T02:00:00Z', completedAt: '2026-12-31T02:02:00Z' }),
   ])).ok, false);
 
-  // Same-name old success must NOT mask newer QUEUED (missing times) or FAILURE (missing startedAt) in either order
+  // Same-name old success must NOT mask newer QUEUED, FAILURE (missing startedAt), or simultaneous-start IN_PROGRESS in either order
   const oldBuildOk = makeCheckRun('build', { conclusion: 'SUCCESS', startedAt: '2026-12-31T01:00:00Z', completedAt: '2026-12-31T01:10:00Z' });
   const queuedNoTime = makeCheckRun('build', { status: 'QUEUED', conclusion: null, startedAt: null, completedAt: null });
   const failEndOnly = makeCheckRun('build', { conclusion: 'FAILURE', startedAt: null, completedAt: '2026-12-31T02:00:00Z' });
-  for (const pair of [[oldBuildOk, queuedNoTime], [queuedNoTime, oldBuildOk], [oldBuildOk, failEndOnly], [failEndOnly, oldBuildOk]]) {
+  const sameStartRunning = makeCheckRun('build', { status: 'IN_PROGRESS', conclusion: null, startedAt: '2026-12-31T01:00:00Z', completedAt: null });
+  for (const pair of [
+    [oldBuildOk, queuedNoTime], [queuedNoTime, oldBuildOk],
+    [oldBuildOk, failEndOnly], [failEndOnly, oldBuildOk],
+    [oldBuildOk, sameStartRunning], [sameStartRunning, oldBuildOk],
+  ]) {
     assert.equal(evaluateCiChecks(makeRollup(pair)).ok, false);
   }
   assert.equal(evaluateCiChecks(makeRollup([makeCheckRun('ci-test'), null], 2)).ok, false);
@@ -302,13 +321,24 @@ test('evaluateJudgeVerdict strictly parses factory:judge markers, verifies commi
   assert.equal(singleAcct.ok, true);
   assert.equal(singleAcct.singleAccountMode, true);
 
-  // Markdown spoofing & natural-language title without marker -> MISSING_JUDGE_VERDICT
+  // Markdown spoofing (incl. list-wrapped blockquotes) & natural-language title without marker -> MISSING_JUDGE_VERDICT
   const spoof = makeJudgeComment(makePassPayload());
-  for (const body of [`> ${spoof}`, `\`\`\`md\n${spoof}\n\`\`\``, `\`\`\`\n${spoof}`, `    ${spoof}`, `\`${spoof}\``, 'Judge 独立验收 #409 | verdict: pass | APPROVED']) {
+  for (const body of [
+    `> ${spoof}`,
+    `- > ${spoof}`,
+    `1. > ${spoof}`,
+    `- > quoted\n  note ${spoof}`,
+    `\`\`\`md\n${spoof}\n\`\`\``,
+    `\`\`\`\n${spoof}`,
+    `    ${spoof}`,
+    `\`${spoof}\``,
+    'Judge 独立验收 #409 | verdict: pass | APPROVED',
+  ]) {
     const res = evaluateJudgeVerdict({ ...baseArgs, reviews: [makeReview(20, { body })] });
     assert.equal(res.ok, false, `Must reject spoofed/unmarked body: ${body}`);
     assert.equal(res.code, 'MISSING_JUDGE_VERDICT');
   }
+  assert.equal(evaluateJudgeVerdict({ ...baseArgs, reviews: [makeReview(19, { body: `- ${spoof}` })] }).ok, true);
 
   // Conflicting duplicate markers in single review -> AMBIGUOUS_JUDGE_VERDICT
   const ambig = evaluateJudgeVerdict({
@@ -582,11 +612,63 @@ test('evaluateSpecRevParity, evaluateLocalMainSyncGuard (with symlink path), and
     childStatuses: [{ number: 408, state: 'closed', labels: [] }],
     childApiError: new Error('GitHub API 500'),
   }).ok, false);
+  const closedParentRes = evaluateParentClose({
+    parentIssue: { state: 'closed', body: trackingBody },
+    childStatuses: [{ number: 408, state: 'closed', labels: [] }, { number: 409, state: 'closed', labels: [] }],
+    childApiError: null,
+  });
+  assert.equal(closedParentRes.ok, false);
+  assert.equal(closedParentRes.code, 'PARENT_NOT_OPEN');
   assert.equal(evaluateParentClose({
     parentIssue: { state: 'open', body: trackingBody },
     childStatuses: [{ number: 408, state: 'closed', labels: [] }, { number: 409, state: 'closed', labels: [] }],
     childApiError: null,
   }).ok, true);
+  // GFM tables omitting trailing or outer pipes + malformed/truncated rows + native sub_issues
+  for (const noOuterBody of [
+    '跟踪态\n\n| 子单 | 备注 |\n| --- | --- |\n| #12 | done |\n| #13 | open',
+    '跟踪态\n\n子单 | 备注\n--- | ---\n#12 | done\n#13 | open',
+  ]) {
+    const openRes = evaluateParentClose({
+      parentIssue: { state: 'open', body: noOuterBody },
+      childStatuses: [{ number: 12, state: 'closed', labels: [] }, { number: 13, state: 'open', labels: [] }],
+      childApiError: null,
+    });
+    assert.equal(openRes.ok, false);
+    assert.deepEqual(openRes.pendingChildren, [13]);
+    const doneRes = evaluateParentClose({
+      parentIssue: { state: 'open', body: noOuterBody },
+      childStatuses: [{ number: 12, state: 'closed', labels: [] }, { number: 13, state: 'closed', labels: [] }],
+      childApiError: null,
+    });
+    assert.equal(doneRes.ok, true);
+    assert.deepEqual(doneRes.childNumbers, [12, 13]);
+  }
+  assert.equal(evaluateParentClose({
+    parentIssue: { state: 'open', body: '跟踪态\n\n| 子单 | 备注 |\n| --- | --- |\n| #12 | done |\n| #13' },
+    childStatuses: [{ number: 12, state: 'closed', labels: [] }, { number: 13, state: 'closed', labels: [] }],
+    childApiError: null,
+  }).code, 'UNPARSEABLE_CHILD_ISSUES');
+  assert.equal(evaluateParentClose({
+    parentIssue: { state: 'open', body: '跟踪态', sub_issues: [{ number: 101 }, { number: 102 }], sub_issues_summary: { total: 2 } },
+    childStatuses: [{ number: 101, state: 'closed', labels: [] }, { number: 102, state: 'closed', labels: [] }],
+    childApiError: null,
+  }).ok, true);
+  assert.deepEqual(evaluateParentClose({
+    parentIssue: { state: 'open', body: '跟踪态', sub_issues: [{ number: 101 }, { number: 102 }], sub_issues_summary: { total: 2 } },
+    childStatuses: [{ number: 101, state: 'closed', labels: [] }, { number: 102, state: 'open', labels: [] }],
+    childApiError: null,
+  }).pendingChildren, [102]);
+  for (const truncIssue of [
+    { state: 'open', body: '跟踪态', sub_issues: [{ number: 101 }], sub_issues_truncated: true },
+    { state: 'open', body: '跟踪态', sub_issues: [{ number: 101 }, { number: 102 }], sub_issues_summary: { total: 3 } },
+  ]) {
+    assert.equal(evaluateParentClose({
+      parentIssue: truncIssue,
+      childStatuses: [{ number: 101, state: 'closed', labels: [] }, { number: 102, state: 'closed', labels: [] }],
+      childApiError: null,
+    }).code, 'CHILD_ISSUES_TRUNCATED');
+  }
   // Reject non-split "相关单" table, detect bold **#13**, ignore dependency column #34, reject unparseable cells
   assert.equal(evaluateParentClose({
     parentIssue: { state: 'open', body: '> **状态：跟踪态**\n\n| 相关单 | 状态 |\n| --- | --- |\n| #17 | closed |' },

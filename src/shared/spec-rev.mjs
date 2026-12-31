@@ -1,20 +1,15 @@
 import { stripMarkdownCodeRegionsStrict } from './factory-protocol-markdown.mjs';
 
 const SPEC_REV_READ_RE = /^(?:\*\*)?Spec-Rev(?:\*\*)?[ \t]*:[ \t]*r(\d+)\b/im;
-const SPEC_REV_READ_GLOBAL_RE = /^(?:\*\*)?Spec-Rev(?:\*\*)?[ \t]*:[ \t]*r(\d+)\b/gim;
+const SPEC_REV_STRICT_LINE_RE = /^(?:\*\*)?Spec-Rev(?:\*\*)?[ \t]*:[ \t]*(.*?)[ \t]*$/gim;
+const SPEC_REV_EXACT_VERSION_RE = /^r(\d+)$/i;
 
 /**
- * Strip blockquote lines (`^[ \t]*>`) before strict Markdown code-region stripping
- * so quoted fences cannot swallow trailing text and quoted markers are always ignored.
+ * Strip Markdown blockquotes (including list-wrapped blockquotes) and code regions
+ * before extracting protocol markers.
  */
 export function stripMarkdownForMarkers(text = '') {
-  const normalized = String(text || '').replace(/\r\n?/g, '\n');
-  if (!normalized) return '';
-  const withoutQuotes = normalized
-    .split('\n')
-    .map((line) => (/^[ \t]*>/.test(line) ? '' : line))
-    .join('\n');
-  return stripMarkdownCodeRegionsStrict(withoutQuotes);
+  return stripMarkdownCodeRegionsStrict(text, { stripBlockquotes: true });
 }
 
 /**
@@ -48,38 +43,49 @@ export function parseSpecRev(bodyText) {
  */
 export function parseSpecRevStrict(bodyText) {
   const cleaned = stripMarkdownForMarkers(bodyText);
-  const distinctTokens = new Set();
-  for (const match of cleaned.matchAll(SPEC_REV_READ_GLOBAL_RE)) {
-    const normalizedDigits = BigInt(match[1]).toString();
-    distinctTokens.add(normalizedDigits);
+  const allTokens = new Set();
+  const validRevs = new Map();
+  for (const match of cleaned.matchAll(SPEC_REV_STRICT_LINE_RE)) {
+    const rawVal = String(match[1] || '').trim();
+    const verMatch = SPEC_REV_EXACT_VERSION_RE.exec(rawVal);
+    if (verMatch) {
+      const revNum = Number(verMatch[1]);
+      if (Number.isSafeInteger(revNum) && revNum >= 0) {
+        const canonical = `r${revNum}`;
+        allTokens.add(canonical);
+        validRevs.set(canonical, revNum);
+      } else {
+        allTokens.add(`r${BigInt(verMatch[1]).toString()}`);
+      }
+    } else {
+      allTokens.add(rawVal ? rawVal.toLowerCase() : '<empty>');
+    }
   }
-  if (distinctTokens.size === 0) {
+  if (allTokens.size === 0) {
     return {
       ok: false,
       code: 'SPEC_REV_MISSING',
       error: 'Missing valid Spec-Rev: rN header',
     };
   }
-  if (distinctTokens.size > 1) {
-    const list = [...distinctTokens].map((n) => `r${n}`).join(', ');
+  if (allTokens.size > 1) {
     return {
       ok: false,
       code: 'SPEC_REV_CONFLICT',
-      error: `Conflicting Spec-Rev headers found: ${list}`,
+      error: `Conflicting Spec-Rev headers found: ${[...allTokens].join(', ')}`,
     };
   }
-  const [onlyToken] = [...distinctTokens];
-  const revNum = Number(onlyToken);
-  if (!Number.isSafeInteger(revNum) || revNum < 0) {
+  if (validRevs.size !== 1) {
     return {
       ok: false,
-      code: 'SPEC_REV_INVALID',
-      error: `Invalid Spec-Rev revision number: r${onlyToken}`,
+      code: 'SPEC_REV_MISSING',
+      error: 'Missing valid Spec-Rev: rN header',
     };
   }
+  const [[rev, revNum]] = [...validRevs.entries()];
   return {
     ok: true,
-    rev: `r${revNum}`,
+    rev,
     revNum,
   };
 }

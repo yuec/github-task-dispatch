@@ -162,6 +162,28 @@ export function evaluatePrReadiness(pr) {
   return { ok: true };
 }
 
+function isStrictlyNewerRun(best, other) {
+  if (best.isStatusContext && other.isStatusContext) {
+    return best.startMs !== null && other.startMs !== null && best.startMs > other.startMs;
+  }
+  if (other.endMs === null) {
+    // `other` has no completedAt (e.g. IN_PROGRESS/QUEUED or StatusContext):
+    // `best` cannot use its own completedAt to outrank `other`; require strictly later start.
+    return best.startMs !== null && other.startMs !== null && best.startMs > other.startMs;
+  }
+  if (best.endMs !== null) {
+    if (best.endMs <= other.endMs) return false;
+    if (best.startMs !== null && other.startMs !== null) {
+      return best.startMs > other.startMs;
+    }
+    return best.startMs !== null && best.startMs >= other.endMs;
+  }
+  if (best.startMs === null) return false;
+  return other.startMs !== null
+    ? best.startMs > other.startMs && best.startMs >= other.endMs
+    : best.startMs >= other.endMs;
+}
+
 /**
  * Fail-closed CI check rollup evaluator: rejects empty/truncated/in-progress/failing/all-skipped.
  */
@@ -220,20 +242,8 @@ export function evaluateCiChecks(rollupOrChecks) {
     const sorted = [...runs].sort((a, b) => b.availMs - a.availMs);
     const best = sorted[0];
     for (let i = 1; i < sorted.length; i += 1) {
-      const other = sorted[i];
-      const startOk = best.startMs === null || other.startMs === null || best.startMs >= other.startMs;
-      const endOk = best.endMs === null || other.endMs === null || best.endMs >= other.endMs;
-      if (best.availMs <= other.availMs || !startOk || !endOk) {
-        return fail('CI_CHECKS_AMBIGUOUS_ORDER', `CI check "${best.name}" has overlapping or tied timestamps across runs`);
-      }
-      const st = String(best.node.state || '').toUpperCase();
-      const status = String(best.node.status || '').toUpperCase();
-      const conc = String(best.node.conclusion || '').toUpperCase();
-      const bestPassLike = best.isStatusContext
-        ? st === 'SUCCESS'
-        : status === 'COMPLETED' && (conc === 'SUCCESS' || ALLOWED_NON_SUCCESS_CONCLUSIONS.has(conc));
-      if (bestPassLike && best.startMs === null && other.startMs !== null) {
-        return fail('CI_CHECKS_AMBIGUOUS_ORDER', `CI check "${best.name}" latest passing run lacks startedAt`);
+      if (!isStrictlyNewerRun(best, sorted[i])) {
+        return fail('CI_CHECKS_AMBIGUOUS_ORDER', `CI check "${best.name}" has ambiguous or overlapping timestamps across runs`);
       }
     }
     latestByName.set(key, best);
@@ -530,12 +540,59 @@ export function evaluateLocalMainSyncGuard({
 }
 
 const CHILD_COL_HEADERS = new Set(['子单', '子单号', 'child', 'child issue', 'child_issue', 'sub-issue', 'sub_issue', 'subissue']);
-const TABLE_ROW_RE = /^[ \t]*\|.*\|[ \t]*$/;
-const TABLE_SEP_RE = /^[ \t]*\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$/;
+const TABLE_INTERRUPT_RE = /^[ \t]{0,3}(?:#{1,6}(?:[ \t]|$)|(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$|(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)|>|`{3,}|~{3,})/;
 
-function splitMarkdownTableRow(line) {
-  const inner = line.trim().slice(1, -1);
-  return inner.split(/(?<!\\)\|/).map((c) => c.replaceAll('\\|', '|').trim());
+function hasUnescapedPipe(str) {
+  let escaped = false;
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (escaped) {
+      escaped = false;
+    } else if (ch === '\\') {
+      escaped = true;
+    } else if (ch === '|') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function splitMarkdownTableCells(rawLine) {
+  let s = String(rawLine || '').trim();
+  if (!s || !hasUnescapedPipe(s)) return null;
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) {
+    let bsCount = 0;
+    for (let i = s.length - 2; i >= 0 && s[i] === '\\'; i -= 1) bsCount += 1;
+    if (bsCount % 2 === 0) s = s.slice(0, -1);
+  }
+  if (!s.trim() && !s.includes('|')) return null;
+  const cells = [];
+  let current = '';
+  let escaped = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (escaped) {
+      current += ch === '|' ? '|' : `\\${ch}`;
+      escaped = false;
+    } else if (ch === '\\') {
+      escaped = true;
+    } else if (ch === '|') {
+      cells.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (escaped) current += '\\';
+  cells.push(current.trim());
+  return cells;
+}
+
+function isTableDelimiterLine(rawLine, expectedCols) {
+  const cells = splitMarkdownTableCells(rawLine);
+  if (!cells || cells.length !== expectedCols) return false;
+  return cells.every((cell) => /^:?-+:?$/.test(cell));
 }
 
 function normalizeTableHeader(raw) {
@@ -570,16 +627,18 @@ function extractParentChildNumbers(parentIssue) {
 
   const lines = stripMarkdownForMarkers(parentIssue?.body || '').split('\n');
   for (let i = 0; i + 1 < lines.length; i += 1) {
-    if (!TABLE_ROW_RE.test(lines[i]) || !TABLE_SEP_RE.test(lines[i + 1])) continue;
-    const headers = splitMarkdownTableRow(lines[i]);
+    const headers = splitMarkdownTableCells(lines[i]);
+    if (!headers || !isTableDelimiterLine(lines[i + 1], headers.length)) continue;
     const childCols = headers.reduce((acc, h, idx) => (CHILD_COL_HEADERS.has(normalizeTableHeader(h)) ? [...acc, idx] : acc), []);
     let rowIdx = i + 2;
-    while (rowIdx < lines.length && TABLE_ROW_RE.test(lines[rowIdx]) && !TABLE_SEP_RE.test(lines[rowIdx])) {
+    while (rowIdx < lines.length) {
+      const rawRow = lines[rowIdx];
+      if (!rawRow.trim() || TABLE_INTERRUPT_RE.test(rawRow)) break;
       if (childCols.length > 1) return fail('UNPARSEABLE_CHILD_ISSUES', 'Ambiguous child-issue columns in tracking table');
       if (childCols.length === 1) {
-        const cells = splitMarkdownTableRow(lines[rowIdx]);
-        if (cells.length !== headers.length || childCols[0] >= cells.length) {
-          return fail('UNPARSEABLE_CHILD_ISSUES', `Malformed row in child tracking table: ${lines[rowIdx].trim()}`);
+        const cells = splitMarkdownTableCells(rawRow);
+        if (!cells || cells.length !== headers.length || childCols[0] >= cells.length) {
+          return fail('UNPARSEABLE_CHILD_ISSUES', `Malformed row in child tracking table: ${rawRow.trim()}`);
         }
         const cell = cells[childCols[0]];
         const matches = [...cell.matchAll(/(?:^|[^A-Za-z0-9_/])#(\d+)\b/g)];
