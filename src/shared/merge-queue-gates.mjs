@@ -602,27 +602,50 @@ function normalizeTableHeader(raw) {
 function extractParentChildNumbers(parentIssue) {
   const seen = new Set();
   const numbers = [];
-  const pushNum = (raw) => {
+  const pushNum = (raw, targetSet = seen, targetList = numbers) => {
     const n = Number(raw);
     if (!Number.isSafeInteger(n) || n <= 0) return false;
-    if (!seen.has(n)) {
-      seen.add(n);
-      numbers.push(n);
+    if (!targetSet.has(n)) {
+      targetSet.add(n);
+      targetList.push(n);
     }
     return true;
   };
 
-  if (parentIssue?.sub_issues != null) {
-    if (!Array.isArray(parentIssue.sub_issues)) return fail('UNPARSEABLE_CHILD_ISSUES', 'parentIssue.sub_issues must be an array');
-    const summaryTotal = Number(parentIssue.sub_issues_summary?.total);
-    if (parentIssue.sub_issues_truncated === true || (Number.isInteger(summaryTotal) && summaryTotal > parentIssue.sub_issues.length)) {
-      return fail('CHILD_ISSUES_TRUNCATED', 'Native sub_issues list is truncated');
+  if (parentIssue?.sub_issues_truncated === true || parentIssue?.sub_issues_summary?.truncated === true) {
+    return fail('CHILD_ISSUES_TRUNCATED', 'Native sub_issues list is truncated');
+  }
+
+  let summaryTotal = null;
+  if (parentIssue?.sub_issues_summary != null) {
+    if (typeof parentIssue.sub_issues_summary !== 'object' || Array.isArray(parentIssue.sub_issues_summary)) {
+      return fail('UNPARSEABLE_CHILD_ISSUES', 'parentIssue.sub_issues_summary must be an object');
     }
-    for (const sub of parentIssue.sub_issues) {
-      if (!pushNum(typeof sub === 'number' ? sub : sub?.number)) {
-        return fail('UNPARSEABLE_CHILD_ISSUES', 'Invalid entry in parentIssue.sub_issues');
+    if (parentIssue.sub_issues_summary.total != null) {
+      summaryTotal = Number(parentIssue.sub_issues_summary.total);
+      if (!Number.isSafeInteger(summaryTotal) || summaryTotal < 0) {
+        return fail('UNPARSEABLE_CHILD_ISSUES', 'parentIssue.sub_issues_summary.total must be a non-negative integer');
       }
     }
+  }
+
+  const nativeSeen = new Set();
+  if (parentIssue?.sub_issues != null) {
+    if (!Array.isArray(parentIssue.sub_issues)) return fail('UNPARSEABLE_CHILD_ISSUES', 'parentIssue.sub_issues must be an array');
+    for (const sub of parentIssue.sub_issues) {
+      const rawNum = typeof sub === 'number' ? sub : sub?.number;
+      if (!pushNum(rawNum, nativeSeen, [])) {
+        return fail('UNPARSEABLE_CHILD_ISSUES', 'Invalid entry in parentIssue.sub_issues');
+      }
+      pushNum(rawNum);
+    }
+  }
+
+  if (summaryTotal !== null && summaryTotal > nativeSeen.size) {
+    return fail(
+      'CHILD_ISSUES_TRUNCATED',
+      `Native sub_issues list is incomplete (${nativeSeen.size} unique of ${summaryTotal} expected)`
+    );
   }
 
   const lines = stripMarkdownForMarkers(parentIssue?.body || '').split('\n');

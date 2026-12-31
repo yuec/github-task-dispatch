@@ -5,11 +5,17 @@ const SPEC_REV_STRICT_LINE_RE = /^(?:\*\*)?Spec-Rev(?:\*\*)?[ \t]*:[ \t]*(.*?)[ 
 const SPEC_REV_EXACT_VERSION_RE = /^r(\d+)$/i;
 
 /**
- * Strip Markdown blockquotes (including list-wrapped blockquotes) and code regions
+ * Strip raw blockquote lines (`^[ \t]*>`), list-wrapped blockquotes, and strict code regions
  * before extracting protocol markers.
  */
 export function stripMarkdownForMarkers(text = '') {
-  return stripMarkdownCodeRegionsStrict(text, { stripBlockquotes: true });
+  const normalized = String(text || '').replace(/\r\n?/g, '\n');
+  if (!normalized) return '';
+  const withoutQuotes = normalized
+    .split('\n')
+    .map((line) => (/^[ \t]*>/.test(line) ? '' : line))
+    .join('\n');
+  return stripMarkdownCodeRegionsStrict(withoutQuotes, { stripBlockquotes: true });
 }
 
 /**

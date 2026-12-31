@@ -80,6 +80,9 @@ test('spec-rev.mjs exports 4-key parseSpecRev re-exported by spec-sync.mjs, and 
     '> Spec-Rev: r2\n  > Spec-Rev: r3\n\nBody',
     '- > Spec-Rev: r1',
     '1. > quoted\n  Spec-Rev: r1',
+    '说明\n    > Spec-Rev: r1',
+    '说明\n\t> Spec-Rev: r1',
+    '<!-- note\n> Spec-Rev: r1',
     'Spec-Rev: r1.5',
     'Spec-Rev: r9007199254740992',
   ]) {
@@ -168,13 +171,26 @@ test('findUniqueOpenPrForIssue enforces body-first anchoring, kind:pr injection,
   assert.equal(fallbackMatch.ok, true);
   assert.equal(fallbackMatch.pr.number, 502);
 
-  // Fake Closes #407 in blockquote (incl. list-wrapped) / fenced / unclosed / indented / inline backticks are ignored
-  for (const body of ['> Closes #407', '- > Closes #407', '1. > Closes #407', '- > quoted\n  Closes #407', '```md\nCloses #407\n```', '```\nCloses #407', '    Closes #407', '`Closes #407`']) {
+  // Fake Closes #407 / #409 in blockquote (incl. 4-space/tab/HTML-comment/list-wrapped) / fenced / unclosed / indented / inline backticks are ignored
+  for (const body of [
+    '> Closes #407',
+    '- > Closes #407',
+    '1. > Closes #407',
+    '- > quoted\n  Closes #407',
+    '说明\n    > Closes #407',
+    '说明\n\t> Closes #407',
+    '<!-- note\n> Closes #407',
+    '```md\nCloses #407\n```',
+    '```\nCloses #407',
+    '    Closes #407',
+    '`Closes #407`',
+  ]) {
     const res = findUniqueOpenPrForIssue([{ number: 503, state: 'OPEN', title: 'unrelated', body }], 407);
     assert.equal(res.ok, false, `Spoofed body must not match: ${JSON.stringify(body)}`);
     assert.equal(res.code, 'PR_NOT_FOUND');
   }
   assert.equal(findUniqueOpenPrForIssue([{ number: 509, state: 'OPEN', title: 'list', body: '- Closes #407' }], 407).ok, true);
+  assert.equal(findUniqueOpenPrForIssue([{ number: 510, state: 'OPEN', title: 'after-quote', body: '> quoted\nCloses #407' }], 407).ok, true);
 
   // Multi-issue body -> PR_MULTI_ISSUE_LINKED; 2 OPEN PRs -> PR_AMBIGUOUS; 0 hits -> PR_NOT_FOUND
   const multiRes = findUniqueOpenPrForIssue([{ number: 504, state: 'OPEN', title: 'multi', body: 'Closes #407\nCloses #408' }], 407);
@@ -328,6 +344,9 @@ test('evaluateJudgeVerdict strictly parses factory:judge markers, verifies commi
     `- > ${spoof}`,
     `1. > ${spoof}`,
     `- > quoted\n  note ${spoof}`,
+    `说明\n    > ${spoof}`,
+    `说明\n\t> ${spoof}`,
+    `<!-- note\n> ${spoof}`,
     `\`\`\`md\n${spoof}\n\`\`\``,
     `\`\`\`\n${spoof}`,
     `    ${spoof}`,
@@ -339,6 +358,7 @@ test('evaluateJudgeVerdict strictly parses factory:judge markers, verifies commi
     assert.equal(res.code, 'MISSING_JUDGE_VERDICT');
   }
   assert.equal(evaluateJudgeVerdict({ ...baseArgs, reviews: [makeReview(19, { body: `- ${spoof}` })] }).ok, true);
+  assert.equal(evaluateJudgeVerdict({ ...baseArgs, reviews: [makeReview(18, { body: `> quoted\n${spoof}` })] }).ok, true);
 
   // Conflicting duplicate markers in single review -> AMBIGUOUS_JUDGE_VERDICT
   const ambig = evaluateJudgeVerdict({
@@ -662,13 +682,31 @@ test('evaluateSpecRevParity, evaluateLocalMainSyncGuard (with symlink path), and
   for (const truncIssue of [
     { state: 'open', body: '跟踪态', sub_issues: [{ number: 101 }], sub_issues_truncated: true },
     { state: 'open', body: '跟踪态', sub_issues: [{ number: 101 }, { number: 102 }], sub_issues_summary: { total: 3 } },
+    { state: 'open', body: '跟踪态\n\n| 子单 | 备注 |\n| --- | --- |\n| #12 | done |', sub_issues_truncated: true },
+    { state: 'open', body: '跟踪态\n\n| 子单 | 备注 |\n| --- | --- |\n| #12 | done |', sub_issues_summary: { total: 2, completed: 1 } },
+    { state: 'open', body: '跟踪态\n\n| 子单 | 备注 |\n| --- | --- |\n| #12 | done |', sub_issues: [12, 12], sub_issues_summary: { total: 2, completed: 1 } },
   ]) {
     assert.equal(evaluateParentClose({
       parentIssue: truncIssue,
-      childStatuses: [{ number: 101, state: 'closed', labels: [] }, { number: 102, state: 'closed', labels: [] }],
+      childStatuses: [{ number: 12, state: 'closed', labels: [] }, { number: 101, state: 'closed', labels: [] }, { number: 102, state: 'closed', labels: [] }],
       childApiError: null,
     }).code, 'CHILD_ISSUES_TRUNCATED');
   }
+  assert.equal(evaluateParentClose({
+    parentIssue: { state: 'open', body: '跟踪态\n\n| 子单 | 备注 |\n| --- | --- |\n| #12 | done |', sub_issues: [12, 13], sub_issues_summary: { total: 2, completed: 1 } },
+    childStatuses: [{ number: 12, state: 'closed', labels: [] }, { number: 13, state: 'open', labels: [] }],
+    childApiError: null,
+  }).code, 'CHILD_ISSUES_INCOMPLETE');
+  assert.equal(evaluateParentClose({
+    parentIssue: { state: 'open', body: '跟踪态\n\n| 子单 | 备注 |\n| --- | --- |\n| #12 | done |', sub_issues: [12, 13], sub_issues_summary: { total: 2, completed: 1 } },
+    childStatuses: [{ number: 12, state: 'closed', labels: [] }, { number: 13, state: 'open', labels: [{ name: 'stage:done' }] }],
+    childApiError: null,
+  }).ok, true);
+  assert.equal(evaluateParentClose({
+    parentIssue: { state: 'open', body: '跟踪态\n\n| 子单 | 备注 |\n| --- | --- |\n| #12 | done |', sub_issues_summary: { total: 0, completed: 0 } },
+    childStatuses: [{ number: 12, state: 'closed', labels: [] }],
+    childApiError: null,
+  }).ok, true);
   // Reject non-split "相关单" table, detect bold **#13**, ignore dependency column #34, reject unparseable cells
   assert.equal(evaluateParentClose({
     parentIssue: { state: 'open', body: '> **状态：跟踪态**\n\n| 相关单 | 状态 |\n| --- | --- |\n| #17 | closed |' },
