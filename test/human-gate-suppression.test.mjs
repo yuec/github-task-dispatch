@@ -685,9 +685,14 @@ test('Slice 1: Control triage hard threshold and Judge factory:judge verdict mar
     /写入真实 PR Review 正文.*反引号或代码块内.*merge-queue.*仅认此结构化标记.*无猜测兼容旁路/s
   );
 
-  // Negative assertions: unreleased `merge-queue run` must not appear yet, and zero U+00B7
+  // Slice 3 released `merge-queue run` in Control playbook and rules/AGENTS.md; Judge & channel skill remain focused, and zero U+00B7
+  for (const text of [controlMd, rulesContent]) {
+    assert.equal(text.includes('merge-queue run'), true, 'Slice 3 must document merge-queue run in Control playbook and rules');
+  }
+  for (const text of [judgeMd, channelSkill]) {
+    assert.equal(text.includes('merge-queue run'), false, 'Judge playbook and channel skill should not reference merge-queue run');
+  }
   for (const text of [controlMd, judgeMd, rulesContent, channelSkill]) {
-    assert.equal(text.includes('merge-queue run'), false, 'Slice 1 must not pre-announce unreleased merge-queue run');
     assert.equal(text.includes('\u00b7'), false, 'Must not contain U+00B7');
   }
 

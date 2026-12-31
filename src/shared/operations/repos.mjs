@@ -265,7 +265,7 @@ export async function resolveLocalPathForRepo(
   db,
   cfg,
   repoSlug,
-  { scopeKey = '', explicitLocalPath = '', hostPaths = [] } = {}
+  { scopeKey = '', explicitLocalPath = '', hostPaths = [], readOnly = false } = {}
 ) {
   const trimmed = String(explicitLocalPath || '').trim();
   if (trimmed) {
@@ -281,7 +281,7 @@ export async function resolveLocalPathForRepo(
   if (configuredLocal && fs.existsSync(configuredLocal)) {
     try {
       if (fs.statSync(configuredLocal).isDirectory()) {
-        rememberRepoLocalPath(db, repoScopeTarget, configuredLocal);
+        if (!readOnly) rememberRepoLocalPath(db, repoScopeTarget, configuredLocal);
         return { localPath: configuredLocal, autoDetected: true };
       }
     } catch {
@@ -300,10 +300,11 @@ export async function resolveLocalPathForRepo(
   const found = findLocalRepoPath(canonicalSlug, {
     db,
     knownPaths,
+    readOnly,
     ...(resolved?.scope?.gitHost ? { gitHost: resolved.scope.gitHost } : {}),
   });
   if (found) {
-    rememberRepoLocalPath(db, repoScopeTarget, found);
+    if (!readOnly) rememberRepoLocalPath(db, repoScopeTarget, found);
     return { localPath: found, autoDetected: true };
   }
   return { localPath: '', autoDetected: false };

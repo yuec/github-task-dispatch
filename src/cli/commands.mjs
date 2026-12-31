@@ -54,6 +54,7 @@ export const CLI_COMMANDS = Object.freeze([
   'control scope-map set',
   'control scope-map remove',
   'control scope-map check',
+  'merge-queue run',
 ]);
 
 export const SINGLE_LEVEL_COMMANDS = new Set(['status', 'sync']);
@@ -77,6 +78,7 @@ export const BOOLEAN_FLAGS = new Set([
   'clear-project-id',
   'all',
   'sync',
+  'notify',
   'force',
   'sync-labels',
   'include-standard',

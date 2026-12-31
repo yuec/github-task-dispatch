@@ -169,7 +169,7 @@ function buildDefaultSearchRoots(knownPaths = [], db = null) {
  */
 export function findLocalRepoPath(
   repo,
-  { db = null, knownPaths = [], searchRoots = null, maxDepth = 4, maxDirsVisited = 800, gitHost = '' } = {}
+  { db = null, knownPaths = [], searchRoots = null, maxDepth = 4, maxDirsVisited = 800, gitHost = '', readOnly = false } = {}
 ) {
   const rawRepo = String(repo ?? '').trim();
   const remoteParsed = rawRepo ? parseGitRemoteUrl(rawRepo) : null;
@@ -213,7 +213,7 @@ export function findLocalRepoPath(
           targetHost || fastParsed?.gitHost
             ? { repo: slug, gitHost: targetHost || fastParsed.gitHost }
             : slug;
-        rememberRepoLocalPath(db, fastScope, fast.rootDir);
+        if (!readOnly) rememberRepoLocalPath(db, fastScope, fast.rootDir);
         return fast.rootDir;
       }
     } catch {
@@ -258,7 +258,7 @@ export function findLocalRepoPath(
           targetHost || originParsed?.gitHost
             ? { repo: slug, gitHost: targetHost || originParsed.gitHost }
             : slug;
-        rememberRepoLocalPath(db, originScope, dir);
+        if (!readOnly) rememberRepoLocalPath(db, originScope, dir);
         return dir;
       }
       // Do not descend into subdirectories of another git repository
