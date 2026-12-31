@@ -48,6 +48,45 @@ test('global-host-isolation.mjs delegates to env-isolation.mjs without duplicati
   }
 });
 
+function writeSentinelScript(scriptPath, logPath) {
+  fs.writeFileSync(
+    scriptPath,
+    `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(process.argv.slice(2)) + '\\n');\nprocess.exit(0);\n`,
+    { mode: 0o755 }
+  );
+}
+
+function buildDirtyHostEnv({ tmpRoot, fakeRealHome, fakeRealCodex, sentinelScript }) {
+  const dirtyEnv = {
+    ...process.env,
+    HOME: fakeRealHome,
+    CODEX_HOME: fakeRealCodex,
+    GTD_HOST_ID: 'codex',
+    GTD_HOST: 'codex',
+    CODEX_THREAD_ID: '01900000-0000-7000-8000-000000000999',
+    CODEX_SESSION_ID: 'dirty-codex-session',
+    GITHUB_TASK_DISPATCH_CODEX_BIN: sentinelScript,
+    GTD_CODEX_APP_SERVER_URL: 'ws://127.0.0.1:9999',
+    GTD_CODEX_APP_SERVER_TOKEN: 'dirty-token-value',
+    ANTIGRAVITY_CONVERSATION_ID: 'dirty-agy-conv',
+    ANTIGRAVITY_ROOT_CONVERSATION_ID: 'dirty-agy-root',
+    ANTIGRAVITY_SOURCE_METADATA: '{}',
+    ANTIGRAVITY_TRAJECTORY_ID: 'dirty-traj',
+    ANTIGRAVITY_PROJECT_ID: 'dirty-proj',
+    ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1234',
+    ANTIGRAVITY_CSRF_TOKEN: 'dirty-csrf',
+    CLAUDE_CODE_SESSION_ID: 'dirty-claude-session',
+    GTD_CONVERSATION_ID: 'dirty-gtd-conv',
+    MCP_CONVERSATION_ID: 'dirty-mcp-conv',
+    DSH_HOME: path.join(tmpRoot, 'dirty-dsh-home'),
+    DSH_SESSION_ID: 'dirty-dsh-session',
+    DSH_WEB_URL: 'http://127.0.0.1:8888',
+    GITHUB_TASK_DISPATCH_DSH_BIN: sentinelScript,
+  };
+  delete dirtyEnv.NODE_TEST_CONTEXT;
+  return dirtyEnv;
+}
+
 test('global --import isolates dirty host env across node --test subprocess, blocks sentinel execution, supports explicit mock override and per-test hooks', async (t) => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-isolation-guard-'));
   t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
@@ -59,11 +98,7 @@ test('global --import isolates dirty host env across node --test subprocess, blo
 
   const sentinelLog = path.join(tmpRoot, 'sentinel-invoked.log');
   const sentinelScript = path.join(tmpRoot, 'sentinel-codex.cjs');
-  fs.writeFileSync(
-    sentinelScript,
-    `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(sentinelLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');\nprocess.exit(0);\n`,
-    { mode: 0o755 }
-  );
+  writeSentinelScript(sentinelScript, sentinelLog);
 
   const explicitMockBin = path.join(tmpRoot, 'explicit-mock-codex.cjs');
   fs.writeFileSync(
@@ -73,6 +108,7 @@ test('global --import isolates dirty host env across node --test subprocess, blo
   );
 
   const childMetaFile = path.join(tmpRoot, 'child-meta.json');
+  const exitProbeFile = path.join(tmpRoot, 'child-exit-probe.json');
   const fixturePath = path.join(tmpRoot, 'guard-fixture.test.mjs');
 
   const fixtureSource = `
@@ -93,6 +129,7 @@ const FAKE_REAL_CODEX = ${JSON.stringify(fakeRealCodex)};
 const SENTINEL_SCRIPT = ${JSON.stringify(sentinelScript)};
 const EXPLICIT_MOCK_BIN = ${JSON.stringify(explicitMockBin)};
 const CHILD_META_FILE = ${JSON.stringify(childMetaFile)};
+const EXIT_PROBE_FILE = ${JSON.stringify(exitProbeFile)};
 const GLOBAL_ISOLATION_URL = ${JSON.stringify(pathToFileURL(GLOBAL_ISOLATION_PATH).href)};
 
 const GLOBAL_HOME = process.env.HOME;
@@ -105,6 +142,25 @@ fs.writeFileSync(CHILD_META_FILE, JSON.stringify({
   home: GLOBAL_HOME,
   codexHome: GLOBAL_CODEX_HOME,
 }));
+
+process.once('exit', () => {
+  const leakedKeys = HOST_ENV_ISOLATION_KEYS.filter(
+    (key) =>
+      key !== 'CODEX_HOME' &&
+      key !== 'GITHUB_TASK_DISPATCH_CODEX_BIN' &&
+      Object.prototype.hasOwnProperty.call(process.env, key)
+  );
+  const status = codexAdapter.getRuntimeStatus({ env: process.env });
+  fs.writeFileSync(EXIT_PROBE_FILE, JSON.stringify({
+    home: process.env.HOME,
+    codexHome: process.env.CODEX_HOME,
+    codexBin: process.env.GITHUB_TASK_DISPATCH_CODEX_BIN,
+    leakedKeys,
+    isActive: codexAdapter.isActiveInEnv(process.env),
+    runtimeFound: status.found,
+    runtimeBin: status.bin || '',
+  }));
+});
 
 test('ambient dirty host env is stripped and codexAdapter does not resolve real/sentinel codex', async () => {
   for (const key of HOST_ENV_ISOLATION_KEYS) {
@@ -176,33 +232,7 @@ test('after per-test suite completes, process remains in global isolated dirs', 
 `;
   fs.writeFileSync(fixturePath, fixtureSource, 'utf8');
 
-  const dirtyEnv = {
-    ...process.env,
-    HOME: fakeRealHome,
-    CODEX_HOME: fakeRealCodex,
-    GTD_HOST_ID: 'codex',
-    GTD_HOST: 'codex',
-    CODEX_THREAD_ID: '01900000-0000-7000-8000-000000000999',
-    CODEX_SESSION_ID: 'dirty-codex-session',
-    GITHUB_TASK_DISPATCH_CODEX_BIN: sentinelScript,
-    GTD_CODEX_APP_SERVER_URL: 'ws://127.0.0.1:9999',
-    GTD_CODEX_APP_SERVER_TOKEN: 'dirty-token-value',
-    ANTIGRAVITY_CONVERSATION_ID: 'dirty-agy-conv',
-    ANTIGRAVITY_ROOT_CONVERSATION_ID: 'dirty-agy-root',
-    ANTIGRAVITY_SOURCE_METADATA: '{}',
-    ANTIGRAVITY_TRAJECTORY_ID: 'dirty-traj',
-    ANTIGRAVITY_PROJECT_ID: 'dirty-proj',
-    ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1234',
-    ANTIGRAVITY_CSRF_TOKEN: 'dirty-csrf',
-    CLAUDE_CODE_SESSION_ID: 'dirty-claude-session',
-    GTD_CONVERSATION_ID: 'dirty-gtd-conv',
-    MCP_CONVERSATION_ID: 'dirty-mcp-conv',
-    DSH_HOME: path.join(tmpRoot, 'dirty-dsh-home'),
-    DSH_SESSION_ID: 'dirty-dsh-session',
-    DSH_WEB_URL: 'http://127.0.0.1:8888',
-    GITHUB_TASK_DISPATCH_DSH_BIN: sentinelScript,
-  };
-  delete dirtyEnv.NODE_TEST_CONTEXT;
+  const dirtyEnv = buildDirtyHostEnv({ tmpRoot, fakeRealHome, fakeRealCodex, sentinelScript });
 
   const { stdout } = await execFileAsync(
     process.execPath,
@@ -230,9 +260,20 @@ test('after per-test suite completes, process remains in global isolated dirs', 
     false,
     'child global isolation temp directory must be cleaned up on child exit'
   );
+
+  assert.equal(fs.existsSync(exitProbeFile), true, 'late exit listener probe must be written');
+  const exitProbe = JSON.parse(fs.readFileSync(exitProbeFile, 'utf8'));
+  assert.equal(exitProbe.home, childMeta.home);
+  assert.equal(exitProbe.codexHome, childMeta.codexHome);
+  assert.notEqual(exitProbe.home, fakeRealHome);
+  assert.notEqual(exitProbe.codexHome, fakeRealCodex);
+  assert.notEqual(exitProbe.codexBin, sentinelScript);
+  assert.deepEqual(exitProbe.leakedKeys, []);
+  assert.equal(exitProbe.isActive, false);
+  assert.equal(exitProbe.runtimeFound, false);
 });
 
-test('ownerPid mismatch boundary creates isolated state for current pid without invoking foreign restore', async (t) => {
+test('ownerPid mismatch boundary creates isolated state for current pid without invoking foreign restore or cleanup', async (t) => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-ownerpid-guard-'));
   t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
 
@@ -247,6 +288,9 @@ const foreignState = {
   ownerPid: process.pid + 999999,
   root: ${JSON.stringify(tmpRoot)},
   restore() {
+    fs.writeFileSync(${JSON.stringify(foreignMarker)}, 'called');
+  },
+  cleanup() {
     fs.writeFileSync(${JSON.stringify(foreignMarker)}, 'called');
   },
 };
@@ -267,4 +311,112 @@ assert.equal(fs.existsSync(${JSON.stringify(foreignMarker)}), false);
   });
 
   assert.equal(fs.existsSync(foreignMarker), false);
+});
+
+test('late-registered process exit listener in non-importing fixture stays isolated until process termination', async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-exit-probe-guard-'));
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const fakeRealHome = path.join(tmpRoot, 'fake-real-home');
+  const fakeRealCodex = path.join(tmpRoot, 'fake-real-codex');
+  fs.mkdirSync(fakeRealHome, { recursive: true });
+  fs.mkdirSync(fakeRealCodex, { recursive: true });
+
+  const sentinelLog = path.join(tmpRoot, 'sentinel-exit-invoked.log');
+  const sentinelScript = path.join(tmpRoot, 'sentinel-codex.cjs');
+  writeSentinelScript(sentinelScript, sentinelLog);
+
+  const exitProbeFile = path.join(tmpRoot, 'exit-probe.json');
+  const fixturePath = path.join(tmpRoot, 'non-importing-exit-fixture.test.mjs');
+
+  const fixtureSource = `
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { codexAdapter } from ${JSON.stringify(pathToFileURL(CODEX_ADAPTER_PATH).href)};
+import { HOST_ENV_ISOLATION_KEYS } from ${JSON.stringify(pathToFileURL(ENV_ISOLATION_PATH).href)};
+
+const FAKE_REAL_HOME = ${JSON.stringify(fakeRealHome)};
+const FAKE_REAL_CODEX = ${JSON.stringify(fakeRealCodex)};
+const SENTINEL_SCRIPT = ${JSON.stringify(sentinelScript)};
+const EXIT_PROBE_FILE = ${JSON.stringify(exitProbeFile)};
+
+test('non-importing test registers late exit listener that still observes isolated host env', () => {
+  const testHome = process.env.HOME;
+  const testCodexHome = process.env.CODEX_HOME;
+  const globalRoot = path.dirname(testHome);
+
+  assert.notEqual(testHome, FAKE_REAL_HOME);
+  assert.notEqual(testCodexHome, FAKE_REAL_CODEX);
+  assert.equal(codexAdapter.isActiveInEnv(process.env), false);
+  assert.equal(codexAdapter.getRuntimeStatus({ env: process.env }).found, false);
+
+  process.once('exit', () => {
+    const status = codexAdapter.getRuntimeStatus({ env: process.env });
+    if (status.found && status.bin === SENTINEL_SCRIPT) {
+      execFileSync(status.bin, ['exit-probe']);
+    }
+    const leakedKeys = HOST_ENV_ISOLATION_KEYS.filter(
+      (key) =>
+        key !== 'CODEX_HOME' &&
+        key !== 'GITHUB_TASK_DISPATCH_CODEX_BIN' &&
+        Object.prototype.hasOwnProperty.call(process.env, key)
+    );
+    fs.writeFileSync(
+      EXIT_PROBE_FILE,
+      JSON.stringify({
+        testHome,
+        testCodexHome,
+        globalRoot,
+        exitHome: process.env.HOME,
+        exitCodexHome: process.env.CODEX_HOME,
+        exitCodexBin: process.env.GITHUB_TASK_DISPATCH_CODEX_BIN,
+        leakedKeys,
+        isActive: codexAdapter.isActiveInEnv(process.env),
+        runtimeFound: status.found,
+        runtimeBin: status.bin || '',
+      })
+    );
+  });
+});
+`;
+  fs.writeFileSync(fixturePath, fixtureSource, 'utf8');
+
+  const dirtyEnv = buildDirtyHostEnv({ tmpRoot, fakeRealHome, fakeRealCodex, sentinelScript });
+
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    ['--test', '--test-reporter=tap', '--import', GLOBAL_ISOLATION_PATH, fixturePath],
+    {
+      cwd: PROJECT_ROOT,
+      env: dirtyEnv,
+      timeout: 30000,
+    }
+  );
+
+  assert.match(stdout, /# tests 1\b/);
+  assert.match(stdout, /# pass 1\b/);
+  assert.match(stdout, /# fail 0\b/);
+  assert.match(stdout, /# skipped 0\b/);
+  assert.equal(fs.existsSync(exitProbeFile), true, 'late exit listener probe must be written');
+
+  const probe = JSON.parse(fs.readFileSync(exitProbeFile, 'utf8'));
+  assert.equal(probe.exitHome, probe.testHome);
+  assert.equal(probe.exitCodexHome, probe.testCodexHome);
+  assert.notEqual(probe.exitHome, fakeRealHome);
+  assert.notEqual(probe.exitCodexHome, fakeRealCodex);
+  assert.notEqual(probe.exitCodexBin, sentinelScript);
+  assert.deepEqual(probe.leakedKeys, []);
+  assert.equal(probe.isActive, false);
+  assert.equal(probe.runtimeFound, false);
+  assert.equal(fs.existsSync(sentinelLog), false, 'sentinel codex binary must never run during exit');
+  assert.deepEqual(fs.readdirSync(fakeRealCodex), [], 'fake real CODEX_HOME must have zero writes');
+  assert.deepEqual(fs.readdirSync(fakeRealHome), [], 'fake real HOME must have zero writes');
+  assert.equal(
+    fs.existsSync(probe.globalRoot),
+    false,
+    'global isolation root must be deleted on process exit'
+  );
 });
