@@ -424,59 +424,99 @@ test('readUnconfirmedDeliveriesSummary and opStatus fail closed with sanitized e
     }
     assert.equal(readUnconfirmedDeliveries(db, SCOPE_A), 6);
 
-    db.summarizeUnconfirmedDeliveries = () => {
-      const err = new Error(
-        "SQLITE_CORRUPT: query failed on /Users/alice/private/dispatch.db token=xoxb-mock-12345 detail=secret-detail-xyz repo=owner/repo-b scope=github.com|ghacct:acct-b|owner/repo-b 'secret-sql-val'"
-      );
-      err.code = 'SQLITE_CORRUPT';
-      throw err;
-    };
-
-    assert.throws(
-      () => readUnconfirmedDeliveriesSummary(db, SCOPE_A, nowMs),
-      (err) => {
-        assert.match(err.message, /Failed to read unconfirmedDeliveriesSummary/i);
-        assert.match(err.message, /SQLITE_CORRUPT/);
-        for (const secret of [
+    const errorCases = [
+      {
+        label: 'structured JSON error',
+        message: JSON.stringify({
+          detail: 'marker-detail',
+          prompt_preview: 'marker-prompt',
+          event_key: 'marker-event',
+        }),
+        code: 'SQLITE_CORRUPT',
+        expectedMessage: 'Failed to read unconfirmedDeliveriesSummary (SQLITE_CORRUPT)',
+        expectedCode: 'SQLITE_CORRUPT',
+        forbidden: ['marker-detail', 'marker-prompt', 'marker-event', 'detail', 'prompt_preview', 'event_key'],
+      },
+      {
+        label: 'multi-word detail error',
+        message: 'detail=test message marker-end',
+        code: 'SQLITE_CORRUPT',
+        expectedMessage: 'Failed to read unconfirmedDeliveriesSummary (SQLITE_CORRUPT)',
+        expectedCode: 'SQLITE_CORRUPT',
+        forbidden: ['detail', 'test message marker-end', 'marker-end'],
+      },
+      {
+        label: 'legacy mixed secrets error',
+        message:
+          "SQLITE_CORRUPT: query failed on /Users/alice/private/dispatch.db token=xoxb-mock-12345 detail=secret-detail-xyz repo=owner/repo-b scope=github.com|ghacct:acct-b|owner/repo-b 'secret-sql-val'",
+        code: 'SQLITE_CORRUPT',
+        expectedMessage: 'Failed to read unconfirmedDeliveriesSummary (SQLITE_CORRUPT)',
+        expectedCode: 'SQLITE_CORRUPT',
+        forbidden: [
           '/Users/alice/private/dispatch.db',
           'xoxb-mock-12345',
           'secret-detail-xyz',
           'owner/repo-b',
           'ghacct:acct-b',
           'secret-sql-val',
-        ]) {
-          assert.equal(err.message.includes(secret), false, `error must not leak ${secret}`);
-        }
-        return true;
-      }
-    );
+        ],
+      },
+      {
+        label: 'unknown non-allowlisted error code',
+        message: 'secret payload marker-unknown',
+        code: 'CUSTOM_UNSAFE_CODE_MARKER',
+        expectedMessage: 'Failed to read unconfirmedDeliveriesSummary',
+        expectedCode: undefined,
+        forbidden: ['CUSTOM_UNSAFE_CODE_MARKER', 'secret payload', 'marker-unknown'],
+      },
+    ];
 
     const cfg = createDefaultConfig();
     cfg.repos = [
       { id: `repo:${SCOPE_A}`, scopeKey: SCOPE_A, gitHost: 'github.com', githubAccountId: 'ghacct:acct-a', repo: 'owner/repo-a', enabled: true },
     ];
     const execOk = async () => ({ stdout: 'alice\n', stderr: '' });
-    await assert.rejects(
-      () =>
-        opStatus(db, cfg, {
-          scopeKey: SCOPE_A,
-          secretsPath,
-          execFn: execOk,
-          hostAdapter: createMockHostAdapter({ execFn: execOk }),
-          env: buildIsolatedEnv(),
-        }),
-      /Failed to read unconfirmedDeliveriesSummary/i
-    );
-    await assert.rejects(
-      () =>
-        opStatus(db, cfg, {
-          secretsPath,
-          execFn: execOk,
-          hostAdapter: createMockHostAdapter({ execFn: execOk }),
-          env: buildIsolatedEnv(),
-        }),
-      /Failed to read unconfirmedDeliveriesSummary/i
-    );
+
+    for (const testCase of errorCases) {
+      db.summarizeUnconfirmedDeliveries = () => {
+        const err = new Error(testCase.message);
+        err.code = testCase.code;
+        throw err;
+      };
+
+      const checkError = (err) => {
+        assert.equal(err.message, testCase.expectedMessage, `${testCase.label}: fixed message mismatch`);
+        assert.equal(err.code, testCase.expectedCode, `${testCase.label}: code mismatch`);
+        for (const secret of testCase.forbidden) {
+          assert.equal(err.message.includes(secret), false, `${testCase.label}: must not leak ${secret}`);
+        }
+        return true;
+      };
+
+      assert.throws(() => readUnconfirmedDeliveriesSummary(db, SCOPE_A, nowMs), checkError);
+      assert.throws(() => readUnconfirmedDeliveriesSummary(db, '', nowMs), checkError);
+      await assert.rejects(
+        () =>
+          opStatus(db, cfg, {
+            scopeKey: SCOPE_A,
+            secretsPath,
+            execFn: execOk,
+            hostAdapter: createMockHostAdapter({ execFn: execOk }),
+            env: buildIsolatedEnv(),
+          }),
+        checkError
+      );
+      await assert.rejects(
+        () =>
+          opStatus(db, cfg, {
+            secretsPath,
+            execFn: execOk,
+            hostAdapter: createMockHostAdapter({ execFn: execOk }),
+            env: buildIsolatedEnv(),
+          }),
+        checkError
+      );
+    }
   } finally {
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });

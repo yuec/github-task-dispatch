@@ -13,7 +13,6 @@ import {
   normalizeScopedGithubAuthError,
   resolveScopedGithubAccountStrict,
 } from '../github-accounts.mjs';
-import { redactSensitiveText } from '../github-projects-helpers.mjs';
 import { checkGhAuth } from '../github-sync.mjs';
 import {
   HOST_CAPABILITY_ENUMS,
@@ -161,29 +160,56 @@ function resolveAuditScopeFilter(scopeOrRepo) {
   return scope.scopeKey;
 }
 
+const KNOWN_PUBLIC_AUDIT_ERROR_CODES = new Set([
+  'ERR_SQLITE_ERROR',
+  'ERR_INVALID_ARG_TYPE',
+  'ERR_INVALID_STATE',
+  'SQLITE_ABORT',
+  'SQLITE_AUTH',
+  'SQLITE_BUSY',
+  'SQLITE_CANTOPEN',
+  'SQLITE_CONSTRAINT',
+  'SQLITE_CORRUPT',
+  'SQLITE_EMPTY',
+  'SQLITE_ERROR',
+  'SQLITE_FORMAT',
+  'SQLITE_FULL',
+  'SQLITE_INTERNAL',
+  'SQLITE_INTERRUPT',
+  'SQLITE_IOERR',
+  'SQLITE_LOCKED',
+  'SQLITE_MISMATCH',
+  'SQLITE_MISUSE',
+  'SQLITE_NOMEM',
+  'SQLITE_NOTADB',
+  'SQLITE_PERM',
+  'SQLITE_PROTOCOL',
+  'SQLITE_RANGE',
+  'SQLITE_READONLY',
+  'SQLITE_SCHEMA',
+  'SQLITE_TOOBIG',
+  'EACCES',
+  'EBUSY',
+  'ENOENT',
+  'EPERM',
+]);
+
+function resolveKnownPublicAuditErrorCode(err) {
+  const rawCode = typeof err?.code === 'string' ? err.code.trim().toUpperCase() : '';
+  return rawCode && KNOWN_PUBLIC_AUDIT_ERROR_CODES.has(rawCode) ? rawCode : '';
+}
+
 function sanitizeUnconfirmedAuditError(err) {
-  const rawMsg = String(err?.message || err || 'unknown error');
-  const safeDetail = redactSensitiveText(rawMsg)
-    .replace(/(^|[\s"'(=:])\/[^\s"':,;)]+(?:\/[^\s"':,;)]+)*/g, '$1[REDACTED_PATH]')
-    .replace(/\b[A-Za-z]:\\[^\s"':,;)]+/g, '[REDACTED_PATH]')
-    .replace(/\b[a-z0-9.-]+(?::\d+)?\|[a-z0-9._:@-]+\|[^\s"']+/gi, '[REDACTED_SCOPE]')
-    .replace(/\bghacct:[A-Za-z0-9._:-]+/gi, '[REDACTED_ACCOUNT]')
-    .replace(/\b[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\b/g, '[REDACTED_REPO]')
-    .replace(/[A-Za-z0-9._-]+@[A-Za-z0-9._-]+/g, '[REDACTED]')
-    .replace(
-      /\b(?:detail|prompt_preview|target_conversation_id|conversation_id|delivery_id|event_key|scope_key|repo)\s*[:=]\s*[^\s"',;)]+/gi,
-      '[REDACTED]'
-    )
-    .replace(/'[^']*'/g, "'[REDACTED]'")
-    .trim()
-    .slice(0, 160);
-  const code = typeof err?.code === 'string' && /^[A-Z0-9_]{1,40}$/.test(err.code) ? err.code : '';
-  const suffix = code && safeDetail.startsWith(code) ? safeDetail : [code, safeDetail].filter(Boolean).join(': ');
-  return new Error(
-    suffix
-      ? `Failed to read unconfirmedDeliveriesSummary (${suffix})`
+  const knownCode = resolveKnownPublicAuditErrorCode(err);
+  const safeErr = new Error(
+    knownCode
+      ? `Failed to read unconfirmedDeliveriesSummary (${knownCode})`
       : 'Failed to read unconfirmedDeliveriesSummary'
   );
+  if (knownCode) {
+    safeErr.code = knownCode;
+  }
+  return safeErr;
 }
 
 export function readUnconfirmedDeliveriesSummary(db, scopeOrRepo = '', nowMs = Date.now()) {

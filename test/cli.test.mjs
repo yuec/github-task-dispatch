@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { CLI_COMMANDS, runCli } from '../src/cli/run-cli.mjs';
 import { setChannelSecret } from '../src/shared/channels/index.mjs';
@@ -1352,6 +1352,122 @@ test('CLI status unconfirmedDeliveriesSummary normalizes mention/custom rule_rea
       Object.getOwnPropertyDescriptor(protoScopedStatus.unconfirmedDeliveriesSummary.byUnit, '__proto__')?.value,
       1
     );
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('CLI status fails closed with fixed sanitized message on structured JSON and multi-word summary errors in global and scoped views', () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-cli-audit-err-'));
+  try {
+    const cfg = createDefaultConfig();
+    cfg.repos = [
+      { id: 'repo:acme/a', repo: 'acme/a', alias: 'a', localPath: '', enabled: true },
+    ];
+    saveConfig(cfg, path.join(dataDir, 'config.json'));
+
+    const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
+    const nowMs = Date.now();
+    db.claimDispatchEvent({
+      eventKey: 'evt-cli-err-1',
+      subscriptionId: 'sub:acme__a:worker',
+      scopeKey: 'github.com|default|acme/a',
+      repo: 'acme/a',
+      number: 1,
+      unit: 'Worker-A',
+      ruleReason: 'stage_enter',
+      nowMs: nowMs - 5_000,
+    });
+    db.updateDispatchStatus('evt-cli-err-1', 'unconfirmed', { detail: 'seed-detail' }, nowMs - 1_000);
+    db.close();
+
+    const preloadPath = path.join(dataDir, 'preload-throw.mjs');
+    const dbModuleUrl = pathToFileURL(path.join(PROJECT_ROOT, 'src', 'shared', 'db.mjs')).href;
+    fs.writeFileSync(
+      preloadPath,
+      [
+        `import { DispatchDb } from ${JSON.stringify(dbModuleUrl)};`,
+        `DispatchDb.prototype.summarizeUnconfirmedDeliveries = function () {`,
+        `  const err = new Error(process.env.GTD_TEST_AUDIT_ERR_MSG || 'error');`,
+        `  if (process.env.GTD_TEST_AUDIT_ERR_CODE) err.code = process.env.GTD_TEST_AUDIT_ERR_CODE;`,
+        `  throw err;`,
+        `};`,
+      ].join('\n'),
+      'utf8'
+    );
+    const preloadUrl = pathToFileURL(preloadPath).href;
+
+    const cases = [
+      {
+        label: 'structured JSON message',
+        errMsg: JSON.stringify({
+          detail: 'marker-detail',
+          prompt_preview: 'marker-prompt',
+          event_key: 'marker-event',
+        }),
+        errCode: 'SQLITE_CORRUPT',
+        expectedPayload: {
+          ok: false,
+          code: 'SQLITE_CORRUPT',
+          error: 'Failed to read unconfirmedDeliveriesSummary (SQLITE_CORRUPT)',
+        },
+        forbidden: [
+          'marker-detail',
+          'marker-prompt',
+          'marker-event',
+          'prompt_preview',
+          'event_key',
+          'detail',
+        ],
+      },
+      {
+        label: 'multi-word detail message',
+        errMsg: 'detail=test message marker-end',
+        errCode: 'SQLITE_CORRUPT',
+        expectedPayload: {
+          ok: false,
+          code: 'SQLITE_CORRUPT',
+          error: 'Failed to read unconfirmedDeliveriesSummary (SQLITE_CORRUPT)',
+        },
+        forbidden: ['detail', 'test message marker-end', 'marker-end'],
+      },
+      {
+        label: 'non-allowlisted error code',
+        errMsg: 'detail=test message marker-end',
+        errCode: 'SECRET_CODE_LEAK',
+        expectedPayload: {
+          ok: false,
+          error: 'Failed to read unconfirmedDeliveriesSummary',
+        },
+        forbidden: ['SECRET_CODE_LEAK', 'detail', 'test message marker-end', 'marker-end'],
+      },
+    ];
+
+    for (const tc of cases) {
+      for (const args of [['status'], ['status', '--repo', 'acme/a']]) {
+        const res = spawnSync(process.execPath, ['--import', preloadUrl, BIN_PATH, ...args], {
+          cwd: PROJECT_ROOT,
+          env: buildCleanBinEnv(dataDir, {
+            GTD_TEST_AUDIT_ERR_MSG: tc.errMsg,
+            GTD_TEST_AUDIT_ERR_CODE: tc.errCode,
+          }),
+          encoding: 'utf8',
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        assert.equal(res.status, 1, `${tc.label} (${args.join(' ')}) must exit 1`);
+        assert.equal(res.stdout.trim(), '', `${tc.label} (${args.join(' ')}) stdout must be empty`);
+        const parsedErr = JSON.parse(res.stderr);
+        assert.deepEqual(parsedErr, tc.expectedPayload, `${tc.label} (${args.join(' ')}) stderr mismatch`);
+        const combined = `${res.stdout}\n${res.stderr}`;
+        for (const marker of tc.forbidden) {
+          assert.equal(
+            combined.includes(marker),
+            false,
+            `${tc.label} (${args.join(' ')}) must not echo ${marker}`
+          );
+        }
+      }
+    }
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
