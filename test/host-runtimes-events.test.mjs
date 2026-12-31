@@ -101,6 +101,25 @@ function signFor(envelopeMod, { method, reqPath, rawBody = Buffer.alloc(0), send
   });
 }
 
+async function waitForNonces(conn, pairs, timeoutMs = 2000) {
+  const stmt = conn.prepare('SELECT 1 FROM nonce_cache WHERE sender_node_id = ? AND nonce = ?');
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const missing = pairs.filter(([senderNodeId, nonce]) => !stmt.get(senderNodeId, nonce));
+    if (missing.length === 0) {
+      // Allow the synchronous route handler in the same turn to finish registering the session and capturing baselineSaltEpoch.
+      await new Promise((r) => setImmediate(r));
+      return;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Timed out after ${timeoutMs}ms waiting for nonce_cache entries: ${missing.map(([s, n]) => `${s}:${n}`).join(', ')}`
+      );
+    }
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
 async function signedPostJson({ tlsPinMod, envelopeMod, srv, center, sender, reqPath, payload }) {
   const buf = Buffer.from(JSON.stringify(payload), 'utf8');
   return tlsPinMod.pinnedHttpsRequest({
@@ -658,16 +677,21 @@ test('events: ring buffer resync, SSE keepalive/live push, long-poll timeout/wak
   assert.equal(timeoutRes.body.resync, false);
   assert.deepEqual(timeoutRes.body.events, []);
 
+  const wakeNonce = crypto.randomBytes(16).toString('hex');
   const wakePath = `/v1/events?bootId=${encodeURIComponent(srv.instanceBootId)}&mode=poll&sinceSeq=${latestSeq}&timeoutMs=5000`;
   const pollPromise = tlsPinMod.pinnedHttpsRequest({
     url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: wakePath,
-    envelope: signFor(envelopeMod, { method: 'GET', reqPath: wakePath, sender: client, center }),
+    envelope: signFor(envelopeMod, { method: 'GET', reqPath: wakePath, sender: client, center, nonce: wakeNonce }),
   });
-  await new Promise((r) => setTimeout(r, 80));
+  await waitForNonces(db.conn, [[client.nodeId, wakeNonce]]);
   await signedPostJson({ tlsPinMod, envelopeMod, srv, center, sender: client, reqPath: '/v1/clients/heartbeat', payload: makeHeartbeatPayload({ hostId: 'custom.poll' }) });
   const wakeRes = await pollPromise;
   assert.equal(wakeRes.status, 200);
   assert.ok(wakeRes.body.events.some((e) => e.data?.hostId === 'custom.poll'));
+  await assert.rejects(
+    () => waitForNonces(db.conn, [[client.nodeId, 'missing-nonce-timeout-check']], 25),
+    /Timed out after 25ms waiting for nonce_cache entries/
+  );
 });
 
 test('revocation: events.closePeer and cross-process DB revoked_at cut SSE (push & keepalive) and pending long-poll', async (t) => {
@@ -680,12 +704,14 @@ test('revocation: events.closePeer and cross-process DB revoked_at cut SSE (push
 
   // 1. Explicit events.closePeer(nodeId) closes target SSE immediately
   const ssePath1 = `/v1/events?bootId=${encodeURIComponent(srv.instanceBootId)}&mode=sse&sinceSeq=0`;
+  const sse1Nonce = crypto.randomBytes(16).toString('hex');
   const sse1 = await tlsPinMod.pinnedHttpsStreamRequest({
     url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: ssePath1,
-    envelope: signFor(envelopeMod, { method: 'GET', reqPath: ssePath1, sender: client, center }),
+    envelope: signFor(envelopeMod, { method: 'GET', reqPath: ssePath1, sender: client, center, nonce: sse1Nonce }),
   });
+  assert.equal(sse1.status, 200);
   const closeWait1 = readSseUntil(sse1, ({ ended, closed }) => ended || closed, 2000);
-  await new Promise((r) => setTimeout(r, 50));
+  await waitForNonces(db.conn, [[client.nodeId, sse1Nonce]]);
   srv.events.closePeer(client.nodeId);
   assert.equal((await closeWait1).ended || (await closeWait1).closed, true);
 
@@ -696,25 +722,33 @@ test('revocation: events.closePeer and cross-process DB revoked_at cut SSE (push
     url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: ssePath2,
     envelope: signFor(envelopeMod, { method: 'GET', reqPath: ssePath2, sender: client, center }),
   });
+  assert.equal(sseB.status, 200);
   const sseA = await tlsPinMod.pinnedHttpsStreamRequest({
     url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: ssePath2,
     envelope: signFor(envelopeMod, { method: 'GET', reqPath: ssePath2, sender: other, center }),
   });
+  assert.equal(sseA.status, 200);
   const keepaliveCutB = readSseUntil(sseB, ({ ended, closed }) => ended || closed, 2000);
   const resyncWaitA = readSseUntil(sseA, ({ frames }) => frames.some((f) => f.event === 'resync'), 2000);
   const pollPath = `/v1/events?bootId=${encodeURIComponent(srv.instanceBootId)}&mode=poll&sinceSeq=${seqBefore}&timeoutMs=5000`;
   const pollStart = Date.now();
+  const pollBNonce = crypto.randomBytes(16).toString('hex');
+  const pollANonce = crypto.randomBytes(16).toString('hex');
   const pollB = tlsPinMod.pinnedHttpsRequest({
     url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: pollPath,
-    envelope: signFor(envelopeMod, { method: 'GET', reqPath: pollPath, sender: client, center }),
+    envelope: signFor(envelopeMod, { method: 'GET', reqPath: pollPath, sender: client, center, nonce: pollBNonce }),
   });
   const pollA = tlsPinMod.pinnedHttpsRequest({
     url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: pollPath,
-    envelope: signFor(envelopeMod, { method: 'GET', reqPath: pollPath, sender: other, center }),
+    envelope: signFor(envelopeMod, { method: 'GET', reqPath: pollPath, sender: other, center, nonce: pollANonce }),
   });
-  await new Promise((r) => setTimeout(r, 60));
+  await waitForNonces(db.conn, [
+    [client.nodeId, pollBNonce],
+    [other.nodeId, pollANonce],
+  ]);
 
   const extConn = new DatabaseSync(dbPath);
+  extConn.exec('PRAGMA busy_timeout = 5000;');
   try {
     extConn.prepare('UPDATE trusted_peers SET revoked_at = ? WHERE node_id = ?').run(Date.now(), client.nodeId);
     extConn.prepare('UPDATE cluster_state SET salt_epoch = salt_epoch + 1 WHERE id = 1').run();

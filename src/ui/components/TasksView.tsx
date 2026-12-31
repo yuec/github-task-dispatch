@@ -32,6 +32,7 @@ import { RoleStationsView } from '@/components/RoleStationsView';
 import type { OfficeActions } from '@/components/TeamOffice';
 import { StageStatusIcon, TaskRow } from '@/components/TaskRow';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty';
 import { Input } from '@/components/ui/input';
@@ -80,6 +81,19 @@ const summaryGroups = [
   { key: 'unassigned', label: '未分配', color: 'text-foreground' },
 ] as const;
 type SummaryGroup = (typeof summaryGroups)[number]['key'];
+
+function hasStageLabel(labels: unknown): boolean {
+  if (!Array.isArray(labels)) return false;
+  return labels.some((label) => {
+    const name =
+      typeof label === 'string'
+        ? label
+        : label && typeof label === 'object' && 'name' in label
+          ? String((label as { name?: unknown }).name ?? '')
+          : '';
+    return name.trim().startsWith('stage:');
+  });
+}
 
 function TaskSummary({ tasks, agents, isBlocked, renderRow }: {
   tasks: Map<number, TaskItem>;
@@ -132,7 +146,34 @@ function TaskSummary({ tasks, agents, isBlocked, renderRow }: {
           );
         })}
       </div>
-      {visible.length > 0 && <div className="mt-1.5 divide-y divide-border overflow-hidden rounded-lg border border-border">{visible.map(renderRow)}</div>}
+      {selected === 'unassigned' && visible.length > 0 && (
+        <p className="mt-1.5 px-1 text-[11px] leading-snug font-normal break-words text-muted-foreground">
+          未命中角色规则或无 stage:* 阶段标签，不会自动派发
+        </p>
+      )}
+      {visible.length > 0 && (
+        <div className="mt-1.5 divide-y divide-border overflow-hidden rounded-lg border border-border">
+          {visible.map((task) => {
+            if (selected !== 'unassigned' || hasStageLabel(task.labels)) {
+              return renderRow(task);
+            }
+            return (
+              <div
+                key={`${task.repo}#${task.number}`}
+                className="flex min-w-0 items-center gap-1 pr-2.5"
+              >
+                <div className="min-w-0 flex-1">{renderRow(task)}</div>
+                <Badge
+                  variant="secondary"
+                  className="shrink-0 whitespace-nowrap font-normal text-muted-foreground"
+                >
+                  无阶段
+                </Badge>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 }

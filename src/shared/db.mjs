@@ -151,6 +151,7 @@ import {
   revokePeerAndRotateSalt,
 } from './db/cluster-state.mjs';
 import { getHostRuntime, listHostRuntimes, upsertHostRuntime } from './db/host-runtimes.mjs';
+import { summarizeUnconfirmedDeliveries } from './db/delivery-audit.mjs';
 
 export {
   LATEST_SCHEMA_VERSION,
@@ -160,6 +161,7 @@ export {
   ensureColumn,
   readUserVersion,
   runSchemaMigrations,
+  summarizeUnconfirmedDeliveries,
 };
 
 export class DispatchDb {
@@ -418,6 +420,10 @@ export class DispatchDb {
 
   countUnconfirmedDeliveries(opts = {}) {
     return countUnconfirmedDeliveries(this.conn, opts);
+  }
+
+  summarizeUnconfirmedDeliveries(opts = {}) {
+    return summarizeUnconfirmedDeliveries(this.conn, opts);
   }
 
   listDispatchLogs(opts = {}) {

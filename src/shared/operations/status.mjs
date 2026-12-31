@@ -122,6 +122,130 @@ export function readUnconfirmedDeliveries(db, scopeOrRepo = '') {
   return 0;
 }
 
+function createEmptyUnconfirmedDeliveriesSummary() {
+  return {
+    total: 0,
+    last24h: 0,
+    byHost: {},
+    byUnit: {},
+    byRuleReason: {},
+    ageBuckets: { lt1h: 0, h1To24: 0, gt24h: 0 },
+    oldestAt: 0,
+    latestAt: 0,
+  };
+}
+
+function resolveAuditScopeFilter(scopeOrRepo) {
+  if (scopeOrRepo === undefined || scopeOrRepo === null || scopeOrRepo === '') {
+    return '';
+  }
+  if (typeof scopeOrRepo !== 'string') {
+    throw new Error('Invalid unconfirmedDeliveriesSummary scope filter: expected a repository slug or scopeKey');
+  }
+  const cleanInput = scopeOrRepo.trim();
+  if (!cleanInput) {
+    throw new Error('Invalid unconfirmedDeliveriesSummary scope filter: expected a non-empty repository slug or scopeKey');
+  }
+  let scope = null;
+  try {
+    scope = resolveScopeComponents(
+      cleanInput.includes('|') ? { scopeKey: cleanInput } : { repo: cleanInput }
+    );
+  } catch {
+    scope = null;
+  }
+  if (!scope?.scopeKey) {
+    throw new Error('Invalid unconfirmedDeliveriesSummary scope filter: expected a valid repository slug or scopeKey');
+  }
+  return scope.scopeKey;
+}
+
+const KNOWN_PUBLIC_AUDIT_ERROR_CODES = new Set([
+  'ERR_SQLITE_ERROR',
+  'ERR_INVALID_ARG_TYPE',
+  'ERR_INVALID_STATE',
+  'SQLITE_ABORT',
+  'SQLITE_AUTH',
+  'SQLITE_BUSY',
+  'SQLITE_CANTOPEN',
+  'SQLITE_CONSTRAINT',
+  'SQLITE_CORRUPT',
+  'SQLITE_EMPTY',
+  'SQLITE_ERROR',
+  'SQLITE_FORMAT',
+  'SQLITE_FULL',
+  'SQLITE_INTERNAL',
+  'SQLITE_INTERRUPT',
+  'SQLITE_IOERR',
+  'SQLITE_LOCKED',
+  'SQLITE_MISMATCH',
+  'SQLITE_MISUSE',
+  'SQLITE_NOMEM',
+  'SQLITE_NOTADB',
+  'SQLITE_PERM',
+  'SQLITE_PROTOCOL',
+  'SQLITE_RANGE',
+  'SQLITE_READONLY',
+  'SQLITE_SCHEMA',
+  'SQLITE_TOOBIG',
+  'EACCES',
+  'EBUSY',
+  'ENOENT',
+  'EPERM',
+]);
+
+function resolveKnownPublicAuditErrorCode(err) {
+  const rawCode = typeof err?.code === 'string' ? err.code.trim().toUpperCase() : '';
+  return rawCode && KNOWN_PUBLIC_AUDIT_ERROR_CODES.has(rawCode) ? rawCode : '';
+}
+
+function sanitizeUnconfirmedAuditError(err) {
+  const knownCode = resolveKnownPublicAuditErrorCode(err);
+  const safeErr = new Error(
+    knownCode
+      ? `Failed to read unconfirmedDeliveriesSummary (${knownCode})`
+      : 'Failed to read unconfirmedDeliveriesSummary'
+  );
+  if (knownCode) {
+    safeErr.code = knownCode;
+  }
+  return safeErr;
+}
+
+export function readUnconfirmedDeliveriesSummary(db, scopeOrRepo = '', nowMs = Date.now()) {
+  const resolvedScopeKey = resolveAuditScopeFilter(scopeOrRepo);
+  if (!db || typeof db.summarizeUnconfirmedDeliveries !== 'function') {
+    return createEmptyUnconfirmedDeliveriesSummary();
+  }
+  try {
+    const opts = { nowMs, ...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}) };
+    const summary = db.summarizeUnconfirmedDeliveries(opts);
+    if (
+      !summary ||
+      typeof summary !== 'object' ||
+      !Number.isFinite(summary.total) ||
+      summary.total < 0
+    ) {
+      throw new Error('invalid summary payload');
+    }
+    return summary;
+  } catch (err) {
+    throw sanitizeUnconfirmedAuditError(err);
+  }
+}
+
+function readUnconfirmedDeliveriesMetrics(db, scopeOrRepo = '', nowMs = Date.now()) {
+  const unconfirmedDeliveriesSummary = readUnconfirmedDeliveriesSummary(db, scopeOrRepo, nowMs);
+  const unconfirmedDeliveries =
+    db && typeof db.summarizeUnconfirmedDeliveries === 'function'
+      ? unconfirmedDeliveriesSummary.total
+      : readUnconfirmedDeliveries(db, scopeOrRepo);
+  return {
+    unconfirmedDeliveries,
+    unconfirmedDeliveriesSummary,
+  };
+}
+
 function resolveStatusDataDir(db, explicitDataDir = '') {
   const explicit = String(explicitDataDir || '').trim();
   if (explicit) return path.resolve(explicit);
@@ -209,6 +333,12 @@ export async function opStatus(
       : [];
     const { channelRuntimeStatus, channelInboxSummary } = buildChannelRuntimeSnapshot(db, cfg);
 
+    const { unconfirmedDeliveries, unconfirmedDeliveriesSummary } = readUnconfirmedDeliveriesMetrics(
+      db,
+      '',
+      nowMs
+    );
+
     return {
       version: getPluginVersion(),
       schemaVersion,
@@ -221,7 +351,8 @@ export async function opStatus(
       workspaceContext,
       sidecar: getSidecarHealth(db, { cfg }),
       sidecarPause,
-      unconfirmedDeliveries: readUnconfirmedDeliveries(db),
+      unconfirmedDeliveries,
+      unconfirmedDeliveriesSummary,
       auth,
       hostInfo,
       toolchain: getToolchainStatus({ env }),
@@ -461,6 +592,12 @@ export async function opStatus(
       ? Object.values(identityMismatchesStore[targetScopeKey])
       : [];
 
+  const { unconfirmedDeliveries, unconfirmedDeliveriesSummary } = readUnconfirmedDeliveriesMetrics(
+    db,
+    targetScopeKey,
+    nowMs
+  );
+
   return {
     version: getPluginVersion(),
     schemaVersion,
@@ -474,7 +611,8 @@ export async function opStatus(
     workspaceContext: scopedWorkspaceContext,
     sidecar,
     sidecarPause,
-    unconfirmedDeliveries: readUnconfirmedDeliveries(db, targetScopeKey),
+    unconfirmedDeliveries,
+    unconfirmedDeliveriesSummary,
     scopeKey: targetScopeKey,
     auth,
     ...(scopedAccounts.length > 0 ? { scopedAccounts } : {}),
