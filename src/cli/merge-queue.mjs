@@ -14,6 +14,7 @@ import {
 import { fetchIssueBlockedBy, runGh } from '../shared/github-sync.mjs';
 import { parseGhApiHttpOutput } from '../shared/github-sync-helpers.mjs';
 import {
+  BLOCKING_ISSUE_LABELS,
   collectExpectedJudgeLogins,
   evaluateCiChecks,
   evaluateHighRiskFiles,
@@ -23,6 +24,7 @@ import {
   evaluateParentClose,
   evaluatePrReadiness,
   evaluateSpecRevParity,
+  extractParentChildNumbers,
   findUniqueOpenPrForIssue,
   stripMarkdownForMarkers,
 } from '../shared/merge-queue-gates.mjs';
@@ -123,6 +125,29 @@ async function fetchPaginatedPullList(slug, prNumber, resource, maxPages, ghOpts
   return { items, truncated: !reachedEnd && items.length > 0 };
 }
 
+async function fetchAllOpenPrs(slug, ghOpts, maxPages = 30) {
+  const items = [];
+  let reachedEnd = false;
+  for (let page = 1; page <= maxPages && !reachedEnd; page += 1) {
+    const res = await ghApiJson(`/repos/${slug}/pulls?state=open&per_page=100&page=${page}`, ghOpts);
+    if (res.status >= 400 || !Array.isArray(res.data)) {
+      const msg = typeof res.data === 'object' && res.data?.message ? res.data.message : `HTTP ${res.status || 500}`;
+      throw new Error(`Failed to list open PRs for ${slug}: ${msg}`);
+    }
+    for (const pr of res.data) {
+      items.push({
+        ...pr,
+        state: String(pr?.state || '').toUpperCase() || 'OPEN',
+        headRefName: pr?.head?.ref || pr?.headRefName || '',
+        baseRefName: pr?.base?.ref || pr?.baseRefName || '',
+        url: pr?.html_url || pr?.url || '',
+      });
+    }
+    if (res.data.length < 100) reachedEnd = true;
+  }
+  return { items, truncated: !reachedEnd && items.length > 0 };
+}
+
 async function execGit(runner, gitBin, cwd, args, env) {
   const res = await runner(gitBin, args, { cwd, env, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 });
   return String(res?.stdout || '').trim();
@@ -133,23 +158,22 @@ function listInProgressGitOps(gitDir) {
   return names.filter((name) => fs.existsSync(path.join(gitDir, name)));
 }
 
-async function inspectLocalMainContext({ db, cfg, slug, scopeKey, explicitLocalPath, cwd, env, runner, gitBin }) {
-  const { localPath } = await resolveLocalPathForRepo(db, cfg, slug, { scopeKey, explicitLocalPath, hostPaths: [cwd] });
-  const trimmed = String(localPath || '').trim();
+async function verifyLocalMainDir({ absLocalPath, slug, env, runner, gitBin }) {
+  const trimmed = String(absLocalPath || '').trim();
   if (!trimmed || !fs.existsSync(trimmed) || !fs.statSync(trimmed).isDirectory()) {
-    return { ok: false, code: 'LOCAL_PATH_NOT_FOUND', error: `Could not resolve local checkout for ${slug}; pass --local-path <dir>` };
+    return { ok: false, code: 'LOCAL_PATH_NOT_FOUND', error: `Local checkout directory does not exist: ${trimmed}` };
   }
-  const absLocalPath = path.resolve(trimmed);
+  const realLocalPath = fs.realpathSync(path.resolve(trimmed));
 
-  const pkgPath = path.join(absLocalPath, 'package.json');
+  const pkgPath = path.join(realLocalPath, 'package.json');
   if (!fs.existsSync(pkgPath)) {
-    return { ok: false, code: 'NON_PLUGIN_REPO_FORBIDDEN', error: `Missing package.json in ${absLocalPath}` };
+    return { ok: false, code: 'NON_PLUGIN_REPO_FORBIDDEN', error: `Missing package.json in ${realLocalPath}` };
   }
   let pkg = null;
   try {
     pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
   } catch (err) {
-    return { ok: false, code: 'NON_PLUGIN_REPO_FORBIDDEN', error: `Invalid package.json in ${absLocalPath}: ${err?.message || err}` };
+    return { ok: false, code: 'NON_PLUGIN_REPO_FORBIDDEN', error: `Invalid package.json in ${realLocalPath}: ${err?.message || err}` };
   }
   if (pkg?.name !== 'github-task-dispatch') {
     return {
@@ -158,45 +182,50 @@ async function inspectLocalMainContext({ db, cfg, slug, scopeKey, explicitLocalP
       error: `Refusing local plugin sync: package.json name is "${String(pkg?.name || '')}", expected "github-task-dispatch"`,
     };
   }
-  if (!fs.existsSync(path.join(absLocalPath, 'scripts', 'install-local.mjs'))) {
-    return { ok: false, code: 'NON_PLUGIN_REPO_FORBIDDEN', error: `Missing scripts/install-local.mjs in ${absLocalPath}` };
+  if (!fs.existsSync(path.join(realLocalPath, 'scripts', 'install-local.mjs'))) {
+    return { ok: false, code: 'NON_PLUGIN_REPO_FORBIDDEN', error: `Missing scripts/install-local.mjs in ${realLocalPath}` };
   }
 
   let isGitRepo = false;
   try {
-    isGitRepo = (await execGit(runner, gitBin, absLocalPath, ['rev-parse', '--is-inside-work-tree'], env)) === 'true';
+    isGitRepo = (await execGit(runner, gitBin, realLocalPath, ['rev-parse', '--is-inside-work-tree'], env)) === 'true';
   } catch {
     isGitRepo = false;
   }
   if (!isGitRepo) return evaluateLocalMainSyncGuard({ isGitRepo: false });
 
-  const rawGitDir = await execGit(runner, gitBin, absLocalPath, ['rev-parse', '--git-dir'], env);
-  const rawCommonDir = await execGit(runner, gitBin, absLocalPath, ['rev-parse', '--git-common-dir'], env);
-  const gitDirResolved = path.resolve(absLocalPath, rawGitDir);
-  const gitCommonResolved = path.resolve(absLocalPath, rawCommonDir);
+  const rawTopLevel = await execGit(runner, gitBin, realLocalPath, ['rev-parse', '--show-toplevel'], env);
+  if (!rawTopLevel || fs.realpathSync(path.resolve(realLocalPath, rawTopLevel)) !== realLocalPath) {
+    return { ok: false, code: 'LOCAL_PATH_NOT_REPO_ROOT', error: `Directory ${realLocalPath} is not the git repository root` };
+  }
+
+  const rawGitDir = await execGit(runner, gitBin, realLocalPath, ['rev-parse', '--git-dir'], env);
+  const rawCommonDir = await execGit(runner, gitBin, realLocalPath, ['rev-parse', '--git-common-dir'], env);
+  const gitDirResolved = path.resolve(realLocalPath, rawGitDir);
+  const gitCommonResolved = path.resolve(realLocalPath, rawCommonDir);
 
   let branch = '';
   try {
-    branch = await execGit(runner, gitBin, absLocalPath, ['symbolic-ref', '--short', 'HEAD'], env);
+    branch = await execGit(runner, gitBin, realLocalPath, ['symbolic-ref', '--short', 'HEAD'], env);
   } catch {
-    branch = await execGit(runner, gitBin, absLocalPath, ['rev-parse', '--abbrev-ref', 'HEAD'], env);
+    branch = await execGit(runner, gitBin, realLocalPath, ['rev-parse', '--abbrev-ref', 'HEAD'], env);
   }
 
-  const porcelain = await execGit(runner, gitBin, absLocalPath, ['status', '--porcelain=v1', '--untracked-files=no'], env);
+  const porcelain = await execGit(runner, gitBin, realLocalPath, ['status', '--porcelain=v1', '--untracked-files=no'], env);
   const trackedDirtyLines = porcelain ? porcelain.split(/\r?\n/).filter((l) => l.trim().length > 0).length : 0;
   const inProgressOps = listInProgressGitOps(gitDirResolved);
 
   let originRepoSlug = '';
   try {
     // Use `git config --get remote.origin.url` before fallback so `url.*.insteadOf` rewrites don't mask the GitHub slug.
-    const originUrl = await execGit(runner, gitBin, absLocalPath, ['config', '--get', 'remote.origin.url'], env);
+    const originUrl = await execGit(runner, gitBin, realLocalPath, ['config', '--get', 'remote.origin.url'], env);
     originRepoSlug = parseGitRemoteUrl(originUrl)?.repo || '';
   } catch {
     originRepoSlug = '';
   }
   if (!originRepoSlug) {
     try {
-      const originUrl = await execGit(runner, gitBin, absLocalPath, ['remote', 'get-url', 'origin'], env);
+      const originUrl = await execGit(runner, gitBin, realLocalPath, ['remote', 'get-url', 'origin'], env);
       originRepoSlug = parseGitRemoteUrl(originUrl)?.repo || '';
     } catch {
       originRepoSlug = '';
@@ -213,31 +242,45 @@ async function inspectLocalMainContext({ db, cfg, slug, scopeKey, explicitLocalP
     originRepoSlug,
     expectedRepo: slug,
   });
-  return guard.ok ? { ok: true, localPath: absLocalPath } : guard;
+  if (!guard.ok) return guard;
+
+  const headSha = await execGit(runner, gitBin, realLocalPath, ['rev-parse', 'HEAD'], env);
+  return { ok: true, localPath: realLocalPath, headSha };
 }
 
-function collectCandidateChildNumbers(parentIssue) {
-  const seen = new Set();
-  const addNum = (val) => {
-    const n = Number(val);
-    if (Number.isSafeInteger(n) && n > 0) seen.add(n);
-  };
-  for (const sub of Array.isArray(parentIssue?.sub_issues) ? parentIssue.sub_issues : []) {
-    addNum(typeof sub === 'number' ? sub : sub?.number);
+async function inspectLocalMainContext({ db, cfg, slug, scopeKey, explicitLocalPath, cwd, env, runner, gitBin, readOnly = false }) {
+  const { localPath } = await resolveLocalPathForRepo(db, cfg, slug, {
+    scopeKey,
+    explicitLocalPath,
+    hostPaths: [cwd],
+    readOnly,
+  });
+  const trimmed = String(localPath || '').trim();
+  if (!trimmed || !fs.existsSync(trimmed) || !fs.statSync(trimmed).isDirectory()) {
+    return { ok: false, code: 'LOCAL_PATH_NOT_FOUND', error: `Could not resolve local checkout for ${slug}; pass --local-path <dir>` };
   }
-  for (const line of stripMarkdownForMarkers(parentIssue?.body || '').split('\n')) {
-    if (!line.includes('|')) continue;
-    for (const m of line.matchAll(/(?:^|[^A-Za-z0-9_/])#(\d+)\b/g)) addNum(m[1]);
-  }
-  return [...seen];
+  return verifyLocalMainDir({ absLocalPath: path.resolve(trimmed), slug, env, runner, gitBin });
 }
 
-async function fetchParentEvaluation(slug, parentNumber, ghOpts) {
+async function fetchParentEvaluation(slug, parentNumber, childIssueNumber, ghOpts) {
   const parentRes = await ghApiJson(`/repos/${slug}/issues/${parentNumber}`, ghOpts);
   if (parentRes.status >= 400 || !parentRes.data || typeof parentRes.data !== 'object') {
     return { ok: false, code: 'PARENT_FETCH_FAILED', error: `Failed to fetch parent issue #${parentNumber} (HTTP ${parentRes.status})` };
   }
+  if (parentRes.data.pull_request) {
+    return { ok: false, code: 'PARENT_NOT_ISSUE', error: `Parent #${parentNumber} is a Pull Request, expected Issue` };
+  }
   const parentIssue = { ...parentRes.data };
+  const parentLabels = extractLabelNames(parentIssue.labels);
+  const blockingParentLabels = parentLabels.filter((l) => BLOCKING_ISSUE_LABELS.has(l));
+  if (blockingParentLabels.length > 0) {
+    return {
+      ok: false,
+      code: 'PARENT_BLOCKED_BY_LABEL',
+      error: `Parent issue #${parentNumber} carries blocking label(s): ${blockingParentLabels.join(', ')}`,
+    };
+  }
+
   const subIssues = [];
   let subIssuesSupported = true;
   for (let page = 1; page <= 10; page += 1) {
@@ -255,7 +298,17 @@ async function fetchParentEvaluation(slug, parentNumber, ghOpts) {
   }
   if (subIssuesSupported) parentIssue.sub_issues = subIssues;
 
-  const childNumbers = collectCandidateChildNumbers(parentIssue);
+  const extracted = extractParentChildNumbers(parentIssue);
+  if (!extracted.ok) return extracted;
+  const childNumbers = extracted.numbers;
+  if (!childNumbers.includes(childIssueNumber)) {
+    return {
+      ok: false,
+      code: 'PARENT_CHILD_MISMATCH',
+      error: `Issue #${childIssueNumber} is not tracked as a child of parent #${parentNumber}`,
+    };
+  }
+
   const childStatuses = [];
   let childApiError = null;
   for (const childNum of childNumbers) {
@@ -279,20 +332,31 @@ async function fetchParentEvaluation(slug, parentNumber, ghOpts) {
 async function tryCloseParentTrackingIssue(slug, parentNumber, mergedSha, childIssueNumber, ghOpts) {
   if (!parentNumber) return { parentClosed: false, parentCloseSkipped: true, parentCloseReason: 'no_parent_specified' };
   try {
-    const evalRes = await fetchParentEvaluation(slug, parentNumber, ghOpts);
+    const evalRes = await fetchParentEvaluation(slug, parentNumber, childIssueNumber, ghOpts);
     if (!evalRes.ok) {
       return { parentClosed: false, parentCloseSkipped: true, parentCloseReason: evalRes.code, parentCloseError: evalRes.error };
     }
-    const existingLabels = extractLabelNames(evalRes.parentIssue.labels);
-    const removeLabels = existingLabels.filter((l) => l.startsWith('rc:') || (l.startsWith('stage:') && l !== 'stage:done'));
-    const editArgs = ['issue', 'edit', String(parentNumber), '--repo', slug, '--add-label', 'stage:done'];
-    for (const label of removeLabels) editArgs.push('--remove-label', label);
-    await runGh(editArgs, ghOpts);
     await runGh([
       'issue', 'close', String(parentNumber), '--repo', slug, '--comment',
       `All tracked child slices (${evalRes.childNumbers.map((n) => `#${n}`).join(', ')}) are complete after #${childIssueNumber} merged (${mergedSha}).`,
     ], ghOpts);
-    return { parentClosed: true, parentCloseSkipped: false, parentNumber, parentClosedChildren: evalRes.childNumbers };
+    let parentLabelUpdateError = '';
+    try {
+      const existingLabels = extractLabelNames(evalRes.parentIssue.labels);
+      const removeLabels = existingLabels.filter((l) => l.startsWith('rc:') || (l.startsWith('stage:') && l !== 'stage:done'));
+      const editArgs = ['issue', 'edit', String(parentNumber), '--repo', slug, '--add-label', 'stage:done'];
+      for (const label of removeLabels) editArgs.push('--remove-label', label);
+      await runGh(editArgs, ghOpts);
+    } catch (editErr) {
+      parentLabelUpdateError = editErr?.message || String(editErr);
+    }
+    return {
+      parentClosed: true,
+      parentCloseSkipped: false,
+      parentNumber,
+      parentClosedChildren: evalRes.childNumbers,
+      ...(parentLabelUpdateError ? { parentLabelUpdateError } : {}),
+    };
   } catch (err) {
     return { parentClosed: false, parentCloseSkipped: true, parentCloseReason: 'PARENT_CLOSE_FAILED', parentCloseError: err?.message || String(err) };
   }
@@ -328,16 +392,34 @@ function validateInstallReport(report) {
   }
 }
 
-async function runLocalSyncAndInstall({ absLocalPath, env, gitEnv, runner, gitBin }) {
-  await execGit(runner, gitBin, absLocalPath, ['pull', '--ff-only', 'origin', 'main'], gitEnv);
-  const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  await runner(npmBin, ['run', 'build'], { cwd: absLocalPath, env, encoding: 'utf8', maxBuffer: 25 * 1024 * 1024 });
+async function runLocalSyncAndInstall({ absLocalPath, slug, mergedSha, env, gitEnv, runner, gitBin }) {
+  const preCheck = await verifyLocalMainDir({ absLocalPath, slug, env: gitEnv, runner, gitBin });
+  if (!preCheck.ok) {
+    throw Object.assign(new Error(preCheck.error), { code: preCheck.code });
+  }
+  await execGit(runner, gitBin, preCheck.localPath, ['pull', '--ff-only', 'origin', 'main'], gitEnv);
 
-  const installScript = path.join(absLocalPath, 'scripts', 'install-local.mjs');
+  const postCheck = await verifyLocalMainDir({ absLocalPath: preCheck.localPath, slug, env: gitEnv, runner, gitBin });
+  if (!postCheck.ok) {
+    throw Object.assign(new Error(postCheck.error), { code: postCheck.code });
+  }
+  try {
+    await execGit(runner, gitBin, postCheck.localPath, ['merge-base', '--is-ancestor', mergedSha, 'HEAD'], gitEnv);
+  } catch {
+    throw Object.assign(
+      new Error(`Local HEAD (${postCheck.headSha || 'unknown'}) does not contain mergedSha ${mergedSha} after git pull`),
+      { code: 'HEAD_MISSING_MERGED_SHA' }
+    );
+  }
+
+  const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  await runner(npmBin, ['run', 'build'], { cwd: postCheck.localPath, env, encoding: 'utf8', maxBuffer: 25 * 1024 * 1024 });
+
+  const installScript = path.join(postCheck.localPath, 'scripts', 'install-local.mjs');
   let installStdout = '';
   try {
     const res = await runner(process.execPath, [installScript, '--host', 'installed', '--json'], {
-      cwd: absLocalPath, env, encoding: 'utf8', maxBuffer: 25 * 1024 * 1024,
+      cwd: postCheck.localPath, env, encoding: 'utf8', maxBuffer: 25 * 1024 * 1024,
     });
     installStdout = String(res?.stdout || '').trim();
   } catch (err) {
@@ -393,13 +475,15 @@ function resolveNotificationTarget(db, { controlSub, scopeKey, slug, issueNumber
   const issueAnchor = resolveTaskThreadAnchor(db, {
     scopeKey, repo: slug, number: issueNumber, subscriptionId: controlSub.id, provider: ch.provider, channelId: ch.channelId,
   });
-  if (issueAnchor?.thread_id) return { canNotify: true, sub: controlSub, anchor: issueAnchor };
+  if (issueAnchor?.thread_id && !issueAnchor.inherited) return { canNotify: true, sub: controlSub, anchor: issueAnchor };
   if (prObj?.number) {
     const prAnchor = resolveTaskThreadAnchor(db, {
-      item: { ...prObj, kind: 'pr', repo: slug, scopeKey },
+      item: { ...prObj, kind: 'pr', body: stripMarkdownForMarkers(prObj.body || ''), repo: slug, scopeKey },
       scopeKey, repo: slug, number: prObj.number, subscriptionId: controlSub.id, provider: ch.provider, channelId: ch.channelId,
     });
-    if (prAnchor?.thread_id) return { canNotify: true, sub: controlSub, anchor: prAnchor };
+    if (prAnchor?.thread_id && (!prAnchor.inherited || Number(prAnchor.inheritedFromNumber) === Number(issueNumber))) {
+      return { canNotify: true, sub: controlSub, anchor: prAnchor };
+    }
   }
   return { canNotify: false, reason: 'no_anchored_thread' };
 }
@@ -423,11 +507,11 @@ async function evaluateAllPreMergeGates({ cfg, slug, issueNumber, ghOpts, knownS
 
   let openPrs;
   try {
-    const { stdout } = await runGh(
-      ['pr', 'list', '--repo', slug, '--state', 'open', '--limit', '200', '--json', 'number,title,body,state,headRefName,url'],
-      ghOpts
-    );
-    openPrs = JSON.parse(stdout || '[]');
+    const openPrsRes = await fetchAllOpenPrs(slug, ghOpts, 30);
+    if (openPrsRes.truncated) {
+      return { ok: false, res: failResult('PR_LIST_TRUNCATED', `Open PR list for ${slug} exceeded pagination ceiling`, {}, knownSecrets) };
+    }
+    openPrs = openPrsRes.items;
   } catch (err) {
     return { ok: false, res: failResult('PR_LIST_FAILED', err, {}, knownSecrets) };
   }
@@ -456,6 +540,29 @@ async function evaluateAllPreMergeGates({ cfg, slug, issueNumber, ghOpts, knownS
 
   const readiness = evaluatePrReadiness(fullPr);
   if (!readiness.ok) return { ok: false, res: failResult(readiness.code, readiness.error, readiness, knownSecrets) };
+
+  if (String(fullPr.baseRefName || '').trim() !== 'main') {
+    return {
+      ok: false,
+      res: failResult(
+        'PR_BASE_NOT_MAIN',
+        `PR #${prNumber} targets base branch "${String(fullPr.baseRefName || '')}", expected "main"`,
+        { prNumber, baseRefName: String(fullPr.baseRefName || '') },
+        knownSecrets
+      ),
+    };
+  }
+  if (Number(fullPr.number) !== prNumber) {
+    return { ok: false, res: failResult('PR_NUMBER_MISMATCH', `Expected PR #${prNumber}, got #${fullPr.number}`, { prNumber }, knownSecrets) };
+  }
+  const detailMatch = findUniqueOpenPrForIssue([fullPr], issueNumber);
+  if (!detailMatch.ok) {
+    const detailCode = detailMatch.code === 'PR_NOT_FOUND' ? 'PR_DETAIL_ISSUE_MISMATCH' : detailMatch.code;
+    return {
+      ok: false,
+      res: failResult(detailCode, `PR #${prNumber} detail verification failed for issue #${issueNumber}: ${detailMatch.error}`, { prNumber, issueNumber }, knownSecrets),
+    };
+  }
 
   const ciGate = evaluateCiChecks(fullPr.statusCheckRollup);
   if (!ciGate.ok) return { ok: false, res: failResult(ciGate.code, ciGate.error, ciGate, knownSecrets) };
@@ -529,7 +636,18 @@ export async function runMergeQueueCliCommand({
 
   let localMain = null;
   if (!noSync) {
-    localMain = await inspectLocalMainContext({ db, cfg, slug, scopeKey, explicitLocalPath, cwd, env: gitEnv, runner, gitBin });
+    localMain = await inspectLocalMainContext({
+      db,
+      cfg,
+      slug,
+      scopeKey,
+      explicitLocalPath,
+      cwd,
+      env: gitEnv,
+      runner,
+      gitBin,
+      readOnly: dryRun,
+    });
     if (!localMain.ok) return failResult(localMain.code, localMain.error, {}, knownSecrets);
   }
 
@@ -543,7 +661,7 @@ export async function runMergeQueueCliCommand({
 
   if (dryRun) {
     const parentPlan = parentNumber
-      ? await fetchParentEvaluation(slug, parentNumber, ghOpts).catch((err) => ({ ok: false, code: 'PARENT_FETCH_FAILED', error: err?.message || String(err) }))
+      ? await fetchParentEvaluation(slug, parentNumber, issueNumber, ghOpts).catch((err) => ({ ok: false, code: 'PARENT_FETCH_FAILED', error: err?.message || String(err) }))
       : { ok: false, code: 'no_parent_specified' };
     return {
       ok: true,
@@ -596,9 +714,23 @@ export async function runMergeQueueCliCommand({
   let syncReport = null;
   if (!noSync) {
     try {
-      syncReport = await runLocalSyncAndInstall({ absLocalPath: localMain.localPath, env, gitEnv, runner, gitBin });
+      syncReport = await runLocalSyncAndInstall({
+        absLocalPath: localMain.localPath,
+        slug,
+        mergedSha,
+        env,
+        gitEnv,
+        runner,
+        gitBin,
+      });
     } catch (err) {
-      return failResult('SYNC_INSTALL_FAILED', err, { partial: true, mergedSha, failedStep: 'sync', ...parentState }, knownSecrets);
+      return failResult('SYNC_INSTALL_FAILED', err, {
+        partial: true,
+        mergedSha,
+        failedStep: 'sync',
+        ...(err?.code ? { syncErrorCode: err.code } : {}),
+        ...parentState,
+      }, knownSecrets);
     }
   }
 

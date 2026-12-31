@@ -10,7 +10,7 @@ const SHA_40_RE = /^[0-9a-f]{40}$/;
 const JUDGE_MARKER_RE = /<!--\s*factory:judge\b([\s\S]*?)-->/g;
 const IN_PROGRESS_CHECK_STATUSES = new Set(['PENDING', 'QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED']);
 const ALLOWED_NON_SUCCESS_CONCLUSIONS = new Set(['SKIPPED', 'NEUTRAL']);
-const BLOCKING_ISSUE_LABELS = new Set(['stage:blocked', 'stage:human-gate', '叫停']);
+export const BLOCKING_ISSUE_LABELS = new Set(['stage:blocked', 'stage:human-gate', '叫停']);
 const FORBIDDEN_GIT_IN_PROGRESS_OPS = new Set(['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD']);
 
 const HIGH_RISK_PREFIXES = [
@@ -599,7 +599,7 @@ function normalizeTableHeader(raw) {
   return String(raw || '').replace(/[*_`~]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
-function extractParentChildNumbers(parentIssue) {
+export function extractParentChildNumbers(parentIssue) {
   const seen = new Set();
   const numbers = [];
   const pushNum = (raw, targetSet = seen, targetList = numbers) => {

@@ -290,8 +290,18 @@ if (args[0] === 'api') {
     return emitApi(200, { ...pr, user: { login: pr.author?.login || 'worker-bot' }, head: { sha: pr.headRefOid } }, includeHeaders);
   }
   if (pathname.endsWith('/pulls')) {
+    const perPage = Math.max(1, Number(urlObj.searchParams.get('per_page') || '30'));
     const open = state.prs.filter((p) => String(p.state || 'OPEN').toUpperCase() === 'OPEN');
-    return emitApi(200, page === 1 ? open.map((p) => ({ ...p, state: 'open', user: { login: p.author?.login || 'worker-bot' }, head: { sha: p.headRefOid } })) : [], includeHeaders);
+    const start = (page - 1) * perPage;
+    const slice = open.slice(start, start + perPage).map((p) => ({
+      ...p,
+      state: 'open',
+      user: { login: p.author?.login || 'worker-bot' },
+      head: { ref: p.headRefName || ('work/pr-' + p.number), sha: p.headRefOid },
+      base: { ref: p.baseRefName || 'main' },
+      html_url: p.url || ('https://github.com/' + state.repo + '/pull/' + p.number),
+    }));
+    return emitApi(200, slice, includeHeaders);
   }
   const issueMatch = pathname.match(/\\/issues\\/(\\d+)$/);
   if (issueMatch) {
@@ -307,7 +317,11 @@ if (args[0] === 'api') {
 }
 if (args[0] === 'pr' && args[1] === 'list') {
   log('pr_list');
-  const open = state.prs.filter((p) => String(p.state || 'OPEN').toUpperCase() === 'OPEN').map(toGraphqlPr);
+  const limit = Number(flagValue('--limit') || '30');
+  const open = state.prs
+    .filter((p) => String(p.state || 'OPEN').toUpperCase() === 'OPEN')
+    .slice(0, Number.isFinite(limit) && limit > 0 ? limit : 30)
+    .map(toGraphqlPr);
   const fields = flagValue('--json');
   process.stdout.write(JSON.stringify(open.map((p) => pickFields(p, fields))) + '\\n');
   process.exit(0);
@@ -315,11 +329,13 @@ if (args[0] === 'pr' && args[1] === 'list') {
 if (args[0] === 'pr' && args[1] === 'view') {
   const num = Number(args[2]);
   log('pr_view', { number: num });
-  const pr = state.prs.find((p) => p.number === num);
-  if (!pr) {
+  const basePr = state.prs.find((p) => p.number === num);
+  if (!basePr) {
     process.stderr.write('PR #' + num + ' not found\\n');
     process.exit(1);
   }
+  const override = state.prViewOverrides?.[String(num)] || null;
+  const pr = override ? { ...basePr, ...override } : basePr;
   process.stdout.write(JSON.stringify(pickFields(toGraphqlPr(pr), flagValue('--json'))) + '\\n');
   process.exit(0);
 }
@@ -332,6 +348,9 @@ if (args[0] === 'pr' && args[1] === 'merge') {
   if (!pr) process.exit(1);
   pr.state = 'MERGED';
   pr.mergeCommit = { oid: state.mergedSha };
+  if (state.dirtyRepoFileOnMerge) {
+    fs.appendFileSync(state.dirtyRepoFileOnMerge, ' ');
+  }
   if (state.autoCloseOnMerge && /closes\\s+#(\\d+)/i.test(pr.body || '')) {
     const m = (pr.body || '').match(/closes\\s+#(\\d+)/i);
     const linked = state.issues[m[1]];
@@ -471,7 +490,7 @@ function makeGreenScenario(overrides = {}) {
   };
 }
 
-function createIsolatedEnv(t, { pkgName = 'github-task-dispatch', repoSlug = REPO_SLUG, slackBound = true, anchored = true, failBuild = false } = {}) {
+function createIsolatedEnv(t, { pkgName = 'github-task-dispatch', repoSlug = REPO_SLUG, slackBound = true, anchored = true, anchoredIssueNumber = 10, configureRepoLocalPath = true, failBuild = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-mq-e2e-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -599,7 +618,15 @@ rl.on('line', (line) => {
   ];
   const scopeKey = `github.com|default|${repoSlug}`;
   cfg.repos = [
-    { id: `repo:${repoSlug}`, repo: repoSlug, scopeKey, gitHost: 'github.com', accountId: 'default', localPath: primaryRepo, enabled: true },
+    {
+      id: `repo:${repoSlug}`,
+      repo: repoSlug,
+      scopeKey,
+      gitHost: 'github.com',
+      accountId: 'default',
+      ...(configureRepoLocalPath ? { localPath: primaryRepo } : {}),
+      enabled: true,
+    },
   ];
   cfg.channelAccounts = slackBound ? [{ id: 'slack-acct', provider: 'slack', label: 'Test Bot', enabled: true }] : [];
   cfg.subscriptions = [
@@ -618,10 +645,11 @@ rl.on('line', (line) => {
   if (slackBound) {
     setChannelSecret('slack-acct', { botToken: 'xoxb-fake-test-token-for-e2e' }, path.join(dataDir, 'channel-secrets.json'));
   }
-  const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
+  const dbPath = path.join(dataDir, 'dispatch.db');
+  const db = new DispatchDb(dbPath);
   try {
     if (slackBound && anchored) {
-      db.upsertTaskChannelThread({ scopeKey, repo: repoSlug, number: 10, subscriptionId: CONTROL_SUB_ID, provider: 'slack', channelId: SLACK_CHANNEL_ID, threadId: SLACK_THREAD_TS });
+      db.upsertTaskChannelThread({ scopeKey, repo: repoSlug, number: anchoredIssueNumber, subscriptionId: CONTROL_SUB_ID, provider: 'slack', channelId: SLACK_CHANNEL_ID, threadId: SLACK_THREAD_TS });
     }
   } finally {
     db.close();
@@ -675,7 +703,7 @@ rl.on('line', (line) => {
     };
   };
 
-  return { root, tmpHome, agyDir, codexDir, primaryRepo, worktreeDir, initialHead, advanceOrigin, runMergeQueue, gitEnv };
+  return { root, tmpHome, dataDir, dbPath, stateFile, agyDir, codexDir, primaryRepo, worktreeDir, initialHead, advanceOrigin, runMergeQueue, gitEnv };
 }
 
 test('CLI registration, flags, help, line budgets, and Slice 3 doc contracts are wired', () => {
@@ -770,8 +798,22 @@ test('E2E positive: full merge-queue run merges, re-reads mergedSha, labels done
   assert.equal(blocks.some((b) => b?.type === 'actions'), false, 'Receipt must use noDecision (no action buttons)');
 });
 
-test('E2E positive: --dry-run executes zero write ops and --no-sync --no-notify skips sync and Slack', (t) => {
-  const ctx = createIsolatedEnv(t);
+test('E2E positive: --dry-run executes zero write ops, keeps DB KV unchanged, and --no-sync --no-notify skips sync and Slack', (t) => {
+  const ctx = createIsolatedEnv(t, { configureRepoLocalPath: false });
+  const readAllKv = () => {
+    const db = new DispatchDb(ctx.dbPath);
+    try {
+      return {
+        rows: db.conn.prepare('SELECT key, value_json FROM kv_store ORDER BY key').all(),
+        repoLocalPaths: db.getKv('repo_local_paths', null),
+      };
+    } finally {
+      db.close();
+    }
+  };
+  const kvBefore = readAllKv();
+  assert.equal(kvBefore.repoLocalPaths, null);
+
   const dryRes = ctx.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--dry-run'],
     makeGreenScenario()
@@ -779,6 +821,8 @@ test('E2E positive: --dry-run executes zero write ops and --no-sync --no-notify 
   assert.equal(dryRes.status, 0, `dry-run failed: ${dryRes.stdout}\n${dryRes.stderr}`);
   assert.equal(dryRes.data?.ok, true);
   assert.equal(dryRes.data?.dryRun, true);
+  assert.equal(dryRes.data?.syncPlan?.localPath, fs.realpathSync(ctx.primaryRepo));
+  assert.deepEqual(readAllKv(), kvBefore, 'dry-run must not mutate local SQLite KV (including repo_local_paths)');
   assert.equal(dryRes.ghLogs.filter((e) => ['pr_merge', 'issue_edit', 'issue_close', 'issue_comment', 'api_write'].includes(e.kind)).length, 0);
   assert.equal(dryRes.npmLogs.length, 0);
   assert.equal(dryRes.slackLogs.length, 0);
@@ -934,4 +978,175 @@ test('E2E boundary: missing Slack binding/anchor sets notifySkipped and open/fai
   assert.equal(apiFailRes.data?.ok, true);
   assert.ok(apiFailRes.data?.parentCloseSkipped, 'Expected parentCloseSkipped on child API failure');
   assert.equal(apiFailRes.ghLogs.some((e) => e.kind === 'issue_close' && e.number === 9), false);
+});
+
+test('E2E negative regression: >200 PR pagination ambiguity, non-main base branch, and PR detail issue mismatch block before merge or label', (t) => {
+  const ctx = createIsolatedEnv(t);
+
+  // 1) 201 open PRs where #1 and #201 both link issue #10
+  const basePr = makeGreenScenario().prs[0];
+  const prs201 = [{ ...basePr, number: 1, title: 'feat: first (#10)', body: 'Spec-Rev: r1\n\nCloses #10\n' }];
+  for (let n = 2; n <= 200; n += 1) {
+    prs201.push({ ...basePr, number: n, title: `feat: filler #${n}`, body: `Spec-Rev: r1\n\nCloses #${1000 + n}\n` });
+  }
+  prs201.push({ ...basePr, number: 201, title: 'feat: duplicate (#10)', body: 'Spec-Rev: r1\n\nCloses #10\n' });
+  const ambigRes = ctx.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-sync', '--no-notify'],
+    makeGreenScenario({ prs: prs201 })
+  );
+  assert.equal(ambigRes.status, 1);
+  assert.equal(ambigRes.data?.code, 'PR_AMBIGUOUS');
+  assert.equal(ambigRes.ghLogs.some((e) => ['pr_merge', 'issue_edit'].includes(e.kind)), false);
+
+  // 2) PR targeting non-main base branch ("release")
+  const nonMain = makeGreenScenario();
+  nonMain.prs[0].baseRefName = 'release';
+  const nonMainRes = ctx.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-sync', '--no-notify'],
+    nonMain
+  );
+  assert.equal(nonMainRes.status, 1);
+  assert.equal(nonMainRes.data?.code, 'PR_BASE_NOT_MAIN');
+  assert.equal(nonMainRes.ghLogs.some((e) => ['pr_merge', 'issue_edit'].includes(e.kind)), false);
+
+  // 3) PR list says Closes #10, but PR view detail says Closes #11 (title has no issue number, same HEAD)
+  const detailMismatch = makeGreenScenario({
+    prViewOverrides: {
+      '20': {
+        title: 'feat: detail changed without issue number',
+        body: 'Spec-Rev: r1\n\nCloses #11\n',
+      },
+    },
+  });
+  detailMismatch.prs[0].title = 'feat: list title';
+  const mismatchRes = ctx.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-sync', '--no-notify'],
+    detailMismatch
+  );
+  assert.equal(mismatchRes.status, 1);
+  assert.equal(mismatchRes.data?.code, 'PR_DETAIL_ISSUE_MISMATCH');
+  assert.equal(mismatchRes.ghLogs.some((e) => ['pr_merge', 'issue_edit'].includes(e.kind)), false);
+});
+
+test('E2E negative regression: sync stops before build/install when HEAD lacks mergedSha or tracked plugin.json is dirtied during merge', (t) => {
+  // 1) origin/main did not advance yet -> pull succeeds as up-to-date, HEAD lacks mergedSha
+  const ctxStale = createIsolatedEnv(t);
+  const staleRes = ctxStale.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10'],
+    makeGreenScenario({ mergedSha: SQUASH_SHA })
+  );
+  assert.equal(staleRes.status, 1);
+  assert.equal(staleRes.data?.ok, false);
+  assert.equal(staleRes.data?.partial, true);
+  assert.equal(staleRes.data?.mergedSha, SQUASH_SHA);
+  assert.equal(staleRes.data?.failedStep, 'sync');
+  assert.equal(staleRes.data?.syncErrorCode, 'HEAD_MISSING_MERGED_SHA');
+  assert.equal(staleRes.npmLogs.length, 0);
+  assert.equal(staleRes.slackLogs.length, 0);
+  assert.equal(fs.existsSync(path.join(ctxStale.agyDir, 'dist', 'app.html')), false);
+
+  // 2) merge mutates tracked plugin.json -> pre-pull verification catches dirty working tree before build/install
+  const ctxDirtyMerge = createIsolatedEnv(t);
+  const newOriginSha = ctxDirtyMerge.advanceOrigin();
+  const dirtyPluginRes = ctxDirtyMerge.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10'],
+    makeGreenScenario({
+      mergedSha: newOriginSha,
+      dirtyRepoFileOnMerge: path.join(ctxDirtyMerge.primaryRepo, 'plugin.json'),
+    })
+  );
+  assert.equal(dirtyPluginRes.status, 1);
+  assert.equal(dirtyPluginRes.data?.ok, false);
+  assert.equal(dirtyPluginRes.data?.partial, true);
+  assert.equal(dirtyPluginRes.data?.mergedSha, newOriginSha);
+  assert.equal(dirtyPluginRes.data?.failedStep, 'sync');
+  assert.equal(dirtyPluginRes.data?.syncErrorCode, 'DIRTY_WORKING_TREE');
+  assert.equal(dirtyPluginRes.npmLogs.length, 0);
+  assert.equal(dirtyPluginRes.slackLogs.length, 0);
+  assert.equal(fs.existsSync(path.join(ctxDirtyMerge.agyDir, 'dist', 'app.html')), false);
+});
+
+test('E2E boundary regression: parent close enforces child membership, parent blocking labels, close-before-label ordering, and ignores non-child tables', (t) => {
+  const ctx = createIsolatedEnv(t, { slackBound: false });
+
+  // 1) Parent #9 only tracks closed #11 (not #10) -> must skip closing #9
+  const mismatchParent = makeGreenScenario();
+  mismatchParent.issues['9'].body = 'Spec-Rev: r1\n\n> **状态：跟踪态**\n\n| 子单 | 状态 |\n| --- | --- |\n| #11 | closed |\n';
+  mismatchParent.issues['11'] = { number: 11, title: 'Other', body: '', state: 'closed', labels: ['stage:done'] };
+  const mismatchRes = ctx.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
+    mismatchParent
+  );
+  assert.equal(mismatchRes.status, 0);
+  assert.equal(mismatchRes.data?.parentClosed, false);
+  assert.equal(mismatchRes.data?.parentCloseSkipped, true);
+  assert.equal(mismatchRes.data?.parentCloseReason, 'PARENT_CHILD_MISMATCH');
+  assert.equal(mismatchRes.ghLogs.some((e) => e.kind === 'issue_close' && e.number === 9), false);
+
+  // 2) Parent #9 carries blocking labels 叫停 + stage:human-gate -> must not edit labels or close #9
+  const blockedParent = makeGreenScenario();
+  blockedParent.issues['9'].labels.push('叫停', 'stage:human-gate');
+  const blockedRes = ctx.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
+    blockedParent
+  );
+  assert.equal(blockedRes.status, 0);
+  assert.equal(blockedRes.data?.parentClosed, false);
+  assert.equal(blockedRes.data?.parentCloseSkipped, true);
+  assert.equal(blockedRes.data?.parentCloseReason, 'PARENT_BLOCKED_BY_LABEL');
+  assert.equal(blockedRes.ghLogs.some((e) => (e.kind === 'issue_close' || e.kind === 'issue_edit') && e.number === 9), false);
+
+  // 3) gh issue close #9 fails -> must not leave stage:done or strip parent labels
+  const closeFailRes = ctx.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
+    makeGreenScenario({ failIssueClose: true })
+  );
+  assert.equal(closeFailRes.status, 0);
+  assert.equal(closeFailRes.data?.parentClosed, false);
+  assert.equal(closeFailRes.data?.parentCloseSkipped, true);
+  assert.equal(closeFailRes.data?.parentCloseReason, 'PARENT_CLOSE_FAILED');
+  assert.equal(closeFailRes.ghLogs.some((e) => e.kind === 'issue_edit' && e.number === 9), false);
+  const persistedAfterFail = JSON.parse(fs.readFileSync(ctx.stateFile, 'utf8'));
+  assert.equal(persistedAfterFail.issues['9'].state, 'open');
+  assert.equal(persistedAfterFail.issues['9'].labels.includes('stage:done'), false);
+
+  // 4) Unrelated "关联单" table referencing non-existent #99 must be ignored, allowing valid parent #9 close
+  const unrelatedTable = makeGreenScenario({ failIssueApiNumbers: [99] });
+  unrelatedTable.issues['9'].body = [
+    'Spec-Rev: r1',
+    '',
+    '> **状态：跟踪态**',
+    '',
+    '| 子单 | 状态 |',
+    '| --- | --- |',
+    '| #10 | open |',
+    '',
+    '| 关联单 | 说明 |',
+    '| --- | --- |',
+    '| #99 | external reference |',
+  ].join('\n');
+  const unrelatedRes = ctx.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
+    unrelatedTable
+  );
+  assert.equal(unrelatedRes.status, 0, unrelatedRes.stdout + unrelatedRes.stderr);
+  assert.equal(unrelatedRes.data?.parentClosed, true);
+  assert.equal(unrelatedRes.data?.parentCloseSkipped, false);
+  assert.equal(unrelatedRes.ghLogs.some((e) => e.kind === 'issue_close' && e.number === 9), true);
+});
+
+test('E2E boundary regression: Slack receipt ignores quoted/unrelated issue anchors and sets notifySkipped=true', (t) => {
+  const ctx = createIsolatedEnv(t, { slackBound: true, anchored: true, anchoredIssueNumber: 11 });
+  const scenario = makeGreenScenario();
+  scenario.prs[0].body = 'Spec-Rev: r1\n\n> Closes #11\n\nCloses #10\n';
+
+  const res = ctx.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-sync'],
+    scenario
+  );
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.data?.ok, true);
+  assert.equal(res.data?.notifySkipped, true);
+  assert.equal(res.data?.notifySkipReason, 'no_anchored_thread');
+  assert.equal(res.slackLogs.length, 0);
 });
