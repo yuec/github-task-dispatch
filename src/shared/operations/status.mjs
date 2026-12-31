@@ -13,6 +13,7 @@ import {
   normalizeScopedGithubAuthError,
   resolveScopedGithubAccountStrict,
 } from '../github-accounts.mjs';
+import { redactSensitiveText } from '../github-projects-helpers.mjs';
 import { checkGhAuth } from '../github-sync.mjs';
 import {
   HOST_CAPABILITY_ENUMS,
@@ -135,26 +136,88 @@ function createEmptyUnconfirmedDeliveriesSummary() {
   };
 }
 
+function resolveAuditScopeFilter(scopeOrRepo) {
+  if (scopeOrRepo === undefined || scopeOrRepo === null || scopeOrRepo === '') {
+    return '';
+  }
+  if (typeof scopeOrRepo !== 'string') {
+    throw new Error('Invalid unconfirmedDeliveriesSummary scope filter: expected a repository slug or scopeKey');
+  }
+  const cleanInput = scopeOrRepo.trim();
+  if (!cleanInput) {
+    throw new Error('Invalid unconfirmedDeliveriesSummary scope filter: expected a non-empty repository slug or scopeKey');
+  }
+  let scope = null;
+  try {
+    scope = resolveScopeComponents(
+      cleanInput.includes('|') ? { scopeKey: cleanInput } : { repo: cleanInput }
+    );
+  } catch {
+    scope = null;
+  }
+  if (!scope?.scopeKey) {
+    throw new Error('Invalid unconfirmedDeliveriesSummary scope filter: expected a valid repository slug or scopeKey');
+  }
+  return scope.scopeKey;
+}
+
+function sanitizeUnconfirmedAuditError(err) {
+  const rawMsg = String(err?.message || err || 'unknown error');
+  const safeDetail = redactSensitiveText(rawMsg)
+    .replace(/(^|[\s"'(=:])\/[^\s"':,;)]+(?:\/[^\s"':,;)]+)*/g, '$1[REDACTED_PATH]')
+    .replace(/\b[A-Za-z]:\\[^\s"':,;)]+/g, '[REDACTED_PATH]')
+    .replace(/\b[a-z0-9.-]+(?::\d+)?\|[a-z0-9._:@-]+\|[^\s"']+/gi, '[REDACTED_SCOPE]')
+    .replace(/\bghacct:[A-Za-z0-9._:-]+/gi, '[REDACTED_ACCOUNT]')
+    .replace(/\b[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\b/g, '[REDACTED_REPO]')
+    .replace(/[A-Za-z0-9._-]+@[A-Za-z0-9._-]+/g, '[REDACTED]')
+    .replace(
+      /\b(?:detail|prompt_preview|target_conversation_id|conversation_id|delivery_id|event_key|scope_key|repo)\s*[:=]\s*[^\s"',;)]+/gi,
+      '[REDACTED]'
+    )
+    .replace(/'[^']*'/g, "'[REDACTED]'")
+    .trim()
+    .slice(0, 160);
+  const code = typeof err?.code === 'string' && /^[A-Z0-9_]{1,40}$/.test(err.code) ? err.code : '';
+  const suffix = code && safeDetail.startsWith(code) ? safeDetail : [code, safeDetail].filter(Boolean).join(': ');
+  return new Error(
+    suffix
+      ? `Failed to read unconfirmedDeliveriesSummary (${suffix})`
+      : 'Failed to read unconfirmedDeliveriesSummary'
+  );
+}
+
 export function readUnconfirmedDeliveriesSummary(db, scopeOrRepo = '', nowMs = Date.now()) {
+  const resolvedScopeKey = resolveAuditScopeFilter(scopeOrRepo);
   if (!db || typeof db.summarizeUnconfirmedDeliveries !== 'function') {
     return createEmptyUnconfirmedDeliveriesSummary();
   }
-  const cleanInput = String(scopeOrRepo || '').trim();
   try {
-    const opts = { nowMs };
-    if (cleanInput) {
-      const scope = resolveScopeComponents(
-        cleanInput.includes('|') ? { scopeKey: cleanInput } : { repo: cleanInput }
-      );
-      if (scope?.scopeKey) opts.scopeKey = scope.scopeKey;
-    }
+    const opts = { nowMs, ...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}) };
     const summary = db.summarizeUnconfirmedDeliveries(opts);
-    return summary && typeof summary === 'object'
-      ? summary
-      : createEmptyUnconfirmedDeliveriesSummary();
-  } catch {
-    return createEmptyUnconfirmedDeliveriesSummary();
+    if (
+      !summary ||
+      typeof summary !== 'object' ||
+      !Number.isFinite(summary.total) ||
+      summary.total < 0
+    ) {
+      throw new Error('invalid summary payload');
+    }
+    return summary;
+  } catch (err) {
+    throw sanitizeUnconfirmedAuditError(err);
   }
+}
+
+function readUnconfirmedDeliveriesMetrics(db, scopeOrRepo = '', nowMs = Date.now()) {
+  const unconfirmedDeliveriesSummary = readUnconfirmedDeliveriesSummary(db, scopeOrRepo, nowMs);
+  const unconfirmedDeliveries =
+    db && typeof db.summarizeUnconfirmedDeliveries === 'function'
+      ? unconfirmedDeliveriesSummary.total
+      : readUnconfirmedDeliveries(db, scopeOrRepo);
+  return {
+    unconfirmedDeliveries,
+    unconfirmedDeliveriesSummary,
+  };
 }
 
 function resolveStatusDataDir(db, explicitDataDir = '') {
@@ -244,6 +307,12 @@ export async function opStatus(
       : [];
     const { channelRuntimeStatus, channelInboxSummary } = buildChannelRuntimeSnapshot(db, cfg);
 
+    const { unconfirmedDeliveries, unconfirmedDeliveriesSummary } = readUnconfirmedDeliveriesMetrics(
+      db,
+      '',
+      nowMs
+    );
+
     return {
       version: getPluginVersion(),
       schemaVersion,
@@ -256,8 +325,8 @@ export async function opStatus(
       workspaceContext,
       sidecar: getSidecarHealth(db, { cfg }),
       sidecarPause,
-      unconfirmedDeliveries: readUnconfirmedDeliveries(db),
-      unconfirmedDeliveriesSummary: readUnconfirmedDeliveriesSummary(db, '', nowMs),
+      unconfirmedDeliveries,
+      unconfirmedDeliveriesSummary,
       auth,
       hostInfo,
       toolchain: getToolchainStatus({ env }),
@@ -497,6 +566,12 @@ export async function opStatus(
       ? Object.values(identityMismatchesStore[targetScopeKey])
       : [];
 
+  const { unconfirmedDeliveries, unconfirmedDeliveriesSummary } = readUnconfirmedDeliveriesMetrics(
+    db,
+    targetScopeKey,
+    nowMs
+  );
+
   return {
     version: getPluginVersion(),
     schemaVersion,
@@ -510,8 +585,8 @@ export async function opStatus(
     workspaceContext: scopedWorkspaceContext,
     sidecar,
     sidecarPause,
-    unconfirmedDeliveries: readUnconfirmedDeliveries(db, targetScopeKey),
-    unconfirmedDeliveriesSummary: readUnconfirmedDeliveriesSummary(db, targetScopeKey, nowMs),
+    unconfirmedDeliveries,
+    unconfirmedDeliveriesSummary,
     scopeKey: targetScopeKey,
     auth,
     ...(scopedAccounts.length > 0 ? { scopedAccounts } : {}),

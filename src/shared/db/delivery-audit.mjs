@@ -58,11 +58,11 @@ function incrementCount(map, key) {
 }
 
 function toSortedPlainObject(map) {
-  const out = {};
-  for (const key of Object.keys(map).sort()) {
-    out[key] = map[key];
-  }
-  return out;
+  return Object.fromEntries(
+    Object.keys(map)
+      .sort()
+      .map((key) => [key, map[key]])
+  );
 }
 
 /**

@@ -1312,6 +1312,46 @@ test('CLI status unconfirmedDeliveriesSummary normalizes mention/custom rule_rea
     assert.equal(globalStatus.unconfirmedDeliveriesSummary.total, 3);
     assert.equal(globalStatus.unconfirmedDeliveriesSummary.byHost.local, 1);
     assert.equal(globalStatus.unconfirmedDeliveriesSummary.byRuleReason.stage_enter, 1);
+
+    // Verify __proto__ unit and claimedHostId are preserved through CLI JSON output
+    const dbProto = new DispatchDb(path.join(dataDir, 'dispatch.db'));
+    dbProto.claimDispatchEvent({
+      eventKey: 'evt-audit-a3-proto',
+      subscriptionId: 'sub:owner__repo-a:worker',
+      scopeKey: 'github.com|default|owner/repo-a',
+      repo: 'owner/repo-a',
+      number: 13,
+      unit: '__proto__',
+      ruleReason: 'stage_enter',
+      nowMs: nowMs - 2_000,
+    });
+    dbProto.updateDispatchStatus(
+      'evt-audit-a3-proto',
+      'unconfirmed',
+      { claimedHostId: '__proto__' },
+      nowMs - 1_000
+    );
+    dbProto.close();
+
+    const protoScopedStatus = JSON.parse(runBin(['status', '--repo', 'owner/repo-a'], { dataDir }));
+    assert.equal(protoScopedStatus.unconfirmedDeliveries, 3);
+    assert.equal(protoScopedStatus.unconfirmedDeliveriesSummary.total, 3);
+    assert.equal(
+      Object.values(protoScopedStatus.unconfirmedDeliveriesSummary.byHost).reduce((a, b) => a + b, 0),
+      3
+    );
+    assert.equal(
+      Object.values(protoScopedStatus.unconfirmedDeliveriesSummary.byUnit).reduce((a, b) => a + b, 0),
+      3
+    );
+    assert.equal(
+      Object.getOwnPropertyDescriptor(protoScopedStatus.unconfirmedDeliveriesSummary.byHost, '__proto__')?.value,
+      1
+    );
+    assert.equal(
+      Object.getOwnPropertyDescriptor(protoScopedStatus.unconfirmedDeliveriesSummary.byUnit, '__proto__')?.value,
+      1
+    );
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

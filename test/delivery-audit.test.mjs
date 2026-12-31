@@ -3,12 +3,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { createDefaultConfig } from '../src/shared/config.mjs';
 import {
   DispatchDb,
   summarizeUnconfirmedDeliveries,
 } from '../src/shared/db.mjs';
 import { AUDIT_RULE_REASON_WHITELIST } from '../src/shared/db/delivery-audit.mjs';
-import { readUnconfirmedDeliveriesSummary } from '../src/shared/operations/status.mjs';
+import {
+  opStatus,
+  readUnconfirmedDeliveries,
+  readUnconfirmedDeliveriesSummary,
+} from '../src/shared/operations/status.mjs';
+import { buildIsolatedEnv, createMockHostAdapter } from './helpers/env-isolation.mjs';
 
 const SCOPE_A = 'github.com|ghacct:acct-a|owner/repo-a';
 const SCOPE_B = 'github.com|ghacct:acct-b|owner/repo-b';
@@ -351,4 +357,261 @@ test('readUnconfirmedDeliveriesSummary safely handles throwing/missing db withou
     oldestAt: 0,
     latestAt: 0,
   });
+});
+
+test('summarizeUnconfirmedDeliveries preserves __proto__ and prototype-named keys across JSON roundtrip', () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const nowMs = 1_760_200_000_000;
+    for (let i = 0; i < 6; i += 1) {
+      seedDispatch(db, {
+        eventKey: `evt-proto-norm-${i}`,
+        scopeKey: SCOPE_A,
+        repo: 'owner/repo-a',
+        number: i + 1,
+        unit: 'Worker-A',
+        claimedHostId: 'codex',
+        createdAt: nowMs - 1_000 - i,
+      });
+    }
+    seedDispatch(db, {
+      eventKey: 'evt-proto-special',
+      scopeKey: SCOPE_A,
+      repo: 'owner/repo-a',
+      number: 99,
+      unit: '__proto__',
+      claimedHostId: '__proto__',
+      createdAt: nowMs - 500,
+    });
+
+    const summary = db.summarizeUnconfirmedDeliveries({ scopeKey: SCOPE_A, nowMs });
+    assert.equal(summary.total, 7);
+    assert.equal(Object.prototype.hasOwnProperty.call(summary.byHost, '__proto__'), true);
+    assert.equal(Object.prototype.hasOwnProperty.call(summary.byUnit, '__proto__'), true);
+    assert.equal(Object.getOwnPropertyDescriptor(summary.byHost, '__proto__')?.value, 1);
+    assert.equal(Object.getOwnPropertyDescriptor(summary.byUnit, '__proto__')?.value, 1);
+
+    const roundtrip = JSON.parse(JSON.stringify(summary));
+    const hostSum = Object.values(roundtrip.byHost).reduce((acc, n) => acc + n, 0);
+    const unitSum = Object.values(roundtrip.byUnit).reduce((acc, n) => acc + n, 0);
+    assert.equal(roundtrip.total, 7);
+    assert.equal(hostSum, 7);
+    assert.equal(unitSum, 7);
+    assert.equal(Object.prototype.hasOwnProperty.call(roundtrip.byHost, '__proto__'), true);
+    assert.equal(Object.prototype.hasOwnProperty.call(roundtrip.byUnit, '__proto__'), true);
+    assert.equal(Object.getOwnPropertyDescriptor(roundtrip.byHost, '__proto__')?.value, 1);
+    assert.equal(Object.getOwnPropertyDescriptor(roundtrip.byUnit, '__proto__')?.value, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test('readUnconfirmedDeliveriesSummary and opStatus fail closed with sanitized error when summarizeUnconfirmedDeliveries throws', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-audit-err-'));
+  const secretsPath = path.join(dir, 'secrets.json');
+  fs.writeFileSync(secretsPath, '{}\n', 'utf8');
+  const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+  try {
+    const nowMs = 1_760_300_000_000;
+    for (let i = 0; i < 6; i += 1) {
+      seedDispatch(db, {
+        eventKey: `evt-err-seed-${i}`,
+        scopeKey: SCOPE_A,
+        repo: 'owner/repo-a',
+        number: i + 1,
+        createdAt: nowMs - 1_000,
+      });
+    }
+    assert.equal(readUnconfirmedDeliveries(db, SCOPE_A), 6);
+
+    db.summarizeUnconfirmedDeliveries = () => {
+      const err = new Error(
+        "SQLITE_CORRUPT: query failed on /Users/alice/private/dispatch.db token=xoxb-mock-12345 detail=secret-detail-xyz repo=owner/repo-b scope=github.com|ghacct:acct-b|owner/repo-b 'secret-sql-val'"
+      );
+      err.code = 'SQLITE_CORRUPT';
+      throw err;
+    };
+
+    assert.throws(
+      () => readUnconfirmedDeliveriesSummary(db, SCOPE_A, nowMs),
+      (err) => {
+        assert.match(err.message, /Failed to read unconfirmedDeliveriesSummary/i);
+        assert.match(err.message, /SQLITE_CORRUPT/);
+        for (const secret of [
+          '/Users/alice/private/dispatch.db',
+          'xoxb-mock-12345',
+          'secret-detail-xyz',
+          'owner/repo-b',
+          'ghacct:acct-b',
+          'secret-sql-val',
+        ]) {
+          assert.equal(err.message.includes(secret), false, `error must not leak ${secret}`);
+        }
+        return true;
+      }
+    );
+
+    const cfg = createDefaultConfig();
+    cfg.repos = [
+      { id: `repo:${SCOPE_A}`, scopeKey: SCOPE_A, gitHost: 'github.com', githubAccountId: 'ghacct:acct-a', repo: 'owner/repo-a', enabled: true },
+    ];
+    const execOk = async () => ({ stdout: 'alice\n', stderr: '' });
+    await assert.rejects(
+      () =>
+        opStatus(db, cfg, {
+          scopeKey: SCOPE_A,
+          secretsPath,
+          execFn: execOk,
+          hostAdapter: createMockHostAdapter({ execFn: execOk }),
+          env: buildIsolatedEnv(),
+        }),
+      /Failed to read unconfirmedDeliveriesSummary/i
+    );
+    await assert.rejects(
+      () =>
+        opStatus(db, cfg, {
+          secretsPath,
+          execFn: execOk,
+          hostAdapter: createMockHostAdapter({ execFn: execOk }),
+          env: buildIsolatedEnv(),
+        }),
+      /Failed to read unconfirmedDeliveriesSummary/i
+    );
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readUnconfirmedDeliveriesSummary rejects invalid non-empty filters instead of widening to global', () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const nowMs = 1_760_400_000_000;
+    for (let i = 0; i < 8; i += 1) {
+      seedDispatch(db, {
+        eventKey: `evt-filter-${i}`,
+        scopeKey: SCOPE_A,
+        repo: 'owner/repo-a',
+        number: i + 1,
+        createdAt: nowMs - 1_000,
+      });
+    }
+
+    assert.equal(readUnconfirmedDeliveriesSummary(db, '', nowMs).total, 8);
+    assert.equal(readUnconfirmedDeliveriesSummary(db, SCOPE_A, nowMs).total, 8);
+
+    for (const invalidFilter of ['not-a-repo', '   ', 'bad|scope', 'owner/repo/extra', 123]) {
+      assert.throws(
+        () => readUnconfirmedDeliveriesSummary(db, invalidFilter, nowMs),
+        /Invalid unconfirmedDeliveriesSummary scope filter/i
+      );
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test('opStatus keeps unconfirmedDeliveries and unconfirmedDeliveriesSummary.total consistent across concurrent writes in global and scoped views', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-audit-concurrent-'));
+  const secretsPath = path.join(dir, 'secrets.json');
+  fs.writeFileSync(secretsPath, '{}\n', 'utf8');
+  const dbPath = path.join(dir, 'dispatch.db');
+  const db1 = new DispatchDb(dbPath);
+  const db2 = new DispatchDb(dbPath);
+  try {
+    const scopeA = 'github.com|default|owner/repo-a';
+    const scopeB = 'github.com|default|owner/repo-b';
+    const nowMs = Date.now();
+
+    for (let i = 0; i < 5; i += 1) {
+      seedDispatch(db1, {
+        eventKey: `evt-conc-a-${i}`,
+        scopeKey: scopeA,
+        repo: 'owner/repo-a',
+        number: i + 1,
+        createdAt: nowMs - 10_000,
+      });
+    }
+    seedDispatch(db1, {
+      eventKey: 'evt-conc-b-1',
+      scopeKey: scopeB,
+      repo: 'owner/repo-b',
+      number: 1,
+      createdAt: nowMs - 10_000,
+    });
+
+    const cfg = createDefaultConfig();
+    cfg.repos = [
+      { id: 'repo:owner/repo-a', scopeKey: scopeA, repo: 'owner/repo-a', enabled: true },
+      { id: 'repo:owner/repo-b', scopeKey: scopeB, repo: 'owner/repo-b', enabled: true },
+    ];
+    const execOk = async () => ({ stdout: 'alice\n', stderr: '' });
+    const mockHostAdapter = createMockHostAdapter({ execFn: execOk });
+
+    // 1) Global opStatus with interleaved db2 commit during read
+    const origSummarize = db1.summarizeUnconfirmedDeliveries.bind(db1);
+    let globalWriteTriggered = false;
+    db1.summarizeUnconfirmedDeliveries = (opts) => {
+      const result = origSummarize(opts);
+      if (!globalWriteTriggered) {
+        globalWriteTriggered = true;
+        seedDispatch(db2, {
+          eventKey: 'evt-conc-a-interleaved-global',
+          scopeKey: scopeA,
+          repo: 'owner/repo-a',
+          number: 901,
+          createdAt: nowMs - 100,
+        });
+      }
+      return result;
+    };
+
+    const globalStatus = await opStatus(db1, cfg, {
+      secretsPath,
+      execFn: execOk,
+      hostAdapter: mockHostAdapter,
+      env: buildIsolatedEnv(),
+    });
+    assert.equal(globalWriteTriggered, true);
+    assert.equal(globalStatus.unconfirmedDeliveries, 6);
+    assert.equal(globalStatus.unconfirmedDeliveriesSummary.total, 6);
+    assert.equal(globalStatus.unconfirmedDeliveries, globalStatus.unconfirmedDeliveriesSummary.total);
+
+    // 2) Scoped opStatus with interleaved db2 commit during read
+    let scopedWriteTriggered = false;
+    db1.summarizeUnconfirmedDeliveries = (opts) => {
+      const result = origSummarize(opts);
+      if (!scopedWriteTriggered) {
+        scopedWriteTriggered = true;
+        seedDispatch(db2, {
+          eventKey: 'evt-conc-a-interleaved-scoped',
+          scopeKey: scopeA,
+          repo: 'owner/repo-a',
+          number: 902,
+          createdAt: nowMs - 50,
+        });
+      }
+      return result;
+    };
+
+    const scopedStatus = await opStatus(db1, cfg, {
+      repo: 'owner/repo-a',
+      secretsPath,
+      execFn: execOk,
+      hostAdapter: mockHostAdapter,
+      env: buildIsolatedEnv(),
+    });
+    assert.equal(scopedWriteTriggered, true);
+    assert.equal(scopedStatus.unconfirmedDeliveries, 6);
+    assert.equal(scopedStatus.unconfirmedDeliveriesSummary.total, 6);
+    assert.equal(scopedStatus.unconfirmedDeliveries, scopedStatus.unconfirmedDeliveriesSummary.total);
+
+    // Original count helper semantics remain intact and see all 8 global / 7 scoped rows after commits
+    assert.equal(readUnconfirmedDeliveries(db1), 8);
+    assert.equal(readUnconfirmedDeliveries(db1, scopeA), 7);
+  } finally {
+    db2.close();
+    db1.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
