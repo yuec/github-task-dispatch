@@ -1,5 +1,6 @@
 import { collectProjectionPathPrefixes, sanitizeProjectionText } from '../control/state-projection.mjs';
 import { buildAgentStatesForRepo } from '../shared/agent-state.mjs';
+import { projectEphemeralSpecialists } from '../shared/ephemeral-specialist-state.mjs';
 import {
   computeSlackScopeGap,
   listChannelProviders,
@@ -431,7 +432,7 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       sanitizeReasonFn: (text) => sanitizeProjectionText(text, { extraPrefixes }),
     });
 
-    return applyControlBindingProjection({
+    return projectEphemeralSpecialists(applyControlBindingProjection({
       version: getPluginVersion(),
       schemaVersion: readSchemaVersion(db),
       config: cfg,
@@ -490,7 +491,13 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       agentStates,
       syncSummary,
       pendingRebinds,
-    }, db, { centerHostId: hostAdapter?.id || '' });
+    }, db, { centerHostId: hostAdapter?.id || '' }), {
+      db,
+      cfg,
+      centerHostId: hostAdapter?.id || '',
+      extraPrefixes,
+      nowMs,
+    });
   }
 
   async function buildStateForCall(db, cfg, extra, overrides = {}) {

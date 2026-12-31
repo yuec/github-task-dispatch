@@ -17,6 +17,11 @@ import {
   sendControlChannelMessage,
   sendControlDecisionNotification,
 } from './channels/index.mjs';
+import { isEphemeralSpecialist } from './ephemeral-specialist.mjs';
+import {
+  evaluateEphemeralSpecialistsForRepo,
+  shouldDeferCandidateBySpecialist,
+} from './ephemeral-specialist-runner.mjs';
 import { executeDispatchTarget, sendDesktopNotification } from './dispatcher.mjs';
 import {
   computeStrictPriorityBarrierRank,
@@ -1847,14 +1852,17 @@ export async function evaluateAndDispatchRepo(
   }
   const activeOccupancyNumbers = new Set(activeOccupancyByNumber.keys());
 
-  const subsForEval = subs.map((sub) => ({
-    ...sub,
-    rules: {
-      ...sub.rules,
-      allowSelfWakeMarkers:
-        repoConfig.allowSelfWakeMarkers !== false && sub.rules?.allowSelfWakeMarkers !== false,
-    },
-  }));
+  const specialistSubs = subs.filter((s) => isEphemeralSpecialist(s));
+  const subsForEval = subs
+    .filter((s) => !isEphemeralSpecialist(s))
+    .map((sub) => ({
+      ...sub,
+      rules: {
+        ...sub.rules,
+        allowSelfWakeMarkers:
+          repoConfig.allowSelfWakeMarkers !== false && sub.rules?.allowSelfWakeMarkers !== false,
+      },
+    }));
   const matchingLeaseSubsByNumber = new Map();
   for (const item of allRepoItems) {
     if (item.state !== 'open') continue;
@@ -1865,6 +1873,24 @@ export async function evaluateAndDispatchRepo(
       matchingLeaseSubsByNumber.set(item.number, matched);
     }
   }
+
+  const specialistGateResult = await evaluateEphemeralSpecialistsForRepo(db, cfg, repoConfig, {
+    specialistSubs,
+    residentSubs: subsForEval,
+    allRepoItems,
+    itemsByNumber,
+    eventsByNumber,
+    signalsByNumber,
+    blockedIdentityNumbers,
+    nowMs,
+    execFn,
+    fetchFn,
+    secretsPath,
+    env,
+    hostAdapter,
+    hostRegistry,
+    dispatchEnabled: cfg.dispatchEnabled === true,
+  });
 
   const dispatched = [];
   const candidates = [];
@@ -2084,6 +2110,9 @@ export async function evaluateAndDispatchRepo(
   const readyCandidates = [];
 
   for (const cand of candidates) {
+    if (shouldDeferCandidateBySpecialist(cand, specialistGateResult)) {
+      continue;
+    }
     const candRole = String(cand.subscription?.role || '').trim().toLowerCase();
     if (candRole !== 'control' && blockedIdentityNumbers.has(Number(cand.item.number))) {
       continue;

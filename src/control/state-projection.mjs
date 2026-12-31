@@ -21,6 +21,7 @@ import { matchesLabelCompoundRule } from '../shared/rule-engine.mjs';
 import { parseScopeKey, resolveScopeComponents } from '../shared/scope-key.mjs';
 import { resolveCenterOwnedConvScopes, selectCenterLocalConversations } from './session-liveness.mjs';
 import { isEphemeralSpecialist, projectSpecialistConfig } from '../shared/ephemeral-specialist.mjs';
+import { projectEphemeralSpecialists } from '../shared/ephemeral-specialist-state.mjs';
 
 const MAX_SCOPE_TASKS = 250;
 const MAX_DISPATCH_LOGS = 40;
@@ -784,7 +785,7 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
     : {};
 
   const pendingRebinds = projectSanitizedPendingRebinds(conn, { scopeKey: cleanScopeKey, senderNodeId: cleanSenderNodeId, centerNodeId: effectiveCenterNodeId, sanitizeReasonFn: (text) => sanitizeProjectionText(text, { extraPrefixes }) });
-  return {
+  return projectEphemeralSpecialists({
     scopeKey: cleanScopeKey, control, subscriptions, tasks, tasksTruncated, occupancies, stageSummary, syncStates,
     agentStates: { [cleanScopeKey]: sanitizedAgents }, syncSummary: { [cleanScopeKey]: agentStateRes.syncSummary },
     dependencySummary, identityMismatches, dispatchLogs, pendingRebinds,
@@ -792,5 +793,5 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
     channelPreview: buildChannelPreview(conn, rawSubs, cleanScopeKey, parsedScope.repo, extraPrefixes),
     taskChannelThreads: ch.taskChannelThreads, pendingQuickReplyThreads: ch.pendingQuickReplyThreads,
     channelInboxItems: ch.channelInboxItems, channelInboxSummary: ch.channelInboxSummary, factoryConfigDrift,
-  };
+  }, { db: dbFacade, cfg: rawCfg, scopeKey: cleanScopeKey, centerHostId: effectiveCenterHostId, extraPrefixes, nowMs });
 }

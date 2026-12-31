@@ -124,6 +124,7 @@ export function registerSidecarActions(
       });
       return jsonToolResponse({
         ...result,
+        deleteForbiddenApplied: Number(result?.downgradedCount || 0) > 0 || Number(result?.skippedSpecialistCount || 0) > 0,
         state: await stateRuntime.buildStateForCall(db, cfg, extra),
       });
     }

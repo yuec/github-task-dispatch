@@ -25,6 +25,7 @@ import {
   trimKvMapByUpdatedAt,
   writeConversationRepoBinding,
 } from './handshake-store.mjs';
+import { collectActiveSpecialistSessionIds, isDeleteForbiddenForSession, resolveSpecialistCleanupPolicy } from '../ephemeral-specialist-state.mjs';
 import { executeBindWithPendingRebind } from './pending-rebinds.mjs';
 
 export {
@@ -809,6 +810,7 @@ export function collectProtectedSessionIds(db, cfg, { nowMs = Date.now() } = {})
       protectedIds.add(ownerConv);
     }
   }
+  for (const id of collectActiveSpecialistSessionIds(db, cfg, nowMs)) protectedIds.add(id);
   return protectedIds;
 }
 
@@ -877,7 +879,7 @@ export async function opCleanupSessions(
   const candidates = [];
   let excludedCount = 0;
   for (const entry of rawSessions) {
-    if (protectedIds.has(entry.conversationId)) {
+    if (protectedIds.has(entry.conversationId) || resolveSpecialistCleanupPolicy(db, cfg, entry) === 'keep') {
       excludedCount += 1;
       continue;
     }
@@ -907,8 +909,9 @@ export async function opCleanupSessions(
   let errorCount = 0;
 
   for (const candidate of candidates) {
+    const itemMode = cleanMode === 'delete' && isDeleteForbiddenForSession(db, cfg, candidate) ? 'archive' : cleanMode;
     let outcome;
-    if (cleanMode === 'archive') {
+    if (itemMode === 'archive') {
       if (typeof adapter.archiveSession === 'function') {
         outcome = await adapter.archiveSession({
           sessionId: candidate.conversationId,
@@ -953,7 +956,7 @@ export async function opCleanupSessions(
       });
     }
 
-    const status = String(outcome?.status || (outcome?.ok ? (cleanMode === 'delete' ? 'deleted' : 'archived') : 'error'));
+    const status = String(outcome?.status || (outcome?.ok ? (itemMode === 'delete' ? 'deleted' : 'archived') : 'error'));
     if (status === 'archived' || status === 'deleted') cleanedCount += 1;
     else if (status === 'not_found') notFoundCount += 1;
     else if (status === 'busy') busyCount += 1;
