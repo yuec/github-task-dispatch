@@ -30,6 +30,7 @@ import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
 import { getConfigPath } from '../../shared/paths.mjs';
 import { resolveSubscriptionScopeKey } from '../../shared/scope-key.mjs';
 import { resolveHostProjectId } from '../../shared/operations/session.mjs';
+import { isEphemeralSpecialistErrorCode } from '../../shared/ephemeral-specialist.mjs';
 import { assertPerRoleSaveAllowed, toRoleGuardErrorPayload } from '../../shared/role-bind-guard.mjs';
 import { APP_ONLY_META, jsonToolResponse, resolveAuthLogin } from '../mcp-utils.mjs';
 import { createHandshakeWaitCoordinator } from './handshake-wait.mjs';
@@ -148,7 +149,7 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
           return { saved: savedCfg, subscription: nextSub };
         }));
       } catch (err) {
-        if (err?.code === 'ROLE_ALREADY_BOUND') {
+        if (err?.code === 'ROLE_ALREADY_BOUND' || isEphemeralSpecialistErrorCode(err?.code)) {
           const payload = toRoleGuardErrorPayload(err);
           return jsonToolResponse(payload, `${payload.code}: ${payload.error}`);
         }
@@ -405,7 +406,7 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
           expectedRevision: args.expectedRevision,
         });
       } catch (err) {
-        if (err?.code === 'ROLE_ALREADY_BOUND') {
+        if (err?.code === 'ROLE_ALREADY_BOUND' || isEphemeralSpecialistErrorCode(err?.code)) {
           const payload = toRoleGuardErrorPayload(err);
           return jsonToolResponse(payload, `${payload.code}: ${payload.error}`);
         }
@@ -548,7 +549,7 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
           };
         }
       } catch (err) {
-        if (err?.code === 'ROLE_ALREADY_BOUND') {
+        if (err?.code === 'ROLE_ALREADY_BOUND' || isEphemeralSpecialistErrorCode(err?.code)) {
           const payload = toRoleGuardErrorPayload(err);
           return jsonToolResponse(payload, `${payload.code}: ${payload.error}`);
         }

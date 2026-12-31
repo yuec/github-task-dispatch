@@ -92,6 +92,17 @@ const roleSubscriptionInputSchema = z.object({
     })
     .optional(),
   poolMembers: z.array(poolMemberSchema).optional(),
+  lifecycle: z.enum(['resident', 'ephemeral']).optional(),
+  specialist: z
+    .object({
+      readOnly: z.boolean().optional(),
+      triggerStage: z.string().optional(),
+      cleanupPolicy: z.string().optional(),
+      maxRounds: z.number().optional(),
+      builtinTemplate: z.string().optional(),
+    })
+    .passthrough()
+    .optional(),
   humanChannel: z
     .object({
       enabled: z.boolean().optional(),

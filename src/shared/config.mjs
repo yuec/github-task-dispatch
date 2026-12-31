@@ -25,6 +25,10 @@ import { getConfigPath } from './paths.mjs';
 import { createDefaultControlClientConfig, normalizeControlClientConfig } from './cluster/discovery-config.mjs';
 import { displaceConflictingBindings, normalizeTargetBinding, resolveTargetScope } from './cluster/target-binding.mjs';
 import { resolveUnbindModeState } from './role-bind-guard.mjs';
+import {
+  assertEphemeralSpecialistBindForbidden, assertEphemeralSpecialistTransition,
+  assertEphemeralSpecialistValid, isEphemeralSpecialist, normalizeSpecialistConfig, resolveTargetSubscriptionId,
+} from './ephemeral-specialist.mjs';
 
 export {
   GLOBAL_CONFIG_LIMITS,
@@ -296,13 +300,15 @@ export function normalizeSubscriptionConfig(raw = {}) {
   const unit = String(raw.unit || role || 'Agent').trim();
   const unitSlug = unit.toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
   const id = String(raw.id || `sub:${buildScopeId(scope.scopeKey)}:${unitSlug}`).trim();
-  const routeRaw = String(raw.routeMode || 'per-role').trim();
+  const ephemeral = isEphemeralSpecialist(raw);
+  if (ephemeral) assertEphemeralSpecialistValid(raw);
+  const routeRaw = String(raw.routeMode || (ephemeral ? 'ephemeral' : 'per-role')).trim();
   const routeMode = ROUTE_MODES.includes(routeRaw) ? routeRaw : 'per-role';
   const poolMembers = Array.isArray(raw.poolMembers)
     ? raw.poolMembers.map((m, i) => normalizePoolMember(m, i))
     : [];
 
-  return {
+  const sub = {
     id,
     scopeKey: scope.scopeKey,
     gitHost: scope.gitHost,
@@ -326,7 +332,9 @@ export function normalizeSubscriptionConfig(raw = {}) {
     humanChannel: normalizeHumanChannelConfig(raw.humanChannel),
     githubAccountId: scope.githubAccountId,
     ...normalizeTargetBinding(raw),
+    ...(ephemeral ? { lifecycle: 'ephemeral', specialist: normalizeSpecialistConfig(raw.specialist) } : {}),
   };
+  return sub;
 }
 
 function normalizeChannelFactoryMeta(raw = {}) {
@@ -916,7 +924,8 @@ export function upsertSubscription(
 ) {
   const next = normalizeConfig(cfg);
   const requestedId = String(subInput?.id || '').trim();
-  const existingIdx = requestedId ? next.subscriptions.findIndex((s) => s.id === requestedId) : -1;
+  const targetId = requestedId || (!ensureUniqueId ? resolveTargetSubscriptionId(subInput, ROLES) : '');
+  const existingIdx = targetId ? next.subscriptions.findIndex((s) => s.id === targetId) : -1;
   const existing = existingIdx >= 0 ? next.subscriptions[existingIdx] : null;
 
   let effectiveInput = subInput;
@@ -937,6 +946,8 @@ export function upsertSubscription(
     };
   }
 
+  const { lifecycle } = assertEphemeralSpecialistTransition(existing, effectiveInput);
+  if (lifecycle === 'ephemeral' && !isEphemeralSpecialist(effectiveInput)) effectiveInput = { ...effectiveInput, lifecycle };
   let norm = normalizeSubscriptionConfig(effectiveInput);
   if (!norm) {
     throw new Error('Invalid subscription configuration (repo is required)');
@@ -1014,6 +1025,7 @@ export function bindConversation(
   if (!sub) {
     throw new Error(`Subscription not found: ${subscriptionId}`);
   }
+  assertEphemeralSpecialistBindForbidden(sub, { conversationId, windowMode });
 
   const targetMode = String(windowMode || '').trim();
   if (targetMode && !['bound', 'ephemeral', 'unbind'].includes(targetMode)) {
