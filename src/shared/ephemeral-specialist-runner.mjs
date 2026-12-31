@@ -6,6 +6,7 @@ import {
   projectSpecialistConfig,
 } from './ephemeral-specialist.mjs';
 import {
+  buildChallengerPrompt,
   classifyCreateSessionError,
   cleanupFinishedSpecialistSession,
   emitSpecialistReceipt,
@@ -15,8 +16,11 @@ import {
   resolveScopedGhOpts,
   resolveSpecialistAdapter,
 } from './ephemeral-specialist-actions.mjs';
+
+export { buildChallengerPrompt };
 import {
   buildSpecialistRoundKey,
+  canAdmitSpecialistSessionOwnership,
   claimSpecialistRoundSlot,
   collectKnownSpecialistSessionIds,
   listRoundsForIssueSub,
@@ -44,7 +48,15 @@ function cleanStr(value) {
 
 export function parseChallengerMarkerFromEvents(
   events = [],
-  { issueNumber, headSha, round, minCreatedAtMs = 0, excludedEventUids = [], knownSecretValues = [] } = {}
+  {
+    issueNumber,
+    headSha,
+    round,
+    minCreatedAtMs = 0,
+    maxCreatedAtMs = 0,
+    excludedEventUids = [],
+    knownSecretValues = [],
+  } = {}
 ) {
   const targetIssue = Number(issueNumber);
   const targetSha = cleanStr(headSha).toLowerCase();
@@ -55,6 +67,7 @@ export function parseChallengerMarkerFromEvents(
 
   const excludedSet = new Set((Array.isArray(excludedEventUids) ? excludedEventUids : []).map(cleanStr).filter(Boolean));
   const minMs = Number(minCreatedAtMs || 0);
+  const maxMs = Number(maxCreatedAtMs || 0);
   const ordered = [...(Array.isArray(events) ? events : [])].sort(
     (a, b) => Number(a?.created_at_ms || 0) - Number(b?.created_at_ms || 0)
   );
@@ -63,7 +76,9 @@ export function parseChallengerMarkerFromEvents(
   for (const ev of ordered) {
     const uid = cleanStr(ev?.event_uid);
     if (uid && excludedSet.has(uid)) continue;
-    if (minMs > 0 && Number(ev?.created_at_ms || 0) < minMs) continue;
+    const createdMs = Number(ev?.created_at_ms || 0);
+    if (minMs > 0 && createdMs < minMs) continue;
+    if (maxMs > 0 && (!(createdMs > 0) || createdMs >= maxMs)) continue;
     const rawBody = String(ev?.body || '');
     if (!rawBody.includes('factory:challenger')) continue;
     const cleaned = stripMarkdownForMarkers(rawBody);
@@ -99,37 +114,6 @@ export function parseChallengerMarkerFromEvents(
   return matched;
 }
 
-export function buildChallengerPrompt({
-  repo,
-  issueNumber,
-  issueTitle = '',
-  prNumber,
-  headSha,
-  round,
-  maxRounds,
-  specRev = '',
-}) {
-  const sampleMarker = JSON.stringify({
-    verdict: 'pass',
-    issue: Number(issueNumber),
-    commit: headSha,
-    round: Number(round),
-    maxRounds: Number(maxRounds),
-    summary: 'concise review summary',
-  });
-  return [
-    `[Challenger Read-Only Pre-Judge Review] ${repo} #${issueNumber}${issueTitle ? ` - ${issueTitle}` : ''}`,
-    `Linked PR: #${prNumber} | headSha: ${headSha} | Round: ${round}/${maxRounds}${specRev ? ` | Spec-Rev: ${specRev}` : ''}`,
-    '',
-    'Strict Read-Only Contract (只读模式):',
-    '- You are strictly read-only. Do NOT modify files, create commits, push branches, open/edit PRs, change GitHub labels, or acquire/release `factory:lease` locks.',
-    '- Inspect the linked PR diff, test coverage, and Issue requirements independently for regressions, missing edge cases, or spec drift.',
-    '- Post your findings as a single comment on the Issue (NOT on the PR) containing this exact marker outside any code block or blockquote:',
-    `<!-- factory:challenger ${sampleMarker} -->`,
-    '- Use `"verdict":"challenge"` if you find concrete issues that require attention, or `"verdict":"pass"` if checks look sound.',
-  ].join('\n');
-}
-
 export function shouldDeferCandidateBySpecialist(cand, specialistGateResult) {
   if (!cand || !specialistGateResult?.deferredIssues) return false;
   if (cand.item?.kind === 'pr') return false;
@@ -141,6 +125,73 @@ export function shouldDeferCandidateBySpecialist(cand, specialistGateResult) {
   const allLabels = Array.isArray(sub.rules?.allLabels) ? sub.rules.allLabels : [];
   const anyLabels = Array.isArray(sub.rules?.anyLabels) ? sub.rules.anyLabels : [];
   return [...allLabels, ...anyLabels].some((lbl) => deferredStages.has(lbl));
+}
+
+function hasActiveBlockingRound(db, { scopeKey, issueNumber, subscriptionId, nowMs }) {
+  const rounds = listRoundsForIssueSub(db, scopeKey, issueNumber, subscriptionId);
+  return rounds.some(
+    (r) =>
+      (r.status === 'in_flight' && Number(r.deadlineMs || 0) > nowMs) ||
+      r.status === 'circuit_break_pending' ||
+      Boolean(r.circuitBroken)
+  );
+}
+
+function emitCleanupFailureReceipts(db, ctx, cleanups = [], nowMs = Date.now()) {
+  const failed = (Array.isArray(cleanups) ? cleanups : []).filter((c) => c?.cleanupStatus === 'archive_failed');
+  if (failed.length === 0) return false;
+  const knownSecrets = Array.from(
+    new Set([...failed.map((c) => c.sessionId), ...collectKnownSpecialistSessionIds(db)].filter(Boolean))
+  );
+  for (const c of failed) {
+    emitSpecialistReceipt(
+      db,
+      ctx,
+      {
+        round: Number(c.round || 0),
+        headSha: cleanStr(c.headSha),
+        cleanupStatus: 'archive_failed',
+        status: 'archive_failed',
+        errorCode: 'archive_failed',
+        summary: sanitizeSpecialistText(
+          `Failed to archive retired Challenger session: ${c.error || 'archive_failed'}`,
+          { knownSecretValues: knownSecrets }
+        ),
+      },
+      { nowMs, knownSecretValues: knownSecrets }
+    );
+  }
+  return true;
+}
+
+async function handlePrGateSkip(db, adapter, ctx, { keepRoundKey = '', cleanupPolicy, env, execFn, fetchFn, nowMs, statusCode, summary }) {
+  const staleCleanups = await reconcileStaleInFlightRounds(db, adapter, {
+    scopeKey: ctx.scopeKey,
+    issueNumber: ctx.issueNumber,
+    subscriptionId: ctx.sub.id,
+    keepRoundKey,
+    cleanupPolicy,
+    env,
+    execFn,
+    fetchFn,
+    nowMs,
+  });
+  const hasArchFail = emitCleanupFailureReceipts(db, ctx, staleCleanups, nowMs);
+  const staleCleanupStatus = hasArchFail ? 'archive_failed' : staleCleanups[0]?.cleanupStatus || '';
+  emitSpecialistReceipt(
+    db,
+    ctx,
+    {
+      round: staleCleanups[0]?.round || 0,
+      headSha: staleCleanups[0]?.headSha || '',
+      cleanupStatus: staleCleanupStatus,
+      status: statusCode,
+      errorCode: statusCode,
+      summary: summary || statusCode,
+    },
+    { nowMs, dedupeConsecutiveSkip: staleCleanups.length === 0 }
+  );
+  return { issueNumber: ctx.issueNumber, status: statusCode, deferredJudge: false };
 }
 
 export async function evaluateEphemeralSpecialistsForRepo(
@@ -213,18 +264,35 @@ export async function evaluateEphemeralSpecialistsForRepo(
       const specRev = parseSpecRev(item.body).currentRev || '';
       const events = eventsByNumber.get(issueNum) || db.listRepoEvents(scopeKey, issueNum);
 
+      const hasTriggerLabel = item.stage === triggerStage || itemLabels.has(triggerStage);
       const resetRes = syncSpecialistIssueReset(db, {
         scopeKey,
         issueNumber: issueNum,
         subscriptionId: sub.id,
         isHumanGate,
+        hasTriggerLabel,
         specRev,
         existingEvents: events,
         nowMs,
       });
-      for (const clearedId of resetRes.clearedSessions || []) {
-        await cleanupFinishedSpecialistSession(adapter, { sessionId: clearedId, cleanupPolicy, env, execFn, fetchFn });
+      const resetCleanups = [];
+      for (const cleared of resetRes.clearedEntries || []) {
+        const res = await cleanupFinishedSpecialistSession(adapter, {
+          sessionId: cleared.sessionId,
+          cleanupPolicy,
+          env,
+          execFn,
+          fetchFn,
+        });
+        resetCleanups.push({
+          sessionId: cleared.sessionId,
+          round: cleared.round,
+          headSha: cleared.headSha,
+          cleanupStatus: res.cleanupStatus,
+          error: res.error || '',
+        });
       }
+      emitCleanupFailureReceipts(db, ctx, resetCleanups, nowMs);
 
       const isBlocked =
         item.stage === 'stage:blocked' ||
@@ -235,6 +303,7 @@ export async function evaluateEphemeralSpecialistsForRepo(
       const preRounds = listRoundsForIssueSub(db, scopeKey, issueNum, sub.id);
       const pendingCb = preRounds.find((r) => r.status === 'circuit_break_pending') || null;
       if (pendingCb && item.state === 'open' && !isBlocked) {
+        let defer = true;
         if (dispatchEnabled && scopedGh.ok) {
           const cbRes = await handleChallengerCircuitBreak({
             db,
@@ -259,15 +328,18 @@ export async function evaluateEphemeralSpecialistsForRepo(
             nowMs,
             isRetry: true,
           });
-          results.push({ issueNumber: issueNum, ...cbRes });
+          defer = cbRes.stale
+            ? hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs })
+            : cbRes.deferredJudge !== false;
+          results.push({ issueNumber: issueNum, ...cbRes, deferredJudge: defer });
         }
-        addDeferred(issueNum, triggerStage);
+        if (defer) addDeferred(issueNum, triggerStage);
         continue;
       }
 
       const isTriggerMatch = item.stage === triggerStage || itemLabels.has(triggerStage);
       if (item.state !== 'open' || !isTriggerMatch || isHumanGate || isBlocked) {
-        await reconcileStaleInFlightRounds(db, adapter, {
+        const staleCleanups = await reconcileStaleInFlightRounds(db, adapter, {
           scopeKey,
           issueNumber: issueNum,
           subscriptionId: sub.id,
@@ -278,6 +350,7 @@ export async function evaluateEphemeralSpecialistsForRepo(
           fetchFn,
           nowMs,
         });
+        emitCleanupFailureReceipts(db, ctx, staleCleanups, nowMs);
         continue;
       }
       if (!dispatchEnabled) continue;
@@ -317,57 +390,33 @@ export async function evaluateEphemeralSpecialistsForRepo(
 
       const prMatch = findUniqueOpenPrForIssue(cachedOpenPrsRes.items, issueNum);
       if (!prMatch.ok) {
-        await reconcileStaleInFlightRounds(db, adapter, {
-          scopeKey,
-          issueNumber: issueNum,
-          subscriptionId: sub.id,
-          keepRoundKey: '',
-          cleanupPolicy,
-          env,
-          execFn,
-          fetchFn,
-          nowMs,
-        });
         const statusCode =
           prMatch.code === 'PR_AMBIGUOUS' || prMatch.code === 'PR_MULTI_ISSUE_LINKED'
             ? 'ambiguous_linked_prs'
             : 'no_linked_pr';
-        emitSpecialistReceipt(
-          db,
-          ctx,
-          { round: 0, status: statusCode, errorCode: statusCode, summary: prMatch.error || statusCode },
-          { nowMs, dedupeConsecutiveSkip: true }
-        );
-        results.push({ issueNumber: issueNum, status: statusCode, deferredJudge: false });
+        results.push(await handlePrGateSkip(db, adapter, ctx, { cleanupPolicy, env, execFn, fetchFn, nowMs, statusCode, summary: prMatch.error || statusCode }));
         continue;
       }
 
       const pr = prMatch.pr;
       const headSha = cleanStr(pr.headRefOid || pr.head?.sha).toLowerCase();
       if (!SHA_40_RE.test(headSha)) {
-        await reconcileStaleInFlightRounds(db, adapter, {
-          scopeKey,
-          issueNumber: issueNum,
-          subscriptionId: sub.id,
-          keepRoundKey: '',
-          cleanupPolicy,
-          env,
-          execFn,
-          fetchFn,
-          nowMs,
-        });
-        emitSpecialistReceipt(
-          db,
-          ctx,
-          { round: 0, status: 'missing_head_sha', errorCode: 'missing_head_sha', summary: `PR #${pr.number} missing valid 40-char headRefOid` },
-          { nowMs, dedupeConsecutiveSkip: true }
+        results.push(
+          await handlePrGateSkip(db, adapter, ctx, {
+            cleanupPolicy,
+            env,
+            execFn,
+            fetchFn,
+            nowMs,
+            statusCode: 'missing_head_sha',
+            summary: `PR #${pr.number} missing valid 40-char headRefOid`,
+          })
         );
-        results.push({ issueNumber: issueNum, status: 'missing_head_sha', deferredJudge: false });
         continue;
       }
 
       const roundKey = buildSpecialistRoundKey(scopeKey, issueNum, sub.id, headSha);
-      await reconcileStaleInFlightRounds(db, adapter, {
+      const staleCleanups = await reconcileStaleInFlightRounds(db, adapter, {
         scopeKey,
         issueNumber: issueNum,
         subscriptionId: sub.id,
@@ -378,6 +427,7 @@ export async function evaluateEphemeralSpecialistsForRepo(
         fetchFn,
         nowMs,
       });
+      emitCleanupFailureReceipts(db, ctx, staleCleanups, nowMs);
 
       const currentEntry = listRoundsForIssueSub(db, scopeKey, issueNum, sub.id).find((r) => r.key === roundKey) || null;
       if (currentEntry) {
@@ -396,6 +446,7 @@ export async function evaluateEphemeralSpecialistsForRepo(
             headSha,
             round: currentEntry.round,
             minCreatedAtMs: currentEntry.minCreatedAtMs,
+            maxCreatedAtMs: Number(currentEntry.deadlineMs || 0),
             excludedEventUids: currentEntry.excludedEventUids,
             knownSecretValues: knownSecrets,
           });
@@ -424,8 +475,11 @@ export async function evaluateEphemeralSpecialistsForRepo(
                 nowMs,
                 isRetry: false,
               });
-              addDeferred(issueNum, triggerStage);
-              results.push({ issueNumber: issueNum, ...cbRes });
+              const defer = cbRes.stale
+                ? hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs })
+                : cbRes.deferredJudge !== false;
+              if (defer) addDeferred(issueNum, triggerStage);
+              results.push({ issueNumber: issueNum, ...cbRes, deferredJudge: defer });
               continue;
             }
 
@@ -463,7 +517,11 @@ export async function evaluateEphemeralSpecialistsForRepo(
                 { nowMs, knownSecretValues: knownSecrets }
               );
             }
-            results.push({ issueNumber: issueNum, status: 'completed', deferredJudge: false });
+            const defer = compTr.transitioned
+              ? false
+              : hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
+            if (defer) addDeferred(issueNum, triggerStage);
+            results.push({ issueNumber: issueNum, status: compTr.transitioned ? 'completed' : 'stale_superseded', deferredJudge: defer });
             continue;
           }
 
@@ -482,7 +540,11 @@ export async function evaluateEphemeralSpecialistsForRepo(
                 { nowMs, knownSecretValues: knownSecrets }
               );
             }
-            results.push({ issueNumber: issueNum, status: 'timed_out', deferredJudge: false });
+            const defer = toTr.transitioned
+              ? false
+              : hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
+            if (defer) addDeferred(issueNum, triggerStage);
+            results.push({ issueNumber: issueNum, status: toTr.transitioned ? 'timed_out' : 'stale_superseded', deferredJudge: defer });
             continue;
           }
 
@@ -507,6 +569,24 @@ export async function evaluateEphemeralSpecialistsForRepo(
         nowMs,
       });
       if (!claim.claimed) {
+        if (claim.capacityExhausted) {
+          emitSpecialistReceipt(
+            db,
+            ctx,
+            {
+              round: 0,
+              headSha,
+              status: 'failed',
+              errorCode: 'round_capacity_exhausted',
+              summary: 'Challenger round state capacity exhausted; failing open to Judge.',
+            },
+            { nowMs, dedupeConsecutiveSkip: true }
+          );
+          const defer = hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
+          if (defer) addDeferred(issueNum, triggerStage);
+          results.push({ issueNumber: issueNum, status: 'failed', deferredJudge: defer });
+          continue;
+        }
         if (claim.entry?.status === 'in_flight' || claim.entry?.status === 'circuit_break_pending') {
           addDeferred(issueNum, triggerStage);
         }
@@ -515,6 +595,36 @@ export async function evaluateEphemeralSpecialistsForRepo(
 
       const roundNum = claim.entry.round;
       const claimId = claim.entry.claimId;
+      const canAdmitSession = canAdmitSpecialistSessionOwnership(db, {
+        excludeRoundKey: roundKey,
+        claimCreatedAtMs: claim.entry.createdAtMs,
+        claimId,
+      });
+      if (!canAdmitSession) {
+        transitionSpecialistRoundEntry(
+          db,
+          roundKey,
+          { expectedClaimId: claimId, expectedRound: roundNum, expectedStatus: 'in_flight', patchOrFn: { status: 'failed', errorCode: 'session_capacity_exhausted' } },
+          nowMs
+        );
+        emitSpecialistReceipt(
+          db,
+          ctx,
+          {
+            round: roundNum,
+            headSha,
+            status: 'failed',
+            errorCode: 'session_capacity_exhausted',
+            summary: 'Challenger session ownership capacity exhausted; failing open to Judge.',
+          },
+          { nowMs, dedupeConsecutiveSkip: true }
+        );
+        const defer = hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
+        if (defer) addDeferred(issueNum, triggerStage);
+        results.push({ issueNumber: issueNum, status: 'failed', deferredJudge: defer });
+        continue;
+      }
+
       const targetNodeId = cleanStr(sub?.nodeId);
       const remoteErr = targetNodeId && centerNodeId && targetNodeId !== centerNodeId ? 'offline' : '';
       if (remoteErr || !adapter || typeof adapter.createSession !== 'function') {
@@ -533,7 +643,9 @@ export async function evaluateEphemeralSpecialistsForRepo(
             { nowMs }
           );
         }
-        results.push({ issueNumber: issueNum, status: 'failed', deferredJudge: false });
+        const defer = hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
+        if (defer) addDeferred(issueNum, triggerStage);
+        results.push({ issueNumber: issueNum, status: 'failed', deferredJudge: defer });
         continue;
       }
 
@@ -600,15 +712,43 @@ export async function evaluateEphemeralSpecialistsForRepo(
             { nowMs, knownSecretValues: secretList }
           );
         }
-        results.push({ issueNumber: issueNum, status: 'failed', deferredJudge: false });
+        const defer = hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
+        if (defer) addDeferred(issueNum, triggerStage);
+        results.push({ issueNumber: issueNum, status: 'failed', deferredJudge: defer });
         continue;
       }
 
-      recordSpecialistSessionOwnership(
+      const ownership = recordSpecialistSessionOwnership(
         db,
         { sessionId, subscriptionId: sub.id, cleanupPolicy, scopeKey, number: issueNum },
         nowMs
       );
+      if (!ownership) {
+        transitionSpecialistRoundEntry(
+          db,
+          roundKey,
+          { expectedClaimId: claimId, expectedRound: roundNum, expectedStatus: 'in_flight', patchOrFn: { status: 'failed', errorCode: 'session_capacity_exhausted' } },
+          nowMs
+        );
+        const cleanup = await cleanupFinishedSpecialistSession(adapter, { sessionId, cleanupPolicy, env, execFn, fetchFn });
+        emitSpecialistReceipt(
+          db,
+          ctx,
+          {
+            round: roundNum,
+            headSha,
+            cleanupStatus: cleanup.cleanupStatus,
+            status: 'failed',
+            errorCode: 'session_capacity_exhausted',
+            summary: 'Challenger session ownership capacity exhausted after create; retired session and failing open to Judge.',
+          },
+          { nowMs, knownSecretValues: [sessionId] }
+        );
+        const defer = hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
+        if (defer) addDeferred(issueNum, triggerStage);
+        results.push({ issueNumber: issueNum, status: 'failed', deferredJudge: defer });
+        continue;
+      }
       const attachTr = transitionSpecialistRoundEntry(
         db,
         roundKey,
@@ -630,7 +770,9 @@ export async function evaluateEphemeralSpecialistsForRepo(
           },
           { nowMs, knownSecretValues: [sessionId] }
         );
-        results.push({ issueNumber: issueNum, status: 'stale_superseded', deferredJudge: false });
+        const defer = hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
+        if (defer) addDeferred(issueNum, triggerStage);
+        results.push({ issueNumber: issueNum, status: 'stale_superseded', deferredJudge: defer });
         continue;
       }
 

@@ -17,12 +17,102 @@ import {
   resolveActiveHostAdapter,
 } from './hosts/index.mjs';
 
+const ESCALATION_LEASE_MS = 2 * 60_000;
+
 function cleanStr(value) {
   return typeof value === 'string'
     ? value.trim()
     : value === undefined || value === null
       ? ''
       : String(value).trim();
+}
+
+function isEscalationLeaseAvailable(cur, nowMs) {
+  if (!cleanStr(cur?.escalationToken)) return true;
+  const leaseExp = Number(cur?.escalationLeaseExpiresAtMs || 0);
+  if (Number.isFinite(leaseExp) && leaseExp > 0) {
+    return leaseExp <= nowMs;
+  }
+  const claimedAt = Number(cur?.escalationClaimedAtMs || cur?.updatedAtMs || cur?.createdAtMs || 0);
+  return claimedAt + ESCALATION_LEASE_MS <= nowMs;
+}
+
+async function probeRemoteIssueLabels(repo, number, ghOpts) {
+  try {
+    const { stdout } = await runGh(['api', `/repos/${repo}/issues/${number}/labels?per_page=100`], ghOpts);
+    const parsed = JSON.parse(String(stdout || 'null'));
+    if (Array.isArray(parsed)) {
+      const labels = new Set(parsed.map((l) => cleanStr(typeof l === 'string' ? l : l?.name)).filter(Boolean));
+      return { known: true, labels };
+    }
+  } catch (err) {
+    console.warn(`[ephemeral-specialist] remote issue label probe skipped for ${repo}#${number}:`, err?.message || err);
+  }
+  return { known: false, labels: new Set() };
+}
+
+function buildCircuitBreakMarker(issueNumber, round, headSha) {
+  return `<!-- factory:challenger-circuit-break ${JSON.stringify({
+    issue: Number(issueNumber),
+    round: Number(round),
+    commit: cleanStr(headSha).toLowerCase(),
+  })} -->`;
+}
+
+async function probeRemoteCircuitBreakCommentExists(repo, number, { round, maxRounds, headSha }, ghOpts) {
+  const marker = buildCircuitBreakMarker(number, round, headSha);
+  const shortSha = cleanStr(headSha).slice(0, 7);
+  const legacyPrefix = `【Challenger 熔断转交人工】#${number} 在第 ${round}/${maxRounds} 轮`;
+  try {
+    for (let page = 1; page <= 10; page += 1) {
+      const { stdout } = await runGh(
+        ['api', `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`],
+        ghOpts
+      );
+      const parsed = JSON.parse(String(stdout || '[]'));
+      if (!Array.isArray(parsed) || parsed.length === 0) break;
+      for (const c of parsed) {
+        const body = String(c?.body || '');
+        if (body.includes(marker)) return true;
+        if (body.includes(legacyPrefix) && (!shortSha || body.includes(shortSha))) return true;
+      }
+      if (parsed.length < 100) break;
+    }
+  } catch (err) {
+    console.warn(`[ephemeral-specialist] remote circuit-break comment probe skipped for ${repo}#${number}:`, err?.message || err);
+  }
+  return false;
+}
+
+export function buildChallengerPrompt({
+  repo,
+  issueNumber,
+  issueTitle = '',
+  prNumber,
+  headSha,
+  round,
+  maxRounds,
+  specRev = '',
+}) {
+  const sampleMarker = JSON.stringify({
+    verdict: 'pass',
+    issue: Number(issueNumber),
+    commit: headSha,
+    round: Number(round),
+    maxRounds: Number(maxRounds),
+    summary: 'concise review summary',
+  });
+  return [
+    `[Challenger Read-Only Pre-Judge Review] ${repo} #${issueNumber}${issueTitle ? ` - ${issueTitle}` : ''}`,
+    `Linked PR: #${prNumber} | headSha: ${headSha} | Round: ${round}/${maxRounds}${specRev ? ` | Spec-Rev: ${specRev}` : ''}`,
+    '',
+    'Strict Read-Only Contract (只读模式):',
+    '- You are strictly read-only. Do NOT modify files, create commits, push branches, open/edit PRs, change GitHub labels, or acquire/release `factory:lease` locks.',
+    '- Inspect the linked PR diff, test coverage, and Issue requirements independently for regressions, missing edge cases, or spec drift.',
+    '- Post your findings as a single comment on the Issue (NOT on the PR) containing this exact marker outside any code block or blockquote:',
+    `<!-- factory:challenger ${sampleMarker} -->`,
+    '- Use `"verdict":"challenge"` if you find concrete issues that require attention, or `"verdict":"pass"` if checks look sound.',
+  ].join('\n');
 }
 
 export function resolveSpecialistAdapter(sub, { hostAdapter = null, hostRegistry = null, env = process.env } = {}) {
@@ -177,6 +267,7 @@ export async function reconcileStaleInFlightRounds(
   { scopeKey, issueNumber, subscriptionId, keepRoundKey = '', cleanupPolicy = 'archive', env, execFn, fetchFn, nowMs }
 ) {
   const rounds = listRoundsForIssueSub(db, scopeKey, issueNumber, subscriptionId);
+  const cleanups = [];
   for (const r of rounds) {
     if (r.status !== 'in_flight') continue;
     if (keepRoundKey && r.key === keepRoundKey) continue;
@@ -192,9 +283,17 @@ export async function reconcileStaleInFlightRounds(
         { sessionId: r.sessionId, subscriptionId, cleanupPolicy, scopeKey, number: issueNumber },
         nowMs
       );
-      await cleanupFinishedSpecialistSession(adapter, { sessionId: r.sessionId, cleanupPolicy, env, execFn, fetchFn });
+      const res = await cleanupFinishedSpecialistSession(adapter, { sessionId: r.sessionId, cleanupPolicy, env, execFn, fetchFn });
+      cleanups.push({
+        sessionId: r.sessionId,
+        round: Number(r.round || 0),
+        headSha: cleanStr(r.headSha).toLowerCase(),
+        cleanupStatus: res.cleanupStatus,
+        error: res.error || '',
+      });
     }
   }
+  return cleanups;
 }
 
 export async function handleChallengerCircuitBreak({
@@ -238,7 +337,14 @@ export async function handleChallengerCircuitBreak({
       ? {
           expectedClaimId: entry.claimId,
           expectedStatus: 'circuit_break_pending',
-          patchOrFn: (cur) => (cur.escalationToken ? null : { escalationToken }),
+          patchOrFn: (cur) =>
+            isEscalationLeaseAvailable(cur, nowMs)
+              ? {
+                  escalationToken,
+                  escalationClaimedAtMs: nowMs,
+                  escalationLeaseExpiresAtMs: nowMs + ESCALATION_LEASE_MS,
+                }
+              : null,
         }
       : {
           expectedClaimId: entry.claimId,
@@ -253,136 +359,195 @@ export async function handleChallengerCircuitBreak({
             commentPosted: false,
             sessionCleaned: false,
             escalationToken,
+            escalationClaimedAtMs: nowMs,
+            escalationLeaseExpiresAtMs: nowMs + ESCALATION_LEASE_MS,
             summary: sanitizedSummary,
           },
         },
     nowMs
   );
   if (!claimCb.transitioned) {
-    return { status: 'circuit_break_pending', deferredJudge: true };
+    return { status: 'circuit_break_pending', deferredJudge: true, stale: false };
   }
   let working = claimCb.entry;
+  const commitIfValid = (patchOrFn) =>
+    transitionSpecialistRoundEntry(
+      db,
+      roundKey,
+      {
+        expectedClaimId: working.claimId,
+        expectedStatus: 'circuit_break_pending',
+        patchOrFn: (cur) => {
+          if (cur.escalationToken !== escalationToken) return null;
+          return typeof patchOrFn === 'function' ? patchOrFn(cur) : patchOrFn;
+        },
+      },
+      nowMs
+    );
 
   let cleanupStatus = cleanStr(working.cleanupStatus);
   if (!working.sessionCleaned) {
-    const cleanup = await cleanupFinishedSpecialistSession(adapter, {
-      sessionId: working.sessionId,
-      cleanupPolicy,
-      env,
-      execFn,
-      fetchFn,
-    });
-    cleanupStatus = cleanup.cleanupStatus;
-    const trClean = transitionSpecialistRoundEntry(
-      db,
-      roundKey,
-      { expectedClaimId: working.claimId, patchOrFn: { sessionCleaned: true, cleanupStatus } },
-      nowMs
-    );
-    if (trClean.transitioned) working = trClean.entry;
+    let alreadyCleaned = false;
+    if (isRetry && cleanupPolicy === 'archive' && working.sessionId && typeof adapter?.getSessionStatus === 'function') {
+      try {
+        const st = await adapter.getSessionStatus({
+          sessionId: normalizeConversationId(working.sessionId),
+          env,
+          ...(fetchFn ? { fetchFn } : {}),
+          ...(execFn ? { execFn } : {}),
+        });
+        const stStr = cleanStr(st?.status).toLowerCase();
+        if (stStr === 'archived' || stStr === 'not_found') {
+          alreadyCleaned = true;
+          cleanupStatus = 'archived';
+        }
+      } catch (err) {
+        console.warn('[ephemeral-specialist] getSessionStatus retry probe skipped:', err?.message || err);
+      }
+    }
+    if (!alreadyCleaned) {
+      const cleanup = await cleanupFinishedSpecialistSession(adapter, {
+        sessionId: working.sessionId,
+        cleanupPolicy,
+        env,
+        execFn,
+        fetchFn,
+      });
+      cleanupStatus = cleanup.cleanupStatus;
+    }
+    const trClean = commitIfValid({ sessionCleaned: true, cleanupStatus });
+    if (!trClean.transitioned) {
+      return { status: 'stale_superseded', stale: true };
+    }
+    working = trClean.entry;
   }
 
   if (!working.labelsTransitioned) {
-    try {
-      await updateGithubItemLabels(repo, item.number, {
-        addLabels: ['stage:human-gate'],
-        removeLabels: ['stage:judge'],
-        ...ghOpts,
-      });
-    } catch (err) {
-      console.warn(`[ephemeral-specialist] failed to label stage:human-gate on ${repo}#${item.number}:`, err?.message || err);
-      transitionSpecialistRoundEntry(
-        db,
-        roundKey,
-        { expectedClaimId: working.claimId, patchOrFn: { escalationToken: '' } },
-        nowMs
-      );
-      emitSpecialistReceipt(
-        db,
-        ctx,
-        {
-          verdict: 'challenge',
-          round: working.round,
-          headSha: working.headSha,
-          cleanupStatus,
-          status: 'circuit_break_failed',
-          errorCode: 'human_gate_label_failed',
-          summary: sanitizeSpecialistText(err?.message || 'Failed to add stage:human-gate label', {
-            knownSecretValues: knownSecrets,
-          }),
-        },
-        { nowMs, knownSecretValues: knownSecrets, dedupeConsecutiveSkip: true }
-      );
-      return { status: 'circuit_break_failed', deferredJudge: true };
+    let addLabels = ['stage:human-gate'];
+    let removeLabels = ['stage:judge'];
+    if (isRetry) {
+      const probe = await probeRemoteIssueLabels(repo, item.number, ghOpts);
+      const stillValid = commitIfValid({});
+      if (!stillValid.transitioned) {
+        return { status: 'stale_superseded', stale: true };
+      }
+      working = stillValid.entry;
+      if (probe.known) {
+        addLabels = probe.labels.has('stage:human-gate') ? [] : ['stage:human-gate'];
+        removeLabels = probe.labels.has('stage:judge') ? ['stage:judge'] : [];
+      }
+    }
+    if (addLabels.length > 0 || removeLabels.length > 0) {
+      try {
+        await updateGithubItemLabels(repo, item.number, {
+          addLabels,
+          removeLabels,
+          ...ghOpts,
+        });
+      } catch (err) {
+        console.warn(`[ephemeral-specialist] failed to label stage:human-gate on ${repo}#${item.number}:`, err?.message || err);
+        const releaseTr = commitIfValid({ escalationToken: '', escalationLeaseExpiresAtMs: 0 });
+        if (!releaseTr.transitioned) {
+          return { status: 'stale_superseded', stale: true };
+        }
+        emitSpecialistReceipt(
+          db,
+          ctx,
+          {
+            verdict: 'challenge',
+            round: working.round,
+            headSha: working.headSha,
+            cleanupStatus,
+            status: 'circuit_break_failed',
+            errorCode: 'human_gate_label_failed',
+            summary: sanitizeSpecialistText(err?.message || 'Failed to add stage:human-gate label', {
+              knownSecretValues: knownSecrets,
+            }),
+          },
+          { nowMs, knownSecretValues: knownSecrets, dedupeConsecutiveSkip: true }
+        );
+        return { status: 'circuit_break_failed', deferredJudge: true, stale: false };
+      }
     }
 
+    const trLabels = commitIfValid({ labelsTransitioned: true, inHumanGate: true });
+    if (!trLabels.transitioned) {
+      return { status: 'stale_superseded', stale: true };
+    }
+    working = trLabels.entry;
     markItemHumanGateLocally(db, item, signals, { allRepoItems, itemsByNumber, signalsByNumber, nowMs });
-    const trLabels = transitionSpecialistRoundEntry(
-      db,
-      roundKey,
-      { expectedClaimId: working.claimId, patchOrFn: { labelsTransitioned: true, inHumanGate: true } },
-      nowMs
-    );
-    if (trLabels.transitioned) working = trLabels.entry;
   }
 
   if (!working.commentPosted) {
-    const rawBody = [
-      `【Challenger 熔断转交人工】#${item.number} 在第 ${working.round}/${maxRounds} 轮仍存在未收敛质疑（commit \`${working.headSha.slice(0, 7)}\`），已停止自动重审并转入 \`stage:human-gate\`。`,
-      sanitizedSummary ? `- **最新摘要**: ${sanitizedSummary}` : '',
-      '- **恢复方式**: 人工确认后移除 `stage:human-gate`（或更新 `Spec-Rev`）即可重置 Challenger 轮次计数。',
-    ]
-      .filter(Boolean)
-      .join('\n');
-    const summaryBody = sanitizeSpecialistText(rawBody, { knownSecretValues: knownSecrets });
+    let alreadyCommented = false;
+    if (isRetry) {
+      alreadyCommented = await probeRemoteCircuitBreakCommentExists(
+        repo,
+        item.number,
+        { round: working.round, maxRounds, headSha: working.headSha },
+        ghOpts
+      );
+      const stillValid = commitIfValid({});
+      if (!stillValid.transitioned) {
+        return { status: 'stale_superseded', stale: true };
+      }
+      working = stillValid.entry;
+    }
 
-    try {
-      await postGitHubComment(repo, item.number, summaryBody, ghOpts);
-    } catch (err) {
-      console.warn(`[ephemeral-specialist] failed to post circuit-break comment on ${repo}#${item.number}:`, err?.message || err);
-      transitionSpecialistRoundEntry(
-        db,
-        roundKey,
-        { expectedClaimId: working.claimId, patchOrFn: { escalationToken: '' } },
-        nowMs
-      );
-      emitSpecialistReceipt(
-        db,
-        ctx,
-        {
-          verdict: 'challenge',
-          round: working.round,
-          headSha: working.headSha,
-          cleanupStatus,
-          status: 'circuit_break_failed',
-          errorCode: 'circuit_break_comment_failed',
-          summary: sanitizeSpecialistText(err?.message || 'Failed to post circuit-break comment', {
-            knownSecretValues: knownSecrets,
-          }),
-        },
-        { nowMs, knownSecretValues: knownSecrets, dedupeConsecutiveSkip: true }
-      );
-      return { status: 'circuit_break_failed', deferredJudge: true };
+    if (!alreadyCommented) {
+      const cbMarker = buildCircuitBreakMarker(item.number, working.round, working.headSha);
+      const rawBody = [
+        cbMarker,
+        `【Challenger 熔断转交人工】#${item.number} 在第 ${working.round}/${maxRounds} 轮仍存在未收敛质疑（commit \`${working.headSha.slice(0, 7)}\`），已停止自动重审并转入 \`stage:human-gate\`。`,
+        sanitizedSummary ? `- **最新摘要**: ${sanitizedSummary}` : '',
+        '- **恢复方式**: 人工确认后移除 `stage:human-gate`（或更新 `Spec-Rev`）即可重置 Challenger 轮次计数。',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const summaryBody = sanitizeSpecialistText(rawBody, { knownSecretValues: knownSecrets });
+
+      try {
+        await postGitHubComment(repo, item.number, summaryBody, ghOpts);
+      } catch (err) {
+        console.warn(`[ephemeral-specialist] failed to post circuit-break comment on ${repo}#${item.number}:`, err?.message || err);
+        const releaseTr = commitIfValid({ escalationToken: '', escalationLeaseExpiresAtMs: 0 });
+        if (!releaseTr.transitioned) {
+          return { status: 'stale_superseded', stale: true };
+        }
+        emitSpecialistReceipt(
+          db,
+          ctx,
+          {
+            verdict: 'challenge',
+            round: working.round,
+            headSha: working.headSha,
+            cleanupStatus,
+            status: 'circuit_break_failed',
+            errorCode: 'circuit_break_comment_failed',
+            summary: sanitizeSpecialistText(err?.message || 'Failed to post circuit-break comment', {
+              knownSecretValues: knownSecrets,
+            }),
+          },
+          { nowMs, knownSecretValues: knownSecrets, dedupeConsecutiveSkip: true }
+        );
+        return { status: 'circuit_break_failed', deferredJudge: true, stale: false };
+      }
     }
   }
 
-  transitionSpecialistRoundEntry(
-    db,
-    roundKey,
-    {
-      expectedClaimId: working.claimId,
-      patchOrFn: {
-        status: 'completed',
-        verdict: 'challenge',
-        circuitBroken: true,
-        inHumanGate: true,
-        labelsTransitioned: true,
-        commentPosted: true,
-        escalationToken: '',
-      },
-    },
-    nowMs
-  );
+  const finalTr = commitIfValid({
+    status: 'completed',
+    verdict: 'challenge',
+    circuitBroken: true,
+    inHumanGate: true,
+    labelsTransitioned: true,
+    commentPosted: true,
+    escalationToken: '',
+    escalationLeaseExpiresAtMs: 0,
+  });
+  if (!finalTr.transitioned) {
+    return { status: 'stale_superseded', stale: true };
+  }
 
   emitSpecialistReceipt(
     db,
@@ -398,5 +563,5 @@ export async function handleChallengerCircuitBreak({
     },
     { nowMs, knownSecretValues: knownSecrets }
   );
-  return { status: 'circuit_broken', deferredJudge: true };
+  return { status: 'circuit_broken', deferredJudge: true, stale: false };
 }

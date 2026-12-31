@@ -29,6 +29,8 @@ export const ALLOWED_SPECIALIST_ERROR_CODES = new Set([
   'circuit_broken',
   'human_gate_label_failed',
   'circuit_break_comment_failed',
+  'session_capacity_exhausted',
+  'round_capacity_exhausted',
   'stale_claim',
   'unknown_error',
 ]);
