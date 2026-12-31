@@ -5678,3 +5678,119 @@ test('TeamOffice shows centerHostId on implicit ephemeral/bound desks while keep
     env.cleanup();
   }
 });
+
+test('TasksView clicking 角色工位 resets stageSeg and simpleSeg to all, restores TeamOffice, and preserves active search query', async () => {
+  const env = makeTempEnv('gtd-ws-reset-stations-');
+  try {
+    const ui = await loadUiHarness(env.dir);
+    const repo = 'acme/app';
+
+    // 1. Stage mode: 阶段列表 -> 进行中 / 阻塞 (including empty 0) -> 角色工位
+    const stageSubs = makeFactorySubs(repo);
+    const stageTasks = [
+      makeTask(repo, 11, { title: 'Stage Work Eleven', stage: 'stage:work' }),
+      makeTask(repo, 12, { title: 'Untagged Twelve', stage: '', labels: [] }),
+    ];
+    const stageAgents = ui.StatusLib.resolveRepoAgentStates({
+      repo,
+      subscriptions: stageSubs,
+      tasks: stageTasks,
+    });
+
+    const stageMounted = ui.__mount(
+      (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TasksView, p)),
+      {
+        repo,
+        tasks: stageTasks,
+        subscriptions: stageSubs,
+        agentStates: stageAgents,
+        officeActions: {},
+        onInspectTask: () => {},
+      }
+    );
+
+    const clickBtn = (mounted, label) => {
+      const btn = mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes(label))[0];
+      assert.ok(btn, `Expected button "${label}"`);
+      mounted.clickElement(btn);
+    };
+
+    assert.ok(stageMounted.findAll((el) => el.props?.['aria-label'] === '成员工位').length > 0);
+    assert.equal(stageMounted.findAll((el) => el.props?.role === 'tablist').length, 0);
+
+    clickBtn(stageMounted, '阶段列表');
+    clickBtn(stageMounted, '进行中 1');
+    assert.ok(stageMounted.textOf().includes('Stage Work Eleven'));
+    assert.equal(stageMounted.textOf().includes('Untagged Twelve'), false);
+
+    clickBtn(stageMounted, '角色工位');
+    assert.equal(stageMounted.findAll((el) => el.props?.role === 'tablist').length, 0, 'Stage mode filter bar must hide in deskMode');
+    assert.ok(stageMounted.findAll((el) => el.props?.['aria-label'] === '成员工位').length > 0, 'TeamOffice must render after clicking 角色工位 from 进行中');
+
+    // Empty 阻塞 0 -> 角色工位 -> back to 阶段列表 verifies stageSeg reset to 'all'
+    clickBtn(stageMounted, '阶段列表');
+    clickBtn(stageMounted, '阻塞 0');
+    assert.ok(stageMounted.textOf().includes('清除筛选'));
+    clickBtn(stageMounted, '角色工位');
+    assert.ok(stageMounted.findAll((el) => el.props?.['aria-label'] === '成员工位').length > 0);
+    assert.equal(stageMounted.textOf().includes('清除筛选'), false);
+
+    // Search query is preserved when clicking 角色工位
+    const searchBtn = stageMounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '搜索任务')[0];
+    assert.ok(searchBtn);
+    stageMounted.clickElement(searchBtn);
+    const searchInput = stageMounted.findAll((el) => el.tag === 'input')[0];
+    stageMounted.changeValue(searchInput, 'Stage Work Eleven');
+    clickBtn(stageMounted, '阶段列表');
+    clickBtn(stageMounted, '角色工位');
+    const searchInputAfter = stageMounted.findAll((el) => el.tag === 'input')[0];
+    assert.equal(searchInputAfter?.props?.value, 'Stage Work Eleven', 'Non-empty search query must be preserved when switching to 角色工位');
+    assert.equal(stageMounted.findAll((el) => el.props?.['aria-label'] === '成员工位').length, 0, 'TeamOffice stays hidden while search query is active');
+    assert.ok(stageMounted.textOf().includes('Stage Work Eleven'));
+
+    stageMounted.unmount();
+
+    // 2. Simple mode: simpleSeg ('issue' / 'pr' / 'blocked') -> 角色工位 resets simpleSeg to 'all'
+    const simpleSubs = [
+      makeSub(repo, 'Triage', 'custom', { id: 'sub:simple:triage', rules: { itemKinds: ['issue'], allLabels: [], anyLabels: [], excludeLabels: [] } }),
+    ];
+    const simpleTasks = [
+      makeTask(repo, 21, { kind: 'issue', title: 'Simple Issue 21', stage: '', labels: [] }),
+    ];
+    const simpleAgents = ui.StatusLib.resolveRepoAgentStates({
+      repo,
+      subscriptions: simpleSubs,
+      tasks: simpleTasks,
+    });
+    const simpleMounted = ui.__mount(
+      (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TasksView, p)),
+      {
+        repo,
+        tasks: simpleTasks,
+        subscriptions: simpleSubs,
+        agentStates: simpleAgents,
+        officeActions: {},
+        onInspectTask: () => {},
+      }
+    );
+
+    clickBtn(simpleMounted, '阶段列表');
+    clickBtn(simpleMounted, 'PR 0');
+    assert.ok(simpleMounted.textOf().includes('清除筛选'), 'PR 0 in simple mode must show EmptyState');
+    clickBtn(simpleMounted, '角色工位');
+    assert.equal(simpleMounted.findAll((el) => el.props?.role === 'tablist').length, 0, 'Simple mode filter bar must hide in deskMode');
+    assert.equal(simpleMounted.textOf().includes('清除筛选'), false);
+    assert.ok(simpleMounted.findAll((el) => el.props?.['aria-label'] === '成员工位').length > 0, 'TeamOffice must render after clicking 角色工位 from PR 0');
+
+    clickBtn(simpleMounted, '阶段列表');
+    clickBtn(simpleMounted, 'Issue 1');
+    assert.ok(simpleMounted.textOf().includes('Simple Issue 21'));
+    clickBtn(simpleMounted, '角色工位');
+    assert.equal(simpleMounted.findAll((el) => el.props?.role === 'tablist').length, 0);
+    assert.ok(simpleMounted.findAll((el) => el.props?.['aria-label'] === '成员工位').length > 0, 'TeamOffice must render after clicking 角色工位 from Issue 1');
+
+    simpleMounted.unmount();
+  } finally {
+    env.cleanup();
+  }
+});
