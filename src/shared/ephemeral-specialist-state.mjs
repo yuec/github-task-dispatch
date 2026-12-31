@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import { normalizeConversationId } from './config.mjs';
 import {
   DEFAULT_SPECIALIST_MAX_ROUNDS,
-  isEphemeralSpecialist,
   projectSpecialistConfig,
 } from './ephemeral-specialist.mjs';
 import {
@@ -11,22 +10,35 @@ import {
   EPHEMERAL_SPECIALIST_ROUNDS_KV,
   EPHEMERAL_SPECIALIST_SESSIONS_KV,
   MAX_RECEIPTS_PER_SCOPE,
+  collectActiveSpecialistSessionIds,
   collectKnownSpecialistSessionIds,
+  getSpecialistSessionMarker,
+  hasActiveBlockingRound,
+  isDeleteForbiddenForSession,
+  listRoundsForIssueSub,
   normalizeSpecialistErrorCode,
   projectEphemeralSpecialists,
+  resolveSpecialistCleanupPolicy,
   sanitizeSpecialistReceipt,
   sanitizeSpecialistText,
 } from './ephemeral-specialist-projection.mjs';
 import { runImmediateKvTx } from './pending-rebinds-store.mjs';
+import { parseSpecRev } from './spec-rev.mjs';
 
 export {
   ALLOWED_SPECIALIST_ERROR_CODES,
   EPHEMERAL_SPECIALIST_RECEIPTS_KV,
   EPHEMERAL_SPECIALIST_ROUNDS_KV,
   EPHEMERAL_SPECIALIST_SESSIONS_KV,
+  collectActiveSpecialistSessionIds,
   collectKnownSpecialistSessionIds,
+  getSpecialistSessionMarker,
+  hasActiveBlockingRound,
+  isDeleteForbiddenForSession,
+  listRoundsForIssueSub,
   normalizeSpecialistErrorCode,
   projectEphemeralSpecialists,
+  resolveSpecialistCleanupPolicy,
   sanitizeSpecialistReceipt,
   sanitizeSpecialistText,
 };
@@ -35,6 +47,7 @@ const MAX_RECEIPTS_GLOBAL = 1000;
 const MAX_ROUND_ENTRIES = 500;
 const MAX_SESSION_MARKERS = 2000;
 const RESET_WATERMARK_PREFIX = '__reset__:';
+const PR_SNAPSHOT_PREFIX = '__prSnapshot__:';
 
 const isPlainObject = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 
@@ -74,11 +87,21 @@ function isProtectedRoundEntry(v) {
 }
 
 function trimRoundsMapForAdmit(roundsMap, targetMax = MAX_ROUND_ENTRIES) {
-  const entries = Object.entries(isPlainObject(roundsMap) ? roundsMap : {}).filter(([, v]) =>
+  const allEntries = Object.entries(isPlainObject(roundsMap) ? roundsMap : {}).filter(([, v]) =>
     isPlainObject(v)
   );
+  const snapshots = [];
+  const entries = [];
+  for (const pair of allEntries) {
+    if (pair[1].__prSnapshot) snapshots.push(pair);
+    else entries.push(pair);
+  }
+  const keptSnapshots =
+    snapshots.length <= 100
+      ? snapshots
+      : [...snapshots].sort((a, b) => Number(b[1].updatedAtMs || 0) - Number(a[1].updatedAtMs || 0)).slice(0, 100);
   if (entries.length <= targetMax) {
-    return { map: Object.fromEntries(entries), canAdmit: true };
+    return { map: Object.fromEntries([...keptSnapshots, ...entries]), canAdmit: true };
   }
 
   const protectedEntries = [];
@@ -92,7 +115,7 @@ function trimRoundsMapForAdmit(roundsMap, targetMax = MAX_ROUND_ENTRIES) {
   }
 
   if (protectedEntries.length > targetMax) {
-    return { map: Object.fromEntries(entries), canAdmit: false };
+    return { map: Object.fromEntries([...keptSnapshots, ...entries]), canAdmit: false };
   }
 
   const byRecency = (a, b) =>
@@ -101,13 +124,14 @@ function trimRoundsMapForAdmit(roundsMap, targetMax = MAX_ROUND_ENTRIES) {
   watermarks.sort(byRecency);
   reclaimable.sort(byRecency);
 
-  const kept = [...protectedEntries];
+  const kept = [...keptSnapshots, ...protectedEntries];
+  const limit = keptSnapshots.length + targetMax;
   for (const pair of watermarks) {
-    if (kept.length >= targetMax) break;
+    if (kept.length >= limit) break;
     kept.push(pair);
   }
   for (const pair of reclaimable) {
-    if (kept.length >= targetMax) break;
+    if (kept.length >= limit) break;
     kept.push(pair);
   }
   return { map: Object.fromEntries(kept), canAdmit: true };
@@ -239,6 +263,67 @@ function buildResetWatermarkKey(scopeKey, issueNumber, subscriptionId) {
   return `${RESET_WATERMARK_PREFIX}${cleanStr(scopeKey)}|${Number(issueNumber)}|${cleanStr(subscriptionId)}`;
 }
 
+function buildPrSnapshotKey(scopeKey) {
+  return `${PR_SNAPSHOT_PREFIX}${cleanStr(scopeKey)}`;
+}
+
+function isPrSnapshotCurrentInMap(map, scopeKey, seq) {
+  const targetSeq = Number(seq || 0);
+  if (!Number.isFinite(targetSeq) || targetSeq <= 0) return true;
+  const snap = isPlainObject(map) ? map[buildPrSnapshotKey(scopeKey)] : null;
+  if (!isPlainObject(snap)) return true;
+  return Number(snap.latestSeq || 0) <= targetSeq;
+}
+
+export function beginPrSnapshotQuery(db, scopeKey, nowMs = Date.now()) {
+  if (!db) return 0;
+  const key = buildPrSnapshotKey(scopeKey);
+  return runImmediateKvTx(db, ({ getKv, setKv }) => {
+    const prev = getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
+    const map = isPlainObject(prev) ? { ...prev } : {};
+    const cur = isPlainObject(map[key]) ? map[key] : {};
+    const nextSeq = Number(cur.nextSeq || 0) + 1;
+    map[key] = {
+      __resetWatermark: true,
+      __prSnapshot: true,
+      scopeKey: cleanStr(scopeKey),
+      nextSeq,
+      latestSeq: Number(cur.latestSeq || 0),
+      updatedAtMs: Number(nowMs || Date.now()),
+    };
+    setKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, trimRoundsMap(map), nowMs);
+    return nextSeq;
+  });
+}
+
+export function commitPrSnapshotIfCurrent(db, scopeKey, seq, nowMs = Date.now()) {
+  const targetSeq = Number(seq || 0);
+  if (!db || !Number.isFinite(targetSeq) || targetSeq <= 0) return true;
+  const key = buildPrSnapshotKey(scopeKey);
+  return runImmediateKvTx(db, ({ getKv, setKv }) => {
+    const prev = getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
+    const map = isPlainObject(prev) ? { ...prev } : {};
+    const cur = isPlainObject(map[key]) ? map[key] : {};
+    if (targetSeq < Number(cur.latestSeq || 0)) return false;
+    map[key] = {
+      __resetWatermark: true,
+      __prSnapshot: true,
+      scopeKey: cleanStr(scopeKey),
+      nextSeq: Math.max(Number(cur.nextSeq || 0), targetSeq),
+      latestSeq: targetSeq,
+      updatedAtMs: Number(nowMs || Date.now()),
+    };
+    setKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, trimRoundsMap(map), nowMs);
+    return true;
+  });
+}
+
+export function isPrSnapshotCurrent(db, scopeKey, seq) {
+  const targetSeq = Number(seq || 0);
+  if (!db || typeof db.getKv !== 'function' || !Number.isFinite(targetSeq) || targetSeq <= 0) return true;
+  return isPrSnapshotCurrentInMap(db.getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {}), scopeKey, targetSeq);
+}
+
 export function collectChallengerEventUids(events = []) {
   const out = [];
   for (const ev of Array.isArray(events) ? events : []) {
@@ -347,77 +432,6 @@ export function recordSpecialistSessionOwnership(
   });
 }
 
-export function getSpecialistSessionMarker(db, sessionId) {
-  const cleanId = normalizeConversationId(sessionId);
-  if (!db || !cleanId || typeof db.getKv !== 'function') return null;
-  const raw = db.getKv(EPHEMERAL_SPECIALIST_SESSIONS_KV, {});
-  const marker = isPlainObject(raw) ? raw[cleanId] : null;
-  return isPlainObject(marker) ? marker : null;
-}
-
-function findRoundEntryBySessionId(db, sessionId) {
-  const cleanId = normalizeConversationId(sessionId);
-  if (!db || !cleanId || typeof db.getKv !== 'function') return null;
-  const raw = db.getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
-  if (!isPlainObject(raw)) return null;
-  for (const entry of Object.values(raw)) {
-    if (!isPlainObject(entry) || entry.__resetWatermark) continue;
-    if (normalizeConversationId(entry.sessionId || '') === cleanId) {
-      return entry;
-    }
-  }
-  return null;
-}
-
-export function isDeleteForbiddenForSession(db, cfg, entry) {
-  const sessionId = normalizeConversationId(
-    typeof entry === 'string' ? entry : entry?.conversationId || entry?.sessionId || ''
-  );
-  const subId = cleanStr(typeof entry === 'object' && entry ? entry.subscriptionId : '');
-
-  if (subId && Array.isArray(cfg?.subscriptions)) {
-    const sub = cfg.subscriptions.find((s) => s && s.id === subId) || null;
-    if (isEphemeralSpecialist(sub)) return true;
-  }
-  if (sessionId && getSpecialistSessionMarker(db, sessionId)) return true;
-  if (sessionId && findRoundEntryBySessionId(db, sessionId)) return true;
-  return false;
-}
-
-export function resolveSpecialistCleanupPolicy(db, cfg, entry) {
-  const sessionId = normalizeConversationId(
-    typeof entry === 'string' ? entry : entry?.conversationId || entry?.sessionId || ''
-  );
-  const subId = cleanStr(typeof entry === 'object' && entry ? entry.subscriptionId : '');
-
-  if (subId && Array.isArray(cfg?.subscriptions)) {
-    const sub = cfg.subscriptions.find((s) => s && s.id === subId) || null;
-    if (isEphemeralSpecialist(sub)) return projectSpecialistConfig(sub.specialist).cleanupPolicy;
-  }
-  const marker = sessionId ? getSpecialistSessionMarker(db, sessionId) : null;
-  if (marker) {
-    return cleanStr(marker.cleanupPolicy).toLowerCase() === 'keep' ? 'keep' : 'archive';
-  }
-  if (sessionId && findRoundEntryBySessionId(db, sessionId)) return 'archive';
-  return '';
-}
-
-export function collectActiveSpecialistSessionIds(db, _cfg, nowMs = Date.now()) {
-  if (!db || typeof db.getKv !== 'function') return [];
-  const raw = db.getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
-  if (!isPlainObject(raw)) return [];
-  const active = new Set();
-  for (const entry of Object.values(raw)) {
-    if (!isPlainObject(entry) || entry.__resetWatermark) continue;
-    if (entry.status !== 'in_flight') continue;
-    const deadlineMs = Number(entry.deadlineMs || 0);
-    if (!Number.isFinite(deadlineMs) || deadlineMs <= nowMs) continue;
-    const sid = normalizeConversationId(entry.sessionId || '');
-    if (sid) active.add(sid);
-  }
-  return Array.from(active);
-}
-
 export function syncSpecialistIssueReset(
   db,
   {
@@ -427,6 +441,7 @@ export function syncSpecialistIssueReset(
     isHumanGate = false,
     hasTriggerLabel = false,
     specRev = '',
+    itemUpdatedAtMs = 0,
     existingEvents = [],
     nowMs = Date.now(),
   }
@@ -436,12 +451,24 @@ export function syncSpecialistIssueReset(
   const cleanSub = cleanStr(subscriptionId);
   const num = Number(issueNumber);
   const cleanSpecRev = cleanStr(specRev);
+  const incomingRevNum = parseSpecRev(cleanSpecRev).currentRevNum;
+  const incomingUpdatedAt = Number(itemUpdatedAtMs || 0);
   const wmKey = buildResetWatermarkKey(cleanScope, num, cleanSub);
   const eventUids = collectChallengerEventUids(existingEvents);
 
   return runImmediateKvTx(db, ({ getKv, setKv }) => {
     const prev = getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
     const map = isPlainObject(prev) ? { ...prev } : {};
+    const wm = isPlainObject(map[wmKey]) && map[wmKey].__resetWatermark ? map[wmKey] : null;
+    if (wm) {
+      const wmRevNum = parseSpecRev(wm.specRev).currentRevNum;
+      if (wmRevNum > incomingRevNum) {
+        return { reset: false, stale: true, reason: '', clearedSessions: [], clearedEntries: [] };
+      }
+      if (incomingUpdatedAt > 0 && Number(wm.itemUpdatedAtMs || 0) > incomingUpdatedAt) {
+        return { reset: false, stale: true, reason: '', clearedSessions: [], clearedEntries: [] };
+      }
+    }
     const matchingKeys = [];
     for (const [k, v] of Object.entries(map)) {
       if (!isPlainObject(v) || v.__resetWatermark) continue;
@@ -456,6 +483,9 @@ export function syncSpecialistIssueReset(
     if (matchingKeys.length === 0) {
       return { reset: false, reason: '', clearedSessions: [], clearedEntries: [] };
     }
+    if (matchingKeys.some((k) => parseSpecRev(map[k]?.specRev).currentRevNum > incomingRevNum)) {
+      return { reset: false, stale: true, reason: '', clearedSessions: [], clearedEntries: [] };
+    }
 
     const exitedHumanGate =
       !isHumanGate && matchingKeys.some((k) => Boolean(map[k]?.inHumanGate));
@@ -466,7 +496,7 @@ export function syncSpecialistIssueReset(
     if (exitedHumanGate || specRevChanged) {
       const clearedSessions = [];
       const clearedEntries = [];
-      const priorExcluded = Array.isArray(map[wmKey]?.excludedEventUids) ? map[wmKey].excludedEventUids : [];
+      const priorExcluded = Array.isArray(wm?.excludedEventUids) ? wm.excludedEventUids : [];
       const mergedUids = new Set([...priorExcluded, ...eventUids]);
       for (const k of matchingKeys) {
         const entry = map[k];
@@ -490,6 +520,7 @@ export function syncSpecialistIssueReset(
         issueNumber: num,
         subscriptionId: cleanSub,
         specRev: cleanSpecRev,
+        itemUpdatedAtMs: incomingUpdatedAt,
         resetAtMs: nowMs,
         updatedAtMs: nowMs,
         excludedEventUids: Array.from(mergedUids).slice(-200),
@@ -521,23 +552,90 @@ export function syncSpecialistIssueReset(
   });
 }
 
-export function listRoundsForIssueSub(db, scopeKey, issueNumber, subscriptionId) {
-  if (!db || typeof db.getKv !== 'function') return [];
-  const raw = db.getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
-  if (!isPlainObject(raw)) return [];
+export function expireTimedOutRoundsForIssueSub(
+  db,
+  { scopeKey, issueNumber, subscriptionId, nowMs = Date.now() }
+) {
+  if (!db) return [];
   const cleanScope = cleanStr(scopeKey);
   const cleanSub = cleanStr(subscriptionId);
   const num = Number(issueNumber);
-  return Object.entries(raw)
-    .filter(([, v]) => {
-      if (!isPlainObject(v) || v.__resetWatermark) return false;
-      return (
-        cleanStr(v.scopeKey) === cleanScope &&
-        Number(v.issueNumber) === num &&
-        cleanStr(v.subscriptionId) === cleanSub
-      );
-    })
-    .map(([key, value]) => ({ key, ...value }));
+  return runImmediateKvTx(db, ({ getKv, setKv }) => {
+    const prev = getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
+    const map = isPlainObject(prev) ? { ...prev } : {};
+    const expired = [];
+    let changed = false;
+    for (const [k, v] of Object.entries(map)) {
+      if (!isPlainObject(v) || v.__resetWatermark) continue;
+      if (
+        cleanStr(v.scopeKey) !== cleanScope ||
+        Number(v.issueNumber) !== num ||
+        cleanStr(v.subscriptionId) !== cleanSub
+      ) {
+        continue;
+      }
+      if (v.status === 'in_flight' && Number(v.deadlineMs || 0) <= nowMs) {
+        map[k] = { ...v, status: 'timed_out', updatedAtMs: nowMs };
+        changed = true;
+        expired.push({
+          key: k,
+          round: Number(v.round || 0),
+          headSha: cleanStr(v.headSha).toLowerCase(),
+          sessionId: normalizeConversationId(v.sessionId || ''),
+        });
+      }
+    }
+    if (changed) setKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, trimRoundsMap(map), nowMs);
+    return expired;
+  });
+}
+
+export function supersedeStaleInFlightRounds(
+  db,
+  {
+    scopeKey,
+    issueNumber,
+    subscriptionId,
+    keepRoundKey = '',
+    expectedPrSnapshotSeq = 0,
+    expectedNowMs = 0,
+    nowMs = Date.now(),
+  }
+) {
+  if (!db) return { stale: false, superseded: [] };
+  const cleanScope = cleanStr(scopeKey);
+  const cleanSub = cleanStr(subscriptionId);
+  const num = Number(issueNumber);
+  const seqLimit = Number(expectedPrSnapshotSeq || 0);
+  const tsLimit = Number(expectedNowMs || 0);
+  return runImmediateKvTx(db, ({ getKv, setKv }) => {
+    const prev = getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
+    const map = isPlainObject(prev) ? { ...prev } : {};
+    if (seqLimit > 0 && !isPrSnapshotCurrentInMap(map, cleanScope, seqLimit)) {
+      return { stale: true, superseded: [] };
+    }
+    const superseded = [];
+    let changed = false;
+    for (const [k, v] of Object.entries(map)) {
+      if (!isPlainObject(v) || v.__resetWatermark) continue;
+      if (
+        cleanStr(v.scopeKey) !== cleanScope ||
+        Number(v.issueNumber) !== num ||
+        cleanStr(v.subscriptionId) !== cleanSub
+      ) {
+        continue;
+      }
+      if (v.status !== 'in_flight') continue;
+      if (keepRoundKey && k === keepRoundKey) continue;
+      if (seqLimit > 0 && Number(v.querySeq || 0) > seqLimit) continue;
+      if (tsLimit > 0 && Number(v.createdAtMs || 0) > tsLimit) continue;
+      map[k] = { ...v, status: 'superseded', updatedAtMs: nowMs };
+      changed = true;
+      superseded.push({ key: k, ...v });
+    }
+    if (changed) setKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, trimRoundsMap(map), nowMs);
+    return { stale: false, superseded };
+  });
 }
 
 export function claimSpecialistRoundSlot(
@@ -549,6 +647,8 @@ export function claimSpecialistRoundSlot(
     headSha,
     maxRounds = DEFAULT_SPECIALIST_MAX_ROUNDS,
     specRev = '',
+    itemUpdatedAtMs = 0,
+    expectedPrSnapshotSeq = 0,
     existingEvents = [],
     deadlineMs,
     nowMs = Date.now(),
@@ -558,6 +658,10 @@ export function claimSpecialistRoundSlot(
   const cleanScope = cleanStr(scopeKey);
   const cleanSub = cleanStr(subscriptionId);
   const cleanSha = cleanStr(headSha).toLowerCase();
+  const cleanSpecRev = cleanStr(specRev);
+  const incomingRevNum = parseSpecRev(cleanSpecRev).currentRevNum;
+  const incomingUpdatedAt = Number(itemUpdatedAtMs || 0);
+  const seqLimit = Number(expectedPrSnapshotSeq || 0);
   const num = Number(issueNumber);
   const wmKey = buildResetWatermarkKey(cleanScope, num, cleanSub);
   const currentEventUids = collectChallengerEventUids(existingEvents);
@@ -565,6 +669,9 @@ export function claimSpecialistRoundSlot(
   return runImmediateKvTx(db, ({ getKv, setKv }) => {
     const prev = getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
     const map = isPlainObject(prev) ? { ...prev } : {};
+    if (seqLimit > 0 && !isPrSnapshotCurrentInMap(map, cleanScope, seqLimit)) {
+      return { claimed: false, stale: true, roundKey, entry: null };
+    }
     if (isPlainObject(map[roundKey]) && !map[roundKey].__resetWatermark) {
       return { claimed: false, roundKey, entry: map[roundKey] };
     }
@@ -572,6 +679,12 @@ export function claimSpecialistRoundSlot(
     const priorExcluded = new Set(currentEventUids);
     const wm = isPlainObject(map[wmKey]) && map[wmKey].__resetWatermark ? map[wmKey] : null;
     if (wm) {
+      if (wm.specRev !== undefined && cleanStr(wm.specRev) !== cleanSpecRev) {
+        return { claimed: false, stale: true, roundKey, entry: null };
+      }
+      if (incomingUpdatedAt > 0 && Number(wm.itemUpdatedAtMs || 0) > incomingUpdatedAt) {
+        return { claimed: false, stale: true, roundKey, entry: null };
+      }
       for (const uid of Array.isArray(wm.excludedEventUids) ? wm.excludedEventUids : []) {
         priorExcluded.add(uid);
       }
@@ -581,10 +694,17 @@ export function claimSpecialistRoundSlot(
       if (
         cleanStr(v.scopeKey) === cleanScope &&
         Number(v.issueNumber) === num &&
-        cleanStr(v.subscriptionId) === cleanSub &&
-        (v.status === 'completed' || v.status === 'in_flight' || v.status === 'circuit_break_pending')
+        cleanStr(v.subscriptionId) === cleanSub
       ) {
-        maxPrevRound = Math.max(maxPrevRound, Number(v.round || 0));
+        if (seqLimit > 0 && Number(v.querySeq || 0) > seqLimit) {
+          return { claimed: false, stale: true, roundKey, entry: null };
+        }
+        if (parseSpecRev(v.specRev).currentRevNum > incomingRevNum) {
+          return { claimed: false, stale: true, roundKey, entry: null };
+        }
+        if (v.status === 'completed' || v.status === 'in_flight' || v.status === 'circuit_break_pending') {
+          maxPrevRound = Math.max(maxPrevRound, Number(v.round || 0));
+        }
       }
     }
     const nextRound = maxPrevRound + 1;
@@ -599,11 +719,14 @@ export function claimSpecialistRoundSlot(
       sessionId: '',
       round: nextRound,
       maxRounds: Number(maxRounds || DEFAULT_SPECIALIST_MAX_ROUNDS),
-      specRev: cleanStr(specRev),
+      specRev: cleanSpecRev,
+      querySeq: seqLimit,
       inHumanGate: false,
       circuitBroken: false,
       labelsTransitioned: false,
+      humanGateLabelAdded: false,
       commentPosted: false,
+      commentPostAttempted: false,
       sessionCleaned: false,
       escalationToken: '',
       minCreatedAtMs,

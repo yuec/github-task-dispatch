@@ -340,3 +340,96 @@ export function projectEphemeralSpecialists(
     ephemeralReceipts,
   };
 }
+
+export function getSpecialistSessionMarker(db, sessionId) {
+  const cleanId = normalizeConversationId(sessionId);
+  if (!db || !cleanId || typeof db.getKv !== 'function') return null;
+  const raw = db.getKv(EPHEMERAL_SPECIALIST_SESSIONS_KV, {});
+  const marker = isPlainObject(raw) ? raw[cleanId] : null;
+  return isPlainObject(marker) ? marker : null;
+}
+
+function findRoundEntryBySessionId(db, sessionId) {
+  const cleanId = normalizeConversationId(sessionId);
+  if (!db || !cleanId || typeof db.getKv !== 'function') return null;
+  const raw = db.getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
+  if (!isPlainObject(raw)) return null;
+  for (const entry of Object.values(raw)) {
+    if (!isPlainObject(entry) || entry.__resetWatermark) continue;
+    if (normalizeConversationId(entry.sessionId || '') === cleanId) return entry;
+  }
+  return null;
+}
+
+export function isDeleteForbiddenForSession(db, cfg, entry) {
+  const sessionId = normalizeConversationId(
+    typeof entry === 'string' ? entry : entry?.conversationId || entry?.sessionId || ''
+  );
+  const subId = cleanStr(typeof entry === 'object' && entry ? entry.subscriptionId : '');
+  if (subId && Array.isArray(cfg?.subscriptions)) {
+    const sub = cfg.subscriptions.find((s) => s && s.id === subId) || null;
+    if (isEphemeralSpecialist(sub)) return true;
+  }
+  if (sessionId && getSpecialistSessionMarker(db, sessionId)) return true;
+  if (sessionId && findRoundEntryBySessionId(db, sessionId)) return true;
+  return false;
+}
+
+export function resolveSpecialistCleanupPolicy(db, cfg, entry) {
+  const sessionId = normalizeConversationId(
+    typeof entry === 'string' ? entry : entry?.conversationId || entry?.sessionId || ''
+  );
+  const subId = cleanStr(typeof entry === 'object' && entry ? entry.subscriptionId : '');
+  if (subId && Array.isArray(cfg?.subscriptions)) {
+    const sub = cfg.subscriptions.find((s) => s && s.id === subId) || null;
+    if (isEphemeralSpecialist(sub)) return projectSpecialistConfig(sub.specialist).cleanupPolicy;
+  }
+  const marker = sessionId ? getSpecialistSessionMarker(db, sessionId) : null;
+  if (marker) return cleanStr(marker.cleanupPolicy).toLowerCase() === 'keep' ? 'keep' : 'archive';
+  if (sessionId && findRoundEntryBySessionId(db, sessionId)) return 'archive';
+  return '';
+}
+
+export function collectActiveSpecialistSessionIds(db, _cfg, nowMs = Date.now()) {
+  if (!db || typeof db.getKv !== 'function') return [];
+  const raw = db.getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
+  if (!isPlainObject(raw)) return [];
+  const active = new Set();
+  for (const entry of Object.values(raw)) {
+    if (!isPlainObject(entry) || entry.__resetWatermark) continue;
+    if (entry.status !== 'in_flight') continue;
+    const deadlineMs = Number(entry.deadlineMs || 0);
+    if (!Number.isFinite(deadlineMs) || deadlineMs <= nowMs) continue;
+    const sid = normalizeConversationId(entry.sessionId || '');
+    if (sid) active.add(sid);
+  }
+  return Array.from(active);
+}
+
+export function listRoundsForIssueSub(db, scopeKey, issueNumber, subscriptionId) {
+  if (!db || typeof db.getKv !== 'function') return [];
+  const raw = db.getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
+  if (!isPlainObject(raw)) return [];
+  const cleanScope = cleanStr(scopeKey);
+  const cleanSub = cleanStr(subscriptionId);
+  const num = Number(issueNumber);
+  return Object.entries(raw)
+    .filter(([, v]) => {
+      if (!isPlainObject(v) || v.__resetWatermark) return false;
+      return (
+        cleanStr(v.scopeKey) === cleanScope &&
+        Number(v.issueNumber) === num &&
+        cleanStr(v.subscriptionId) === cleanSub
+      );
+    })
+    .map(([key, value]) => ({ key, ...value }));
+}
+
+export function hasActiveBlockingRound(db, { scopeKey, issueNumber, subscriptionId, nowMs = Date.now() }) {
+  return listRoundsForIssueSub(db, scopeKey, issueNumber, subscriptionId).some(
+    (r) =>
+      (r.status === 'in_flight' && Number(r.deadlineMs || 0) > nowMs) ||
+      r.status === 'circuit_break_pending' ||
+      Boolean(r.circuitBroken)
+  );
+}

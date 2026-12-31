@@ -9,9 +9,12 @@ import {
   buildChallengerPrompt,
   classifyCreateSessionError,
   cleanupFinishedSpecialistSession,
+  emitCleanupFailureReceipts,
   emitSpecialistReceipt,
+  expireAndEmitTimedOut,
   fetchOpenPrsCached,
   handleChallengerCircuitBreak,
+  handlePrGateSkip,
   reconcileStaleInFlightRounds,
   resolveScopedGhOpts,
   resolveSpecialistAdapter,
@@ -19,10 +22,14 @@ import {
 
 export { buildChallengerPrompt };
 import {
+  beginPrSnapshotQuery,
   buildSpecialistRoundKey,
   canAdmitSpecialistSessionOwnership,
   claimSpecialistRoundSlot,
   collectKnownSpecialistSessionIds,
+  commitPrSnapshotIfCurrent,
+  hasActiveBlockingRound,
+  isPrSnapshotCurrent,
   listRoundsForIssueSub,
   recordSpecialistSessionOwnership,
   sanitizeSpecialistText,
@@ -114,84 +121,37 @@ export function parseChallengerMarkerFromEvents(
   return matched;
 }
 
-export function shouldDeferCandidateBySpecialist(cand, specialistGateResult) {
-  if (!cand || !specialistGateResult?.deferredIssues) return false;
+export function shouldDeferCandidateBySpecialist(
+  cand,
+  specialistGateResult,
+  { db = null, specialistSubs = null, nowMs = Date.now() } = {}
+) {
+  if (!cand) return false;
   if (cand.item?.kind === 'pr') return false;
   const sub = cand.subscription;
   if (!sub || cleanStr(sub.role).toLowerCase() === 'control') return false;
-  const deferredStages = specialistGateResult.deferredIssues.get(Number(cand.item?.number));
-  if (!deferredStages || deferredStages.size === 0) return false;
-  if (cleanStr(sub.role).toLowerCase() === 'judge') return true;
+  const issueNum = Number(cand.item?.number);
+  const role = cleanStr(sub.role).toLowerCase();
   const allLabels = Array.isArray(sub.rules?.allLabels) ? sub.rules.allLabels : [];
   const anyLabels = Array.isArray(sub.rules?.anyLabels) ? sub.rules.anyLabels : [];
-  return [...allLabels, ...anyLabels].some((lbl) => deferredStages.has(lbl));
-}
-
-function hasActiveBlockingRound(db, { scopeKey, issueNumber, subscriptionId, nowMs }) {
-  const rounds = listRoundsForIssueSub(db, scopeKey, issueNumber, subscriptionId);
-  return rounds.some(
-    (r) =>
-      (r.status === 'in_flight' && Number(r.deadlineMs || 0) > nowMs) ||
-      r.status === 'circuit_break_pending' ||
-      Boolean(r.circuitBroken)
-  );
-}
-
-function emitCleanupFailureReceipts(db, ctx, cleanups = [], nowMs = Date.now()) {
-  const failed = (Array.isArray(cleanups) ? cleanups : []).filter((c) => c?.cleanupStatus === 'archive_failed');
-  if (failed.length === 0) return false;
-  const knownSecrets = Array.from(
-    new Set([...failed.map((c) => c.sessionId), ...collectKnownSpecialistSessionIds(db)].filter(Boolean))
-  );
-  for (const c of failed) {
-    emitSpecialistReceipt(
-      db,
-      ctx,
-      {
-        round: Number(c.round || 0),
-        headSha: cleanStr(c.headSha),
-        cleanupStatus: 'archive_failed',
-        status: 'archive_failed',
-        errorCode: 'archive_failed',
-        summary: sanitizeSpecialistText(
-          `Failed to archive retired Challenger session: ${c.error || 'archive_failed'}`,
-          { knownSecretValues: knownSecrets }
-        ),
-      },
-      { nowMs, knownSecretValues: knownSecrets }
-    );
+  const subLabels = [...allLabels, ...anyLabels];
+  const deferredStages = specialistGateResult?.deferredIssues?.get(issueNum);
+  if (deferredStages && deferredStages.size > 0) {
+    if (role === 'judge') return true;
+    if (subLabels.some((lbl) => deferredStages.has(lbl))) return true;
   }
-  return true;
-}
-
-async function handlePrGateSkip(db, adapter, ctx, { keepRoundKey = '', cleanupPolicy, env, execFn, fetchFn, nowMs, statusCode, summary }) {
-  const staleCleanups = await reconcileStaleInFlightRounds(db, adapter, {
-    scopeKey: ctx.scopeKey,
-    issueNumber: ctx.issueNumber,
-    subscriptionId: ctx.sub.id,
-    keepRoundKey,
-    cleanupPolicy,
-    env,
-    execFn,
-    fetchFn,
-    nowMs,
-  });
-  const hasArchFail = emitCleanupFailureReceipts(db, ctx, staleCleanups, nowMs);
-  const staleCleanupStatus = hasArchFail ? 'archive_failed' : staleCleanups[0]?.cleanupStatus || '';
-  emitSpecialistReceipt(
-    db,
-    ctx,
-    {
-      round: staleCleanups[0]?.round || 0,
-      headSha: staleCleanups[0]?.headSha || '',
-      cleanupStatus: staleCleanupStatus,
-      status: statusCode,
-      errorCode: statusCode,
-      summary: summary || statusCode,
-    },
-    { nowMs, dedupeConsecutiveSkip: staleCleanups.length === 0 }
-  );
-  return { issueNumber: ctx.issueNumber, status: statusCode, deferredJudge: false };
+  if (db && Array.isArray(specialistSubs) && specialistSubs.length > 0) {
+    const scopeKey = cleanStr(cand.item?.scope_key || cand.item?.scopeKey || sub.scopeKey);
+    for (const sp of specialistSubs) {
+      if (!sp || sp.enabled === false || !isEphemeralSpecialist(sp)) continue;
+      const triggerStage = projectSpecialistConfig(sp.specialist).triggerStage || 'stage:judge';
+      if (role !== 'judge' && !subLabels.includes(triggerStage)) continue;
+      if (hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sp.id, nowMs })) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export async function evaluateEphemeralSpecialistsForRepo(
@@ -236,9 +196,19 @@ export async function evaluateEphemeralSpecialistsForRepo(
     }
     set.add(triggerStage);
   };
+  const pushOutcome = (issueNum, subId, triggerStage, status, extra = {}) => {
+    const defer =
+      extra.deferredJudge !== undefined
+        ? Boolean(extra.deferredJudge)
+        : hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: subId, nowMs });
+    if (defer) addDeferred(issueNum, triggerStage);
+    results.push({ issueNumber: issueNum, ...extra, status, deferredJudge: defer });
+  };
 
   let cachedOpenPrsRes = null;
   let openPrsError = '';
+  let prSnapshotSeq = 0;
+  let prSnapshotValid = true;
 
   for (const sub of specialistSubs) {
     if (!sub || sub.enabled === false || !isEphemeralSpecialist(sub)) continue;
@@ -272,6 +242,7 @@ export async function evaluateEphemeralSpecialistsForRepo(
         isHumanGate,
         hasTriggerLabel,
         specRev,
+        itemUpdatedAtMs: Number(item.updated_at_ms || 0),
         existingEvents: events,
         nowMs,
       });
@@ -353,7 +324,12 @@ export async function evaluateEphemeralSpecialistsForRepo(
         emitCleanupFailureReceipts(db, ctx, staleCleanups, nowMs);
         continue;
       }
-      if (!dispatchEnabled) continue;
+      if (!dispatchEnabled) {
+        if (hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs })) {
+          addDeferred(issueNum, triggerStage);
+        }
+        continue;
+      }
 
       if (preRounds.some((r) => Boolean(r.circuitBroken))) {
         addDeferred(issueNum, triggerStage);
@@ -361,30 +337,42 @@ export async function evaluateEphemeralSpecialistsForRepo(
       }
 
       if (!scopedGh.ok) {
+        expireAndEmitTimedOut(db, ctx, nowMs);
         emitSpecialistReceipt(
           db,
           ctx,
           { round: 0, status: 'github_account_auth_failed', errorCode: 'github_account_auth_failed', summary: scopedGh.authError },
           { nowMs, dedupeConsecutiveSkip: true }
         );
-        results.push({ issueNumber: issueNum, status: 'github_account_auth_failed', deferredJudge: false });
+        pushOutcome(issueNum, sub.id, triggerStage, 'github_account_auth_failed');
         continue;
       }
 
       if (cachedOpenPrsRes === null && !openPrsError) {
+        prSnapshotSeq = beginPrSnapshotQuery(db, scopeKey, nowMs);
         try {
           cachedOpenPrsRes = await fetchOpenPrsCached(repo, ghOpts);
+          prSnapshotValid = commitPrSnapshotIfCurrent(db, scopeKey, prSnapshotSeq, nowMs);
         } catch (err) {
           openPrsError = cleanStr(err?.message || err || 'pr list failed');
+          prSnapshotValid = isPrSnapshotCurrent(db, scopeKey, prSnapshotSeq);
           console.warn(`[ephemeral-specialist] failed to list open PRs for ${repo}:`, openPrsError);
         }
+      } else {
+        prSnapshotValid = isPrSnapshotCurrent(db, scopeKey, prSnapshotSeq);
+      }
+
+      if (!prSnapshotValid || !isPrSnapshotCurrent(db, scopeKey, prSnapshotSeq)) {
+        pushOutcome(issueNum, sub.id, triggerStage, 'stale_pr_snapshot');
+        continue;
       }
 
       if (openPrsError || cachedOpenPrsRes?.truncated) {
+        expireAndEmitTimedOut(db, ctx, nowMs);
         const code = openPrsError ? 'pr_list_failed' : 'pr_list_truncated';
         const msg = openPrsError || `Open PR list for ${repo} exceeded pagination ceiling`;
         emitSpecialistReceipt(db, ctx, { round: 0, status: code, errorCode: code, summary: msg }, { nowMs, dedupeConsecutiveSkip: true });
-        results.push({ issueNumber: issueNum, status: code, deferredJudge: false });
+        pushOutcome(issueNum, sub.id, triggerStage, code);
         continue;
       }
 
@@ -394,24 +382,38 @@ export async function evaluateEphemeralSpecialistsForRepo(
           prMatch.code === 'PR_AMBIGUOUS' || prMatch.code === 'PR_MULTI_ISSUE_LINKED'
             ? 'ambiguous_linked_prs'
             : 'no_linked_pr';
-        results.push(await handlePrGateSkip(db, adapter, ctx, { cleanupPolicy, env, execFn, fetchFn, nowMs, statusCode, summary: prMatch.error || statusCode }));
+        const skipRes = await handlePrGateSkip(db, adapter, ctx, {
+          expectedPrSnapshotSeq: prSnapshotSeq,
+          expectedNowMs: nowMs,
+          cleanupPolicy,
+          env,
+          execFn,
+          fetchFn,
+          nowMs,
+          statusCode,
+          summary: prMatch.error || statusCode,
+        });
+        if (skipRes.deferredJudge) addDeferred(issueNum, triggerStage);
+        results.push(skipRes);
         continue;
       }
 
       const pr = prMatch.pr;
       const headSha = cleanStr(pr.headRefOid || pr.head?.sha).toLowerCase();
       if (!SHA_40_RE.test(headSha)) {
-        results.push(
-          await handlePrGateSkip(db, adapter, ctx, {
-            cleanupPolicy,
-            env,
-            execFn,
-            fetchFn,
-            nowMs,
-            statusCode: 'missing_head_sha',
-            summary: `PR #${pr.number} missing valid 40-char headRefOid`,
-          })
-        );
+        const skipRes = await handlePrGateSkip(db, adapter, ctx, {
+          expectedPrSnapshotSeq: prSnapshotSeq,
+          expectedNowMs: nowMs,
+          cleanupPolicy,
+          env,
+          execFn,
+          fetchFn,
+          nowMs,
+          statusCode: 'missing_head_sha',
+          summary: `PR #${pr.number} missing valid 40-char headRefOid`,
+        });
+        if (skipRes.deferredJudge) addDeferred(issueNum, triggerStage);
+        results.push(skipRes);
         continue;
       }
 
@@ -421,6 +423,8 @@ export async function evaluateEphemeralSpecialistsForRepo(
         issueNumber: issueNum,
         subscriptionId: sub.id,
         keepRoundKey: roundKey,
+        expectedPrSnapshotSeq: prSnapshotSeq,
+        expectedNowMs: nowMs,
         cleanupPolicy,
         env,
         execFn,
@@ -428,6 +432,11 @@ export async function evaluateEphemeralSpecialistsForRepo(
         nowMs,
       });
       emitCleanupFailureReceipts(db, ctx, staleCleanups, nowMs);
+
+      if (!isPrSnapshotCurrent(db, scopeKey, prSnapshotSeq)) {
+        pushOutcome(issueNum, sub.id, triggerStage, 'stale_pr_snapshot');
+        continue;
+      }
 
       const currentEntry = listRoundsForIssueSub(db, scopeKey, issueNum, sub.id).find((r) => r.key === roundKey) || null;
       if (currentEntry) {
@@ -517,11 +526,7 @@ export async function evaluateEphemeralSpecialistsForRepo(
                 { nowMs, knownSecretValues: knownSecrets }
               );
             }
-            const defer = compTr.transitioned
-              ? false
-              : hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
-            if (defer) addDeferred(issueNum, triggerStage);
-            results.push({ issueNumber: issueNum, status: compTr.transitioned ? 'completed' : 'stale_superseded', deferredJudge: defer });
+            pushOutcome(issueNum, sub.id, triggerStage, compTr.transitioned ? 'completed' : 'stale_superseded');
             continue;
           }
 
@@ -540,20 +545,15 @@ export async function evaluateEphemeralSpecialistsForRepo(
                 { nowMs, knownSecretValues: knownSecrets }
               );
             }
-            const defer = toTr.transitioned
-              ? false
-              : hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
-            if (defer) addDeferred(issueNum, triggerStage);
-            results.push({ issueNumber: issueNum, status: toTr.transitioned ? 'timed_out' : 'stale_superseded', deferredJudge: defer });
+            pushOutcome(issueNum, sub.id, triggerStage, toTr.transitioned ? 'timed_out' : 'stale_superseded');
             continue;
           }
 
-          addDeferred(issueNum, triggerStage);
-          results.push({ issueNumber: issueNum, status: 'in_flight', deferredJudge: true });
+          pushOutcome(issueNum, sub.id, triggerStage, 'in_flight', { deferredJudge: true });
           continue;
         }
 
-        results.push({ issueNumber: issueNum, status: currentEntry.status, deferredJudge: false });
+        pushOutcome(issueNum, sub.id, triggerStage, currentEntry.status);
         continue;
       }
 
@@ -564,11 +564,17 @@ export async function evaluateEphemeralSpecialistsForRepo(
         headSha,
         maxRounds,
         specRev,
+        itemUpdatedAtMs: Number(item.updated_at_ms || 0),
+        expectedPrSnapshotSeq: prSnapshotSeq,
         existingEvents: events,
         deadlineMs: nowMs + specTimeoutMs,
         nowMs,
       });
       if (!claim.claimed) {
+        if (claim.stale) {
+          pushOutcome(issueNum, sub.id, triggerStage, 'stale_pr_snapshot');
+          continue;
+        }
         if (claim.capacityExhausted) {
           emitSpecialistReceipt(
             db,
@@ -582,9 +588,7 @@ export async function evaluateEphemeralSpecialistsForRepo(
             },
             { nowMs, dedupeConsecutiveSkip: true }
           );
-          const defer = hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
-          if (defer) addDeferred(issueNum, triggerStage);
-          results.push({ issueNumber: issueNum, status: 'failed', deferredJudge: defer });
+          pushOutcome(issueNum, sub.id, triggerStage, 'failed');
           continue;
         }
         if (claim.entry?.status === 'in_flight' || claim.entry?.status === 'circuit_break_pending') {
@@ -619,9 +623,7 @@ export async function evaluateEphemeralSpecialistsForRepo(
           },
           { nowMs, dedupeConsecutiveSkip: true }
         );
-        const defer = hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
-        if (defer) addDeferred(issueNum, triggerStage);
-        results.push({ issueNumber: issueNum, status: 'failed', deferredJudge: defer });
+        pushOutcome(issueNum, sub.id, triggerStage, 'failed');
         continue;
       }
 
@@ -643,9 +645,7 @@ export async function evaluateEphemeralSpecialistsForRepo(
             { nowMs }
           );
         }
-        const defer = hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
-        if (defer) addDeferred(issueNum, triggerStage);
-        results.push({ issueNumber: issueNum, status: 'failed', deferredJudge: defer });
+        pushOutcome(issueNum, sub.id, triggerStage, 'failed');
         continue;
       }
 
@@ -712,9 +712,7 @@ export async function evaluateEphemeralSpecialistsForRepo(
             { nowMs, knownSecretValues: secretList }
           );
         }
-        const defer = hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
-        if (defer) addDeferred(issueNum, triggerStage);
-        results.push({ issueNumber: issueNum, status: 'failed', deferredJudge: defer });
+        pushOutcome(issueNum, sub.id, triggerStage, 'failed');
         continue;
       }
 
@@ -744,9 +742,7 @@ export async function evaluateEphemeralSpecialistsForRepo(
           },
           { nowMs, knownSecretValues: [sessionId] }
         );
-        const defer = hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
-        if (defer) addDeferred(issueNum, triggerStage);
-        results.push({ issueNumber: issueNum, status: 'failed', deferredJudge: defer });
+        pushOutcome(issueNum, sub.id, triggerStage, 'failed');
         continue;
       }
       const attachTr = transitionSpecialistRoundEntry(
@@ -770,14 +766,11 @@ export async function evaluateEphemeralSpecialistsForRepo(
           },
           { nowMs, knownSecretValues: [sessionId] }
         );
-        const defer = hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs });
-        if (defer) addDeferred(issueNum, triggerStage);
-        results.push({ issueNumber: issueNum, status: 'stale_superseded', deferredJudge: defer });
+        pushOutcome(issueNum, sub.id, triggerStage, 'stale_superseded');
         continue;
       }
 
-      addDeferred(issueNum, triggerStage);
-      results.push({ issueNumber: issueNum, status: 'in_flight', deferredJudge: true });
+      pushOutcome(issueNum, sub.id, triggerStage, 'in_flight', { deferredJudge: true });
     }
   }
 

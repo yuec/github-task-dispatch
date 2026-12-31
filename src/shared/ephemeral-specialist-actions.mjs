@@ -3,9 +3,11 @@ import { normalizeConversationId } from './config.mjs';
 import {
   appendSpecialistReceipt,
   collectKnownSpecialistSessionIds,
-  listRoundsForIssueSub,
+  expireTimedOutRoundsForIssueSub,
+  hasActiveBlockingRound,
   recordSpecialistSessionOwnership,
   sanitizeSpecialistText,
+  supersedeStaleInFlightRounds,
   transitionSpecialistRoundEntry,
 } from './ephemeral-specialist-state.mjs';
 import { extractItemSignals, normalizeLabels } from './factory-protocol.mjs';
@@ -16,8 +18,10 @@ import {
   getHostAdapter,
   resolveActiveHostAdapter,
 } from './hosts/index.mjs';
+import { stripMarkdownForMarkers } from './merge-queue-gates.mjs';
 
 const ESCALATION_LEASE_MS = 2 * 60_000;
+const CIRCUIT_BREAK_MARKER_RE = /<!--\s*factory:challenger-circuit-break\b([\s\S]*?)-->/g;
 
 function cleanStr(value) {
   return typeof value === 'string'
@@ -51,37 +55,80 @@ async function probeRemoteIssueLabels(repo, number, ghOpts) {
   return { known: false, labels: new Set() };
 }
 
-function buildCircuitBreakMarker(issueNumber, round, headSha) {
+function buildCircuitBreakMarker(issueNumber, round, headSha, claimId = '') {
   return `<!-- factory:challenger-circuit-break ${JSON.stringify({
     issue: Number(issueNumber),
     round: Number(round),
     commit: cleanStr(headSha).toLowerCase(),
+    ...(cleanStr(claimId) ? { claimId: cleanStr(claimId) } : {}),
   })} -->`;
 }
 
-async function probeRemoteCircuitBreakCommentExists(repo, number, { round, maxRounds, headSha }, ghOpts) {
-  const marker = buildCircuitBreakMarker(number, round, headSha);
-  const shortSha = cleanStr(headSha).slice(0, 7);
-  const legacyPrefix = `【Challenger 熔断转交人工】#${number} 在第 ${round}/${maxRounds} 轮`;
+async function probeRemoteCircuitBreakComment(
+  repo,
+  number,
+  { round, headSha, claimId = '', minCreatedAtMs = 0 },
+  ghOpts
+) {
+  const targetIssue = Number(number);
+  const targetRound = Number(round);
+  const targetSha = cleanStr(headSha).toLowerCase();
+  const targetClaimId = cleanStr(claimId);
+  const minMs = Number(minCreatedAtMs || 0);
+  const maxPages = 10;
   try {
-    for (let page = 1; page <= 10; page += 1) {
+    let completedAllPages = false;
+    for (let page = 1; page <= maxPages; page += 1) {
       const { stdout } = await runGh(
         ['api', `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`],
         ghOpts
       );
       const parsed = JSON.parse(String(stdout || '[]'));
-      if (!Array.isArray(parsed) || parsed.length === 0) break;
-      for (const c of parsed) {
-        const body = String(c?.body || '');
-        if (body.includes(marker)) return true;
-        if (body.includes(legacyPrefix) && (!shortSha || body.includes(shortSha))) return true;
+      if (!Array.isArray(parsed)) {
+        return { state: 'unknown', error: 'Unexpected comments API response' };
       }
-      if (parsed.length < 100) break;
+      for (const c of parsed) {
+        const rawBody = String(c?.body || '');
+        if (!rawBody.includes('factory:challenger-circuit-break')) continue;
+        const cleaned = stripMarkdownForMarkers(rawBody);
+        CIRCUIT_BREAK_MARKER_RE.lastIndex = 0;
+        let m;
+        while ((m = CIRCUIT_BREAK_MARKER_RE.exec(cleaned)) !== null) {
+          let payload;
+          try {
+            payload = JSON.parse(String(m[1] || '').trim());
+          } catch {
+            continue;
+          }
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) continue;
+          if (Number(payload.issue) !== targetIssue) continue;
+          if (Number(payload.round) !== targetRound) continue;
+          if (cleanStr(payload.commit).toLowerCase() !== targetSha) continue;
+          const markerClaimId = cleanStr(payload.claimId);
+          if (markerClaimId) {
+            if (targetClaimId && markerClaimId === targetClaimId) return { state: 'exists' };
+            continue;
+          }
+          if (minMs > 0) {
+            const commentMs = Date.parse(String(c?.created_at || c?.created_at_iso || ''));
+            if (!Number.isFinite(commentMs) || commentMs < minMs) continue;
+          }
+          return { state: 'exists' };
+        }
+      }
+      if (parsed.length < 100) {
+        completedAllPages = true;
+        break;
+      }
     }
+    return completedAllPages
+      ? { state: 'absent' }
+      : { state: 'unknown', error: 'Comment pagination truncated before completion' };
   } catch (err) {
-    console.warn(`[ephemeral-specialist] remote circuit-break comment probe skipped for ${repo}#${number}:`, err?.message || err);
+    const msg = cleanStr(err?.message || err || 'comment probe failed');
+    console.warn(`[ephemeral-specialist] remote circuit-break comment probe skipped for ${repo}#${number}:`, msg);
+    return { state: 'unknown', error: msg };
   }
-  return false;
 }
 
 export function buildChallengerPrompt({
@@ -264,36 +311,149 @@ export function emitSpecialistReceipt(db, ctx, fields, opts = {}) {
 export async function reconcileStaleInFlightRounds(
   db,
   adapter,
-  { scopeKey, issueNumber, subscriptionId, keepRoundKey = '', cleanupPolicy = 'archive', env, execFn, fetchFn, nowMs }
+  {
+    scopeKey,
+    issueNumber,
+    subscriptionId,
+    keepRoundKey = '',
+    expectedPrSnapshotSeq = 0,
+    expectedNowMs = 0,
+    cleanupPolicy = 'archive',
+    env,
+    execFn,
+    fetchFn,
+    nowMs,
+  }
 ) {
-  const rounds = listRoundsForIssueSub(db, scopeKey, issueNumber, subscriptionId);
+  const { superseded } = supersedeStaleInFlightRounds(db, {
+    scopeKey,
+    issueNumber,
+    subscriptionId,
+    keepRoundKey,
+    expectedPrSnapshotSeq,
+    expectedNowMs,
+    nowMs,
+  });
   const cleanups = [];
-  for (const r of rounds) {
-    if (r.status !== 'in_flight') continue;
-    if (keepRoundKey && r.key === keepRoundKey) continue;
-    const tr = transitionSpecialistRoundEntry(
+  for (const r of superseded) {
+    if (!r.sessionId) continue;
+    recordSpecialistSessionOwnership(
       db,
-      r.key,
-      { expectedClaimId: r.claimId, expectedRound: r.round, expectedStatus: 'in_flight', patchOrFn: { status: 'superseded' } },
+      { sessionId: r.sessionId, subscriptionId, cleanupPolicy, scopeKey, number: issueNumber },
       nowMs
     );
-    if (tr.transitioned && r.sessionId) {
-      recordSpecialistSessionOwnership(
-        db,
-        { sessionId: r.sessionId, subscriptionId, cleanupPolicy, scopeKey, number: issueNumber },
-        nowMs
-      );
-      const res = await cleanupFinishedSpecialistSession(adapter, { sessionId: r.sessionId, cleanupPolicy, env, execFn, fetchFn });
-      cleanups.push({
-        sessionId: r.sessionId,
-        round: Number(r.round || 0),
-        headSha: cleanStr(r.headSha).toLowerCase(),
-        cleanupStatus: res.cleanupStatus,
-        error: res.error || '',
-      });
-    }
+    const res = await cleanupFinishedSpecialistSession(adapter, { sessionId: r.sessionId, cleanupPolicy, env, execFn, fetchFn });
+    cleanups.push({
+      sessionId: r.sessionId,
+      round: Number(r.round || 0),
+      headSha: cleanStr(r.headSha).toLowerCase(),
+      cleanupStatus: res.cleanupStatus,
+      error: res.error || '',
+    });
   }
   return cleanups;
+}
+
+export function expireAndEmitTimedOut(db, ctx, nowMs) {
+  const expired = expireTimedOutRoundsForIssueSub(db, {
+    scopeKey: ctx.scopeKey,
+    issueNumber: ctx.issueNumber,
+    subscriptionId: ctx.sub.id,
+    nowMs,
+  });
+  if (expired.length === 0) return;
+  const knownSecrets = Array.from(
+    new Set([...expired.map((e) => e.sessionId), ...collectKnownSpecialistSessionIds(db)].filter(Boolean))
+  );
+  for (const e of expired) {
+    emitSpecialistReceipt(
+      db,
+      ctx,
+      { round: e.round, headSha: e.headSha, status: 'timed_out', errorCode: 'timed_out', summary: 'Challenger review timed out; failing open to Judge.' },
+      { nowMs, knownSecretValues: knownSecrets }
+    );
+  }
+}
+
+export function emitCleanupFailureReceipts(db, ctx, cleanups = [], nowMs = Date.now()) {
+  const failed = (Array.isArray(cleanups) ? cleanups : []).filter((c) => c?.cleanupStatus === 'archive_failed');
+  if (failed.length === 0) return false;
+  const knownSecrets = Array.from(
+    new Set([...failed.map((c) => c.sessionId), ...collectKnownSpecialistSessionIds(db)].filter(Boolean))
+  );
+  for (const c of failed) {
+    emitSpecialistReceipt(
+      db,
+      ctx,
+      {
+        round: Number(c.round || 0),
+        headSha: cleanStr(c.headSha),
+        cleanupStatus: 'archive_failed',
+        status: 'archive_failed',
+        errorCode: 'archive_failed',
+        summary: sanitizeSpecialistText(
+          `Failed to archive retired Challenger session: ${c.error || 'archive_failed'}`,
+          { knownSecretValues: knownSecrets }
+        ),
+      },
+      { nowMs, knownSecretValues: knownSecrets }
+    );
+  }
+  return true;
+}
+
+export async function handlePrGateSkip(
+  db,
+  adapter,
+  ctx,
+  {
+    keepRoundKey = '',
+    expectedPrSnapshotSeq = 0,
+    expectedNowMs = 0,
+    cleanupPolicy,
+    env,
+    execFn,
+    fetchFn,
+    nowMs,
+    statusCode,
+    summary,
+  }
+) {
+  const staleCleanups = await reconcileStaleInFlightRounds(db, adapter, {
+    scopeKey: ctx.scopeKey,
+    issueNumber: ctx.issueNumber,
+    subscriptionId: ctx.sub.id,
+    keepRoundKey,
+    expectedPrSnapshotSeq,
+    expectedNowMs,
+    cleanupPolicy,
+    env,
+    execFn,
+    fetchFn,
+    nowMs,
+  });
+  const hasArchFail = emitCleanupFailureReceipts(db, ctx, staleCleanups, nowMs);
+  const staleCleanupStatus = hasArchFail ? 'archive_failed' : staleCleanups[0]?.cleanupStatus || '';
+  emitSpecialistReceipt(
+    db,
+    ctx,
+    {
+      round: staleCleanups[0]?.round || 0,
+      headSha: staleCleanups[0]?.headSha || '',
+      cleanupStatus: staleCleanupStatus,
+      status: statusCode,
+      errorCode: statusCode,
+      summary: summary || statusCode,
+    },
+    { nowMs, dedupeConsecutiveSkip: staleCleanups.length === 0 }
+  );
+  const defer = hasActiveBlockingRound(db, {
+    scopeKey: ctx.scopeKey,
+    issueNumber: ctx.issueNumber,
+    subscriptionId: ctx.sub.id,
+    nowMs,
+  });
+  return { issueNumber: ctx.issueNumber, status: statusCode, deferredJudge: defer };
 }
 
 export async function handleChallengerCircuitBreak({
@@ -356,7 +516,9 @@ export async function handleChallengerCircuitBreak({
             circuitBroken: true,
             inHumanGate: false,
             labelsTransitioned: false,
+            humanGateLabelAdded: false,
             commentPosted: false,
+            commentPostAttempted: false,
             sessionCleaned: false,
             escalationToken,
             escalationClaimedAtMs: nowMs,
@@ -423,7 +585,7 @@ export async function handleChallengerCircuitBreak({
   }
 
   if (!working.labelsTransitioned) {
-    let addLabels = ['stage:human-gate'];
+    let addLabels = working.humanGateLabelAdded ? [] : ['stage:human-gate'];
     let removeLabels = ['stage:judge'];
     if (isRetry) {
       const probe = await probeRemoteIssueLabels(repo, item.number, ghOpts);
@@ -437,15 +599,78 @@ export async function handleChallengerCircuitBreak({
         removeLabels = probe.labels.has('stage:judge') ? ['stage:judge'] : [];
       }
     }
-    if (addLabels.length > 0 || removeLabels.length > 0) {
+    const failLabelStep = (err, fallbackMsg) => {
+      console.warn(`[ephemeral-specialist] ${fallbackMsg} on ${repo}#${item.number}:`, err?.message || err);
+      const releaseTr = commitIfValid({ escalationToken: '', escalationLeaseExpiresAtMs: 0 });
+      if (!releaseTr.transitioned) {
+        return { status: 'stale_superseded', stale: true };
+      }
+      emitSpecialistReceipt(
+        db,
+        ctx,
+        {
+          verdict: 'challenge',
+          round: working.round,
+          headSha: working.headSha,
+          cleanupStatus,
+          status: 'circuit_break_failed',
+          errorCode: 'human_gate_label_failed',
+          summary: sanitizeSpecialistText(err?.message || fallbackMsg, { knownSecretValues: knownSecrets }),
+        },
+        { nowMs, knownSecretValues: knownSecrets, dedupeConsecutiveSkip: true }
+      );
+      return { status: 'circuit_break_failed', deferredJudge: true, stale: false };
+    };
+    if (addLabels.length > 0) {
       try {
-        await updateGithubItemLabels(repo, item.number, {
-          addLabels,
-          removeLabels,
-          ...ghOpts,
-        });
+        await updateGithubItemLabels(repo, item.number, { addLabels, removeLabels: [], ...ghOpts });
       } catch (err) {
-        console.warn(`[ephemeral-specialist] failed to label stage:human-gate on ${repo}#${item.number}:`, err?.message || err);
+        return failLabelStep(err, 'Failed to add stage:human-gate label');
+      }
+      const trAdded = commitIfValid({ humanGateLabelAdded: true });
+      if (!trAdded.transitioned) {
+        return { status: 'stale_superseded', stale: true };
+      }
+      working = trAdded.entry;
+    }
+    if (removeLabels.length > 0) {
+      try {
+        await updateGithubItemLabels(repo, item.number, { addLabels: [], removeLabels, ...ghOpts });
+      } catch (err) {
+        return failLabelStep(err, 'Failed to remove stage:judge label');
+      }
+    }
+
+    const trLabels = commitIfValid({ humanGateLabelAdded: true, labelsTransitioned: true, inHumanGate: true });
+    if (!trLabels.transitioned) {
+      return { status: 'stale_superseded', stale: true };
+    }
+    working = trLabels.entry;
+    markItemHumanGateLocally(db, item, signals, { allRepoItems, itemsByNumber, signalsByNumber, nowMs });
+  }
+
+  if (!working.commentPosted) {
+    let alreadyCommented = false;
+    if (isRetry || working.commentPostAttempted) {
+      const probe = await probeRemoteCircuitBreakComment(
+        repo,
+        item.number,
+        {
+          round: working.round,
+          headSha: working.headSha,
+          claimId: working.claimId,
+          minCreatedAtMs: Number(working.minCreatedAtMs || 0),
+        },
+        ghOpts
+      );
+      const stillValid = commitIfValid({});
+      if (!stillValid.transitioned) {
+        return { status: 'stale_superseded', stale: true };
+      }
+      working = stillValid.entry;
+      if (probe.state === 'exists') {
+        alreadyCommented = true;
+      } else if (probe.state === 'unknown') {
         const releaseTr = commitIfValid({ escalationToken: '', escalationLeaseExpiresAtMs: 0 });
         if (!releaseTr.transitioned) {
           return { status: 'stale_superseded', stale: true };
@@ -459,10 +684,11 @@ export async function handleChallengerCircuitBreak({
             headSha: working.headSha,
             cleanupStatus,
             status: 'circuit_break_failed',
-            errorCode: 'human_gate_label_failed',
-            summary: sanitizeSpecialistText(err?.message || 'Failed to add stage:human-gate label', {
-              knownSecretValues: knownSecrets,
-            }),
+            errorCode: 'circuit_break_comment_failed',
+            summary: sanitizeSpecialistText(
+              probe.error || 'Unable to verify remote circuit-break comment; keeping pending verification',
+              { knownSecretValues: knownSecrets }
+            ),
           },
           { nowMs, knownSecretValues: knownSecrets, dedupeConsecutiveSkip: true }
         );
@@ -470,32 +696,13 @@ export async function handleChallengerCircuitBreak({
       }
     }
 
-    const trLabels = commitIfValid({ labelsTransitioned: true, inHumanGate: true });
-    if (!trLabels.transitioned) {
-      return { status: 'stale_superseded', stale: true };
-    }
-    working = trLabels.entry;
-    markItemHumanGateLocally(db, item, signals, { allRepoItems, itemsByNumber, signalsByNumber, nowMs });
-  }
-
-  if (!working.commentPosted) {
-    let alreadyCommented = false;
-    if (isRetry) {
-      alreadyCommented = await probeRemoteCircuitBreakCommentExists(
-        repo,
-        item.number,
-        { round: working.round, maxRounds, headSha: working.headSha },
-        ghOpts
-      );
-      const stillValid = commitIfValid({});
-      if (!stillValid.transitioned) {
+    if (!alreadyCommented) {
+      const prepTr = commitIfValid({ commentPostAttempted: true });
+      if (!prepTr.transitioned) {
         return { status: 'stale_superseded', stale: true };
       }
-      working = stillValid.entry;
-    }
-
-    if (!alreadyCommented) {
-      const cbMarker = buildCircuitBreakMarker(item.number, working.round, working.headSha);
+      working = prepTr.entry;
+      const cbMarker = buildCircuitBreakMarker(item.number, working.round, working.headSha, working.claimId);
       const rawBody = [
         cbMarker,
         `【Challenger 熔断转交人工】#${item.number} 在第 ${working.round}/${maxRounds} 轮仍存在未收敛质疑（commit \`${working.headSha.slice(0, 7)}\`），已停止自动重审并转入 \`stage:human-gate\`。`,

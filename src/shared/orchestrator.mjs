@@ -2110,7 +2110,7 @@ export async function evaluateAndDispatchRepo(
   const readyCandidates = [];
 
   for (const cand of candidates) {
-    if (shouldDeferCandidateBySpecialist(cand, specialistGateResult)) {
+    if (shouldDeferCandidateBySpecialist(cand, specialistGateResult, { db, specialistSubs, nowMs })) {
       continue;
     }
     const candRole = String(cand.subscription?.role || '').trim().toLowerCase();
@@ -2180,6 +2180,9 @@ export async function evaluateAndDispatchRepo(
       continue;
     }
 
+    if (shouldDeferCandidateBySpecialist(cand, specialistGateResult, { db, specialistSubs, nowMs })) {
+      continue;
+    }
     const freshItem = db.getRepoItem(scopeKey, cand.item.number) || cand.item;
     const freshSignals = signalsByNumber.get(cand.item.number) || cand.signals;
     if (!matchesAssigneeRule(freshItem, cand.subscription.rules)) {

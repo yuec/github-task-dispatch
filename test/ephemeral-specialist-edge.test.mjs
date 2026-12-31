@@ -388,3 +388,323 @@ test('edge: sanitization strips sessionIds and tokens from failed createSession,
   });
   assertSanitized(controlState.ephemeralReceipts, [RAW_CHALLENGER_CONV, RAW_TOKEN_SENTINEL, leakedCreateId]);
 });
+
+test('edge round3-1: late PR query returning old HEAD cannot supersede newer HEAD, and pass archive race + pr_list_failed keep active round deferred', async (t) => {
+  const stateMod = await loadStateModule();
+  const t0 = 1_700_850_000_000;
+
+  // 1a. Old PR query (HEAD_SHA_1) hangs, HEAD moves to HEAD_SHA_2 & Tick B spawns, then Tick A releases HEAD_SHA_1
+  {
+    const { db } = makeDbEnv(t, 'gtd-ephem-stalepr-');
+    const cfg = makeCfg();
+    const spy = makeSpyAdapter();
+    let releaseTickA;
+    const tickAGate = new Promise((resolve) => {
+      releaseTickA = resolve;
+    });
+    let pullQueryCount = 0;
+    const baseExec = makeGhExec({ openPrs: [{ number: 201, state: 'OPEN', body: 'Closes #101', headRefOid: HEAD_SHA_1 }] });
+    const execFn = async (bin, args = []) => {
+      if (args[0] === 'api' && args.join(' ').includes('/pulls?')) {
+        pullQueryCount += 1;
+        if (pullQueryCount === 1) {
+          await tickAGate;
+          return {
+            stdout: JSON.stringify([{ number: 201, state: 'open', body: 'Closes #101', head: { sha: HEAD_SHA_1 } }]),
+            stderr: '',
+          };
+        }
+        return {
+          stdout: JSON.stringify([{ number: 201, state: 'open', body: 'Closes #101', head: { sha: HEAD_SHA_2 } }]),
+          stderr: '',
+        };
+      }
+      return baseExec(bin, args);
+    };
+    seedIssue(db, { number: 101, labels: ['stage:judge'], stage: 'stage:judge', updatedAtMs: t0 });
+
+    const tickAPromise = evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0, execFn, hostAdapter: spy.adapter });
+    await new Promise((r) => setTimeout(r, 20));
+    const tickB = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 2_000, execFn, hostAdapter: spy.adapter });
+    assert.equal(spy.createCalls.length, 1);
+    assert.equal(tickB.dispatched.some((d) => d.subscriptionId === 'sub:acme__alpha:judge'), false);
+
+    releaseTickA();
+    const tickA = await tickAPromise;
+    assert.equal(spy.createCalls.length, 1, 'late old PR query must NOT spawn HEAD_SHA_1');
+    assert.equal(spy.archiveCalls.length, 0, 'late old PR query must NOT archive active HEAD_SHA_2');
+    assert.equal(tickA.dispatched.some((d) => d.subscriptionId === 'sub:acme__alpha:judge'), false);
+    assert.deepEqual(stateMod.collectActiveSpecialistSessionIds(db, cfg, t0 + 3_000), [RAW_CHALLENGER_CONV]);
+
+    const tickC = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 4_000, execFn, hostAdapter: spy.adapter });
+    assert.equal(tickC.dispatched.some((d) => d.subscriptionId === 'sub:acme__alpha:judge'), false);
+    assert.equal(readRoundEntries(db).find((r) => r.headSha === HEAD_SHA_2)?.status, 'in_flight');
+  }
+
+  // 1b. r1 pass archiveSession hangs while same-SHA Spec-Rev upgrades to r2 and spawns -> old tick must still defer Judge
+  {
+    const { db } = makeDbEnv(t, 'gtd-ephem-passarch-');
+    const cfg = makeCfg();
+    let releaseArchive;
+    const archiveGate = new Promise((resolve) => {
+      releaseArchive = resolve;
+    });
+    const spy = makeSpyAdapter({
+      archiveSessionImpl: async (opts) => {
+        if (opts.sessionId === RAW_CHALLENGER_CONV) await archiveGate;
+        return { ok: true, status: 'archived' };
+      },
+    });
+    const execFn = makeGhExec({ openPrs: [{ number: 202, state: 'OPEN', body: 'Closes #102', headRefOid: HEAD_SHA_1 }] });
+    seedIssue(db, { number: 102, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r1', updatedAtMs: t0 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0, execFn, hostAdapter: spy.adapter });
+    seedComment(db, {
+      issueNumber: 102,
+      eventUid: 'comment:r1-pass-race',
+      body: makeChallengerMarker({ verdict: 'pass', issue: 102, commit: HEAD_SHA_1, round: 1, maxRounds: 2 }),
+      createdAtMs: t0 + 1_000,
+    });
+
+    const r1PassPromise = evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 2_000, execFn, hostAdapter: spy.adapter });
+    await new Promise((r) => setTimeout(r, 20));
+    seedIssue(db, { number: 102, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r2', updatedAtMs: t0 + 4_000 });
+    const r2Tick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 5_000, execFn, hostAdapter: spy.adapter });
+    assert.equal(r2Tick.dispatched.some((d) => d.subscriptionId === 'sub:acme__alpha:judge'), false);
+
+    releaseArchive();
+    const r1PassTick = await r1PassPromise;
+    assert.equal(r1PassTick.dispatched.some((d) => d.subscriptionId === 'sub:acme__alpha:judge'), false, 'old tick must defer Judge when r2 is in_flight');
+    assert.equal(readRoundEntries(db).some((r) => r.specRev === 'r2' && r.status === 'in_flight'), true);
+  }
+
+  // 1c. pr_list_failed while in_flight keeps Judge deferred until deadlineMs, then expires cleanly without ghost activeGuest
+  {
+    const { db } = makeDbEnv(t, 'gtd-ephem-prfail-');
+    const cfg = makeCfg();
+    const spy = makeSpyAdapter();
+    let failPulls = false;
+    const baseExec = makeGhExec({ openPrs: [{ number: 203, state: 'OPEN', body: 'Closes #103', headRefOid: HEAD_SHA_1 }] });
+    const execFn = async (bin, args = []) => {
+      if (failPulls && args[0] === 'api' && args.join(' ').includes('/pulls?')) {
+        throw new Error('503 GitHub pulls API unavailable');
+      }
+      return baseExec(bin, args);
+    };
+    seedIssue(db, { number: 103, labels: ['stage:judge'], stage: 'stage:judge', updatedAtMs: t0 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0, execFn, hostAdapter: spy.adapter });
+    const deadline = Number(readRoundEntries(db)[0].deadlineMs);
+
+    failPulls = true;
+    const tickFail = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 5_000, execFn, hostAdapter: spy.adapter });
+    assert.equal(tickFail.dispatched.some((d) => d.subscriptionId === 'sub:acme__alpha:judge'), false);
+    assert.equal(stateMod.collectActiveSpecialistSessionIds(db, cfg, t0 + 5_000).length, 1);
+    assert.equal(readReceipts(db).some((r) => r.errorCode === 'pr_list_failed'), true);
+
+    const tickExpired = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: deadline + 1_000, execFn, hostAdapter: spy.adapter });
+    assert.equal(tickExpired.dispatched.some((d) => d.subscriptionId === 'sub:acme__alpha:judge'), true);
+    assert.equal(stateMod.collectActiveSpecialistSessionIds(db, cfg, deadline + 1_000).length, 0);
+    assert.equal(readRoundEntries(db)[0].status, 'timed_out');
+  }
+});
+
+test('edge round3-2: Spec-Rev bump between label POST and DELETE aborts DELETE stage:judge on newer active round', async (t) => {
+  const { db } = makeDbEnv(t, 'gtd-ephem-labelrace-');
+  const cfg = makeCfg({ challengerOpts: { maxRounds: 1 } });
+  const t0 = 1_700_860_000_000;
+  const labelCalls = [];
+  const commentCalls = [];
+  let releasePost;
+  const postGate = new Promise((resolve) => {
+    releasePost = resolve;
+  });
+  let postCount = 0;
+  const spy = makeSpyAdapter();
+  const execFn = makeGhExec({
+    openPrs: [{ number: 201, state: 'OPEN', body: 'Closes #101', headRefOid: HEAD_SHA_1 }],
+    labelCalls,
+    commentCalls,
+    onLabelPost: async () => {
+      postCount += 1;
+      if (postCount === 1) await postGate;
+    },
+  });
+  seedIssue(db, { number: 101, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r1', updatedAtMs: t0 });
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0, execFn, hostAdapter: spy.adapter });
+  seedComment(db, {
+    issueNumber: 101,
+    eventUid: 'comment:r1-lbl-race',
+    body: makeChallengerMarker({ verdict: 'challenge', issue: 101, commit: HEAD_SHA_1, round: 1, maxRounds: 1 }),
+    createdAtMs: t0 + 1_000,
+  });
+
+  const cbPromise = evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 2_000, execFn, hostAdapter: spy.adapter });
+  await new Promise((r) => setTimeout(r, 20));
+  seedIssue(db, { number: 101, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r2', updatedAtMs: t0 + 4_000 });
+  const r2Tick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 5_000, execFn, hostAdapter: spy.adapter });
+  assert.equal(spy.createCalls.length, 2);
+  assert.equal(r2Tick.dispatched.some((d) => d.subscriptionId === 'sub:acme__alpha:judge'), false);
+
+  releasePost();
+  const cbTick = await cbPromise;
+  assert.equal(labelCalls.some((c) => c.method === 'DELETE'), false, 'stale r1 circuit break must NOT delete r2 stage:judge');
+  assert.equal(commentCalls.length, 0);
+  assert.equal(readReceipts(db).some((r) => r.status === 'circuit_broken'), false);
+  assert.equal(cbTick.dispatched.some((d) => d.subscriptionId === 'sub:acme__alpha:judge'), false);
+  assert.equal(readRoundEntries(db).some((r) => r.specRev === 'r2' && r.status === 'in_flight'), true);
+});
+
+test('edge round3-3: circuit-break comment retry avoids cross-spec dedupe, quoted-text false positive, and duplicate POST on readback failure', async (t) => {
+  const t0 = 1_700_870_000_000;
+
+  // 3a. Cross-spec deduplication: r1 posted on same HEAD, exit human-gate -> r2 round 1 fails first POST -> retry must still POST r2
+  {
+    const { db } = makeDbEnv(t, 'gtd-ephem-crossspec-');
+    const cfg = makeCfg({ challengerOpts: { maxRounds: 1 } });
+    const issueComments = [];
+    const commentCalls = [];
+    let failNextPost = false;
+    const spy = makeSpyAdapter();
+    const baseExec = makeGhExec({
+      openPrs: [{ number: 201, state: 'OPEN', body: 'Closes #101', headRefOid: HEAD_SHA_1 }],
+      commentCalls,
+      issueComments,
+      onCommentPost: (args) => {
+        if (failNextPost) throw new Error('503 transient post error');
+        const bodyArg = args.find((a) => String(a).startsWith('body=')) || '';
+        issueComments.push({ id: issueComments.length + 1, body: bodyArg.slice(5) });
+      },
+    });
+    seedIssue(db, { number: 101, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r1', updatedAtMs: t0 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0, execFn: baseExec, hostAdapter: spy.adapter });
+    seedComment(db, {
+      issueNumber: 101,
+      eventUid: 'comment:cs-r1',
+      body: makeChallengerMarker({ verdict: 'challenge', issue: 101, commit: HEAD_SHA_1, round: 1, maxRounds: 1, summary: 'r1 flaw' }),
+      createdAtMs: t0 + 1_000,
+    });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 2_000, execFn: baseExec, hostAdapter: spy.adapter });
+    assert.equal(commentCalls.length, 1);
+
+    // Exit human-gate & bump to Spec-Rev: r2 on SAME HEAD_SHA_1
+    seedIssue(db, { number: 101, labels: ['stage:judge'], stage: 'stage:judge', body: 'Spec-Rev: r2', updatedAtMs: t0 + 4_000 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 5_000, execFn: baseExec, hostAdapter: spy.adapter });
+    seedComment(db, {
+      issueNumber: 101,
+      eventUid: 'comment:cs-r2',
+      body: makeChallengerMarker({ verdict: 'challenge', issue: 101, commit: HEAD_SHA_1, round: 1, maxRounds: 1, summary: 'r2 flaw' }),
+      createdAtMs: t0 + 6_000,
+    });
+    failNextPost = true;
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 7_000, execFn: baseExec, hostAdapter: spy.adapter });
+    assert.equal(commentCalls.length, 1);
+    assert.equal(readReceipts(db).filter((r) => r.status === 'circuit_broken').length, 1);
+
+    failNextPost = false;
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 9_000, execFn: baseExec, hostAdapter: spy.adapter });
+    assert.equal(commentCalls.length, 2, 'r2 retry must NOT dedupe against r1 comment');
+    assert.equal(readReceipts(db).filter((r) => r.status === 'circuit_broken').length, 2);
+  }
+
+  // 3b. Quoted legacy prefix + short SHA + fenced marker must NOT be treated as already posted
+  {
+    const { db } = makeDbEnv(t, 'gtd-ephem-quotedcb-');
+    const cfg = makeCfg({ challengerOpts: { maxRounds: 1 } });
+    const commentCalls = [];
+    let failPost = true;
+    const issueComments = [
+      {
+        id: 1,
+        body: [
+          `> 【Challenger 熔断转交人工】#102 在第 1/1 轮仍存在未收敛质疑（commit \`${HEAD_SHA_1.slice(0, 7)}\`）`,
+          `> <!-- factory:challenger-circuit-break ${JSON.stringify({ issue: 102, round: 1, commit: HEAD_SHA_1 })} -->`,
+          '```md',
+          `<!-- factory:challenger-circuit-break ${JSON.stringify({ issue: 102, round: 1, commit: HEAD_SHA_1 })} -->`,
+          '```',
+        ].join('\n'),
+      },
+    ];
+    const spy = makeSpyAdapter();
+    const execFn = makeGhExec({
+      openPrs: [{ number: 202, state: 'OPEN', body: 'Closes #102', headRefOid: HEAD_SHA_1 }],
+      commentCalls,
+      issueComments,
+      onCommentPost: () => {
+        if (failPost) throw new Error('503 comment failed');
+      },
+    });
+    seedIssue(db, { number: 102, labels: ['stage:judge'], stage: 'stage:judge', updatedAtMs: t0 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0, execFn, hostAdapter: spy.adapter });
+    seedComment(db, {
+      issueNumber: 102,
+      eventUid: 'comment:q-r1',
+      body: makeChallengerMarker({ verdict: 'challenge', issue: 102, commit: HEAD_SHA_1, round: 1, maxRounds: 1 }),
+      createdAtMs: t0 + 1_000,
+    });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 2_000, execFn, hostAdapter: spy.adapter });
+    failPost = false;
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 4_000, execFn, hostAdapter: spy.adapter });
+    assert.equal(commentCalls.length, 1, 'quoted/code-fenced markers must not suppress real circuit-break comment');
+    assert.equal(readReceipts(db).some((r) => r.status === 'circuit_broken'), true);
+  }
+
+  // 3c. Landed POST with lost response + failing/truncated GET comments must NOT duplicate-POST
+  {
+    const { db } = makeDbEnv(t, 'gtd-ephem-readback-');
+    const cfg = makeCfg({ challengerOpts: { maxRounds: 1 } });
+    const issueComments = [];
+    const postAttempts = [];
+    let getCommentsMode = 'ok'; // 'ok' | 'fail' | 'truncated'
+    const spy = makeSpyAdapter();
+    const baseExec = makeGhExec({
+      openPrs: [{ number: 203, state: 'OPEN', body: 'Closes #103', headRefOid: HEAD_SHA_1 }],
+      issueComments,
+    });
+    const execFn = async (bin, args = []) => {
+      const joined = args.join(' ');
+      if (args[0] === 'api' && args.includes('POST') && joined.includes('/comments')) {
+        const bodyArg = args.find((a) => String(a).startsWith('body=')) || '';
+        postAttempts.push(bodyArg.slice(5));
+        issueComments.push({ id: issueComments.length + 1, body: bodyArg.slice(5) });
+        throw new Error('socket hang up after server committed comment');
+      }
+      if (args[0] === 'api' && joined.includes('/comments') && !args.includes('POST')) {
+        if (getCommentsMode === 'fail') throw new Error('503 comments GET failed');
+        if (getCommentsMode === 'truncated') {
+          return {
+            stdout: JSON.stringify(Array.from({ length: 100 }, (_, i) => ({ id: i + 1, body: `noise ${i}` }))),
+            stderr: '',
+          };
+        }
+      }
+      return baseExec(bin, args);
+    };
+    seedIssue(db, { number: 103, labels: ['stage:judge'], stage: 'stage:judge', updatedAtMs: t0 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0, execFn, hostAdapter: spy.adapter });
+    seedComment(db, {
+      issueNumber: 103,
+      eventUid: 'comment:rb-r1',
+      body: makeChallengerMarker({ verdict: 'challenge', issue: 103, commit: HEAD_SHA_1, round: 1, maxRounds: 1 }),
+      createdAtMs: t0 + 1_000,
+    });
+
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 2_000, execFn, hostAdapter: spy.adapter });
+    assert.equal(postAttempts.length, 1);
+
+    getCommentsMode = 'fail';
+    const failGetTick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 4_000, execFn, hostAdapter: spy.adapter });
+    assert.equal(postAttempts.length, 1, 'comments GET failure must keep pending without re-POSTing');
+    assert.equal(failGetTick.dispatched.some((d) => d.subscriptionId === 'sub:acme__alpha:judge'), false);
+    assert.equal(readRoundEntries(db)[0].status, 'circuit_break_pending');
+
+    getCommentsMode = 'truncated';
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 6_000, execFn, hostAdapter: spy.adapter });
+    assert.equal(postAttempts.length, 1, 'incomplete comment pagination must keep pending without re-POSTing');
+    assert.equal(readRoundEntries(db)[0].status, 'circuit_break_pending');
+
+    getCommentsMode = 'ok';
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 8_000, execFn, hostAdapter: spy.adapter });
+    assert.equal(postAttempts.length, 1, 'once GET succeeds and finds landed marker, total POSTs must remain 1');
+    assert.equal(readRoundEntries(db)[0].status, 'completed');
+    assert.equal(readReceipts(db).some((r) => r.status === 'circuit_broken'), true);
+  }
+});
