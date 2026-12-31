@@ -48,29 +48,35 @@ export function parseSpecRev(bodyText) {
  */
 export function parseSpecRevStrict(bodyText) {
   const cleaned = stripMarkdownForMarkers(bodyText);
-  const revs = new Set();
+  const distinctTokens = new Set();
   for (const match of cleaned.matchAll(SPEC_REV_READ_GLOBAL_RE)) {
-    const revNum = Number(match[1]);
-    if (Number.isSafeInteger(revNum) && revNum >= 0) {
-      revs.add(revNum);
-    }
+    const normalizedDigits = BigInt(match[1]).toString();
+    distinctTokens.add(normalizedDigits);
   }
-  if (revs.size === 0) {
+  if (distinctTokens.size === 0) {
     return {
       ok: false,
       code: 'SPEC_REV_MISSING',
       error: 'Missing valid Spec-Rev: rN header',
     };
   }
-  if (revs.size > 1) {
-    const list = [...revs].map((n) => `r${n}`).join(', ');
+  if (distinctTokens.size > 1) {
+    const list = [...distinctTokens].map((n) => `r${n}`).join(', ');
     return {
       ok: false,
       code: 'SPEC_REV_CONFLICT',
       error: `Conflicting Spec-Rev headers found: ${list}`,
     };
   }
-  const [revNum] = [...revs];
+  const [onlyToken] = [...distinctTokens];
+  const revNum = Number(onlyToken);
+  if (!Number.isSafeInteger(revNum) || revNum < 0) {
+    return {
+      ok: false,
+      code: 'SPEC_REV_INVALID',
+      error: `Invalid Spec-Rev revision number: r${onlyToken}`,
+    };
+  }
   return {
     ok: true,
     rev: `r${revNum}`,

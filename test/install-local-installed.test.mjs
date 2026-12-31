@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -383,7 +383,7 @@ exit 0
   assert.equal(dshParsed.failed.length, 0);
 });
 
-test('install:installed --json emits valid single-line JSON with ok=false and exit code 1 on failures', (t) => {
+test('install:installed --json emits valid single-line JSON with ok=false and exit code 1 on failures', async (t) => {
   const { tmpHome, env } = createStubEnv(t);
 
   // Case 1: 0 installed hosts
@@ -425,6 +425,91 @@ test('install:installed --json emits valid single-line JSON with ok=false and ex
   assert.equal(overrideLines.length, 1, `Expected single-line JSON stdout on override error, got: ${overrideRes.stdout}`);
   const overrideParsed = JSON.parse(overrideLines[0]);
   assert.equal(overrideParsed.ok, false);
+
+  // Case 4: npm writes 100KB stderr and exits 1 -> piped stdout must flush full single-line JSON (>64KB) without truncation
+  const hugeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-huge-json-home-'));
+  const hugeBin = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-huge-json-bin-'));
+  t.after(() => {
+    fs.rmSync(hugeHome, { recursive: true, force: true });
+    fs.rmSync(hugeBin, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(hugeHome, '.gemini', 'config', 'plugins', 'github-task-dispatch'), { recursive: true });
+  fs.writeFileSync(
+    path.join(hugeBin, 'npm'),
+    `#!${process.execPath}
+process.stderr.write('E'.repeat(100000));
+process.exit(1);
+`,
+    { mode: 0o755 }
+  );
+  const pipedResult = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [INSTALL_SCRIPT, '--host', 'installed', '--json'], {
+      cwd: PROJECT_ROOT,
+      env: { ...env, HOME: hugeHome, PATH: `${hugeBin}${path.delimiter}${process.env.PATH || ''}` },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (c) => { stdout += c; });
+    child.stderr.on('data', (c) => { stderr += c; });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+  });
+  assert.equal(pipedResult.code, 1);
+  assert.equal(pipedResult.stdout.endsWith('\n'), true, 'Piped JSON stdout must terminate with newline');
+  assert.ok(Buffer.byteLength(pipedResult.stdout, 'utf8') > 65536, 'Must flush full >64KB JSON without truncation');
+  const pipedParsed = JSON.parse(pipedResult.stdout.trim());
+  assert.equal(pipedParsed.ok, false);
+  assert.equal(pipedParsed.failed.length, 1);
+
+  // Case 5: matched deepseek-harness where dsh executes and exits 1 -> --json fails & reports failed; text mode keeps compatibility
+  const dshFailHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-dsh-fail-home-'));
+  const dshFailBin = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-dsh-fail-bin-'));
+  t.after(() => {
+    fs.rmSync(dshFailHome, { recursive: true, force: true });
+    fs.rmSync(dshFailBin, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(dshFailHome, '.github-task-dispatch', 'installs', 'deepseek-harness'), { recursive: true });
+  const failingDsh = path.join(dshFailBin, 'dsh-fail.sh');
+  fs.writeFileSync(failingDsh, '#!/bin/sh\necho "dsh failed" >&2\nexit 1\n', { mode: 0o755 });
+  const dshFailJson = runInstallSpawn(INSTALL_SCRIPT, ['--host', 'installed', '--json'], {
+    ...env,
+    HOME: dshFailHome,
+    GITHUB_TASK_DISPATCH_DSH_BIN: failingDsh,
+  });
+  assert.equal(dshFailJson.status, 1);
+  const dshFailParsed = JSON.parse(dshFailJson.stdout.trim());
+  assert.equal(dshFailParsed.ok, false);
+  assert.equal(dshFailParsed.synced.length, 0);
+  assert.equal(dshFailParsed.failed.length, 1);
+  assert.equal(dshFailParsed.failed[0].hostId, 'deepseek-harness');
+  const dshFailText = runInstallSpawn(INSTALL_SCRIPT, ['--host', 'installed'], {
+    ...env,
+    HOME: dshFailHome,
+    GITHUB_TASK_DISPATCH_DSH_BIN: failingDsh,
+  });
+  assert.equal(dshFailText.status, 0);
+  assert.match(dshFailText.stdout, /Synced \(1\):/);
+
+  // Case 6: single-host --json for antigravity and codex includes real smoke metrics
+  for (const hostId of ['antigravity', 'codex']) {
+    const singleHome = fs.mkdtempSync(path.join(os.tmpdir(), `gtd-single-${hostId}-`));
+    t.after(() => fs.rmSync(singleHome, { recursive: true, force: true }));
+    const singleRes = runInstallSpawn(INSTALL_SCRIPT, ['--host', hostId, '--json'], {
+      ...env,
+      HOME: singleHome,
+    });
+    assert.equal(singleRes.status, 0, `Single-host --json failed for ${hostId}: ${singleRes.stdout} ${singleRes.stderr}`);
+    const singleParsed = JSON.parse(singleRes.stdout.trim());
+    assert.equal(singleParsed.ok, true);
+    assert.equal(singleParsed.synced.length, 1);
+    assert.equal(singleParsed.synced[0].hostId, hostId);
+    assert.ok(Number.isInteger(singleParsed.synced[0].appHtmlSize) && singleParsed.synced[0].appHtmlSize > 0);
+    assert.equal(singleParsed.synced[0].toolCount, 5);
+    assert.equal(singleParsed.synced[0].maxToolNameLength, 18);
+  }
 });
 
 test('three-host convergence docs and AGENTS.md §4 exclude OpenCode and document new capabilities', () => {

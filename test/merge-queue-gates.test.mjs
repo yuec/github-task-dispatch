@@ -84,6 +84,14 @@ test('spec-rev.mjs exports 4-key parseSpecRev re-exported by spec-sync.mjs, and 
   assert.equal(conflict.code, 'SPEC_REV_CONFLICT');
   assert.ok(conflict.error);
 
+  const unsafeConflict = parseSpecRevStrict('Spec-Rev: r1\n\nSpec-Rev: r9007199254740992');
+  assert.equal(unsafeConflict.ok, false);
+  assert.equal(unsafeConflict.code, 'SPEC_REV_CONFLICT');
+
+  const unsafeSingle = parseSpecRevStrict('Spec-Rev: r9007199254740992');
+  assert.equal(unsafeSingle.ok, false);
+  assert.equal(unsafeSingle.code, 'SPEC_REV_INVALID');
+
   // Markdown-ignored fake Spec-Rev lines alongside real header must not conflict
   const ignoredVariants = [
     'Spec-Rev: r1\n\n> Spec-Rev: r2',
@@ -217,14 +225,27 @@ test('evaluateCiChecks fails closed on empty/truncated/failing/in-progress/all-s
     makeCheckRun('advisory', { conclusion: 'NEUTRAL' }),
   ])).ok, true);
 
-  // Rerun ordering: latest run for same check name wins
-  assert.equal(evaluateCiChecks(makeRollup([
-    makeCheckRun('ci-test', { conclusion: 'FAILURE', startedAt: '2026-12-31T01:00:00Z', completedAt: '2026-12-31T01:01:00Z' }),
-    makeCheckRun('ci-test', { conclusion: 'SUCCESS', startedAt: '2026-12-31T02:00:00Z', completedAt: '2026-12-31T02:02:00Z' }),
-  ])).ok, true);
+  // Rerun ordering: latest run for same check name wins in both array orders
+  const olderFail = makeCheckRun('ci-test', { conclusion: 'FAILURE', startedAt: '2026-12-31T01:00:00Z', completedAt: '2026-12-31T01:01:00Z' });
+  const newerPass = makeCheckRun('ci-test', { conclusion: 'SUCCESS', startedAt: '2026-12-31T02:00:00Z', completedAt: '2026-12-31T02:02:00Z' });
+  assert.equal(evaluateCiChecks(makeRollup([olderFail, newerPass])).ok, true);
+  assert.equal(evaluateCiChecks(makeRollup([newerPass, olderFail])).ok, true);
   assert.equal(evaluateCiChecks(makeRollup([
     makeCheckRun('ci-test', { conclusion: 'SUCCESS', startedAt: '2026-12-31T01:00:00Z', completedAt: '2026-12-31T01:01:00Z' }),
     makeCheckRun('ci-test', { conclusion: 'FAILURE', startedAt: '2026-12-31T02:00:00Z', completedAt: '2026-12-31T02:02:00Z' }),
+  ])).ok, false);
+
+  // Same-name old success must NOT mask newer QUEUED (missing times) or FAILURE (missing startedAt) in either order
+  const oldBuildOk = makeCheckRun('build', { conclusion: 'SUCCESS', startedAt: '2026-12-31T01:00:00Z', completedAt: '2026-12-31T01:10:00Z' });
+  const queuedNoTime = makeCheckRun('build', { status: 'QUEUED', conclusion: null, startedAt: null, completedAt: null });
+  const failEndOnly = makeCheckRun('build', { conclusion: 'FAILURE', startedAt: null, completedAt: '2026-12-31T02:00:00Z' });
+  for (const pair of [[oldBuildOk, queuedNoTime], [queuedNoTime, oldBuildOk], [oldBuildOk, failEndOnly], [failEndOnly, oldBuildOk]]) {
+    assert.equal(evaluateCiChecks(makeRollup(pair)).ok, false);
+  }
+  assert.equal(evaluateCiChecks(makeRollup([makeCheckRun('ci-test'), null], 2)).ok, false);
+  assert.equal(evaluateCiChecks(makeRollup([
+    makeCheckRun('build', { conclusion: 'SUCCESS', startedAt: '2026-12-31T01:00:00Z', completedAt: '2026-12-31T01:10:00Z' }),
+    makeCheckRun('build', { conclusion: 'FAILURE', startedAt: '2026-12-31T01:00:00Z', completedAt: '2026-12-31T01:10:00Z' }),
   ])).ok, false);
 
   // Empty, truncated, and all SKIPPED/NEUTRAL
@@ -374,7 +395,31 @@ test('evaluateJudgeVerdict strictly parses factory:judge markers, verifies commi
   assert.deepEqual(collected.expectedJudgeLogins.sort(), ['judge-one', 'judge-two']);
   assert.equal(collected.multiAccountRequired, true);
 
-  // Author allowlist & multi-account self-review guard
+  // Author allowlist, disabled pool member exclusion, & multi-account self-review guard
+  const poolWithDisabled = collectExpectedJudgeLogins({
+    githubAccounts: [{ id: 'ghacct:a', login: 'judge-a' }, { id: 'ghacct:b', login: 'judge-b' }],
+    subscriptions: [{
+      enabled: true,
+      repo: 'yuec/github-task-dispatch',
+      role: 'judge',
+      poolMembers: [
+        { memberId: 'a', githubAccountId: 'ghacct:a', enabled: true },
+        { memberId: 'b', githubAccountId: 'ghacct:b', enabled: false },
+      ],
+    }],
+  }, 'yuec/github-task-dispatch');
+  assert.deepEqual(poolWithDisabled.expectedJudgeLogins, ['judge-a']);
+  assert.equal(poolWithDisabled.multiAccountRequired, true);
+  assert.equal(evaluateJudgeVerdict({
+    ...baseArgs,
+    expectedJudgeLogins: poolWithDisabled.expectedJudgeLogins,
+    reviews: [makeReview(38, { author: { login: 'judge-b' } })],
+  }).ok, false);
+  for (const emptyAuthor of ['', null, undefined]) {
+    const res = evaluateJudgeVerdict({ ...baseArgs, prAuthorLogin: emptyAuthor, reviews: [makeReview(42)] });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'PR_AUTHOR_MISSING');
+  }
   assert.equal(evaluateJudgeVerdict({ ...baseArgs, expectedJudgeLogins: [], reviews: [makeReview(39)] }).ok, false);
   assert.equal(evaluateJudgeVerdict({ ...baseArgs, reviews: [makeReview(40, { author: { login: 'unauthorized-user' } })] }).ok, false);
   assert.equal(evaluateJudgeVerdict({ ...baseArgs, expectedJudgeLogins: ['worker-bot'], reviews: [makeReview(41, { author: { login: 'worker-bot' } })] }).ok, false);
@@ -405,6 +450,8 @@ test('evaluateIssueBlockers checks issue kind/state/labels and fails closed on d
 
   for (const blockedByResult of [
     null,
+    { items: [] },
+    { ok: true, items: [null] },
     { ok: false, degraded: true, items: [] },
     { ok: true, degraded: true, items: [] },
     { ok: true, degraded: false, truncated: true, items: [] },
@@ -431,6 +478,7 @@ test('evaluateHighRiskFiles intercepts all controlled paths, case/dot/dotdot tri
   assert.equal(truncCount.ok, false);
   assert.equal(truncCount.code, 'PR_FILES_TRUNCATED');
 
+  assert.equal(evaluateHighRiskFiles({ files: [{}], truncated: false }).ok, false);
   assert.equal(evaluateHighRiskFiles({ files: [{ filename: 'FACTORY/config.json' }], truncated: false }).ok, false);
   assert.equal(evaluateHighRiskFiles({ files: [{ filename: './src/server/mcp-server.mjs' }], truncated: false }).ok, false);
   assert.equal(evaluateHighRiskFiles({ files: [{ filename: 'src/ui/../safe.ts' }], truncated: false }).ok, false);
@@ -486,8 +534,10 @@ test('evaluateSpecRevParity, evaluateLocalMainSyncGuard (with symlink path), and
     expectedRepo: 'yuec/github-task-dispatch',
   };
   assert.equal(evaluateLocalMainSyncGuard(validGuard).ok, true);
+  const missingGitDir = path.join(tmpDir, 'missing-repo', '.git');
   for (const override of [
     { isGitRepo: false },
+    { gitDirReal: missingGitDir, gitCommonDirReal: missingGitDir },
     { gitDirReal: path.join(tmpDir, 'worktree-git') },
     { branch: 'work/issue-409' },
     { trackedDirtyLines: 1 },
@@ -533,8 +583,33 @@ test('evaluateSpecRevParity, evaluateLocalMainSyncGuard (with symlink path), and
     childApiError: new Error('GitHub API 500'),
   }).ok, false);
   assert.equal(evaluateParentClose({
-    parentIssue: { state: 'closed', body: trackingBody },
+    parentIssue: { state: 'open', body: trackingBody },
     childStatuses: [{ number: 408, state: 'closed', labels: [] }, { number: 409, state: 'closed', labels: [] }],
+    childApiError: null,
+  }).ok, true);
+  // Reject non-split "相关单" table, detect bold **#13**, ignore dependency column #34, reject unparseable cells
+  assert.equal(evaluateParentClose({
+    parentIssue: { state: 'open', body: '> **状态：跟踪态**\n\n| 相关单 | 状态 |\n| --- | --- |\n| #17 | closed |' },
+    childStatuses: [{ number: 17, state: 'closed', labels: [] }],
+    childApiError: null,
+  }).ok, false);
+  const boldPending = evaluateParentClose({
+    parentIssue: { state: 'open', body: '> **状态：跟踪态**\n\n| 子单 | 备注 |\n| --- | --- |\n| #12 | done |\n| **#13** | open |' },
+    childStatuses: [{ number: 12, state: 'closed', labels: [] }, { number: 13, state: 'open', labels: [] }],
+    childApiError: null,
+  });
+  assert.equal(boldPending.ok, false);
+  assert.deepEqual(boldPending.pendingChildren, [13]);
+  const depIgnored = evaluateParentClose({
+    parentIssue: { state: 'open', body: '> **状态：跟踪态**\n\n| 子单 | 依赖 |\n| --- | --- |\n| #12 | #34 |' },
+    childStatuses: [{ number: 12, state: 'closed', labels: [] }],
+    childApiError: null,
+  });
+  assert.equal(depIgnored.ok, true);
+  assert.deepEqual(depIgnored.childNumbers, [12]);
+  assert.equal(evaluateParentClose({
+    parentIssue: { state: 'open', body: '> **状态：跟踪态**\n\n| 子单 | 备注 |\n| --- | --- |\n| TBD | pending |' },
+    childStatuses: [],
     childApiError: null,
   }).ok, false);
 });

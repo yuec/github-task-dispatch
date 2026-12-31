@@ -52,6 +52,10 @@ const HIGH_RISK_EXACT_PATHS = new Set([
 
 const DB_MIGRATION_FILE_RE = /^src\/shared\/db\/migration-[^/]+\.mjs$/;
 
+function fail(code, error, extra = {}) {
+  return { ok: false, code, error, ...extra };
+}
+
 function normalizeLogin(raw = '') {
   return String(raw || '').trim().replace(/^@+/, '').toLowerCase();
 }
@@ -64,10 +68,14 @@ function extractLabelNames(rawLabels) {
     .filter(Boolean);
 }
 
-function parseTimestampMs(raw) {
-  if (!raw) return 0;
+function parseTimestampNullable(raw) {
+  if (!raw) return null;
   const ms = Date.parse(String(raw));
-  return Number.isFinite(ms) ? ms : 0;
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function parseTimestampMs(raw) {
+  return parseTimestampNullable(raw) ?? 0;
 }
 
 function compareReviewOrder(a, b) {
@@ -92,12 +100,13 @@ function containsHtmlCommentClose(value) {
   return false;
 }
 
-function canonicalizePath(targetPath) {
-  const resolved = path.resolve(String(targetPath || ''));
+function resolveExistingRealPath(targetPath) {
+  const raw = String(targetPath || '').trim();
+  if (!raw) return { ok: false, error: 'Empty path' };
   try {
-    return fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
-  } catch {
-    return resolved;
+    return { ok: true, realPath: fs.realpathSync(path.resolve(raw)) };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
   }
 }
 
@@ -107,7 +116,7 @@ function canonicalizePath(targetPath) {
 export function findUniqueOpenPrForIssue(openPrs, issueNumber) {
   const targetNum = Number(issueNumber);
   if (!Number.isSafeInteger(targetNum) || targetNum <= 0) {
-    return { ok: false, code: 'PR_NOT_FOUND', error: `Invalid issue number: ${issueNumber}` };
+    return fail('PR_NOT_FOUND', `Invalid issue number: ${issueNumber}`);
   }
   const prs = Array.isArray(openPrs) ? openPrs : [];
   const matches = [];
@@ -117,27 +126,22 @@ export function findUniqueOpenPrForIssue(openPrs, issueNumber) {
     const linked = extractLinkedIssueNumbers({ ...pr, kind: 'pr', body: cleanedBody });
     if (!linked.includes(targetNum)) continue;
     if (linked.length > 1) {
-      return {
-        ok: false,
-        code: 'PR_MULTI_ISSUE_LINKED',
-        prNumber: pr.number,
-        linkedIssues: linked,
-        error: `PR #${pr.number} links multiple issues (${linked.map((n) => `#${n}`).join(', ')})`,
-      };
+      return fail(
+        'PR_MULTI_ISSUE_LINKED',
+        `PR #${pr.number} links multiple issues (${linked.map((n) => `#${n}`).join(', ')})`,
+        { prNumber: pr.number, linkedIssues: linked }
+      );
     }
     matches.push(pr);
   }
 
-  if (matches.length === 0) {
-    return { ok: false, code: 'PR_NOT_FOUND', error: `No OPEN PR found for issue #${targetNum}` };
-  }
+  if (matches.length === 0) return fail('PR_NOT_FOUND', `No OPEN PR found for issue #${targetNum}`);
   if (matches.length > 1) {
-    return {
-      ok: false,
-      code: 'PR_AMBIGUOUS',
-      prNumbers: matches.map((p) => p.number),
-      error: `Multiple OPEN PRs linked to #${targetNum}: ${matches.map((p) => `#${p.number}`).join(', ')}`,
-    };
+    return fail(
+      'PR_AMBIGUOUS',
+      `Multiple OPEN PRs linked to #${targetNum}: ${matches.map((p) => `#${p.number}`).join(', ')}`,
+      { prNumbers: matches.map((p) => p.number) }
+    );
   }
   return { ok: true, pr: matches[0] };
 }
@@ -146,28 +150,14 @@ export function findUniqueOpenPrForIssue(openPrs, issueNumber) {
  * Verify PR is OPEN, non-draft, MERGEABLE, and CLEAN.
  */
 export function evaluatePrReadiness(pr) {
-  if (!pr || typeof pr !== 'object') {
-    return { ok: false, code: 'PR_NOT_READY', error: 'Missing pull request payload' };
-  }
-  if (pr.state !== 'OPEN') {
-    return { ok: false, code: 'PR_NOT_READY', error: `PR state is ${String(pr.state || 'unknown')}, expected OPEN` };
-  }
-  if (pr.isDraft !== false) {
-    return { ok: false, code: 'PR_NOT_READY', error: 'PR is draft or missing isDraft=false' };
-  }
+  if (!pr || typeof pr !== 'object') return fail('PR_NOT_READY', 'Missing pull request payload');
+  if (pr.state !== 'OPEN') return fail('PR_NOT_READY', `PR state is ${String(pr.state || 'unknown')}, expected OPEN`);
+  if (pr.isDraft !== false) return fail('PR_NOT_READY', 'PR is draft or missing isDraft=false');
   if (pr.mergeable !== 'MERGEABLE') {
-    return {
-      ok: false,
-      code: 'PR_NOT_READY',
-      error: `PR mergeable is ${String(pr.mergeable || 'unknown')}, expected MERGEABLE`,
-    };
+    return fail('PR_NOT_READY', `PR mergeable is ${String(pr.mergeable || 'unknown')}, expected MERGEABLE`);
   }
   if (pr.mergeStateStatus !== 'CLEAN') {
-    return {
-      ok: false,
-      code: 'PR_NOT_READY',
-      error: `PR mergeStateStatus is ${String(pr.mergeStateStatus || 'unknown')}, expected CLEAN`,
-    };
+    return fail('PR_NOT_READY', `PR mergeStateStatus is ${String(pr.mergeStateStatus || 'unknown')}, expected CLEAN`);
   }
   return { ok: true };
 }
@@ -192,86 +182,88 @@ export function evaluateCiChecks(rollupOrChecks) {
     totalCount = Number.isInteger(rollupOrChecks.totalCount) ? rollupOrChecks.totalCount : nodes.length;
   }
 
-  if (!nodes) {
-    return { ok: false, code: 'CI_CHECKS_MISSING', error: 'Missing CI statusCheckRollup' };
-  }
+  if (!nodes) return fail('CI_CHECKS_MISSING', 'Missing CI statusCheckRollup');
   if (totalCount > nodes.length) {
-    return {
-      ok: false,
-      code: 'CI_CHECKS_TRUNCATED',
-      error: `CI check rollup truncated (${nodes.length} of ${totalCount} contexts returned)`,
-    };
+    return fail('CI_CHECKS_TRUNCATED', `CI check rollup truncated (${nodes.length} of ${totalCount} contexts returned)`);
   }
-  if (totalCount === 0 || nodes.length === 0) {
-    return { ok: false, code: 'CI_CHECKS_EMPTY', error: 'No CI checks reported on PR head' };
+  if (totalCount === 0 || nodes.length === 0) return fail('CI_CHECKS_EMPTY', 'No CI checks reported on PR head');
+
+  const runsByName = new Map();
+  for (let idx = 0; idx < nodes.length; idx += 1) {
+    const node = nodes[idx];
+    if (!node || typeof node !== 'object' || Array.isArray(node)) {
+      return fail('CI_CHECK_INVALID', `Invalid CI check node at index ${idx}`);
+    }
+    const isStatusContext =
+      node.__typename === 'StatusContext' || ('context' in node && 'state' in node && node.__typename !== 'CheckRun');
+    const rawName = String((isStatusContext ? node.context : node.name) || '').trim();
+    const key = rawName ? `${isStatusContext ? 'status' : 'check'}:${rawName}` : `anon:${idx}`;
+    const startMs = parseTimestampNullable(node.startedAt || node.createdAt);
+    const endMs = parseTimestampNullable(node.completedAt);
+    if (startMs !== null && endMs !== null && endMs < startMs) {
+      return fail('CI_CHECKS_AMBIGUOUS_ORDER', `CI check "${rawName || key}" has completedAt earlier than startedAt`);
+    }
+    const list = runsByName.get(key) || [];
+    list.push({ node, isStatusContext, startMs, endMs, availMs: endMs ?? startMs, idx, name: rawName || key });
+    runsByName.set(key, list);
   }
 
   const latestByName = new Map();
-  nodes.forEach((node, idx) => {
-    if (!node || typeof node !== 'object') return;
-    const isStatusContext =
-      node.__typename === 'StatusContext' || ('context' in node && 'state' in node && node.__typename !== 'CheckRun');
-    const rawName = isStatusContext ? node.context : node.name;
-    const key = rawName ? `${isStatusContext ? 'status' : 'check'}:${rawName}` : `anon:${idx}`;
-    const startedMs = parseTimestampMs(node.startedAt || node.createdAt);
-    const completedMs = parseTimestampMs(node.completedAt);
-    const prev = latestByName.get(key);
-    const isNewer =
-      !prev ||
-      startedMs > prev.startedMs ||
-      (startedMs === prev.startedMs && completedMs > prev.completedMs) ||
-      (startedMs === prev.startedMs && completedMs === prev.completedMs && idx > prev.idx);
-    if (isNewer) {
-      latestByName.set(key, { node, isStatusContext, startedMs, completedMs, idx, name: rawName || key });
+  for (const [key, runs] of runsByName.entries()) {
+    if (runs.length === 1) {
+      latestByName.set(key, runs[0]);
+      continue;
     }
-  });
-
-  if (latestByName.size === 0) {
-    return { ok: false, code: 'CI_CHECKS_EMPTY', error: 'No valid CI checks found' };
+    if (runs.some((r) => r.availMs === null)) {
+      return fail('CI_CHECKS_AMBIGUOUS_ORDER', `CI check "${runs[0].name}" has multiple runs with missing timestamps`);
+    }
+    const sorted = [...runs].sort((a, b) => b.availMs - a.availMs);
+    const best = sorted[0];
+    for (let i = 1; i < sorted.length; i += 1) {
+      const other = sorted[i];
+      const startOk = best.startMs === null || other.startMs === null || best.startMs >= other.startMs;
+      const endOk = best.endMs === null || other.endMs === null || best.endMs >= other.endMs;
+      if (best.availMs <= other.availMs || !startOk || !endOk) {
+        return fail('CI_CHECKS_AMBIGUOUS_ORDER', `CI check "${best.name}" has overlapping or tied timestamps across runs`);
+      }
+      const st = String(best.node.state || '').toUpperCase();
+      const status = String(best.node.status || '').toUpperCase();
+      const conc = String(best.node.conclusion || '').toUpperCase();
+      const bestPassLike = best.isStatusContext
+        ? st === 'SUCCESS'
+        : status === 'COMPLETED' && (conc === 'SUCCESS' || ALLOWED_NON_SUCCESS_CONCLUSIONS.has(conc));
+      if (bestPassLike && best.startMs === null && other.startMs !== null) {
+        return fail('CI_CHECKS_AMBIGUOUS_ORDER', `CI check "${best.name}" latest passing run lacks startedAt`);
+      }
+    }
+    latestByName.set(key, best);
   }
 
+  if (latestByName.size === 0) return fail('CI_CHECKS_EMPTY', 'No valid CI checks found');
+
   let successCount = 0;
-  for (const entry of latestByName.values()) {
-    const { node, isStatusContext, name } = entry;
+  for (const { node, isStatusContext, name } of latestByName.values()) {
     if (isStatusContext) {
       const state = String(node.state || '').toUpperCase();
       if (state === 'SUCCESS') {
         successCount += 1;
         continue;
       }
-      return {
-        ok: false,
-        code: 'CI_CHECKS_FAILED',
-        error: `StatusContext "${name}" is ${state || 'UNKNOWN'}, expected SUCCESS`,
-      };
+      return fail('CI_CHECKS_FAILED', `StatusContext "${name}" is ${state || 'UNKNOWN'}, expected SUCCESS`);
     }
-
     const status = String(node.status || '').toUpperCase();
     const conclusion = String(node.conclusion || '').toUpperCase();
     if (IN_PROGRESS_CHECK_STATUSES.has(status) || status !== 'COMPLETED') {
-      return {
-        ok: false,
-        code: 'CI_CHECKS_PENDING',
-        error: `CheckRun "${name}" status is ${status || 'UNKNOWN'}, expected COMPLETED`,
-      };
+      return fail('CI_CHECKS_PENDING', `CheckRun "${name}" status is ${status || 'UNKNOWN'}, expected COMPLETED`);
     }
-    if (conclusion === 'SUCCESS') {
-      successCount += 1;
-    } else if (!ALLOWED_NON_SUCCESS_CONCLUSIONS.has(conclusion)) {
-      return {
-        ok: false,
-        code: 'CI_CHECKS_FAILED',
-        error: `CheckRun "${name}" concluded with ${conclusion || 'UNKNOWN'}`,
-      };
+    if (conclusion === 'SUCCESS') successCount += 1;
+    else if (!ALLOWED_NON_SUCCESS_CONCLUSIONS.has(conclusion)) {
+      return fail('CI_CHECKS_FAILED', `CheckRun "${name}" concluded with ${conclusion || 'UNKNOWN'}`);
     }
   }
 
   if (successCount < 1) {
-    return {
-      ok: false,
-      code: 'CI_CHECKS_NO_SUCCESS',
-      error: 'At least one SUCCESS CI check is required (all-skipped/neutral is rejected)',
-    };
+    return fail('CI_CHECKS_NO_SUCCESS', 'At least one SUCCESS CI check is required (all-skipped/neutral is rejected)');
   }
   return { ok: true, totalChecks: latestByName.size, successCount };
 }
@@ -294,7 +286,8 @@ export function collectExpectedJudgeLogins(cfg, repoSlug = '') {
     const cleanId = String(accountId || '').trim();
     if (!cleanId) return;
     const acct = accountsById.get(cleanId);
-    const login = normalizeLogin(acct?.login || '');
+    if (!acct || acct.enabled === false) return;
+    const login = normalizeLogin(acct.login || '');
     if (login) logins.add(login);
   };
 
@@ -309,7 +302,8 @@ export function collectExpectedJudgeLogins(cfg, repoSlug = '') {
     if (!isJudge) continue;
     addAccountLogin(sub.githubAccountId || repoConfig?.githubAccountId);
     for (const member of Array.isArray(sub.poolMembers) ? sub.poolMembers : []) {
-      addAccountLogin(member?.githubAccountId);
+      if (!member || member.enabled === false) continue;
+      addAccountLogin(member.githubAccountId);
     }
   }
 
@@ -331,28 +325,14 @@ export function evaluateJudgeVerdict({
   multiAccountRequired = true,
 } = {}) {
   const cleanHeadSha = String(headRefOid || '');
-  if (!SHA_40_RE.test(cleanHeadSha)) {
-    return { ok: false, code: 'INVALID_HEAD_SHA', error: `Invalid 40-char lowercase headRefOid: ${cleanHeadSha}` };
-  }
+  if (!SHA_40_RE.test(cleanHeadSha)) return fail('INVALID_HEAD_SHA', `Invalid 40-char lowercase headRefOid: ${cleanHeadSha}`);
   const targetIssue = Number(issueNumber);
-  if (!Number.isSafeInteger(targetIssue) || targetIssue <= 0) {
-    return { ok: false, code: 'INVALID_ISSUE_NUMBER', error: `Invalid issue number: ${issueNumber}` };
-  }
-  const allowedLogins = new Set(
-    (Array.isArray(expectedJudgeLogins) ? expectedJudgeLogins : [])
-      .map(normalizeLogin)
-      .filter(Boolean)
-  );
-  if (allowedLogins.size === 0) {
-    return { ok: false, code: 'JUDGE_LOGIN_NOT_CONFIGURED', error: 'No expected Judge GitHub logins configured' };
-  }
+  if (!Number.isSafeInteger(targetIssue) || targetIssue <= 0) return fail('INVALID_ISSUE_NUMBER', `Invalid issue number: ${issueNumber}`);
+  const allowedLogins = new Set((Array.isArray(expectedJudgeLogins) ? expectedJudgeLogins : []).map(normalizeLogin).filter(Boolean));
+  if (allowedLogins.size === 0) return fail('JUDGE_LOGIN_NOT_CONFIGURED', 'No expected Judge GitHub logins configured');
 
   const activeReviews = (Array.isArray(reviews) ? reviews : [])
-    .filter((r) => {
-      if (!r || typeof r !== 'object') return false;
-      const st = String(r.state || '').toUpperCase();
-      return st !== 'PENDING' && st !== 'DISMISSED';
-    })
+    .filter((r) => r && typeof r === 'object' && !['PENDING', 'DISMISSED'].includes(String(r.state || '').toUpperCase()))
     .sort(compareReviewOrder);
 
   let latestMarkedIndex = -1;
@@ -361,107 +341,58 @@ export function evaluateJudgeVerdict({
 
   for (let i = 0; i < activeReviews.length; i += 1) {
     const review = activeReviews[i];
-    const cleanedBody = stripMarkdownForMarkers(review.body || '');
-    const matches = [...cleanedBody.matchAll(JUDGE_MARKER_RE)];
+    const matches = [...stripMarkdownForMarkers(review.body || '').matchAll(JUDGE_MARKER_RE)];
     if (matches.length === 0) continue;
-    if (matches.length > 1) {
-      return {
-        ok: false,
-        code: 'AMBIGUOUS_JUDGE_VERDICT',
-        error: `Review ${String(review.id ?? i)} contains ${matches.length} factory:judge markers`,
-      };
-    }
-
+    if (matches.length > 1) return fail('AMBIGUOUS_JUDGE_VERDICT', `Review ${String(review.id ?? i)} contains ${matches.length} factory:judge markers`);
     const rawJson = matches[0][1].trim();
-    if (!rawJson || rawJson.includes('-->')) {
-      return { ok: false, code: 'INVALID_JUDGE_VERDICT', error: 'Malformed factory:judge JSON payload' };
-    }
+    if (!rawJson || rawJson.includes('-->')) return fail('INVALID_JUDGE_VERDICT', 'Malformed factory:judge JSON payload');
     let payload;
     try {
       payload = JSON.parse(rawJson);
     } catch {
-      return { ok: false, code: 'INVALID_JUDGE_VERDICT', error: 'Unparseable factory:judge JSON payload' };
+      return fail('INVALID_JUDGE_VERDICT', 'Unparseable factory:judge JSON payload');
     }
     if (!payload || typeof payload !== 'object' || Array.isArray(payload) || containsHtmlCommentClose(payload)) {
-      return { ok: false, code: 'INVALID_JUDGE_VERDICT', error: 'Invalid factory:judge object structure' };
+      return fail('INVALID_JUDGE_VERDICT', 'Invalid factory:judge object structure');
     }
     if (payload.verdict !== 'pass' && payload.verdict !== 'rework') {
-      return { ok: false, code: 'INVALID_JUDGE_VERDICT', error: `Invalid verdict "${String(payload.verdict)}"` };
+      return fail('INVALID_JUDGE_VERDICT', `Invalid verdict "${String(payload.verdict)}"`);
     }
     if (!Number.isSafeInteger(payload.issue) || payload.issue !== targetIssue) {
-      return {
-        ok: false,
-        code: 'INVALID_JUDGE_VERDICT',
-        error: `Verdict issue (${JSON.stringify(payload.issue)}) does not match #${targetIssue}`,
-      };
+      return fail('INVALID_JUDGE_VERDICT', `Verdict issue (${JSON.stringify(payload.issue)}) does not match #${targetIssue}`);
     }
     if (typeof payload.commit !== 'string' || !SHA_40_RE.test(payload.commit)) {
-      return {
-        ok: false,
-        code: 'INVALID_JUDGE_VERDICT',
-        error: `Verdict commit must be a 40-char lowercase SHA, got ${JSON.stringify(payload.commit)}`,
-      };
+      return fail('INVALID_JUDGE_VERDICT', `Verdict commit must be a 40-char lowercase SHA, got ${JSON.stringify(payload.commit)}`);
     }
-
     latestMarkedIndex = i;
     latestReview = review;
     latestPayload = payload;
   }
 
-  if (!latestReview || !latestPayload) {
-    return {
-      ok: false,
-      code: 'MISSING_JUDGE_VERDICT',
-      error: 'No structured factory:judge verdict marker found in PR reviews',
-    };
-  }
-
-  if (latestPayload.verdict !== 'pass') {
-    return {
-      ok: false,
-      code: 'JUDGE_VERDICT_REWORK',
-      error: `Latest Judge verdict is "${latestPayload.verdict}", expected "pass"`,
-    };
-  }
+  if (!latestReview || !latestPayload) return fail('MISSING_JUDGE_VERDICT', 'No structured factory:judge verdict marker found in PR reviews');
+  if (latestPayload.verdict !== 'pass') return fail('JUDGE_VERDICT_REWORK', `Latest Judge verdict is "${latestPayload.verdict}", expected "pass"`);
 
   const reviewCommit = String(latestReview.commit_id || latestReview.commit?.oid || '');
   if (reviewCommit !== cleanHeadSha || latestPayload.commit !== cleanHeadSha) {
-    return {
-      ok: false,
-      code: 'JUDGE_COMMIT_MISMATCH',
-      error: `Judge verdict commit (${latestPayload.commit} / review ${reviewCommit}) does not match head ${cleanHeadSha}`,
-    };
+    return fail('JUDGE_COMMIT_MISMATCH', `Judge verdict commit (${latestPayload.commit} / review ${reviewCommit}) does not match head ${cleanHeadSha}`);
   }
-
   for (let i = latestMarkedIndex + 1; i < activeReviews.length; i += 1) {
     if (String(activeReviews[i]?.state || '').toUpperCase() === 'CHANGES_REQUESTED') {
-      return {
-        ok: false,
-        code: 'SUBSEQUENT_CHANGES_REQUESTED',
-        error: `Review ${String(activeReviews[i].id ?? i)} requested changes after latest Judge pass`,
-      };
+      return fail('SUBSEQUENT_CHANGES_REQUESTED', `Review ${String(activeReviews[i].id ?? i)} requested changes after latest Judge pass`);
     }
   }
-
   const judgeLogin = normalizeLogin(latestReview.author?.login || latestReview.user?.login || '');
   if (!judgeLogin || !allowedLogins.has(judgeLogin)) {
-    return {
-      ok: false,
-      code: 'UNAUTHORIZED_JUDGE_AUTHOR',
-      error: `Review author "${judgeLogin || 'unknown'}" is not in expectedJudgeLogins`,
-    };
+    return fail('UNAUTHORIZED_JUDGE_AUTHOR', `Review author "${judgeLogin || 'unknown'}" is not in expectedJudgeLogins`);
   }
-
   const authorLogin = normalizeLogin(prAuthorLogin);
+  if (multiAccountRequired && !authorLogin) {
+    return fail('PR_AUTHOR_MISSING', 'prAuthorLogin is required when multiAccountRequired=true to prevent self-review');
+  }
   const sameAsAuthor = Boolean(authorLogin && judgeLogin === authorLogin);
   if (multiAccountRequired && sameAsAuthor) {
-    return {
-      ok: false,
-      code: 'JUDGE_SELF_REVIEW_BLOCKED',
-      error: `Judge "${judgeLogin}" cannot self-approve PR authored by "${authorLogin}" when multiAccountRequired=true`,
-    };
+    return fail('JUDGE_SELF_REVIEW_BLOCKED', `Judge "${judgeLogin}" cannot self-approve PR authored by "${authorLogin}" when multiAccountRequired=true`);
   }
-
   return {
     ok: true,
     verdict: latestPayload.verdict,
@@ -476,48 +407,31 @@ export function evaluateJudgeVerdict({
  * Validate Issue state/labels and ensure all native `blocked_by` dependencies are satisfied without degradation.
  */
 export function evaluateIssueBlockers({ issue, blockedByResult } = {}) {
-  if (!issue || typeof issue !== 'object' || issue.pull_request) {
-    return { ok: false, code: 'INVALID_ISSUE', error: 'Target must be an Issue (not a Pull Request)' };
-  }
-  if (String(issue.state || '').toLowerCase() !== 'open') {
-    return { ok: false, code: 'ISSUE_NOT_OPEN', error: `Issue state is ${String(issue.state || 'unknown')}, expected open` };
-  }
+  if (!issue || typeof issue !== 'object' || issue.pull_request) return fail('INVALID_ISSUE', 'Target must be an Issue (not a Pull Request)');
+  if (String(issue.state || '').toLowerCase() !== 'open') return fail('ISSUE_NOT_OPEN', `Issue state is ${String(issue.state || 'unknown')}, expected open`);
   const labels = extractLabelNames(issue.labels);
-  if (!labels.includes('stage:merge-queue')) {
-    return { ok: false, code: 'MISSING_MERGE_QUEUE_STAGE', error: 'Issue is missing required stage:merge-queue label' };
-  }
+  if (!labels.includes('stage:merge-queue')) return fail('MISSING_MERGE_QUEUE_STAGE', 'Issue is missing required stage:merge-queue label');
   const blocking = labels.filter((l) => BLOCKING_ISSUE_LABELS.has(l));
-  if (blocking.length > 0) {
-    return { ok: false, code: 'ISSUE_BLOCKED_BY_LABEL', error: `Issue carries blocking label(s): ${blocking.join(', ')}` };
-  }
-
-  if (!blockedByResult || typeof blockedByResult !== 'object') {
-    return { ok: false, code: 'BLOCKED_BY_UNAVAILABLE', error: 'Missing blockedByResult' };
-  }
-  if (blockedByResult.ok === false || blockedByResult.degraded === true || blockedByResult.truncated === true) {
-    return {
-      ok: false,
-      code: blockedByResult.truncated ? 'BLOCKED_BY_TRUNCATED' : 'BLOCKED_BY_DEGRADED',
-      error: 'blocked_by dependency query degraded or truncated; failing closed',
-    };
+  if (blocking.length > 0) return fail('ISSUE_BLOCKED_BY_LABEL', `Issue carries blocking label(s): ${blocking.join(', ')}`);
+  if (!blockedByResult || typeof blockedByResult !== 'object') return fail('BLOCKED_BY_UNAVAILABLE', 'Missing blockedByResult');
+  if (blockedByResult.truncated === true) return fail('BLOCKED_BY_TRUNCATED', 'blocked_by dependency query truncated; failing closed');
+  if (blockedByResult.ok !== true || blockedByResult.degraded === true) {
+    return fail('BLOCKED_BY_DEGRADED', 'blocked_by dependency query unavailable or degraded; failing closed');
   }
   const items = Array.isArray(blockedByResult.items) ? blockedByResult.items : null;
-  if (!items) {
-    return { ok: false, code: 'BLOCKED_BY_UNAVAILABLE', error: 'blockedByResult.items must be an array' };
+  if (!items) return fail('BLOCKED_BY_UNAVAILABLE', 'blockedByResult.items must be an array');
+  for (let i = 0; i < items.length; i += 1) {
+    if (!items[i] || typeof items[i] !== 'object' || Array.isArray(items[i])) {
+      return fail('BLOCKED_BY_INVALID_ITEM', `Invalid blocked_by entry at index ${i}`);
+    }
   }
-
   const openBlockers = items.filter((b) => {
-    const state = String(b?.blocked_by_state ?? b?.state ?? '').toLowerCase();
-    const stage = String(b?.blocked_by_stage ?? b?.stage ?? '').trim();
+    const state = String(b.blocked_by_state ?? b.state ?? '').toLowerCase();
+    const stage = String(b.blocked_by_stage ?? b.stage ?? '').trim();
     return state !== 'closed' && stage !== 'stage:done';
   });
   if (openBlockers.length > 0) {
-    return {
-      ok: false,
-      code: 'ISSUE_HAS_OPEN_BLOCKERS',
-      openBlockers,
-      error: `Unresolved blocked_by dependencies: ${openBlockers.map((b) => `#${b.blocked_by_number ?? b.number}`).join(', ')}`,
-    };
+    return fail('ISSUE_HAS_OPEN_BLOCKERS', `Unresolved blocked_by dependencies: ${openBlockers.map((b) => `#${b.blocked_by_number ?? b.number ?? 'unknown'}`).join(', ')}`, { openBlockers });
   }
   return { ok: true };
 }
@@ -545,30 +459,23 @@ function isHighRiskRepoPath(rawPath) {
  */
 export function evaluateHighRiskFiles({ files, truncated } = {}) {
   if (truncated === true || !Array.isArray(files) || files.length >= 3000) {
-    return {
-      ok: false,
-      code: 'PR_FILES_TRUNCATED',
-      error: 'PR changed file list is truncated or reached the 3000-file pagination ceiling',
-    };
+    return fail('PR_FILES_TRUNCATED', 'PR changed file list is truncated or reached the 3000-file pagination ceiling');
   }
-
   const matchedFiles = [];
-  for (const entry of files) {
-    if (!entry || typeof entry !== 'object') continue;
-    const candidates = [entry.filename, entry.previous_filename].filter(Boolean);
-    for (const filePath of candidates) {
-      if (isHighRiskRepoPath(filePath)) {
-        matchedFiles.push(String(filePath));
-      }
+  for (let i = 0; i < files.length; i += 1) {
+    const entry = files[i];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.filename !== 'string' || !entry.filename.trim()) {
+      return fail('INVALID_PR_FILES', `Invalid PR file entry at index ${i}: missing valid filename`);
+    }
+    if (entry.previous_filename != null && (typeof entry.previous_filename !== 'string' || !entry.previous_filename.trim())) {
+      return fail('INVALID_PR_FILES', `Invalid PR previous_filename at index ${i}`);
+    }
+    for (const filePath of [entry.filename, entry.previous_filename].filter(Boolean)) {
+      if (isHighRiskRepoPath(filePath)) matchedFiles.push(String(filePath));
     }
   }
   if (matchedFiles.length > 0) {
-    return {
-      ok: false,
-      code: 'HIGH_RISK_FILES_DETECTED',
-      matchedFiles,
-      error: `PR touches controlled high-risk file(s): ${matchedFiles.join(', ')}`,
-    };
+    return fail('HIGH_RISK_FILES_DETECTED', `PR touches controlled high-risk file(s): ${matchedFiles.join(', ')}`, { matchedFiles });
   }
   return { ok: true, checkedCount: files.length };
 }
@@ -578,21 +485,14 @@ export function evaluateHighRiskFiles({ files, truncated } = {}) {
  */
 export function evaluateSpecRevParity({ issueBody, prBody } = {}) {
   const issueRes = parseSpecRevStrict(issueBody);
-  if (!issueRes.ok) {
-    return { ok: false, code: issueRes.code, side: 'issue', error: `Issue ${issueRes.error}` };
-  }
+  if (!issueRes.ok) return fail(issueRes.code, `Issue ${issueRes.error}`, { side: 'issue' });
   const prRes = parseSpecRevStrict(prBody);
-  if (!prRes.ok) {
-    return { ok: false, code: prRes.code, side: 'pr', error: `PR ${prRes.error}` };
-  }
+  if (!prRes.ok) return fail(prRes.code, `PR ${prRes.error}`, { side: 'pr' });
   if (issueRes.revNum !== prRes.revNum) {
-    return {
-      ok: false,
-      code: 'SPEC_REV_MISMATCH',
+    return fail('SPEC_REV_MISMATCH', `Spec-Rev mismatch: Issue has ${issueRes.rev} while PR has ${prRes.rev}`, {
       issueRev: issueRes.rev,
       prRev: prRes.rev,
-      error: `Spec-Rev mismatch: Issue has ${issueRes.rev} while PR has ${prRes.rev}`,
-    };
+    });
   }
   return { ok: true, rev: issueRes.rev, revNum: issueRes.revNum };
 }
@@ -601,56 +501,45 @@ export function evaluateSpecRevParity({ issueBody, prBody } = {}) {
  * Ensure local post-merge sync only runs in a clean primary `main` checkout (never a linked worktree).
  */
 export function evaluateLocalMainSyncGuard({
-  isGitRepo,
-  gitDirReal,
-  gitCommonDirReal,
-  branch,
-  trackedDirtyLines,
-  inProgressOps,
-  originRepoSlug,
-  expectedRepo,
+  isGitRepo, gitDirReal, gitCommonDirReal, branch, trackedDirtyLines, inProgressOps, originRepoSlug, expectedRepo,
 } = {}) {
-  if (isGitRepo !== true) {
-    return { ok: false, code: 'NOT_A_GIT_REPO', error: 'Target directory is not a git repository' };
+  if (isGitRepo !== true) return fail('NOT_A_GIT_REPO', 'Target directory is not a git repository');
+  if (!gitDirReal || !gitCommonDirReal) return fail('GIT_DIR_UNKNOWN', 'Missing gitDirReal or gitCommonDirReal');
+  const dirRes = resolveExistingRealPath(gitDirReal);
+  const commonRes = resolveExistingRealPath(gitCommonDirReal);
+  if (!dirRes.ok || !commonRes.ok) {
+    return fail('GIT_DIR_INVALID', `Unable to resolve real git directory path: ${dirRes.error || commonRes.error}`);
   }
-  if (!gitDirReal || !gitCommonDirReal) {
-    return { ok: false, code: 'GIT_DIR_UNKNOWN', error: 'Missing gitDirReal or gitCommonDirReal' };
+  if (dirRes.realPath !== commonRes.realPath) {
+    return fail('LINKED_WORKTREE_FORBIDDEN', 'Refusing local plugin sync inside a linked worktree; must run from primary main checkout');
   }
-  if (canonicalizePath(gitDirReal) !== canonicalizePath(gitCommonDirReal)) {
-    return {
-      ok: false,
-      code: 'LINKED_WORKTREE_FORBIDDEN',
-      error: 'Refusing local plugin sync inside a linked worktree; must run from primary main checkout',
-    };
-  }
-  if (branch !== 'main') {
-    return { ok: false, code: 'WRONG_BRANCH', error: `Current branch is "${String(branch || '')}", expected "main"` };
-  }
+  if (branch !== 'main') return fail('WRONG_BRANCH', `Current branch is "${String(branch || '')}", expected "main"`);
   if (!Number.isInteger(trackedDirtyLines) || trackedDirtyLines !== 0) {
-    return {
-      ok: false,
-      code: 'DIRTY_WORKING_TREE',
-      error: `Tracked working tree has ${String(trackedDirtyLines)} dirty line(s); expected 0`,
-    };
+    return fail('DIRTY_WORKING_TREE', `Tracked working tree has ${String(trackedDirtyLines)} dirty line(s); expected 0`);
   }
   const ops = Array.isArray(inProgressOps) ? inProgressOps.filter(Boolean) : [];
   if (ops.some((op) => FORBIDDEN_GIT_IN_PROGRESS_OPS.has(String(op).trim())) || ops.length > 0) {
-    return {
-      ok: false,
-      code: 'GIT_OP_IN_PROGRESS',
-      error: `Git operation in progress: ${ops.join(', ')}`,
-    };
+    return fail('GIT_OP_IN_PROGRESS', `Git operation in progress: ${ops.join(', ')}`);
   }
   const actualSlug = String(originRepoSlug || '').trim().toLowerCase();
   const expectedSlug = String(expectedRepo || '').trim().toLowerCase();
   if (!actualSlug || !expectedSlug || actualSlug !== expectedSlug) {
-    return {
-      ok: false,
-      code: 'ORIGIN_REPO_MISMATCH',
-      error: `Origin repo "${originRepoSlug || ''}" does not match expected "${expectedRepo || ''}"`,
-    };
+    return fail('ORIGIN_REPO_MISMATCH', `Origin repo "${originRepoSlug || ''}" does not match expected "${expectedRepo || ''}"`);
   }
   return { ok: true };
+}
+
+const CHILD_COL_HEADERS = new Set(['子单', '子单号', 'child', 'child issue', 'child_issue', 'sub-issue', 'sub_issue', 'subissue']);
+const TABLE_ROW_RE = /^[ \t]*\|.*\|[ \t]*$/;
+const TABLE_SEP_RE = /^[ \t]*\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$/;
+
+function splitMarkdownTableRow(line) {
+  const inner = line.trim().slice(1, -1);
+  return inner.split(/(?<!\\)\|/).map((c) => c.replaceAll('\\|', '|').trim());
+}
+
+function normalizeTableHeader(raw) {
+  return String(raw || '').replace(/[*_`~]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
 function extractParentChildNumbers(parentIssue) {
@@ -658,91 +547,85 @@ function extractParentChildNumbers(parentIssue) {
   const numbers = [];
   const pushNum = (raw) => {
     const n = Number(raw);
-    if (Number.isSafeInteger(n) && n > 0 && !seen.has(n)) {
+    if (!Number.isSafeInteger(n) || n <= 0) return false;
+    if (!seen.has(n)) {
       seen.add(n);
       numbers.push(n);
     }
+    return true;
   };
 
-  if (Array.isArray(parentIssue?.sub_issues)) {
+  if (parentIssue?.sub_issues != null) {
+    if (!Array.isArray(parentIssue.sub_issues)) return fail('UNPARSEABLE_CHILD_ISSUES', 'parentIssue.sub_issues must be an array');
+    const summaryTotal = Number(parentIssue.sub_issues_summary?.total);
+    if (parentIssue.sub_issues_truncated === true || (Number.isInteger(summaryTotal) && summaryTotal > parentIssue.sub_issues.length)) {
+      return fail('CHILD_ISSUES_TRUNCATED', 'Native sub_issues list is truncated');
+    }
     for (const sub of parentIssue.sub_issues) {
-      pushNum(typeof sub === 'number' ? sub : sub?.number);
+      if (!pushNum(typeof sub === 'number' ? sub : sub?.number)) {
+        return fail('UNPARSEABLE_CHILD_ISSUES', 'Invalid entry in parentIssue.sub_issues');
+      }
     }
   }
 
-  const cleanedForTable = stripMarkdownForMarkers(parentIssue?.body || '');
-  for (const line of cleanedForTable.split('\n')) {
-    if (!/^[ \t]*\|.*\|[ \t]*$/.test(line)) continue;
-    if (/^[ \t]*\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$/.test(line)) continue;
-    for (const m of line.matchAll(/(?:^|[|\s])#(\d+)\b/g)) {
-      pushNum(m[1]);
+  const lines = stripMarkdownForMarkers(parentIssue?.body || '').split('\n');
+  for (let i = 0; i + 1 < lines.length; i += 1) {
+    if (!TABLE_ROW_RE.test(lines[i]) || !TABLE_SEP_RE.test(lines[i + 1])) continue;
+    const headers = splitMarkdownTableRow(lines[i]);
+    const childCols = headers.reduce((acc, h, idx) => (CHILD_COL_HEADERS.has(normalizeTableHeader(h)) ? [...acc, idx] : acc), []);
+    let rowIdx = i + 2;
+    while (rowIdx < lines.length && TABLE_ROW_RE.test(lines[rowIdx]) && !TABLE_SEP_RE.test(lines[rowIdx])) {
+      if (childCols.length > 1) return fail('UNPARSEABLE_CHILD_ISSUES', 'Ambiguous child-issue columns in tracking table');
+      if (childCols.length === 1) {
+        const cells = splitMarkdownTableRow(lines[rowIdx]);
+        if (cells.length !== headers.length || childCols[0] >= cells.length) {
+          return fail('UNPARSEABLE_CHILD_ISSUES', `Malformed row in child tracking table: ${lines[rowIdx].trim()}`);
+        }
+        const cell = cells[childCols[0]];
+        const matches = [...cell.matchAll(/(?:^|[^A-Za-z0-9_/])#(\d+)\b/g)];
+        if (matches.length === 0) return fail('UNPARSEABLE_CHILD_ISSUES', `Unparseable child issue cell "${cell}" in tracking table`);
+        for (const m of matches) {
+          if (!pushNum(m[1])) return fail('UNPARSEABLE_CHILD_ISSUES', `Invalid child issue number "#${m[1]}"`);
+        }
+      }
+      rowIdx += 1;
     }
+    i = rowIdx - 1;
   }
-  return numbers;
+  return { ok: true, numbers };
 }
 
 /**
  * Validate whether an open tracking parent issue can be closed after all child slices are done.
  */
 export function evaluateParentClose({ parentIssue, childStatuses, childApiError } = {}) {
-  if (childApiError) {
-    return {
-      ok: false,
-      code: 'CHILD_API_ERROR',
-      error: `Failed to fetch child issue status: ${childApiError?.message || String(childApiError)}`,
-    };
-  }
+  if (childApiError) return fail('CHILD_API_ERROR', `Failed to fetch child issue status: ${childApiError?.message || String(childApiError)}`);
   if (!parentIssue || String(parentIssue.state || '').toLowerCase() !== 'open') {
-    return {
-      ok: false,
-      code: 'PARENT_NOT_OPEN',
-      error: `Parent issue state is ${String(parentIssue?.state || 'unknown')}, expected open`,
-    };
+    return fail('PARENT_NOT_OPEN', `Parent issue state is ${String(parentIssue?.state || 'unknown')}, expected open`);
   }
-  const codeStrippedBody = stripMarkdownCodeRegionsStrict(parentIssue.body || '');
-  if (!codeStrippedBody.includes('跟踪态')) {
-    return {
-      ok: false,
-      code: 'PARENT_NOT_TRACKING',
-      error: 'Parent issue body does not contain "跟踪态" marker',
-    };
+  if (!stripMarkdownCodeRegionsStrict(parentIssue.body || '').includes('跟踪态')) {
+    return fail('PARENT_NOT_TRACKING', 'Parent issue body does not contain "跟踪态" marker');
   }
+  const extracted = extractParentChildNumbers(parentIssue);
+  if (!extracted.ok) return extracted;
+  const childNumbers = extracted.numbers;
+  if (childNumbers.length === 0) return fail('NO_CHILD_ISSUES', 'No child issues found in tracking table or native sub_issues');
+  if (!Array.isArray(childStatuses)) return fail('INVALID_CHILD_STATUSES', 'childStatuses must be an array');
 
-  const childNumbers = extractParentChildNumbers(parentIssue);
-  if (childNumbers.length === 0) {
-    return {
-      ok: false,
-      code: 'NO_CHILD_ISSUES',
-      error: 'No child issues found in tracking table or native sub_issues',
-    };
+  const statusMap = new Map();
+  for (const child of childStatuses) {
+    if (!child || typeof child !== 'object' || !Number.isSafeInteger(Number(child.number)) || Number(child.number) <= 0) {
+      return fail('INVALID_CHILD_STATUSES', 'Invalid entry in childStatuses');
+    }
+    statusMap.set(Number(child.number), child);
   }
-
-  const statusMap = new Map(
-    (Array.isArray(childStatuses) ? childStatuses : [])
-      .filter((c) => c && Number.isSafeInteger(Number(c.number)))
-      .map((c) => [Number(c.number), c])
-  );
-  const pendingChildren = [];
-  for (const num of childNumbers) {
+  const pendingChildren = childNumbers.filter((num) => {
     const child = statusMap.get(num);
-    if (!child) {
-      pendingChildren.push(num);
-      continue;
-    }
-    const isClosed = String(child.state || '').toLowerCase() === 'closed';
-    const isDoneLabel = extractLabelNames(child.labels).includes('stage:done');
-    if (!isClosed && !isDoneLabel) {
-      pendingChildren.push(num);
-    }
-  }
+    if (!child) return true;
+    return String(child.state || '').toLowerCase() !== 'closed' && !extractLabelNames(child.labels).includes('stage:done');
+  });
   if (pendingChildren.length > 0) {
-    return {
-      ok: false,
-      code: 'CHILD_ISSUES_INCOMPLETE',
-      pendingChildren,
-      error: `Incomplete child issue(s): ${pendingChildren.map((n) => `#${n}`).join(', ')}`,
-    };
+    return fail('CHILD_ISSUES_INCOMPLETE', `Incomplete child issue(s): ${pendingChildren.map((n) => `#${n}`).join(', ')}`, { pendingChildren });
   }
-
   return { ok: true, childNumbers };
 }

@@ -254,6 +254,12 @@ function renderInstalledSkills(hostId, targetRoot) {
   }
 }
 
+function writeStdoutLine(text) {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(`${text}\n`, (err) => (err ? reject(err) : resolve()));
+  });
+}
+
 function registerDeepSeekBundle(targetRoot, homeDir = resolveEffectiveHomeDir(), { quiet = false } = {}) {
   const profile = String(process.env.GITHUB_TASK_DISPATCH_DSH_PROFILE || 'desktop').trim() || 'desktop';
   const candidates = [
@@ -262,15 +268,27 @@ function registerDeepSeekBundle(targetRoot, homeDir = resolveEffectiveHomeDir(),
     'dsh',
   ].filter(Boolean);
   const dsh = candidates.find((candidate) => candidate === 'dsh' || fs.existsSync(candidate));
-  if (!dsh) return { registered: false, profile, reason: 'dsh-not-found' };
+  if (!dsh) return { registered: false, executed: false, profile, reason: 'dsh-not-found' };
   try {
     execFileSync(dsh, ['plugin', '--profile', profile, 'add', targetRoot], {
       env: { ...process.env, HOME: homeDir },
       stdio: quiet ? ['ignore', 'pipe', 'pipe'] : 'inherit',
     });
-    return { registered: true, profile, dsh };
+    return { registered: true, executed: true, profile, dsh };
   } catch (error) {
-    return { registered: false, profile, dsh, reason: error?.code || 'dsh-plugin-add-failed' };
+    if (error?.code === 'ENOENT') {
+      return { registered: false, executed: false, profile, dsh, reason: 'dsh-not-found' };
+    }
+    const detail = String(error?.stderr || error?.message || '').trim();
+    return {
+      registered: false,
+      executed: true,
+      profile,
+      dsh,
+      exitCode: error?.status ?? 1,
+      reason: error?.code || 'dsh-plugin-add-failed',
+      detail,
+    };
   }
 }
 
@@ -491,6 +509,13 @@ async function installSingleHost({ hostId, manifest, targetRoot, dataDir, homeDi
       renderInstalledSkills(hostId, targetRoot);
       if (hostId === 'deepseek-harness') {
         const registration = registerDeepSeekBundle(targetRoot, homeDir, { quiet });
+        if (quiet && registration.executed && !registration.registered) {
+          const err = new Error(
+            `DeepSeek Harness plugin registration failed (${registration.reason}${registration.exitCode != null ? `, exit=${registration.exitCode}` : ''})${registration.detail ? `: ${registration.detail}` : ''}`
+          );
+          err.code = 'DSH_REGISTER_FAILED';
+          throw err;
+        }
         if (!quiet) {
           if (registration.registered) {
             console.log(`Registered DeepSeek Harness native sidebar bundle in profile ${registration.profile}.`);
@@ -552,6 +577,40 @@ async function installSingleHost({ hostId, manifest, targetRoot, dataDir, homeDi
   return { hostId, targetRoot, dataDir, native, cachePath };
 }
 
+async function verifyInstalledBundle({ hostId, targetRoot, cachePath = null, homeDir }) {
+  const smokeTargets = [{ label: hostId, bundleDir: targetRoot }];
+  if (
+    hostId === 'codex' &&
+    cachePath &&
+    fs.existsSync(cachePath) &&
+    path.resolve(cachePath) !== path.resolve(targetRoot)
+  ) {
+    smokeTargets.push({ label: `${hostId} (plugin cache)`, bundleDir: cachePath });
+  }
+  const smokeResults = [];
+  for (const target of smokeTargets) {
+    smokeResults.push(
+      await runStdioMcpSmokeCheck({
+        hostId,
+        bundleDir: target.bundleDir,
+        homeDir,
+        label: target.label,
+      })
+    );
+  }
+  const primary = smokeResults[0];
+  return {
+    hostId,
+    label: primary.label,
+    bundleDir: primary.bundleDir,
+    targetRoot,
+    appHtmlSize: primary.appHtmlSize,
+    toolCount: primary.toolCount,
+    maxToolNameLength: primary.maxToolNameLength,
+    smokeResults,
+  };
+}
+
 async function runInstalledMode({ uninstall, json = false, report = null }) {
   if (uninstall) {
     throw new Error('Cannot combine --uninstall with --host installed');
@@ -603,36 +662,12 @@ async function runInstalledMode({ uninstall, json = false, report = null }) {
   for (const entry of matched) {
     try {
       const installRes = await installSingleHost({ ...entry, homeDir, quiet: json });
-      const smokeTargets = [{ label: entry.hostId, bundleDir: entry.targetRoot }];
-      if (
-        entry.hostId === 'codex' &&
-        installRes.cachePath &&
-        fs.existsSync(installRes.cachePath) &&
-        path.resolve(installRes.cachePath) !== path.resolve(entry.targetRoot)
-      ) {
-        smokeTargets.push({ label: `${entry.hostId} (plugin cache)`, bundleDir: installRes.cachePath });
-      }
-      const smokeResults = [];
-      for (const target of smokeTargets) {
-        const smoke = await runStdioMcpSmokeCheck({
-          hostId: entry.hostId,
-          bundleDir: target.bundleDir,
-          homeDir,
-          label: target.label,
-        });
-        smokeResults.push(smoke);
-      }
-      const primary = smokeResults[0];
-      const syncedEntry = {
+      const syncedEntry = await verifyInstalledBundle({
         hostId: entry.hostId,
-        label: primary.label,
-        bundleDir: primary.bundleDir,
         targetRoot: entry.targetRoot,
-        appHtmlSize: primary.appHtmlSize,
-        toolCount: primary.toolCount,
-        maxToolNameLength: primary.maxToolNameLength,
-        smokeResults,
-      };
+        cachePath: installRes.cachePath,
+        homeDir,
+      });
       synced.push(syncedEntry);
       if (report) {
         report.synced = synced;
@@ -651,7 +686,7 @@ async function runInstalledMode({ uninstall, json = false, report = null }) {
   }
 
   if (json) {
-    process.stdout.write(`${JSON.stringify({ ok: true, synced, skipped, failed: [] })}\n`);
+    await writeStdoutLine(JSON.stringify({ ok: true, synced, skipped, failed: [] }));
     return;
   }
 
@@ -695,17 +730,37 @@ async function main(report) {
     }
     runUninstall(hostId, manifest, targetRoot, homeDir, { quiet: json });
     if (json) {
-      process.stdout.write(`${JSON.stringify({ ok: true, synced: [], skipped: [], failed: [], uninstalled: hostId })}\n`);
+      await writeStdoutLine(JSON.stringify({ ok: true, synced: [], skipped: [], failed: [], uninstalled: hostId }));
     }
     return;
   }
 
   assertBuiltAppHtml(SRC_ROOT, 'source');
   preflightSingleHostInstall({ hostId, dataDir, targetRoot });
-  const res = await installSingleHost({ hostId, manifest, targetRoot, dataDir, homeDir, quiet: json });
-  if (json) {
-    const synced = [{ hostId, label: hostId, bundleDir: res.targetRoot, targetRoot: res.targetRoot }];
-    process.stdout.write(`${JSON.stringify({ ok: true, synced, skipped: [], failed: [] })}\n`);
+  try {
+    const res = await installSingleHost({ hostId, manifest, targetRoot, dataDir, homeDir, quiet: json });
+    if (json) {
+      const syncedEntry = await verifyInstalledBundle({
+        hostId,
+        targetRoot: res.targetRoot,
+        cachePath: res.cachePath,
+        homeDir,
+      });
+      if (report) {
+        report.synced = [syncedEntry];
+      }
+      await writeStdoutLine(JSON.stringify({ ok: true, synced: [syncedEntry], skipped: [], failed: [] }));
+    }
+  } catch (err) {
+    if (report) {
+      report.failed.push({
+        hostId,
+        targetRoot,
+        error: err?.message || String(err),
+        code: err?.code || 'INSTALL_ERROR',
+      });
+    }
+    throw err;
   }
 }
 
@@ -720,17 +775,17 @@ try {
       jsonReport.failed.length > 0
         ? jsonReport.failed
         : [{ error: msg, code: err?.code || 'INSTALL_ERROR' }];
-    process.stdout.write(
-      `${JSON.stringify({
+    await writeStdoutLine(
+      JSON.stringify({
         ok: false,
         synced: jsonReport.synced,
         skipped: jsonReport.skipped,
         failed,
         error: msg,
-      })}\n`
+      })
     );
   } else {
     console.error(msg);
   }
-  process.exit(1);
+  process.exitCode = 1;
 }
