@@ -312,31 +312,18 @@ export async function reconcileStaleInFlightRounds(
   db,
   adapter,
   {
-    scopeKey,
-    issueNumber,
-    subscriptionId,
-    keepRoundKey = '',
-    expectedPrSnapshotSeq = 0,
-    expectedNowMs = 0,
-    specRev,
-    itemUpdatedAtMs = 0,
-    cleanupPolicy = 'archive',
-    env,
-    execFn,
-    fetchFn,
-    nowMs,
+    scopeKey, issueNumber, subscriptionId, keepRoundKey = '',
+    expectedPrSnapshotSeq = 0, expectedNowMs = 0, specRev,
+    itemUpdatedAtMs = 0, itemSyncedAtMs = 0, isHumanGate, hasTriggerLabel,
+    triggerStage = '', state = '', itemStage, checkAuthState = false,
+    cleanupPolicy = 'archive', env, execFn, fetchFn, nowMs,
   }
 ) {
   const { stale, superseded } = supersedeStaleInFlightRounds(db, {
-    scopeKey,
-    issueNumber,
-    subscriptionId,
-    keepRoundKey,
-    expectedPrSnapshotSeq,
-    expectedNowMs,
-    specRev,
-    itemUpdatedAtMs,
-    nowMs,
+    scopeKey, issueNumber, subscriptionId, keepRoundKey,
+    expectedPrSnapshotSeq, expectedNowMs, specRev,
+    itemUpdatedAtMs, itemSyncedAtMs, isHumanGate, hasTriggerLabel,
+    triggerStage, state, itemStage, checkAuthState, nowMs,
   });
   const cleanups = [];
   Object.defineProperty(cleanups, 'stale', { value: Boolean(stale), enumerable: false });
@@ -413,43 +400,20 @@ export async function handlePrGateSkip(
   adapter,
   ctx,
   {
-    keepRoundKey = '',
-    expectedPrSnapshotSeq = 0,
-    expectedNowMs = 0,
-    specRev,
-    itemUpdatedAtMs = 0,
-    cleanupPolicy,
-    env,
-    execFn,
-    fetchFn,
-    nowMs,
-    statusCode,
-    summary,
+    keepRoundKey = '', expectedPrSnapshotSeq = 0, expectedNowMs = 0, specRev,
+    itemUpdatedAtMs = 0, itemSyncedAtMs = 0, isHumanGate, hasTriggerLabel,
+    triggerStage = '', state = '', itemStage, checkAuthState = false,
+    cleanupPolicy, env, execFn, fetchFn, nowMs, statusCode, summary,
   }
 ) {
   const staleCleanups = await reconcileStaleInFlightRounds(db, adapter, {
-    scopeKey: ctx.scopeKey,
-    issueNumber: ctx.issueNumber,
-    subscriptionId: ctx.sub.id,
-    keepRoundKey,
-    expectedPrSnapshotSeq,
-    expectedNowMs,
-    specRev,
-    itemUpdatedAtMs,
-    cleanupPolicy,
-    env,
-    execFn,
-    fetchFn,
-    nowMs,
+    scopeKey: ctx.scopeKey, issueNumber: ctx.issueNumber, subscriptionId: ctx.sub.id,
+    keepRoundKey, expectedPrSnapshotSeq, expectedNowMs, specRev,
+    itemUpdatedAtMs, itemSyncedAtMs, isHumanGate, hasTriggerLabel,
+    triggerStage, state, itemStage, checkAuthState, cleanupPolicy, env, execFn, fetchFn, nowMs,
   });
   if (staleCleanups.stale) {
-    const defer = hasActiveBlockingRound(db, {
-      scopeKey: ctx.scopeKey,
-      issueNumber: ctx.issueNumber,
-      subscriptionId: ctx.sub.id,
-      nowMs,
-    });
-    return { issueNumber: ctx.issueNumber, status: 'stale_snapshot', deferredJudge: defer };
+    return { issueNumber: ctx.issueNumber, status: 'stale_snapshot', deferredJudge: true };
   }
   const hasArchFail = emitCleanupFailureReceipts(db, ctx, staleCleanups, nowMs);
   const staleCleanupStatus = hasArchFail ? 'archive_failed' : staleCleanups[0]?.cleanupStatus || '';
@@ -660,7 +624,12 @@ export async function handleChallengerCircuitBreak({
       }
     }
 
-    const trLabels = commitIfValid({ humanGateLabelAdded: true, labelsTransitioned: true, inHumanGate: true });
+    const trLabels = commitIfValid({
+      humanGateLabelAdded: true,
+      labelsTransitioned: true,
+      inHumanGate: true,
+      itemSyncedAtMs: Math.max(Number(working.itemSyncedAtMs || 0), Number(nowMs || 0)),
+    });
     if (!trLabels.transitioned) {
       return { status: 'stale_superseded', stale: true };
     }
@@ -768,6 +737,7 @@ export async function handleChallengerCircuitBreak({
     inHumanGate: true,
     labelsTransitioned: true,
     commentPosted: true,
+    itemSyncedAtMs: Math.max(Number(working.itemSyncedAtMs || 0), Number(nowMs || 0)),
     escalationToken: '',
     escalationLeaseExpiresAtMs: 0,
   });

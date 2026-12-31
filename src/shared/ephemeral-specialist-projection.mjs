@@ -6,6 +6,7 @@ import {
   isEphemeralSpecialist,
   projectSpecialistConfig,
 } from './ephemeral-specialist.mjs';
+import { normalizeLabels } from './factory-protocol.mjs';
 import { redactSensitiveText } from './github-projects-helpers.mjs';
 import { parseScopeKey, resolveScopeComponents, resolveSubscriptionScopeKey } from './scope-key.mjs';
 import { parseSpecRev } from './spec-rev.mjs';
@@ -15,6 +16,8 @@ export const EPHEMERAL_SPECIALIST_ROUNDS_KV = 'ephemeral_specialist_rounds';
 export const EPHEMERAL_SPECIALIST_SESSIONS_KV = 'ephemeral_specialist_sessions';
 export const MAX_RECEIPTS_PER_SCOPE = 200;
 const MAX_RECEIPTS_GLOBAL = 1000;
+export const MAX_ROUND_ENTRIES = 500;
+export const MAX_SESSION_MARKERS = 2000;
 
 export const ALLOWED_SPECIALIST_ERROR_CODES = new Set([
   'offline',
@@ -72,7 +75,7 @@ export function parseSpecRevOrder(specRev) {
  */
 export function isSnapshotStaleAgainstRecord(
   persisted,
-  { incomingRevNum = 0, incomingUpdatedAt = 0, checkRev = true } = {}
+  { incomingRevNum = 0, incomingUpdatedAt = 0, incomingSyncedAt = 0, checkRev = true } = {}
 ) {
   if (!isPlainObject(persisted)) return false;
   const storedRevNum = parseSpecRevOrder(persisted.specRev);
@@ -80,14 +83,237 @@ export function isSnapshotStaleAgainstRecord(
     if (storedRevNum > incomingRevNum) return true;
     if (storedRevNum < incomingRevNum) return false;
   }
-  return incomingUpdatedAt > 0 && Number(persisted.itemUpdatedAtMs || 0) > incomingUpdatedAt;
+  const storedUpdatedAt = Number(persisted.itemUpdatedAtMs || 0);
+  if (incomingUpdatedAt > 0) {
+    if (storedUpdatedAt > incomingUpdatedAt) return true;
+    if (storedUpdatedAt < incomingUpdatedAt) return false;
+  }
+  return incomingSyncedAt > 0 && Number(persisted.itemSyncedAtMs || 0) > incomingSyncedAt;
 }
 
-export function advanceRecordSameRevTimestamp(record, incomingRevNum, incomingUpdatedAt) {
-  if (!(incomingUpdatedAt > 0) || !isPlainObject(record)) return null;
+export function advanceRecordSameRevTimestamp(
+  record,
+  incomingRevNum,
+  incomingUpdatedAt,
+  incomingSyncedAt = 0
+) {
+  if (!isPlainObject(record)) return null;
   if (parseSpecRevOrder(record.specRev) !== incomingRevNum) return null;
-  if (incomingUpdatedAt <= Number(record.itemUpdatedAtMs || 0)) return null;
-  return { ...record, itemUpdatedAtMs: incomingUpdatedAt };
+  const prevUpdatedAt = Number(record.itemUpdatedAtMs || 0);
+  const prevSyncedAt = Number(record.itemSyncedAtMs || 0);
+  const nextUpdatedAt = incomingUpdatedAt > prevUpdatedAt ? incomingUpdatedAt : prevUpdatedAt;
+  const nextSyncedAt =
+    incomingUpdatedAt >= prevUpdatedAt && incomingSyncedAt > prevSyncedAt
+      ? incomingSyncedAt
+      : prevSyncedAt;
+  if (nextUpdatedAt === prevUpdatedAt && nextSyncedAt === prevSyncedAt) return null;
+  return { ...record, itemUpdatedAtMs: nextUpdatedAt, itemSyncedAtMs: nextSyncedAt };
+}
+
+export function isAuthoritativeItemStale(authItem, snapCheck = {}) {
+  if (!isPlainObject(authItem)) return false;
+  if (
+    isSnapshotStaleAgainstRecord(
+      {
+        specRev: authItem.body || '',
+        itemUpdatedAtMs: authItem.updated_at_ms,
+        itemSyncedAtMs: authItem.synced_at,
+      },
+      snapCheck
+    )
+  ) {
+    return true;
+  }
+  const {
+    incomingRevNum = 0,
+    incomingUpdatedAt = 0,
+    checkRev = true,
+    checkAuthState = false,
+    isHumanGate,
+    hasTriggerLabel,
+    triggerStage = '',
+    state = '',
+    itemStage,
+  } = snapCheck;
+  if (!checkAuthState) return false;
+  if (checkRev && parseSpecRevOrder(authItem.body || '') !== incomingRevNum) return false;
+  const authUpdatedAt = Number(authItem.updated_at_ms || 0);
+  if (incomingUpdatedAt > 0 && authUpdatedAt > 0 && authUpdatedAt !== incomingUpdatedAt) {
+    return false;
+  }
+  const authLabels = new Set(normalizeLabels(authItem.labels ?? authItem.labels_json));
+  const authIsHumanGate = authItem.stage === 'stage:human-gate' || authLabels.has('stage:human-gate');
+  if (isHumanGate !== undefined && Boolean(isHumanGate) !== authIsHumanGate) return true;
+  const authState = cleanStr(authItem.state);
+  if (state && authState && cleanStr(state) !== authState) return true;
+  if (triggerStage && hasTriggerLabel !== undefined) {
+    const authHasTrigger = authItem.stage === triggerStage || authLabels.has(triggerStage);
+    if (Boolean(hasTriggerLabel) !== authHasTrigger) return true;
+  }
+  if (itemStage !== undefined && cleanStr(itemStage) !== cleanStr(authItem.stage)) return true;
+  return false;
+}
+
+function isProtectedRoundEntry(v) {
+  if (!isPlainObject(v)) return false;
+  return (
+    v.status === 'in_flight' ||
+    v.status === 'circuit_break_pending' ||
+    Boolean(v.circuitBroken) ||
+    Boolean(v.inHumanGate)
+  );
+}
+
+export function trimRoundsMapForAdmit(roundsMap, targetMax = MAX_ROUND_ENTRIES) {
+  const allEntries = Object.entries(isPlainObject(roundsMap) ? roundsMap : {}).filter(([, v]) =>
+    isPlainObject(v)
+  );
+  const snapshots = [];
+  const entries = [];
+  for (const pair of allEntries) {
+    if (pair[1].__prSnapshot) snapshots.push(pair);
+    else entries.push(pair);
+  }
+  const keptSnapshots =
+    snapshots.length <= 100
+      ? snapshots
+      : [...snapshots].sort((a, b) => Number(b[1].updatedAtMs || 0) - Number(a[1].updatedAtMs || 0)).slice(0, 100);
+  if (entries.length <= targetMax) {
+    return { map: Object.fromEntries([...keptSnapshots, ...entries]), canAdmit: true };
+  }
+
+  const protectedEntries = [];
+  const watermarks = [];
+  const reclaimable = [];
+  for (const pair of entries) {
+    const [, v] = pair;
+    if (isProtectedRoundEntry(v)) protectedEntries.push(pair);
+    else if (v.__resetWatermark) watermarks.push(pair);
+    else reclaimable.push(pair);
+  }
+  if (protectedEntries.length > targetMax) {
+    return { map: Object.fromEntries([...keptSnapshots, ...entries]), canAdmit: false };
+  }
+
+  const byRecency = (a, b) =>
+    Number(b[1].updatedAtMs || b[1].createdAtMs || b[1].resetAtMs || 0) -
+    Number(a[1].updatedAtMs || a[1].createdAtMs || a[1].resetAtMs || 0);
+  watermarks.sort(byRecency);
+  reclaimable.sort(byRecency);
+
+  const kept = [...keptSnapshots, ...protectedEntries];
+  const limit = keptSnapshots.length + targetMax;
+  for (const pair of watermarks) {
+    if (kept.length >= limit) break;
+    kept.push(pair);
+  }
+  for (const pair of reclaimable) {
+    if (kept.length >= limit) break;
+    kept.push(pair);
+  }
+  return { map: Object.fromEntries(kept), canAdmit: true };
+}
+
+export function trimRoundsMap(roundsMap) {
+  return trimRoundsMapForAdmit(roundsMap, MAX_ROUND_ENTRIES).map;
+}
+
+function collectScannableSessionIds(db, entries) {
+  const inScanWindow = new Set();
+  const inDispatchLog = new Set();
+  const activeRoundSessionIds = new Set();
+  if (!db) return { inScanWindow, inDispatchLog, activeRoundSessionIds };
+  const scopeKeys = new Set(entries.map(([, v]) => cleanStr(v?.scopeKey)).filter(Boolean));
+  if (db.conn && typeof db.conn.prepare === 'function') {
+    try {
+      const rows = db.conn
+        .prepare(
+          `SELECT DISTINCT TRIM(target_conversation_id) AS id, TRIM(scope_key) AS sk
+           FROM dispatch_log
+           WHERE route_mode = 'ephemeral' AND TRIM(target_conversation_id) != ''`
+        )
+        .all();
+      for (const r of rows) {
+        const id = normalizeConversationId(r?.id || '');
+        if (id) inDispatchLog.add(id);
+        const sk = cleanStr(r?.sk);
+        if (sk) scopeKeys.add(sk);
+      }
+    } catch (err) {
+      if (!/no such table/i.test(String(err?.message || ''))) {
+        console.warn('[ephemeral-specialist] dispatch_log scan skipped:', err?.message || err);
+      }
+    }
+  }
+  if (typeof db.listEphemeralDispatchSessions === 'function') {
+    for (const s of db.listEphemeralDispatchSessions({ limit: 500 }) || []) {
+      const id = normalizeConversationId(s?.conversationId || '');
+      if (id) {
+        inScanWindow.add(id);
+        inDispatchLog.add(id);
+      }
+    }
+    for (const sk of scopeKeys) {
+      for (const s of db.listEphemeralDispatchSessions({ scopeKey: sk, limit: 500 }) || []) {
+        const id = normalizeConversationId(s?.conversationId || '');
+        if (id) {
+          inScanWindow.add(id);
+          inDispatchLog.add(id);
+        }
+      }
+    }
+  }
+  if (typeof db.getKv === 'function') {
+    const roundsMap = db.getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
+    if (isPlainObject(roundsMap)) {
+      for (const r of Object.values(roundsMap)) {
+        if (!isProtectedRoundEntry(r)) continue;
+        const sid = normalizeConversationId(r?.sessionId || '');
+        if (sid) activeRoundSessionIds.add(sid);
+      }
+    }
+  }
+  return { inScanWindow, inDispatchLog, activeRoundSessionIds };
+}
+
+export function trimSessionsMapForAdmit(sessionsMap, db = null, targetMax = MAX_SESSION_MARKERS) {
+  const entries = Object.entries(isPlainObject(sessionsMap) ? sessionsMap : {}).filter(([, v]) =>
+    isPlainObject(v)
+  );
+  if (entries.length <= targetMax) {
+    return { map: Object.fromEntries(entries), canAdmit: true };
+  }
+  const { inScanWindow, inDispatchLog, activeRoundSessionIds } = collectScannableSessionIds(db, entries);
+  const cleanupLog =
+    db && typeof db.getKv === 'function' ? db.getKv('ephemeral_session_cleanups', {}) : {};
+  const cleanMap = isPlainObject(cleanupLog) ? cleanupLog : {};
+  const protectedEntries = [];
+  const tier2Evictable = [];
+  const tier1Evictable = [];
+  for (const pair of entries) {
+    const [id] = pair;
+    const cleanStatus = cleanStr(cleanMap[id]?.status).toLowerCase();
+    if (cleanStatus === 'deleted') tier1Evictable.push(pair);
+    else if (inScanWindow.has(id) || activeRoundSessionIds.has(id)) protectedEntries.push(pair);
+    else if (inDispatchLog.has(id)) tier2Evictable.push(pair);
+    else tier1Evictable.push(pair);
+  }
+  if (protectedEntries.length > targetMax) {
+    return { map: Object.fromEntries(entries), canAdmit: false };
+  }
+  const byCreatedDesc = (a, b) => Number(b[1].createdAtMs || 0) - Number(a[1].createdAtMs || 0);
+  tier2Evictable.sort(byCreatedDesc);
+  tier1Evictable.sort(byCreatedDesc);
+  const kept = [...protectedEntries];
+  for (const pair of tier2Evictable) {
+    if (kept.length >= targetMax) break;
+    kept.push(pair);
+  }
+  for (const pair of tier1Evictable) {
+    if (kept.length >= targetMax) break;
+    kept.push(pair);
+  }
+  return { map: Object.fromEntries(kept), canAdmit: true };
 }
 
 export function trimSpecialistReceipts(list) {

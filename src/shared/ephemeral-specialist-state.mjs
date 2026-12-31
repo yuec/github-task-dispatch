@@ -8,13 +8,19 @@ import {
   EPHEMERAL_SPECIALIST_RECEIPTS_KV,
   EPHEMERAL_SPECIALIST_ROUNDS_KV,
   EPHEMERAL_SPECIALIST_SESSIONS_KV,
+  MAX_ROUND_ENTRIES,
+  MAX_SESSION_MARKERS,
   advanceRecordSameRevTimestamp,
   collectChallengerEventUids,
   collectKnownSpecialistSessionIds,
+  isAuthoritativeItemStale,
   isSnapshotStaleAgainstRecord,
   parseSpecRevOrder,
   sanitizeSpecialistReceipt,
   sanitizeSpecialistText,
+  trimRoundsMap,
+  trimRoundsMapForAdmit,
+  trimSessionsMapForAdmit,
   trimSpecialistReceipts,
 } from './ephemeral-specialist-projection.mjs';
 import { runImmediateKvTx } from './pending-rebinds-store.mjs';
@@ -43,8 +49,6 @@ export {
   sanitizeSpecialistText,
 };
 
-const MAX_ROUND_ENTRIES = 500;
-const MAX_SESSION_MARKERS = 2000;
 const RESET_WATERMARK_PREFIX = '__reset__:';
 const PR_SNAPSHOT_PREFIX = '__prSnapshot__:';
 
@@ -56,185 +60,6 @@ function cleanStr(value) {
     : value === undefined || value === null
       ? ''
       : String(value).trim();
-}
-
-function isProtectedRoundEntry(v) {
-  if (!isPlainObject(v)) return false;
-  return (
-    v.status === 'in_flight' ||
-    v.status === 'circuit_break_pending' ||
-    Boolean(v.circuitBroken) ||
-    Boolean(v.inHumanGate)
-  );
-}
-
-function trimRoundsMapForAdmit(roundsMap, targetMax = MAX_ROUND_ENTRIES) {
-  const allEntries = Object.entries(isPlainObject(roundsMap) ? roundsMap : {}).filter(([, v]) =>
-    isPlainObject(v)
-  );
-  const snapshots = [];
-  const entries = [];
-  for (const pair of allEntries) {
-    if (pair[1].__prSnapshot) snapshots.push(pair);
-    else entries.push(pair);
-  }
-  const keptSnapshots =
-    snapshots.length <= 100
-      ? snapshots
-      : [...snapshots].sort((a, b) => Number(b[1].updatedAtMs || 0) - Number(a[1].updatedAtMs || 0)).slice(0, 100);
-  if (entries.length <= targetMax) {
-    return { map: Object.fromEntries([...keptSnapshots, ...entries]), canAdmit: true };
-  }
-
-  const protectedEntries = [];
-  const watermarks = [];
-  const reclaimable = [];
-  for (const pair of entries) {
-    const [, v] = pair;
-    if (isProtectedRoundEntry(v)) protectedEntries.push(pair);
-    else if (v.__resetWatermark) watermarks.push(pair);
-    else reclaimable.push(pair);
-  }
-
-  if (protectedEntries.length > targetMax) {
-    return { map: Object.fromEntries([...keptSnapshots, ...entries]), canAdmit: false };
-  }
-
-  const byRecency = (a, b) =>
-    Number(b[1].updatedAtMs || b[1].createdAtMs || b[1].resetAtMs || 0) -
-    Number(a[1].updatedAtMs || a[1].createdAtMs || a[1].resetAtMs || 0);
-  watermarks.sort(byRecency);
-  reclaimable.sort(byRecency);
-
-  const kept = [...keptSnapshots, ...protectedEntries];
-  const limit = keptSnapshots.length + targetMax;
-  for (const pair of watermarks) {
-    if (kept.length >= limit) break;
-    kept.push(pair);
-  }
-  for (const pair of reclaimable) {
-    if (kept.length >= limit) break;
-    kept.push(pair);
-  }
-  return { map: Object.fromEntries(kept), canAdmit: true };
-}
-
-function trimRoundsMap(roundsMap) {
-  return trimRoundsMapForAdmit(roundsMap, MAX_ROUND_ENTRIES).map;
-}
-
-function collectScannableSessionIds(db, entries) {
-  const inScanWindow = new Set();
-  const inDispatchLog = new Set();
-  const activeRoundSessionIds = new Set();
-  if (!db) return { inScanWindow, inDispatchLog, activeRoundSessionIds };
-
-  const scopeKeys = new Set(entries.map(([, v]) => cleanStr(v?.scopeKey)).filter(Boolean));
-
-  if (db.conn && typeof db.conn.prepare === 'function') {
-    try {
-      const rows = db.conn
-        .prepare(
-          `SELECT DISTINCT TRIM(target_conversation_id) AS id, TRIM(scope_key) AS sk
-           FROM dispatch_log
-           WHERE route_mode = 'ephemeral' AND TRIM(target_conversation_id) != ''`
-        )
-        .all();
-      for (const r of rows) {
-        const id = normalizeConversationId(r?.id || '');
-        if (id) inDispatchLog.add(id);
-        const sk = cleanStr(r?.sk);
-        if (sk) scopeKeys.add(sk);
-      }
-    } catch (err) {
-      if (!/no such table/i.test(String(err?.message || ''))) {
-        console.warn('[ephemeral-specialist] dispatch_log scan skipped:', err?.message || err);
-      }
-    }
-  }
-
-  if (typeof db.listEphemeralDispatchSessions === 'function') {
-    for (const s of db.listEphemeralDispatchSessions({ limit: 500 }) || []) {
-      const id = normalizeConversationId(s?.conversationId || '');
-      if (id) {
-        inScanWindow.add(id);
-        inDispatchLog.add(id);
-      }
-    }
-    for (const sk of scopeKeys) {
-      for (const s of db.listEphemeralDispatchSessions({ scopeKey: sk, limit: 500 }) || []) {
-        const id = normalizeConversationId(s?.conversationId || '');
-        if (id) {
-          inScanWindow.add(id);
-          inDispatchLog.add(id);
-        }
-      }
-    }
-  }
-
-  if (typeof db.getKv === 'function') {
-    const roundsMap = db.getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
-    if (isPlainObject(roundsMap)) {
-      for (const r of Object.values(roundsMap)) {
-        if (!isProtectedRoundEntry(r)) continue;
-        const sid = normalizeConversationId(r?.sessionId || '');
-        if (sid) activeRoundSessionIds.add(sid);
-      }
-    }
-  }
-
-  return { inScanWindow, inDispatchLog, activeRoundSessionIds };
-}
-
-function trimSessionsMapForAdmit(sessionsMap, db = null, targetMax = MAX_SESSION_MARKERS) {
-  const entries = Object.entries(isPlainObject(sessionsMap) ? sessionsMap : {}).filter(([, v]) =>
-    isPlainObject(v)
-  );
-  if (entries.length <= targetMax) {
-    return { map: Object.fromEntries(entries), canAdmit: true };
-  }
-
-  const { inScanWindow, inDispatchLog, activeRoundSessionIds } = collectScannableSessionIds(db, entries);
-  const cleanupLog =
-    db && typeof db.getKv === 'function' ? db.getKv('ephemeral_session_cleanups', {}) : {};
-  const cleanMap = isPlainObject(cleanupLog) ? cleanupLog : {};
-
-  const protectedEntries = [];
-  const tier2Evictable = [];
-  const tier1Evictable = [];
-
-  for (const pair of entries) {
-    const [id] = pair;
-    const cleanStatus = cleanStr(cleanMap[id]?.status).toLowerCase();
-    if (cleanStatus === 'deleted') {
-      tier1Evictable.push(pair);
-    } else if (inScanWindow.has(id) || activeRoundSessionIds.has(id)) {
-      protectedEntries.push(pair);
-    } else if (inDispatchLog.has(id)) {
-      tier2Evictable.push(pair);
-    } else {
-      tier1Evictable.push(pair);
-    }
-  }
-
-  if (protectedEntries.length > targetMax) {
-    return { map: Object.fromEntries(entries), canAdmit: false };
-  }
-
-  const byCreatedDesc = (a, b) => Number(b[1].createdAtMs || 0) - Number(a[1].createdAtMs || 0);
-  tier2Evictable.sort(byCreatedDesc);
-  tier1Evictable.sort(byCreatedDesc);
-
-  const kept = [...protectedEntries];
-  for (const pair of tier2Evictable) {
-    if (kept.length >= targetMax) break;
-    kept.push(pair);
-  }
-  for (const pair of tier1Evictable) {
-    if (kept.length >= targetMax) break;
-    kept.push(pair);
-  }
-  return { map: Object.fromEntries(kept), canAdmit: true };
 }
 
 export function buildSpecialistRoundKey(scopeKey, issueNumber, subscriptionId, headSha) {
@@ -260,7 +85,10 @@ function listIssueSubPairs(map, cleanScope, num, cleanSub) {
   return out;
 }
 
-function buildResetWatermarkRecord(wm, { scopeKey, issueNumber, subscriptionId, specRev, itemUpdatedAtMs, eventUids, nowMs }) {
+function buildResetWatermarkRecord(
+  wm,
+  { scopeKey, issueNumber, subscriptionId, specRev, itemUpdatedAtMs, itemSyncedAtMs = 0, eventUids, nowMs }
+) {
   const merged = new Set([...(Array.isArray(wm?.excludedEventUids) ? wm.excludedEventUids : []), ...(eventUids || [])]);
   return {
     __resetWatermark: true,
@@ -269,6 +97,7 @@ function buildResetWatermarkRecord(wm, { scopeKey, issueNumber, subscriptionId, 
     subscriptionId,
     specRev,
     itemUpdatedAtMs,
+    itemSyncedAtMs: Number(itemSyncedAtMs || 0),
     resetAtMs: wm ? Math.max(Number(wm.resetAtMs || 0), nowMs) : nowMs,
     updatedAtMs: nowMs,
     excludedEventUids: Array.from(merged).slice(-200),
@@ -433,13 +262,27 @@ function isStaleSnapshotForIssue(db, scopeKey, issueNumber, wm, pairs, snapCheck
   if (wm && isSnapshotStaleAgainstRecord(wm, snapCheck)) return true;
   if (pairs.some(([, v]) => isSnapshotStaleAgainstRecord(v, snapCheck))) return true;
   if (!db || typeof db.getRepoItem !== 'function') return false;
-  const authItem = db.getRepoItem(scopeKey, issueNumber);
-  return authItem ? isSnapshotStaleAgainstRecord({ specRev: authItem.body || '', itemUpdatedAtMs: authItem.updated_at_ms }, snapCheck) : false;
+  return isAuthoritativeItemStale(db.getRepoItem(scopeKey, issueNumber), snapCheck);
 }
 
 export function syncSpecialistIssueReset(
   db,
-  { scopeKey, issueNumber, subscriptionId, isHumanGate = false, hasTriggerLabel = false, specRev = '', itemUpdatedAtMs = 0, existingEvents = [], nowMs = Date.now() }
+  {
+    scopeKey,
+    issueNumber,
+    subscriptionId,
+    isHumanGate = false,
+    hasTriggerLabel = false,
+    triggerStage = '',
+    state = '',
+    itemStage,
+    checkAuthState = true,
+    specRev = '',
+    itemUpdatedAtMs = 0,
+    itemSyncedAtMs = 0,
+    existingEvents = [],
+    nowMs = Date.now(),
+  }
 ) {
   if (!db) return { reset: false, reason: '', clearedSessions: [], clearedEntries: [] };
   const cleanScope = cleanStr(scopeKey);
@@ -448,7 +291,18 @@ export function syncSpecialistIssueReset(
   const cleanSpecRev = cleanStr(specRev);
   const incomingRevNum = parseSpecRevOrder(cleanSpecRev);
   const incomingUpdatedAt = Number(itemUpdatedAtMs || 0);
-  const snapCheck = { incomingRevNum, incomingUpdatedAt };
+  const incomingSyncedAt = Number(itemSyncedAtMs || 0);
+  const snapCheck = {
+    incomingRevNum,
+    incomingUpdatedAt,
+    incomingSyncedAt,
+    checkAuthState,
+    isHumanGate,
+    hasTriggerLabel,
+    triggerStage,
+    state,
+    itemStage,
+  };
   const wmKey = buildResetWatermarkKey(cleanScope, num, cleanSub);
   const eventUids = collectChallengerEventUids(existingEvents);
 
@@ -462,11 +316,11 @@ export function syncSpecialistIssueReset(
     }
     if (matchingPairs.length === 0) {
       if (wm && incomingRevNum > parseSpecRevOrder(wm.specRev)) {
-        map[wmKey] = buildResetWatermarkRecord(wm, { scopeKey: cleanScope, issueNumber: num, subscriptionId: cleanSub, specRev: cleanSpecRev, itemUpdatedAtMs: incomingUpdatedAt, eventUids, nowMs });
+        map[wmKey] = buildResetWatermarkRecord(wm, { scopeKey: cleanScope, issueNumber: num, subscriptionId: cleanSub, specRev: cleanSpecRev, itemUpdatedAtMs: incomingUpdatedAt, itemSyncedAtMs: incomingSyncedAt, eventUids, nowMs });
         setKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, trimRoundsMap(map), nowMs);
         return { reset: true, reason: 'spec_rev_changed', clearedSessions: [], clearedEntries: [] };
       }
-      const nextWm = advanceRecordSameRevTimestamp(wm, incomingRevNum, incomingUpdatedAt, nowMs);
+      const nextWm = advanceRecordSameRevTimestamp(wm, incomingRevNum, incomingUpdatedAt, incomingSyncedAt);
       if (nextWm) {
         map[wmKey] = nextWm;
         setKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, trimRoundsMap(map), nowMs);
@@ -484,10 +338,21 @@ export function syncSpecialistIssueReset(
       const clearedEntries = [];
       const extraUids = [...eventUids];
       let nextWmUpdatedAt = incomingUpdatedAt;
+      let nextWmSyncedAt = incomingSyncedAt;
       if (!specRevChanged) {
-        if (wm && parseSpecRevOrder(wm.specRev) === incomingRevNum) nextWmUpdatedAt = Math.max(nextWmUpdatedAt, Number(wm.itemUpdatedAtMs || 0));
+        if (wm && parseSpecRevOrder(wm.specRev) === incomingRevNum) {
+          nextWmUpdatedAt = Math.max(nextWmUpdatedAt, Number(wm.itemUpdatedAtMs || 0));
+          if (nextWmUpdatedAt === Number(wm.itemUpdatedAtMs || 0)) {
+            nextWmSyncedAt = Math.max(nextWmSyncedAt, Number(wm.itemSyncedAtMs || 0));
+          }
+        }
         for (const [, v] of matchingPairs) {
-          if (parseSpecRevOrder(v.specRev) === incomingRevNum) nextWmUpdatedAt = Math.max(nextWmUpdatedAt, Number(v.itemUpdatedAtMs || 0));
+          if (parseSpecRevOrder(v.specRev) === incomingRevNum) {
+            nextWmUpdatedAt = Math.max(nextWmUpdatedAt, Number(v.itemUpdatedAtMs || 0));
+            if (nextWmUpdatedAt === Number(v.itemUpdatedAtMs || 0)) {
+              nextWmSyncedAt = Math.max(nextWmSyncedAt, Number(v.itemSyncedAtMs || 0));
+            }
+          }
         }
       }
       for (const [k, entry] of matchingPairs) {
@@ -499,7 +364,7 @@ export function syncSpecialistIssueReset(
         for (const uid of Array.isArray(entry.excludedEventUids) ? entry.excludedEventUids : []) extraUids.push(uid);
         delete map[k];
       }
-      map[wmKey] = buildResetWatermarkRecord(wm, { scopeKey: cleanScope, issueNumber: num, subscriptionId: cleanSub, specRev: cleanSpecRev, itemUpdatedAtMs: nextWmUpdatedAt, eventUids: extraUids, nowMs });
+      map[wmKey] = buildResetWatermarkRecord(wm, { scopeKey: cleanScope, issueNumber: num, subscriptionId: cleanSub, specRev: cleanSpecRev, itemUpdatedAtMs: nextWmUpdatedAt, itemSyncedAtMs: nextWmSyncedAt, eventUids: extraUids, nowMs });
       setKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, trimRoundsMap(map), nowMs);
       return {
         reset: true,
@@ -510,7 +375,7 @@ export function syncSpecialistIssueReset(
     }
 
     let changed = false;
-    const nextWm = advanceRecordSameRevTimestamp(wm, incomingRevNum, incomingUpdatedAt, nowMs);
+    const nextWm = advanceRecordSameRevTimestamp(wm, incomingRevNum, incomingUpdatedAt, incomingSyncedAt);
     if (nextWm) {
       map[wmKey] = nextWm;
       changed = true;
@@ -523,7 +388,7 @@ export function syncSpecialistIssueReset(
           nextEntry = { ...nextEntry, inHumanGate: true, updatedAtMs: nowMs };
         }
       }
-      const bumped = advanceRecordSameRevTimestamp(nextEntry, incomingRevNum, incomingUpdatedAt, nowMs);
+      const bumped = advanceRecordSameRevTimestamp(nextEntry, incomingRevNum, incomingUpdatedAt, incomingSyncedAt);
       if (bumped) nextEntry = bumped;
       if (nextEntry !== entry) {
         map[k] = nextEntry;
@@ -567,7 +432,24 @@ export function expireTimedOutRoundsForIssueSub(
 
 export function supersedeStaleInFlightRounds(
   db,
-  { scopeKey, issueNumber, subscriptionId, keepRoundKey = '', expectedPrSnapshotSeq = 0, expectedNowMs = 0, specRev, itemUpdatedAtMs = 0, nowMs = Date.now() }
+  {
+    scopeKey,
+    issueNumber,
+    subscriptionId,
+    keepRoundKey = '',
+    expectedPrSnapshotSeq = 0,
+    expectedNowMs = 0,
+    specRev,
+    itemUpdatedAtMs = 0,
+    itemSyncedAtMs = 0,
+    isHumanGate,
+    hasTriggerLabel,
+    triggerStage = '',
+    state = '',
+    itemStage,
+    checkAuthState = false,
+    nowMs = Date.now(),
+  }
 ) {
   if (!db) return { stale: false, superseded: [] };
   const cleanScope = cleanStr(scopeKey);
@@ -579,7 +461,14 @@ export function supersedeStaleInFlightRounds(
   const snapCheck = {
     incomingRevNum: checkRev ? parseSpecRevOrder(specRev) : 0,
     incomingUpdatedAt: Number(itemUpdatedAtMs || 0),
+    incomingSyncedAt: Number(itemSyncedAtMs || 0),
     checkRev,
+    checkAuthState,
+    isHumanGate,
+    hasTriggerLabel,
+    triggerStage,
+    state,
+    itemStage,
   };
   const wmKey = buildResetWatermarkKey(cleanScope, num, cleanSub);
   return runImmediateKvTx(db, ({ getKv, setKv }) => {
@@ -595,7 +484,9 @@ export function supersedeStaleInFlightRounds(
     }
     const superseded = [];
     let changed = false;
-    const nextWm = checkRev ? advanceRecordSameRevTimestamp(wm, snapCheck.incomingRevNum, snapCheck.incomingUpdatedAt, nowMs) : null;
+    const nextWm = checkRev
+      ? advanceRecordSameRevTimestamp(wm, snapCheck.incomingRevNum, snapCheck.incomingUpdatedAt, snapCheck.incomingSyncedAt)
+      : null;
     if (nextWm) {
       map[wmKey] = nextWm;
       changed = true;
@@ -604,7 +495,7 @@ export function supersedeStaleInFlightRounds(
       const olderSeqOrTs = (seqLimit > 0 && Number(v.querySeq || 0) > seqLimit) || (tsLimit > 0 && Number(v.createdAtMs || 0) > tsLimit);
       if (v.status !== 'in_flight' || (keepRoundKey && k === keepRoundKey) || olderSeqOrTs) {
         if (!olderSeqOrTs && checkRev) {
-          const bumped = advanceRecordSameRevTimestamp(v, snapCheck.incomingRevNum, snapCheck.incomingUpdatedAt, nowMs);
+          const bumped = advanceRecordSameRevTimestamp(v, snapCheck.incomingRevNum, snapCheck.incomingUpdatedAt, snapCheck.incomingSyncedAt);
           if (bumped) {
             map[k] = bumped;
             changed = true;
@@ -612,11 +503,16 @@ export function supersedeStaleInFlightRounds(
         }
         continue;
       }
+      const sameRev = checkRev && parseSpecRevOrder(v.specRev) === snapCheck.incomingRevNum;
       const nextItemUpdatedAt =
-        checkRev && snapCheck.incomingUpdatedAt > 0 && parseSpecRevOrder(v.specRev) === snapCheck.incomingRevNum
+        sameRev && snapCheck.incomingUpdatedAt > 0
           ? Math.max(Number(v.itemUpdatedAtMs || 0), snapCheck.incomingUpdatedAt)
           : Number(v.itemUpdatedAtMs || 0);
-      map[k] = { ...v, status: 'superseded', itemUpdatedAtMs: nextItemUpdatedAt, updatedAtMs: nowMs };
+      const nextItemSyncedAt =
+        sameRev && snapCheck.incomingSyncedAt > 0 && nextItemUpdatedAt === snapCheck.incomingUpdatedAt
+          ? Math.max(Number(v.itemSyncedAtMs || 0), snapCheck.incomingSyncedAt)
+          : Number(v.itemSyncedAtMs || 0);
+      map[k] = { ...v, status: 'superseded', itemUpdatedAtMs: nextItemUpdatedAt, itemSyncedAtMs: nextItemSyncedAt, updatedAtMs: nowMs };
       changed = true;
       superseded.push({ key: k, ...v });
     }
@@ -635,6 +531,13 @@ export function claimSpecialistRoundSlot(
     maxRounds = DEFAULT_SPECIALIST_MAX_ROUNDS,
     specRev = '',
     itemUpdatedAtMs = 0,
+    itemSyncedAtMs = 0,
+    isHumanGate,
+    hasTriggerLabel,
+    triggerStage = '',
+    state = '',
+    itemStage,
+    checkAuthState = true,
     expectedPrSnapshotSeq = 0,
     existingEvents = [],
     deadlineMs,
@@ -648,7 +551,18 @@ export function claimSpecialistRoundSlot(
   const cleanSpecRev = cleanStr(specRev);
   const incomingRevNum = parseSpecRevOrder(cleanSpecRev);
   const incomingUpdatedAt = Number(itemUpdatedAtMs || 0);
-  const snapCheck = { incomingRevNum, incomingUpdatedAt };
+  const incomingSyncedAt = Number(itemSyncedAtMs || 0);
+  const snapCheck = {
+    incomingRevNum,
+    incomingUpdatedAt,
+    incomingSyncedAt,
+    checkAuthState,
+    isHumanGate,
+    hasTriggerLabel,
+    triggerStage,
+    state,
+    itemStage,
+  };
   const seqLimit = Number(expectedPrSnapshotSeq || 0);
   const num = Number(issueNumber);
   const wmKey = buildResetWatermarkKey(cleanScope, num, cleanSub);
@@ -672,10 +586,10 @@ export function claimSpecialistRoundSlot(
         priorExcluded.add(uid);
       }
       if (incomingRevNum > parseSpecRevOrder(wm.specRev)) {
-        map[wmKey] = buildResetWatermarkRecord(wm, { scopeKey: cleanScope, issueNumber: num, subscriptionId: cleanSub, specRev: cleanSpecRev, itemUpdatedAtMs: incomingUpdatedAt, eventUids: currentEventUids, nowMs });
+        map[wmKey] = buildResetWatermarkRecord(wm, { scopeKey: cleanScope, issueNumber: num, subscriptionId: cleanSub, specRev: cleanSpecRev, itemUpdatedAtMs: incomingUpdatedAt, itemSyncedAtMs: incomingSyncedAt, eventUids: currentEventUids, nowMs });
         wmUpdated = true;
       } else {
-        const nextWm = advanceRecordSameRevTimestamp(wm, incomingRevNum, incomingUpdatedAt, nowMs);
+        const nextWm = advanceRecordSameRevTimestamp(wm, incomingRevNum, incomingUpdatedAt, incomingSyncedAt);
         if (nextWm) {
           map[wmKey] = nextWm;
           wmUpdated = true;
@@ -686,7 +600,7 @@ export function claimSpecialistRoundSlot(
       if (isSnapshotStaleAgainstRecord(map[roundKey], snapCheck)) {
         return { claimed: false, stale: true, roundKey, entry: null };
       }
-      const bumped = advanceRecordSameRevTimestamp(map[roundKey], incomingRevNum, incomingUpdatedAt, nowMs);
+      const bumped = advanceRecordSameRevTimestamp(map[roundKey], incomingRevNum, incomingUpdatedAt, incomingSyncedAt);
       if (bumped || wmUpdated) {
         if (bumped) map[roundKey] = bumped;
         setKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, trimRoundsMap(map), nowMs);
@@ -697,7 +611,7 @@ export function claimSpecialistRoundSlot(
       if ((seqLimit > 0 && Number(v.querySeq || 0) > seqLimit) || isSnapshotStaleAgainstRecord(v, snapCheck)) {
         return { claimed: false, stale: true, roundKey, entry: null };
       }
-      const bumped = advanceRecordSameRevTimestamp(v, incomingRevNum, incomingUpdatedAt, nowMs);
+      const bumped = advanceRecordSameRevTimestamp(v, incomingRevNum, incomingUpdatedAt, incomingSyncedAt);
       if (bumped) map[k] = bumped;
       if (v.status === 'completed' || v.status === 'in_flight' || v.status === 'circuit_break_pending') {
         maxPrevRound = Math.max(maxPrevRound, Number(v.round || 0));
@@ -706,6 +620,10 @@ export function claimSpecialistRoundSlot(
     const nextRound = maxPrevRound + 1;
     const minCreatedAtMs = Math.max(Number(nowMs || 0), Number(wm?.resetAtMs || 0));
     const effectiveUpdatedAt = wm && parseSpecRevOrder(wm.specRev) === incomingRevNum ? Math.max(incomingUpdatedAt, Number(wm.itemUpdatedAtMs || 0)) : incomingUpdatedAt;
+    const effectiveSyncedAt =
+      wm && parseSpecRevOrder(wm.specRev) === incomingRevNum && effectiveUpdatedAt === Number(wm.itemUpdatedAtMs || 0)
+        ? Math.max(incomingSyncedAt, Number(wm.itemSyncedAtMs || 0))
+        : incomingSyncedAt;
     const entry = {
       claimId: crypto.randomUUID(),
       scopeKey: cleanScope,
@@ -718,6 +636,7 @@ export function claimSpecialistRoundSlot(
       maxRounds: Number(maxRounds || DEFAULT_SPECIALIST_MAX_ROUNDS),
       specRev: cleanSpecRev,
       itemUpdatedAtMs: effectiveUpdatedAt,
+      itemSyncedAtMs: effectiveSyncedAt,
       querySeq: seqLimit,
       inHumanGate: false,
       circuitBroken: false,

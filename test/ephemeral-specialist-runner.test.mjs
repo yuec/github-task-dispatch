@@ -516,6 +516,7 @@ test('architecture & hygiene: line limits, runImmediateKvTx purity, Non-Goals, a
     'test/ephemeral-specialist-runner.test.mjs',
     'test/ephemeral-specialist-edge.test.mjs',
     'test/ephemeral-specialist-recovery.test.mjs',
+    'test/ephemeral-specialist-concurrency.test.mjs',
     'test/helpers/ephemeral-specialist-fixtures.mjs',
   ]) {
     const src = fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf8');
