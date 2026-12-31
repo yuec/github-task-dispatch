@@ -119,7 +119,7 @@ function consumeBlockquoteMarker(cur, info) {
  * Strip Markdown fenced blocks, indented code blocks, blockquote/list-wrapped fences,
  * unclosed fences (fail-closed to container/document end), and inline code spans.
  */
-export function stripMarkdownCodeRegionsStrict(text = '') {
+export function stripMarkdownCodeRegionsStrict(text = '', { stripBlockquotes = false } = {}) {
   const normalized = String(text || '').replace(/\r\n?/g, '\n');
   if (!normalized) return '';
   const lines = normalized.split('\n');
@@ -132,6 +132,10 @@ export function stripMarkdownCodeRegionsStrict(text = '') {
     currentBlock = null;
   };
   const pushLine = (lineText) => {
+    if (stripBlockquotes && stack.some((c) => c.type === 'bq')) {
+      flushBlock();
+      return;
+    }
     if (!currentBlock) currentBlock = [];
     currentBlock.push(lineText);
   };

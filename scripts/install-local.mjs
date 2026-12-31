@@ -24,6 +24,7 @@ const SCENARIO_SKILLS = ['dispatch-setup', 'dispatch-roles', 'dispatch-tasks', '
 function parseArgs(argv) {
   let hostId = 'antigravity';
   let uninstall = false;
+  let json = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--host') {
@@ -41,6 +42,8 @@ function parseArgs(argv) {
       hostId = val;
     } else if (arg === '--uninstall') {
       uninstall = true;
+    } else if (arg === '--json') {
+      json = true;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -49,7 +52,7 @@ function parseArgs(argv) {
   if (!clean || !HOST_ID_RE.test(clean)) {
     throw new Error(`Invalid host adapter id "${hostId}"`);
   }
-  return { hostId: clean, uninstall };
+  return { hostId: clean, uninstall, json };
 }
 
 function loadHostManifest(hostId) {
@@ -184,7 +187,7 @@ function copyRel(relPath, targetRoot) {
   fs.cpSync(src, dst, { recursive: true, force: true });
 }
 
-function runUninstall(hostId, manifest, targetRoot, homeDir = resolveEffectiveHomeDir()) {
+function runUninstall(hostId, manifest, targetRoot, homeDir = resolveEffectiveHomeDir(), { quiet = false } = {}) {
   const dataDir = resolveDataDirTarget(manifest, homeDir);
   assertSafeUninstallTarget(targetRoot, dataDir);
 
@@ -194,17 +197,17 @@ function runUninstall(hostId, manifest, targetRoot, homeDir = resolveEffectiveHo
 
   if (fs.existsSync(targetRoot)) {
     fs.rmSync(targetRoot, { recursive: true, force: true });
-    console.log(`Uninstalled (${hostId}) -> removed ${targetRoot}`);
-  } else {
+    if (!quiet) console.log(`Uninstalled (${hostId}) -> removed ${targetRoot}`);
+  } else if (!quiet) {
     console.log(`Already uninstalled (${hostId}) -> ${targetRoot} does not exist`);
   }
 
-  if (dataDir) {
+  if (dataDir && !quiet) {
     console.log(`Preserved data directory (${hostId}) -> ${dataDir}`);
   }
 }
 
-function installBundle(manifest, targetRoot, { homeDir = resolveEffectiveHomeDir() } = {}) {
+function installBundle(manifest, targetRoot, { homeDir = resolveEffectiveHomeDir(), quiet = false } = {}) {
   fs.mkdirSync(targetRoot, { recursive: true });
 
   // Clean managed subdirectories so stale files never accumulate
@@ -230,7 +233,7 @@ function installBundle(manifest, targetRoot, { homeDir = resolveEffectiveHomeDir
   execFileSync('npm', ['ci', '--omit=dev'], {
     cwd: targetRoot,
     env: { ...process.env, HOME: homeDir },
-    stdio: 'inherit',
+    stdio: quiet ? ['ignore', 'pipe', 'pipe'] : 'inherit',
   });
 }
 
@@ -251,7 +254,13 @@ function renderInstalledSkills(hostId, targetRoot) {
   }
 }
 
-function registerDeepSeekBundle(targetRoot, homeDir = resolveEffectiveHomeDir()) {
+function writeStdoutLine(text) {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(`${text}\n`, (err) => (err ? reject(err) : resolve()));
+  });
+}
+
+function registerDeepSeekBundle(targetRoot, homeDir = resolveEffectiveHomeDir(), { quiet = false } = {}) {
   const profile = String(process.env.GITHUB_TASK_DISPATCH_DSH_PROFILE || 'desktop').trim() || 'desktop';
   const candidates = [
     String(process.env.GITHUB_TASK_DISPATCH_DSH_BIN || '').trim(),
@@ -259,15 +268,27 @@ function registerDeepSeekBundle(targetRoot, homeDir = resolveEffectiveHomeDir())
     'dsh',
   ].filter(Boolean);
   const dsh = candidates.find((candidate) => candidate === 'dsh' || fs.existsSync(candidate));
-  if (!dsh) return { registered: false, profile, reason: 'dsh-not-found' };
+  if (!dsh) return { registered: false, executed: false, profile, reason: 'dsh-not-found' };
   try {
     execFileSync(dsh, ['plugin', '--profile', profile, 'add', targetRoot], {
       env: { ...process.env, HOME: homeDir },
-      stdio: 'inherit',
+      stdio: quiet ? ['ignore', 'pipe', 'pipe'] : 'inherit',
     });
-    return { registered: true, profile, dsh };
+    return { registered: true, executed: true, profile, dsh };
   } catch (error) {
-    return { registered: false, profile, dsh, reason: error?.code || 'dsh-plugin-add-failed' };
+    if (error?.code === 'ENOENT') {
+      return { registered: false, executed: false, profile, dsh, reason: 'dsh-not-found' };
+    }
+    const detail = String(error?.stderr || error?.message || '').trim();
+    return {
+      registered: false,
+      executed: true,
+      profile,
+      dsh,
+      exitCode: error?.status ?? 1,
+      reason: error?.code || 'dsh-plugin-add-failed',
+      detail,
+    };
   }
 }
 
@@ -459,7 +480,7 @@ async function runStdioMcpSmokeCheck({ hostId, bundleDir, homeDir, label = hostI
   }
 }
 
-async function installSingleHost({ hostId, manifest, targetRoot, dataDir, homeDir }) {
+async function installSingleHost({ hostId, manifest, targetRoot, dataDir, homeDir, quiet = false }) {
   // An explicit non-default installation directory is an isolated bundle export.
   const native = hostId === 'codex' && targetRoot === expandHomePath(manifest.defaultInstallDir, homeDir);
   const managedSidecar = manifest.sidecarHost === 'managed-child' && dataDir;
@@ -478,19 +499,29 @@ async function installSingleHost({ hostId, manifest, targetRoot, dataDir, homeDi
         targetRoot,
         dataDir,
         native,
-        installBundle: (m, dst) => installBundle(m, dst, { homeDir }),
+        installBundle: (m, dst) => installBundle(m, dst, { homeDir, quiet }),
         homeDir,
+        quiet,
       });
       cachePath = res?.cachePath || null;
     } else {
-      installBundle(manifest, targetRoot, { homeDir });
+      installBundle(manifest, targetRoot, { homeDir, quiet });
       renderInstalledSkills(hostId, targetRoot);
       if (hostId === 'deepseek-harness') {
-        const registration = registerDeepSeekBundle(targetRoot, homeDir);
-        if (registration.registered) {
-          console.log(`Registered DeepSeek Harness native sidebar bundle in profile ${registration.profile}.`);
-        } else {
-          console.log(`DeepSeek Harness native sidebar bundle registration deferred (${registration.reason}).`);
+        const registration = registerDeepSeekBundle(targetRoot, homeDir, { quiet });
+        if (quiet && registration.executed && !registration.registered) {
+          const err = new Error(
+            `DeepSeek Harness plugin registration failed (${registration.reason}${registration.exitCode != null ? `, exit=${registration.exitCode}` : ''})${registration.detail ? `: ${registration.detail}` : ''}`
+          );
+          err.code = 'DSH_REGISTER_FAILED';
+          throw err;
+        }
+        if (!quiet) {
+          if (registration.registered) {
+            console.log(`Registered DeepSeek Harness native sidebar bundle in profile ${registration.profile}.`);
+          } else {
+            console.log(`DeepSeek Harness native sidebar bundle registration deferred (${registration.reason}).`);
+          }
         }
       }
     }
@@ -502,49 +533,85 @@ async function installSingleHost({ hostId, manifest, targetRoot, dataDir, homeDi
     }
   }
 
-  console.log(`Installed clean production bundle (${hostId}) -> ${targetRoot}`);
+  if (!quiet) {
+    console.log(`Installed clean production bundle (${hostId}) -> ${targetRoot}`);
 
-  if (hostId === 'codex') {
-    const sidecarCtlPath = path.join(targetRoot, 'adapters', 'codex', 'sidecar-ctl.mjs');
-    if (!native) {
-      console.log('Export only. To use standalone MCP without the native plugin, run');
+    if (hostId === 'codex') {
+      const sidecarCtlPath = path.join(targetRoot, 'adapters', 'codex', 'sidecar-ctl.mjs');
+      if (!native) {
+        console.log('Export only. To use standalone MCP without the native plugin, run');
+        console.log(
+          `  codex mcp add github-task-dispatch --env GTD_HOST_ID=codex --env GITHUB_TASK_DISPATCH_DATA_DIR="${dataDir}" -- node "${path.join(targetRoot, 'src/server/mcp-server.mjs')}"`
+        );
+        console.log('  macOS CLI path /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex');
+      }
       console.log(
-        `  codex mcp add github-task-dispatch --env GTD_HOST_ID=codex --env GITHUB_TASK_DISPATCH_DATA_DIR="${dataDir}" -- node "${path.join(targetRoot, 'src/server/mcp-server.mjs')}"`
+        'Auto-dispatch uses the local Codex CLI on demand (app-server --listen stdio://). No extra listener required.'
       );
-      console.log('  macOS CLI path /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex');
+      console.log(`  node "${sidecarCtlPath}" start --data-dir "${dataDir}"`);
+    } else if (hostId === 'deepseek-harness') {
+      const templatePath = path.join(
+        targetRoot,
+        'adapters',
+        'deepseek-harness',
+        'deepseek-harness-mcp.template.yml'
+      );
+      const sidecarCtlPath = path.join(targetRoot, 'adapters', 'deepseek-harness', 'sidecar-ctl.mjs');
+      console.log('\nNext steps for DeepSeek Harness Desktop (global ~/.dsh config untouched):');
+      console.log('  0. Restart DeepSeek Harness after this install or update so the native client bundle and Sidecar lifecycle hook are loaded.');
+      console.log(
+        `  1. Merge servers.github-task-dispatch from ${templatePath} into your Cordis patch config (cordis.patch.yml -> mcp-manager.config.servers) without overwriting existing MCP servers, expanding paths to ${targetRoot} and ${dataDir}.`
+      );
+      console.log(
+        '  2. Optional dsh CLI path on macOS if not on PATH: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
+      );
+      console.log(
+        '  3. Note: DeepSeek Harness uses pull-only dispatch. The native sidebar injects claimed messages into the selected current conversation; headless session injection remains unsupported.'
+      );
+      console.log(
+        `  4. The native plugin now restarts the managed Sidecar with its lifecycle. If the panel reports a manual pause, resume it with: node ${sidecarCtlPath} start --data-dir ${dataDir}`
+      );
     }
-    console.log(
-      'Auto-dispatch uses the local Codex CLI on demand (app-server --listen stdio://). No extra listener required.'
-    );
-    console.log(`  node "${sidecarCtlPath}" start --data-dir "${dataDir}"`);
-  } else if (hostId === 'deepseek-harness') {
-    const templatePath = path.join(
-      targetRoot,
-      'adapters',
-      'deepseek-harness',
-      'deepseek-harness-mcp.template.yml'
-    );
-    const sidecarCtlPath = path.join(targetRoot, 'adapters', 'deepseek-harness', 'sidecar-ctl.mjs');
-    console.log('\nNext steps for DeepSeek Harness Desktop (global ~/.dsh config untouched):');
-    console.log('  0. Restart DeepSeek Harness after this install or update so the native client bundle and Sidecar lifecycle hook are loaded.');
-    console.log(
-      `  1. Merge servers.github-task-dispatch from ${templatePath} into your Cordis patch config (cordis.patch.yml -> mcp-manager.config.servers) without overwriting existing MCP servers, expanding paths to ${targetRoot} and ${dataDir}.`
-    );
-    console.log(
-      '  2. Optional dsh CLI path on macOS if not on PATH: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
-    );
-    console.log(
-      '  3. Note: DeepSeek Harness uses pull-only dispatch. The native sidebar injects claimed messages into the selected current conversation; headless session injection remains unsupported.'
-    );
-    console.log(
-      `  4. The native plugin now restarts the managed Sidecar with its lifecycle. If the panel reports a manual pause, resume it with: node ${sidecarCtlPath} start --data-dir ${dataDir}`
-    );
   }
 
   return { hostId, targetRoot, dataDir, native, cachePath };
 }
 
-async function runInstalledMode({ uninstall }) {
+async function verifyInstalledBundle({ hostId, targetRoot, cachePath = null, homeDir }) {
+  const smokeTargets = [{ label: hostId, bundleDir: targetRoot }];
+  if (
+    hostId === 'codex' &&
+    cachePath &&
+    fs.existsSync(cachePath) &&
+    path.resolve(cachePath) !== path.resolve(targetRoot)
+  ) {
+    smokeTargets.push({ label: `${hostId} (plugin cache)`, bundleDir: cachePath });
+  }
+  const smokeResults = [];
+  for (const target of smokeTargets) {
+    smokeResults.push(
+      await runStdioMcpSmokeCheck({
+        hostId,
+        bundleDir: target.bundleDir,
+        homeDir,
+        label: target.label,
+      })
+    );
+  }
+  const primary = smokeResults[0];
+  return {
+    hostId,
+    label: primary.label,
+    bundleDir: primary.bundleDir,
+    targetRoot,
+    appHtmlSize: primary.appHtmlSize,
+    toolCount: primary.toolCount,
+    maxToolNameLength: primary.maxToolNameLength,
+    smokeResults,
+  };
+}
+
+async function runInstalledMode({ uninstall, json = false, report = null }) {
   if (uninstall) {
     throw new Error('Cannot combine --uninstall with --host installed');
   }
@@ -573,11 +640,16 @@ async function runInstalledMode({ uninstall }) {
     }
     matched.push({ hostId, manifest, targetRoot, dataDir });
   }
+  if (report) {
+    report.skipped = skipped;
+  }
 
   if (matched.length === 0) {
-    console.log('Skipped hosts (0 installed):');
-    for (const item of skipped) {
-      console.log(`  - ${item.hostId}: ${item.targetRoot} (${item.reason})`);
+    if (!json) {
+      console.log('Skipped hosts (0 installed):');
+      for (const item of skipped) {
+        console.log(`  - ${item.hostId}: ${item.targetRoot} (${item.reason})`);
+      }
     }
     throw new Error(
       `No installed host bundles found under ${homeDir}. Run \`npm run install:local -- --host <antigravity|codex|deepseek-harness>\` first.`
@@ -588,27 +660,34 @@ async function runInstalledMode({ uninstall }) {
 
   const synced = [];
   for (const entry of matched) {
-    const installRes = await installSingleHost({ ...entry, homeDir });
-    const smokeTargets = [{ label: entry.hostId, bundleDir: entry.targetRoot }];
-    if (
-      entry.hostId === 'codex' &&
-      installRes.cachePath &&
-      fs.existsSync(installRes.cachePath) &&
-      path.resolve(installRes.cachePath) !== path.resolve(entry.targetRoot)
-    ) {
-      smokeTargets.push({ label: `${entry.hostId} (plugin cache)`, bundleDir: installRes.cachePath });
-    }
-    const smokeResults = [];
-    for (const target of smokeTargets) {
-      const smoke = await runStdioMcpSmokeCheck({
+    try {
+      const installRes = await installSingleHost({ ...entry, homeDir, quiet: json });
+      const syncedEntry = await verifyInstalledBundle({
         hostId: entry.hostId,
-        bundleDir: target.bundleDir,
+        targetRoot: entry.targetRoot,
+        cachePath: installRes.cachePath,
         homeDir,
-        label: target.label,
       });
-      smokeResults.push(smoke);
+      synced.push(syncedEntry);
+      if (report) {
+        report.synced = synced;
+      }
+    } catch (err) {
+      if (report) {
+        report.failed.push({
+          hostId: entry.hostId,
+          targetRoot: entry.targetRoot,
+          error: err?.message || String(err),
+          code: err?.code || 'INSTALL_ERROR',
+        });
+      }
+      throw err;
     }
-    synced.push({ hostId: entry.hostId, targetRoot: entry.targetRoot, smokeResults });
+  }
+
+  if (json) {
+    await writeStdoutLine(JSON.stringify({ ok: true, synced, skipped, failed: [] }));
+    return;
   }
 
   console.log('\n=== Installed Host Sync Summary ===');
@@ -630,10 +709,10 @@ async function runInstalledMode({ uninstall }) {
   }
 }
 
-async function main() {
-  const { hostId, uninstall } = parseArgs(process.argv.slice(2));
+async function main(report) {
+  const { hostId, uninstall, json } = parseArgs(process.argv.slice(2));
   if (hostId === INSTALLED_MODE) {
-    await runInstalledMode({ uninstall });
+    await runInstalledMode({ uninstall, json, report });
     return;
   }
 
@@ -649,18 +728,64 @@ async function main() {
       const { unregisterCodexPlugin } = await import('./codex-plugin.mjs');
       unregisterCodexPlugin(targetRoot, { homeDir });
     }
-    runUninstall(hostId, manifest, targetRoot, homeDir);
+    runUninstall(hostId, manifest, targetRoot, homeDir, { quiet: json });
+    if (json) {
+      await writeStdoutLine(JSON.stringify({ ok: true, synced: [], skipped: [], failed: [], uninstalled: hostId }));
+    }
     return;
   }
 
   assertBuiltAppHtml(SRC_ROOT, 'source');
   preflightSingleHostInstall({ hostId, dataDir, targetRoot });
-  await installSingleHost({ hostId, manifest, targetRoot, dataDir, homeDir });
+  try {
+    const res = await installSingleHost({ hostId, manifest, targetRoot, dataDir, homeDir, quiet: json });
+    if (json) {
+      const syncedEntry = await verifyInstalledBundle({
+        hostId,
+        targetRoot: res.targetRoot,
+        cachePath: res.cachePath,
+        homeDir,
+      });
+      if (report) {
+        report.synced = [syncedEntry];
+      }
+      await writeStdoutLine(JSON.stringify({ ok: true, synced: [syncedEntry], skipped: [], failed: [] }));
+    }
+  } catch (err) {
+    if (report) {
+      report.failed.push({
+        hostId,
+        targetRoot,
+        error: err?.message || String(err),
+        code: err?.code || 'INSTALL_ERROR',
+      });
+    }
+    throw err;
+  }
 }
 
+const wantJson = process.argv.slice(2).includes('--json');
+const jsonReport = { ok: false, synced: [], skipped: [], failed: [] };
 try {
-  await main();
+  await main(jsonReport);
 } catch (err) {
-  console.error(err?.message || String(err));
-  process.exit(1);
+  const msg = err?.message || String(err);
+  if (wantJson) {
+    const failed =
+      jsonReport.failed.length > 0
+        ? jsonReport.failed
+        : [{ error: msg, code: err?.code || 'INSTALL_ERROR' }];
+    await writeStdoutLine(
+      JSON.stringify({
+        ok: false,
+        synced: jsonReport.synced,
+        skipped: jsonReport.skipped,
+        failed,
+        error: msg,
+      })
+    );
+  } else {
+    console.error(msg);
+  }
+  process.exitCode = 1;
 }

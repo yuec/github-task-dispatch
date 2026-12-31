@@ -153,7 +153,7 @@ function isLegacyServer(server, targetRoot, dataDir) {
   return true;
 }
 
-function registerCodexPlugin(targetRoot, dataDir, { homeDir = os.homedir() } = {}) {
+function registerCodexPlugin(targetRoot, dataDir, { homeDir = os.homedir(), quiet = false } = {}) {
   const { file, raw, catalog, entry, id } = openCatalog(targetRoot, homeDir);
   const before = getServer(targetRoot, homeDir);
   const migrate = isLegacyServer(before, targetRoot, dataDir);
@@ -181,7 +181,8 @@ function registerCodexPlugin(targetRoot, dataDir, { homeDir = os.homedir() } = {
       'src/shared/hosts/adapters/codex-adapter.mjs', 'src/shared/hosts/adapters/codex-stdio.mjs',
       'src/shared/host-delivery.mjs', 'src/shared/dispatcher.mjs',
       'src/shared/handshake-events.mjs', 'src/server/actions/handshake-wait.mjs',
-      'src/shared/factory-spec-contract.mjs', 'src/cli/spec-sync.mjs', 'src/cli/playbook-sync.mjs',
+      'src/shared/factory-spec-contract.mjs', 'src/shared/spec-rev.mjs', 'src/shared/merge-queue-gates.mjs',
+      'src/cli/spec-sync.mjs', 'src/cli/playbook-sync.mjs',
       'src/control/server.mjs', 'src/control/scopes-check.mjs', 'src/control/tls-pin.mjs', 'src/control/events.mjs',
       'src/control/daemon.mjs', 'src/client/control-client.mjs', 'src/server/client-state.mjs',
       'src/server/actions/control.mjs',
@@ -201,8 +202,10 @@ function registerCodexPlugin(targetRoot, dataDir, { homeDir = os.homedir() } = {
         t.env?.GTD_HOST_ID !== 'codex' || t.env.GITHUB_TASK_DISPATCH_DATA_DIR !== dataDir) {
       throw new Error('Codex did not resolve the bundled MCP server from the installed plugin.');
     }
-    console.log(`Installed ${id} with ${SKILLS.length} skills and one MCP server at ${cache}`);
-    if (removed) console.log('Migrated the standalone GitHub Task Dispatch MCP registration.');
+    if (!quiet) {
+      console.log(`Installed ${id} with ${SKILLS.length} skills and one MCP server at ${cache}`);
+      if (removed) console.log('Migrated the standalone GitHub Task Dispatch MCP registration.');
+    }
     return cache;
   } catch (err) {
     if (removed) {
@@ -215,7 +218,7 @@ function registerCodexPlugin(targetRoot, dataDir, { homeDir = os.homedir() } = {
   }
 }
 
-export function installCodexPlugin({ manifest, targetRoot, dataDir, native, installBundle, homeDir = os.homedir() }) {
+export function installCodexPlugin({ manifest, targetRoot, dataDir, native, installBundle, homeDir = os.homedir(), quiet = false }) {
   if (!native) {
     installBundle(manifest, targetRoot);
     buildCodexBundle(targetRoot, { targetRoot, dataDir, native });
@@ -242,7 +245,7 @@ export function installCodexPlugin({ manifest, targetRoot, dataDir, native, inst
     if (fs.existsSync(targetRoot)) fs.renameSync(targetRoot, previous);
     try {
       fs.renameSync(next, targetRoot);
-      cachePath = registerCodexPlugin(targetRoot, dataDir, { homeDir });
+      cachePath = registerCodexPlugin(targetRoot, dataDir, { homeDir, quiet });
     } catch (err) {
       if (!fs.existsSync(next)) fs.renameSync(targetRoot, next);
       if (fs.existsSync(previous)) fs.renameSync(previous, targetRoot);

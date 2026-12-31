@@ -12,9 +12,11 @@ import { createSanitizedGithubError, resolveScopedGithubAccountStrict } from '..
 import { postGitHubComment, runGh, syncSingleTask } from '../shared/github-sync.mjs';
 import { getConfigPath } from '../shared/paths.mjs';
 import { resolveScopeComponents } from '../shared/scope-key.mjs';
+import { parseSpecRev } from '../shared/spec-rev.mjs';
 import { resolveConfiguredRepoScope } from '../shared/operations/repos.mjs';
 
-const SPEC_REV_READ_RE = /^(?:\*\*)?Spec-Rev(?:\*\*)?[ \t]*:[ \t]*r(\d+)\b/im;
+export { parseSpecRev };
+
 const SPEC_REV_LINE_RE = /^(?:\*\*)?Spec-Rev(?:\*\*)?[ \t]*:[ \t]*(?:r\d+|rN|TBD|pending)?[ \t]*$/im;
 const IN_FLIGHT_STAGES = new Set(['stage:work', 'stage:judge']);
 
@@ -24,30 +26,6 @@ function loadConfigBestEffort(configPath = '') {
   } catch {
     return createDefaultConfig();
   }
-}
-
-/**
- * Parse `Spec-Rev: rX` from an Issue body and compute the next revision (`r(X+1)` or `r1`).
- */
-export function parseSpecRev(bodyText) {
-  const text = String(bodyText || '');
-  const match = SPEC_REV_READ_RE.exec(text);
-  if (!match) {
-    return {
-      currentRevNum: 0,
-      currentRev: null,
-      nextRevNum: 1,
-      nextRev: 'r1',
-    };
-  }
-  const currentRevNum = Number(match[1]);
-  const nextRevNum = currentRevNum + 1;
-  return {
-    currentRevNum,
-    currentRev: `r${currentRevNum}`,
-    nextRevNum,
-    nextRev: `r${nextRevNum}`,
-  };
 }
 
 /**
