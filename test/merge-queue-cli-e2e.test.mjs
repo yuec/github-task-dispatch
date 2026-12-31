@@ -351,6 +351,11 @@ if (args[0] === 'pr' && args[1] === 'merge') {
   if (state.dirtyRepoFileOnMerge) {
     fs.appendFileSync(state.dirtyRepoFileOnMerge, ' ');
   }
+  if (state.createUntrackedFileOnMerge) {
+    const p = state.createUntrackedFileOnMerge;
+    fs.mkdirSync(require('node:path').dirname(p), { recursive: true });
+    fs.writeFileSync(p, 'untracked note created mid-merge\\n');
+  }
   if (state.autoCloseOnMerge && /closes\\s+#(\\d+)/i.test(pr.body || '')) {
     const m = (pr.body || '').match(/closes\\s+#(\\d+)/i);
     const linked = state.issues[m[1]];
@@ -379,7 +384,7 @@ if (args[0] === 'issue' && args[1] === 'edit') {
   const addLabels = flagValues('--add-label').flatMap((v) => v.split(',').map((s) => s.trim()).filter(Boolean));
   const removeLabels = flagValues('--remove-label').flatMap((v) => v.split(',').map((s) => s.trim()).filter(Boolean));
   log('issue_edit', { number: num, addLabels, removeLabels });
-  if (state.failIssueEdit) {
+  if (state.failIssueEdit || (Array.isArray(state.failIssueEditNumbers) && state.failIssueEditNumbers.includes(num))) {
     process.stderr.write('simulated gh issue edit failure\\n');
     process.exit(1);
   }
@@ -1149,4 +1154,175 @@ test('E2E boundary regression: Slack receipt ignores quoted/unrelated issue anch
   assert.equal(res.data?.notifySkipped, true);
   assert.equal(res.data?.notifySkipReason, 'no_anchored_thread');
   assert.equal(res.slackLogs.length, 0);
+});
+
+test('E2E boundary regression: cross-repo sub_issues and cross-repo tracking links never close parent #9', (t) => {
+  const ctx = createIsolatedEnv(t, { slackBound: false });
+
+  // 1) Parent #9 tracks same-repo #10 in table + external other/repo#11 (open) in sub_issues, while same-repo #11 is closed
+  const mixedCrossRepo = makeGreenScenario();
+  mixedCrossRepo.issues['11'] = { number: 11, title: 'Same-repo closed 11', body: '', state: 'closed', labels: ['stage:done'] };
+  mixedCrossRepo.issues['9'].sub_issues_summary = { total: 1 };
+  mixedCrossRepo.issues['9'].sub_issues = [
+    {
+      number: 11,
+      state: 'open',
+      repository: { full_name: 'other/repo' },
+      repository_url: 'https://api.github.com/repos/other/repo',
+      html_url: 'https://github.com/other/repo/issues/11',
+    },
+  ];
+  const mixedRes = ctx.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
+    mixedCrossRepo
+  );
+  assert.equal(mixedRes.status, 0, mixedRes.stdout + mixedRes.stderr);
+  assert.equal(mixedRes.data?.ok, true);
+  assert.equal(mixedRes.data?.parentClosed, false);
+  assert.equal(mixedRes.data?.parentCloseSkipped, true);
+  assert.equal(mixedRes.data?.parentCloseReason, 'CROSS_REPO_CHILD_UNSUPPORTED');
+  assert.equal(mixedRes.ghLogs.some((e) => (e.kind === 'issue_close' || e.kind === 'issue_edit') && e.number === 9), false);
+
+  // 2) Parent #9 only tracks external other/repo#10 (sub_issues or cross-repo markdown link), merging same-repo #10 must not close #9
+  const onlyExternalSub = makeGreenScenario();
+  onlyExternalSub.issues['9'].body = 'Spec-Rev: r1\n\n> **状态：跟踪态**\n';
+  onlyExternalSub.issues['9'].sub_issues_summary = { total: 1 };
+  onlyExternalSub.issues['9'].sub_issues = [
+    {
+      number: 10,
+      state: 'closed',
+      repository_url: 'https://api.github.com/repos/other/repo',
+      html_url: 'https://github.com/other/repo/issues/10',
+    },
+  ];
+  const extSubRes = ctx.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
+    onlyExternalSub
+  );
+  assert.equal(extSubRes.status, 0, extSubRes.stdout + extSubRes.stderr);
+  assert.equal(extSubRes.data?.ok, true);
+  assert.equal(extSubRes.data?.parentClosed, false);
+  assert.equal(extSubRes.data?.parentCloseSkipped, true);
+  assert.equal(extSubRes.data?.parentCloseReason, 'CROSS_REPO_CHILD_UNSUPPORTED');
+  assert.equal(extSubRes.ghLogs.some((e) => (e.kind === 'issue_close' || e.kind === 'issue_edit') && e.number === 9), false);
+
+  const onlyExternalTable = makeGreenScenario();
+  onlyExternalTable.issues['9'].body = 'Spec-Rev: r1\n\n> **状态：跟踪态**\n\n| 子单 | 状态 |\n| --- | --- |\n| [#10](https://github.com/other/repo/issues/10) | closed |\n';
+  const extTableRes = ctx.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
+    onlyExternalTable
+  );
+  assert.equal(extTableRes.status, 0, extTableRes.stdout + extTableRes.stderr);
+  assert.equal(extTableRes.data?.ok, true);
+  assert.equal(extTableRes.data?.parentClosed, false);
+  assert.equal(extTableRes.data?.parentCloseSkipped, true);
+  assert.equal(extTableRes.data?.parentCloseReason, 'CROSS_REPO_CHILD_UNSUPPORTED');
+  assert.equal(extTableRes.ghLogs.some((e) => (e.kind === 'issue_close' || e.kind === 'issue_edit') && e.number === 9), false);
+});
+
+test('E2E negative regression: untracked files outside factory/ fail before merge or during sync without installing', (t) => {
+  // 1) Pre-existing untracked src/shared/extra-note.txt (alongside tolerated factory/) rejects before merge
+  const ctxPre = createIsolatedEnv(t);
+  const extraPre = path.join(ctxPre.primaryRepo, 'src', 'shared', 'extra-note.txt');
+  fs.writeFileSync(extraPre, 'stray untracked note\n');
+  const preRes = ctxPre.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10'],
+    makeGreenScenario()
+  );
+  assert.equal(preRes.status, 1);
+  assert.equal(preRes.data?.ok, false);
+  assert.equal(preRes.data?.code, 'DIRTY_WORKING_TREE');
+  assert.equal(preRes.ghLogs.some((e) => e.kind === 'pr_merge'), false);
+  assert.equal(preRes.npmLogs.length, 0);
+  assert.equal(preRes.slackLogs.length, 0);
+  assert.equal(fs.existsSync(path.join(ctxPre.agyDir, 'src', 'shared', 'extra-note.txt')), false);
+
+  // 2) Untracked src/shared/extra-note.txt created mid-run during merge triggers partial sync failure with zero build/install/Slack
+  const ctxMid = createIsolatedEnv(t);
+  const newOriginSha = ctxMid.advanceOrigin();
+  const extraMid = path.join(ctxMid.primaryRepo, 'src', 'shared', 'extra-note.txt');
+  const midRes = ctxMid.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10'],
+    makeGreenScenario({ mergedSha: newOriginSha, createUntrackedFileOnMerge: extraMid })
+  );
+  assert.equal(midRes.status, 1);
+  assert.equal(midRes.data?.ok, false);
+  assert.equal(midRes.data?.partial, true);
+  assert.equal(midRes.data?.mergedSha, newOriginSha);
+  assert.equal(midRes.data?.failedStep, 'sync');
+  assert.equal(midRes.data?.syncErrorCode, 'DIRTY_WORKING_TREE');
+  assert.equal(midRes.npmLogs.length, 0);
+  assert.equal(midRes.slackLogs.length, 0);
+  assert.equal(fs.existsSync(path.join(ctxMid.agyDir, 'src', 'shared', 'extra-note.txt')), false);
+  assert.equal(fs.existsSync(path.join(ctxMid.codexDir, 'src', 'shared', 'extra-note.txt')), false);
+});
+
+test('E2E origin host regression: mismatched gitHost fails dry-run and run, while same-host SSH/HTTPS succeed', (t) => {
+  // 1) Same owner/repo on different gitHost (ghe.example.com vs github.com) must fail closed in --dry-run and normal run
+  const ctxDiffHost = createIsolatedEnv(t);
+  gitExec(ctxDiffHost.primaryRepo, ['remote', 'set-url', 'origin', `https://ghe.example.com/${REPO_SLUG}.git`], ctxDiffHost.gitEnv);
+  const dryDiffRes = ctxDiffHost.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--local-path', ctxDiffHost.primaryRepo, '--dry-run'],
+    makeGreenScenario()
+  );
+  assert.equal(dryDiffRes.status, 1);
+  assert.equal(dryDiffRes.data?.ok, false);
+  assert.equal(dryDiffRes.data?.code, 'ORIGIN_HOST_MISMATCH');
+  assert.equal(dryDiffRes.ghLogs.some((e) => e.kind === 'pr_merge'), false);
+
+  const runDiffRes = ctxDiffHost.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--local-path', ctxDiffHost.primaryRepo],
+    makeGreenScenario()
+  );
+  assert.equal(runDiffRes.status, 1);
+  assert.equal(runDiffRes.data?.ok, false);
+  assert.equal(runDiffRes.data?.code, 'ORIGIN_HOST_MISMATCH');
+  assert.equal(runDiffRes.ghLogs.some((e) => e.kind === 'pr_merge'), false);
+
+  // 2) Same-host SSH remote (git@github.com:...) passes --dry-run and full run
+  const ctxSsh = createIsolatedEnv(t);
+  const sshUrl = `git@github.com:${REPO_SLUG}.git`;
+  const originBare = path.join(ctxSsh.root, 'origin.git');
+  fs.appendFileSync(path.join(ctxSsh.tmpHome, '.gitconfig'), `[url "file://${originBare}"]\n  insteadOf = ${sshUrl}\n`);
+  gitExec(ctxSsh.primaryRepo, ['remote', 'set-url', 'origin', sshUrl], ctxSsh.gitEnv);
+  const sshDryRes = ctxSsh.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--local-path', ctxSsh.primaryRepo, '--dry-run'],
+    makeGreenScenario()
+  );
+  assert.equal(sshDryRes.status, 0, sshDryRes.stdout + sshDryRes.stderr);
+  assert.equal(sshDryRes.data?.syncPlan?.skipped, false);
+
+  const newOriginSha = ctxSsh.advanceOrigin();
+  const sshRunRes = ctxSsh.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--local-path', ctxSsh.primaryRepo],
+    makeGreenScenario({ mergedSha: newOriginSha })
+  );
+  assert.equal(sshRunRes.status, 0, sshRunRes.stdout + sshRunRes.stderr);
+  assert.equal(sshRunRes.data?.ok, true);
+  assert.equal(sshRunRes.data?.mergedSha, newOriginSha);
+});
+
+test('E2E boundary regression: parent close succeeded but parent label edit failed updates Slack receipt accurately', (t) => {
+  const ctx = createIsolatedEnv(t);
+  const newOriginSha = ctx.advanceOrigin();
+  const res = ctx.runMergeQueue(
+    ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9'],
+    makeGreenScenario({ mergedSha: newOriginSha, failIssueEditNumbers: [9] })
+  );
+
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.data?.ok, true);
+  assert.equal(res.data?.parentClosed, true);
+  assert.equal(res.data?.parentLabelUpdated, false);
+  assert.ok(String(res.data?.parentLabelUpdateError || '').length > 0, 'Expected parentLabelUpdateError');
+
+  const persisted = JSON.parse(fs.readFileSync(ctx.stateFile, 'utf8'));
+  assert.equal(persisted.issues['9'].state, 'closed');
+  assert.equal(persisted.issues['9'].labels.includes('stage:done'), false);
+
+  const postCall = res.slackLogs.find((e) => e.method === 'chat.postMessage');
+  assert.ok(postCall, 'Expected Slack chat.postMessage receipt');
+  assert.equal(postCall.body.text.includes('已汇总关闭并标记 `stage:done`'), false, 'Receipt must not falsely claim stage:done succeeded');
+  assert.match(postCall.body.text, /#9/);
+  assert.match(postCall.body.text, /stage:done.*失败|失败.*stage:done/);
 });

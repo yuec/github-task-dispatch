@@ -594,10 +594,12 @@ test('evaluateSpecRevParity, evaluateLocalMainSyncGuard (with symlink path), and
     { inProgressOps: ['MERGE_HEAD'] },
     { inProgressOps: ['REBASE_HEAD'] },
     { inProgressOps: ['CHERRY_PICK_HEAD'] },
+    { originGitHost: 'ghe.example.com', expectedGitHost: 'github.com' },
     { originRepoSlug: 'other/repo' },
   ]) {
     assert.equal(evaluateLocalMainSyncGuard({ ...validGuard, ...override }).ok, false, `override=${JSON.stringify(override)}`);
   }
+  assert.equal(evaluateLocalMainSyncGuard({ ...validGuard, originGitHost: 'github.com', expectedGitHost: 'github.com' }).ok, true);
 
   // evaluateParentClose
   const trackingBody = ['Spec-Rev: r1', '', '> **状态：跟踪态**', '', '| 子单 | 范围 |', '| --- | --- |', '| #408 | Slice 1 |', '| #409 | Slice 2 |'].join('\n');
@@ -732,6 +734,19 @@ test('evaluateSpecRevParity, evaluateLocalMainSyncGuard (with symlink path), and
     childStatuses: [],
     childApiError: null,
   }).ok, false);
+  // Reject cross-repo native sub_issues and cross-repo markdown tracking links
+  assert.equal(evaluateParentClose({
+    parentIssue: { state: 'open', body: '跟踪态\n\n| 子单 | 状态 |\n| --- | --- |\n| #10 | closed |', sub_issues: [{ number: 11, repository_url: 'https://api.github.com/repos/other/repo' }], sub_issues_summary: { total: 1 } },
+    childStatuses: [{ number: 10, state: 'closed', labels: [] }, { number: 11, state: 'closed', labels: [] }],
+    childApiError: null,
+    repoSlug: 'acme/github-task-dispatch',
+  }).code, 'CROSS_REPO_CHILD_UNSUPPORTED');
+  assert.equal(evaluateParentClose({
+    parentIssue: { state: 'open', body: '跟踪态\n\n| 子单 | 状态 |\n| --- | --- |\n| [#10](https://github.com/other/repo/issues/10) | closed |' },
+    childStatuses: [{ number: 10, state: 'closed', labels: [] }],
+    childApiError: null,
+    repoSlug: 'acme/github-task-dispatch',
+  }).code, 'CROSS_REPO_CHILD_UNSUPPORTED');
 });
 
 test('Slice 2 line budgets and zero U+00B7 hygiene hold', () => {

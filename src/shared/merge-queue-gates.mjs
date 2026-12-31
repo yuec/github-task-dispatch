@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { extractLinkedIssueNumbers } from './channels/engine/anchoring.mjs';
 import { stripMarkdownCodeRegionsStrict } from './factory-protocol-markdown.mjs';
+import { extractBlockerRepo } from './github-sync-helpers.mjs';
+import { normalizeRepoSlug } from './scope-key.mjs';
 import { parseSpecRevStrict, stripMarkdownForMarkers } from './spec-rev.mjs';
 
 export { stripMarkdownForMarkers };
@@ -511,7 +513,8 @@ export function evaluateSpecRevParity({ issueBody, prBody } = {}) {
  * Ensure local post-merge sync only runs in a clean primary `main` checkout (never a linked worktree).
  */
 export function evaluateLocalMainSyncGuard({
-  isGitRepo, gitDirReal, gitCommonDirReal, branch, trackedDirtyLines, inProgressOps, originRepoSlug, expectedRepo,
+  isGitRepo, gitDirReal, gitCommonDirReal, branch, trackedDirtyLines, inProgressOps,
+  originGitHost, expectedGitHost, originRepoSlug, expectedRepo,
 } = {}) {
   if (isGitRepo !== true) return fail('NOT_A_GIT_REPO', 'Target directory is not a git repository');
   if (!gitDirReal || !gitCommonDirReal) return fail('GIT_DIR_UNKNOWN', 'Missing gitDirReal or gitCommonDirReal');
@@ -525,11 +528,18 @@ export function evaluateLocalMainSyncGuard({
   }
   if (branch !== 'main') return fail('WRONG_BRANCH', `Current branch is "${String(branch || '')}", expected "main"`);
   if (!Number.isInteger(trackedDirtyLines) || trackedDirtyLines !== 0) {
-    return fail('DIRTY_WORKING_TREE', `Tracked working tree has ${String(trackedDirtyLines)} dirty line(s); expected 0`);
+    return fail('DIRTY_WORKING_TREE', `Working tree has ${String(trackedDirtyLines)} disallowed dirty/untracked item(s); expected 0`);
   }
   const ops = Array.isArray(inProgressOps) ? inProgressOps.filter(Boolean) : [];
   if (ops.some((op) => FORBIDDEN_GIT_IN_PROGRESS_OPS.has(String(op).trim())) || ops.length > 0) {
     return fail('GIT_OP_IN_PROGRESS', `Git operation in progress: ${ops.join(', ')}`);
+  }
+  if (expectedGitHost !== undefined || originGitHost !== undefined) {
+    const actualHost = String(originGitHost || '').trim().toLowerCase();
+    const wantHost = String(expectedGitHost || '').trim().toLowerCase();
+    if (!actualHost || !wantHost || actualHost !== wantHost) {
+      return fail('ORIGIN_HOST_MISMATCH', `Origin gitHost "${originGitHost || ''}" does not match expected "${expectedGitHost || ''}"`);
+    }
   }
   const actualSlug = String(originRepoSlug || '').trim().toLowerCase();
   const expectedSlug = String(expectedRepo || '').trim().toLowerCase();
@@ -599,7 +609,54 @@ function normalizeTableHeader(raw) {
   return String(raw || '').replace(/[*_`~]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
-export function extractParentChildNumbers(parentIssue) {
+function resolveSubIssueRepo(sub, fallbackRepo = '') {
+  if (!sub || typeof sub !== 'object') return fallbackRepo;
+  const hasExplicitRepo = Boolean(
+    String(sub.repository?.full_name || '').trim() ||
+    String(sub.repository_url || '').trim() ||
+    String(sub.html_url || '').trim() ||
+    String(sub.url || '').trim()
+  );
+  const fromHelper = extractBlockerRepo(sub, '');
+  if (fromHelper) return fromHelper;
+  const apiUrl = String(sub.url || '').trim();
+  const apiMatch = apiUrl.match(/^https?:\/\/[^/]+\/repos\/([^/]+\/[^/]+)\/(?:issues|pull|pulls)\/\d+/i);
+  if (apiMatch) {
+    const fromApiUrl = normalizeRepoSlug(apiMatch[1]);
+    if (fromApiUrl) return fromApiUrl;
+  }
+  return hasExplicitRepo ? null : fallbackRepo;
+}
+
+function parseChildTableCellRefs(cell, expectedSlugLower) {
+  const refs = [];
+  let crossRepoRef = '';
+  const urlRe = /https?:\/\/[^/\s)>]+\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\/(?:issues|pull)\/(\d+)\b/gi;
+  const slugRe = /\b([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)#(\d+)\b/g;
+  const checkQualified = (rawRepo, num) => {
+    const norm = normalizeRepoSlug(rawRepo);
+    if (!norm || !expectedSlugLower || norm.toLowerCase() !== expectedSlugLower) {
+      crossRepoRef = `${norm || rawRepo}#${num}`;
+      return false;
+    }
+    refs.push(num);
+    return true;
+  };
+  for (const m of cell.matchAll(urlRe)) {
+    if (!checkQualified(m[1], m[2])) return { ok: false, crossRepoRef };
+  }
+  for (const m of cell.matchAll(slugRe)) {
+    if (!checkQualified(m[1], m[2])) return { ok: false, crossRepoRef };
+  }
+  for (const m of cell.matchAll(/(?:^|[^A-Za-z0-9_/])#(\d+)\b/g)) {
+    refs.push(m[1]);
+  }
+  return { ok: true, refs };
+}
+
+export function extractParentChildNumbers(parentIssue, { repoSlug = '' } = {}) {
+  const expectedSlug = normalizeRepoSlug(repoSlug || '');
+  const expectedSlugLower = expectedSlug.toLowerCase();
   const seen = new Set();
   const numbers = [];
   const pushNum = (raw, targetSet = seen, targetList = numbers) => {
@@ -634,9 +691,21 @@ export function extractParentChildNumbers(parentIssue) {
     if (!Array.isArray(parentIssue.sub_issues)) return fail('UNPARSEABLE_CHILD_ISSUES', 'parentIssue.sub_issues must be an array');
     for (const sub of parentIssue.sub_issues) {
       const rawNum = typeof sub === 'number' ? sub : sub?.number;
-      if (!pushNum(rawNum, nativeSeen, [])) {
+      if (!Number.isSafeInteger(Number(rawNum)) || Number(rawNum) <= 0) {
         return fail('UNPARSEABLE_CHILD_ISSUES', 'Invalid entry in parentIssue.sub_issues');
       }
+      const subRepo = resolveSubIssueRepo(sub, expectedSlug);
+      if (subRepo === null) {
+        return fail('CROSS_REPO_CHILD_UNSUPPORTED', `Unable to verify repository identity for native sub_issue #${rawNum}`);
+      }
+      if (subRepo && expectedSlugLower && subRepo.toLowerCase() !== expectedSlugLower) {
+        return fail('CROSS_REPO_CHILD_UNSUPPORTED', `Native sub_issue ${subRepo}#${rawNum} belongs to another repository`);
+      }
+      if (!expectedSlugLower && subRepo) {
+        return fail('CROSS_REPO_CHILD_UNSUPPORTED', `Native sub_issue ${subRepo}#${rawNum} requires repoSlug verification`);
+      }
+      const nativeKey = `${(subRepo || expectedSlugLower || '').toLowerCase()}#${Number(rawNum)}`;
+      nativeSeen.add(nativeKey);
       pushNum(rawNum);
     }
   }
@@ -664,10 +733,15 @@ export function extractParentChildNumbers(parentIssue) {
           return fail('UNPARSEABLE_CHILD_ISSUES', `Malformed row in child tracking table: ${rawRow.trim()}`);
         }
         const cell = cells[childCols[0]];
-        const matches = [...cell.matchAll(/(?:^|[^A-Za-z0-9_/])#(\d+)\b/g)];
-        if (matches.length === 0) return fail('UNPARSEABLE_CHILD_ISSUES', `Unparseable child issue cell "${cell}" in tracking table`);
-        for (const m of matches) {
-          if (!pushNum(m[1])) return fail('UNPARSEABLE_CHILD_ISSUES', `Invalid child issue number "#${m[1]}"`);
+        const parsedCell = parseChildTableCellRefs(cell, expectedSlugLower);
+        if (!parsedCell.ok) {
+          return fail('CROSS_REPO_CHILD_UNSUPPORTED', `Parent tracking table references cross-repo child ${parsedCell.crossRepoRef}`);
+        }
+        if (parsedCell.refs.length === 0) {
+          return fail('UNPARSEABLE_CHILD_ISSUES', `Unparseable child issue cell "${cell}" in tracking table`);
+        }
+        for (const numStr of parsedCell.refs) {
+          if (!pushNum(numStr)) return fail('UNPARSEABLE_CHILD_ISSUES', `Invalid child issue number "#${numStr}"`);
         }
       }
       rowIdx += 1;
@@ -680,7 +754,7 @@ export function extractParentChildNumbers(parentIssue) {
 /**
  * Validate whether an open tracking parent issue can be closed after all child slices are done.
  */
-export function evaluateParentClose({ parentIssue, childStatuses, childApiError } = {}) {
+export function evaluateParentClose({ parentIssue, childStatuses, childApiError, repoSlug = '' } = {}) {
   if (childApiError) return fail('CHILD_API_ERROR', `Failed to fetch child issue status: ${childApiError?.message || String(childApiError)}`);
   if (!parentIssue || String(parentIssue.state || '').toLowerCase() !== 'open') {
     return fail('PARENT_NOT_OPEN', `Parent issue state is ${String(parentIssue?.state || 'unknown')}, expected open`);
@@ -688,7 +762,7 @@ export function evaluateParentClose({ parentIssue, childStatuses, childApiError 
   if (!stripMarkdownCodeRegionsStrict(parentIssue.body || '').includes('跟踪态')) {
     return fail('PARENT_NOT_TRACKING', 'Parent issue body does not contain "跟踪态" marker');
   }
-  const extracted = extractParentChildNumbers(parentIssue);
+  const extracted = extractParentChildNumbers(parentIssue, { repoSlug });
   if (!extracted.ok) return extracted;
   const childNumbers = extracted.numbers;
   if (childNumbers.length === 0) return fail('NO_CHILD_ISSUES', 'No child issues found in tracking table or native sub_issues');
