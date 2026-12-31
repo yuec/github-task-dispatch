@@ -1,6 +1,6 @@
-# 临时专家角色（Ephemeral Specialist）与内置 Challenger UI/UX 设计规格
+# 临时岗位（Ephemeral Specialist）与内置 Challenger UI/UX 设计规格
 
-> 状态：**待人类审阅确认（Issue #433 Spec-Rev r4 修订：现有 `TeamSheet.tsx` 与 `TeamOffice.tsx` 常驻布局样式零改动；`TeamSheet` 同面板常驻列表下方追加 `Separator` + `临时专家` 分区（取消 Tab 拆分）；`TeamOffice` 保持常驻 2x3 木地板主区不变，在同一 `.gtd-office-room` 场景内划出浅天青地毯「临时工位区（访客协作区）」，取消地板下方孤立横条并支持多临时专家并排扩展）**
+> 状态：**待人类审阅确认（Issue #433 Spec-Rev r5 修订：统一员工模型 + `lifecycle: 'resident' | 'ephemeral'` 属性复用；废弃旧版虚线蓝大框、双工位区地毯分区、独立「临时专家」配置表单块与双 Tab 拆分；所有员工 UI 层风格 100% 保持一致，仅以 3 处克制动效标记与禁止固定绑窗区分临时岗位）**
 >
 > 视觉与交互基线：严格对齐仓库现有 [TeamOffice.tsx](../../src/ui/components/TeamOffice.tsx)、[RoleDetailSheet.tsx](../../src/ui/components/RoleDetailSheet.tsx)、[TeamSheet.tsx](../../src/ui/components/TeamSheet.tsx)、[RoleSettingsForm.tsx](../../src/ui/components/RoleSettingsForm.tsx)、[ActivityView.tsx](../../src/ui/components/ActivityView.tsx)、[TaskSheet.tsx](../../src/ui/components/TaskSheet.tsx) 与 `src/ui/components/ui/*`（shadcn/ui 语义令牌、像素办公室语言、360px 侧栏约束）。
 >
@@ -12,29 +12,32 @@
 
 ### 1.1 背景与设计目标
 
-临时专家角色（Ephemeral Specialist）用于在不污染常驻 6 工位流水线、不增加固定窗口绑定心智负担的前提下，为高价值节点（Wave 1 内置 `Challenger` 对 PR 进行独立只读挑战评审）提供「随召随来、用完即收、默认归档、可回查回执」的轻量化视觉呈现与配置体验。
+临时岗位（Ephemeral Specialist，Wave 1 内置 `Challenger` 对 PR 进行独立只读挑战评审）采用**统一员工模型**：UI 层与常驻员工保持 100% 一致的视觉语言、组件结构与布局逻辑，代码实现完全复用现有固定岗位组件（`TeamOffice.tsx`、`TeamSheet.tsx`、`RoleDetailSheet.tsx`、`RoleSettingsForm.tsx`），仅通过正交属性 `lifecycle: 'resident' | 'ephemeral'` 控制最小差异：
+
+- **空闲零占位，运行同场景**：空闲时不生成第 7 张空桌，也不在「管理团队」红点角标中制造假待办；被触发运行期间直接作为同款像素工位进入 `.gtd-office-room`，完成后自动归档淡出；
+- **3 处克制动效标记**：仅通过「进/退场微浮淡入淡出（240ms）」「铭牌内 2.4s 呼吸天青微点 + `临时` `Badge`」「底座 3s 低饱和天青呼吸光环」标识临时岗位，且全部遵循 `prefers-reduced-motion` 自动降级静态；
+- **禁止固定绑窗 + 复用详情抽屉**：在 `TeamSheet.tsx` 单列 `<ItemGroup>` 中平级展示，点击任意临时岗位打开完全复用的 `RoleDetailSheet.tsx`，仅隐藏固定绑窗入口并附短说明，复用目标端、模型、开关与 `保存` 表单。
 
 ### 1.2 三大 UX 原则
 
-1. **反常驻（Anti-Resident）原则**：`Challenger` 不是常驻角色，空闲时**绝不占用第 7 张空白工位**，也不在「管理团队」红点角标中制造假「待绑定」待办；仅在至少 1 位临时专家被触发执行的生命周期内，在同一 `.gtd-office-room` 场景内展开浅天青虚线地毯「临时工位区（访客协作区）」，完成后整区收起退场，不留空桌。
-2. **最少操作与防误配原则**：临时专家采用「每次任务新开干净上下文，用完即收」模型，因此在表单中**明确隐藏/禁用「绑定固定窗口」入口**，并提供一行只读说明；同时对「同宿主 + 同模型」同构风险主动给出醒目告警，避免用户配置出无效的自我审查。
-3. **360px 原生窄屏与令牌同源原则**：所有新增访客位卡片、配置项与告警横幅严格复用 `src/ui/components/ui/*`（`Alert`、`Badge`、`Button`、`Card`、`Item`、`Select`、`Separator`、`Switch`）与 `globals.css` / `office.css` 语义令牌，确保在 360px 窄侧栏（内宽约 336px）与常规宽屏（>= 640px）下零裁切、零横向溢出。
+1. **统一风格与反常驻原则**：所有员工 UI 风格 100% 一致，**严禁**绘制虚线蓝大框、双区地毯分区、双 Tab 或独立的「临时专家」大表单块；临时岗位空闲时不留空桌、不计入 `pendingTeamCount`，完成后自动退场。
+2. **正交复用与防误配原则**：`lifecycle === 'ephemeral'` 仅隐藏固定窗口绑定（隐去 `per-role` / `conversationId` 绑窗操作，窗口状态固定为 `新窗`），保留并复用原有目标端（`hostId`）、模型/回退链、启停开关、`保存` 表单，同时增量展示会话回收策略（默认 `archive` / 可选 `keep`）、触发规则预览与「同宿主 + 同模型」`未形成异构` 黄色轻提示。
+3. **360px 原生窄屏与令牌同源原则**：全部复用 `src/ui/components/ui/*`（`Alert`、`Badge`、`Button`、`Item`、`Select`、`Switch`、`Tabs`）与 `globals.css` / `office.css` 语义令牌，确保在 360px 窄侧栏（内宽约 336px）与 540px / 680px 常规宽屏下零裁切、零横向溢出。
 
 ---
 
-## 2. 双模型对照表（`resident` vs `ephemeral`）
+## 2. 统一员工模型对照（`lifecycle: 'resident' | 'ephemeral'`）
 
-| 对比维度 | 常驻角色 (`resident`) | 临时专家 (`ephemeral`) |
+| 对比维度 | 固定岗位 (`lifecycle: 'resident'`) | 临时岗位 (`lifecycle: 'ephemeral'`) |
 | --- | --- | --- |
-| **定位与生命周期** | 长期驻留仓库团队，持续轮询或接收任务，与仓库生命周期绑定 | 按触发规则瞬时拉起（如 PR 进入 `stage:judge` 前），任务结束即退场 |
-| **典型角色** | `Control` / `Planner` / `Sensor` / `Worker-A` / `Worker-B` / `Judge` | Wave 1 内置 `Challenger`；Wave 2 用户自定义临时专家 |
-| **办公室占位策略** | 固定占据 `.gtd-office-room` 木地板主区 `2x3` 6 个常驻工位（常驻工位区） | **空闲时零占位（整区收起，无第 7 空桌）**；执行中在同一 `.gtd-office-room` 场景下方延展木地板并展开浅天青地毯「临时工位区（访客协作区）」，支持 1 至多临时专家并排 |
-| **窗口绑定机制** | `per-role` / `pool` 需绑定固定对话或支持「绑本窗口」；未绑时计入「待绑定」红点 | **禁止绑定固定窗口**（隐去 `conversationId` / 绑窗入口）；不计入 `pendingTeamCount` |
-| **上下文隔离** | 长会话上下文延续（或池槽位复用），依赖租约与 `maxRework` 控制 | 强制每次调用 `createSession` 开启全新干净上下文，互不污染 |
-| **权限与动作边界** | 可认领租约、修改代码、推进阶段、审批合并 | Wave 1 `Challenger` 强制 **只读评审（Read-Only）**，仅回写评审意见与结论 |
-| **默认回收策略** | 无自动会话回收（长驻对话保持打开） | 完成后默认执行 `archiveSession` 自动归档（可选 `keep` 保留供人工复核） |
-| **异构性要求** | `Judge` 与 `Worker` 校验 GitHub 账号避免同号自审 | `Challenger` 额外校验 `hostId + model` 是否与产物作者同构，命中则展示「未形成异构」告警 |
-| **并发与防死循环** | 依赖 `factory:lease` 排他锁与 `maxRework` 计数 | 独立只读执行不抢占 `Worker` 租约；支持 `round N / maxRound` 往返熔断上限保护 |
+| **组件与视觉风格** | `TeamOffice` / `TeamSheet` / `RoleDetailSheet` 原生样式 | **100% 复用同一套组件与视觉风格**（无虚线大框、无地毯分区、无独立表单区） |
+| **典型角色** | `Control` / `Planner` / `Sensor` / `Worker-A` / `Worker-B` / `Judge` | Wave 1 内置 `Challenger`；Wave 2 通过 `+ 新增自定义角色` 单选 `临时岗位` 创建 |
+| **办公室占位与动效** | 固定驻留 `.gtd-office-room` | **空闲零占位（无第 7 空桌）**；运行时同样式进驻 `.gtd-office-room`，仅附 **3 处克制动效标记**（240ms 进退场淡入淡出 + 铭牌 2.4s 微点与 `临时` Badge + 底座 3s 低饱和天青光环） |
+| **TeamSheet 列表排布** | 原有 `<ItemGroup>` 单列列表行 | **平级放入同一 `<ItemGroup>` 单列列表**（同样式、同行高），行内多一枚轻量 `临时` 角标（前置呼吸小点），窗口状态固定为 `新窗` |
+| **窗口绑定机制** | `per-role` / `pool` 支持绑本窗或固定对话；未绑时计入待绑定红点 | **禁止绑定固定窗口**（隐藏 `RoleDetailSheet` 绑窗按钮与 `conversationId` 输入，附说明 `临时岗位：每次任务自动新开干净窗口，用完自动归档`）；不计入 `pendingTeamCount` |
+| **上下文与回收策略** | 长会话延续或池槽位复用 | 每次任务调用 `createSession` 开启干净上下文；完成后默认 `archiveSession` 自动归档（可选 `keep` 保留） |
+| **异构性检查** | `Judge` 与 `Worker` 校验 GitHub 账号避免同号自审 | `Challenger` 额外校验 `hostId + model` 是否与产物作者重合，命中时在 `RoleDetailSheet` 展示 `未形成异构` 黄色轻提示 |
+| **权限与并发保护** | 可认领租约、修改代码、推进阶段、审批合并 | Wave 1 `Challenger` 强制 **只读评审（Read-Only）**，不抢占 `Worker` 租约，支持 `round N / maxRound` 往返熔断 |
 
 ---
 
@@ -44,20 +47,20 @@
 flowchart TD
     Idle["1. 常态空闲<br/>办公室保持 6 个常驻工位<br/>无第 7 空桌 / 零视觉噪音"] -->|"PR 命中触发规则<br/>(例如进入 stage:judge 前)"| Preflight{"2. 前置就绪与异构校验"}
 
-    Preflight -->|"目标端离线 / 模型不可用"| BlockedErr["5a. 异常阻塞态<br/>临时工位或动态记录展示离线/不可用告警<br/>不产生幽灵空桌"]
-    Preflight -->|"同宿主+同模型"| HeteroWarn["4b. 异构提醒<br/>记录未形成异构标记<br/>(不阻断但醒目提示)"]
+    Preflight -->|"目标端离线 / 模型不可用"| BlockedErr["5a. 异常阻塞态<br/>动态记录与配置提示离线/不可用<br/>不产生幽灵空桌"]
+    Preflight -->|"同宿主+同模型"| HeteroWarn["4b. 未形成异构提示<br/>RoleDetailSheet 展示黄色轻提示<br/>(不阻断但醒目提醒)"]
     Preflight -->|"目标端与模型就绪"| Spawn["createSession 创建干净上下文<br/>标记只读评审 (read-only)"]
     HeteroWarn --> Spawn
 
-    Spawn --> GuestActive["2. 同场景「临时工位区」展开执行<br/>浅天青虚线地毯 / 临时|只读评审<br/>hostId / model / #101 / 第 1/2 轮"]
+    Spawn --> GuestActive["2. 240ms 微浮淡入 .gtd-office-room<br/>统一工位风格 + 铭牌微点临时角标 + 底座 3s 光环<br/>新窗 | hostId | #101 评审 1/2"]
 
-    GuestActive -->|"评审意见回写成功<br/>未超熔断上限"| Cleanup{"回收策略?"}
+    GuestActive -->|"评审意见回写成功<br/>未超熔断上限"| Cleanup{"会话回收策略?"}
     GuestActive -->|"与上游往返达上限<br/>(如 2/2 轮未收敛)"| CircuitBreak["5b. 往返熔断态<br/>停止自动重审 + 转交 stage:human-gate<br/>保留熔断摘要待人工拍板"]
 
     Cleanup -->|"archive (默认)"| Archive["执行 archiveSession 自动归档"]
     Cleanup -->|"keep (可选)"| Keep["保留会话供人工复核"]
 
-    Archive --> Receipt["3. 临时工位退场消失<br/>ActivityView 与 TaskSheet 写入归档回执"]
+    Archive --> Receipt["3. 240ms 淡出退场恢复 6 工位<br/>ActivityView 与 TaskSheet 写入归档回执"]
     Keep --> Receipt
     CircuitBreak --> Receipt
     Receipt --> Idle
@@ -72,114 +75,59 @@ flowchart TD
 | 语义用途 | CSS 变量 / Tailwind 类 | Light 亮色值 | Dark 暗色值 | 使用场景 |
 | --- | --- | --- | --- | --- |
 | 主画布背景 | `--background` | `#ffffff` | `#0b1120` | 侧栏底色、头部底栏 |
-| 卡片与名牌表面 | `--card` | `#ffffff` | `#0b1120` | 访客位卡片、配置卡片、抽屉条目 |
-| 次级柔底 | `--muted` | `#f8fafc` | `#111827` | 触发规则只读预览区、归档回执折叠区 |
+| 卡片与名牌表面 | `--card` | `#ffffff` | `#0b1120` | 工位名牌、`ItemGroup` 列表、抽屉表面 |
+| 次级柔底 | `--muted` | `#f8fafc` | `#111827` | 触发规则预览区、归档回执折叠区 |
 | 基础边框与分割线 | `--border` | `#e2e8f0` | `#1f2937` | 卡片外框、`ItemGroup` 分割线 |
-| 主文本 | `--foreground` | `#0f172a` | `#f1f5f9` | 角色名、单号、配置标题 |
-| 次级说明文本 | `--muted-foreground` | `#64748b` | `#94a3b8` | 模型名、耗时、禁用固定绑定说明 |
-| 临时访客 / Info 强调 | `sky-500` (`Badge info`) | 框 `#0ea5e959` / 底 `#0ea5e91a` / 字 `#0369a1` | 框 `#0ea5e959` / 底 `#0ea5e926` / 字 `#7dd3fc` | 访客位虚线边框、「临时 \| 只读评审」徽标、轮次胶囊 |
-| 异构告警 / 熔断 / 离线 | `amber-500` (`Alert warning`) | 框 `#f59e0b59` / 底 `#f59e0b1a` / 字 `#92400e` | 框 `#f59e0b59` / 底 `#f59e0b1a` / 字 `#fde68a` | 「未形成异构」告警、往返熔断提示、目标端离线 |
+| 主文本 | `--foreground` | `#0f172a` | `#f1f5f9` | 角色名、单号、表单标题 |
+| 次级说明文本 | `--muted-foreground` | `#64748b` | `#94a3b8` | 耗时、禁用固定绑窗说明 |
+| 临时岗位微标与光环 | `sky-500` (`Badge info`) | 框 `#0ea5e959` / 底 `#0ea5e91a` / 字 `#0369a1` | 框 `#0ea5e959` / 底 `#0ea5e926` / 字 `#7dd3fc` | 铭牌/行内「• 临时」徽标、底座 3s 低饱和天青光环 |
+| 异构告警 / 熔断 / 离线 | `amber-500` (`Alert warning`) | 框 `#f59e0b59` / 底 `#f59e0b1a` / 字 `#92400e` | 框 `#f59e0b59` / 底 `#f59e0b1a` / 字 `#fde68a` | 「未形成异构」轻提示、往返熔断提示、目标端离线 |
 | 严重阻断 / 模型不可用 | `--destructive` (`Alert destructive`) | `#dc2626`（底 `#dc26261a`） | `#ef4444`（底 `#ef44441a`） | 模型不可用导致评审中止、目标端彻底不可达 |
 | 自动归档完成 | `emerald-500` (`Badge success`) | 框 `#10b9814d` / 底 `#10b98126` / 字 `#047857` | 框 `#10b9814d` / 底 `#10b98126` / 字 `#6ee7b7` | `archiveSession` 成功回执（「已归档」徽标与 Toast） |
 
 ---
 
-## 5. 五大核心画面与交互态规格
+## 5. 六大核心画面与交互态规格
 
 ### 5.1 画面一：常态空闲（常规宽度 + 360px 窄屏）
 
 - **布局规范**：
   - 办公室区域（`TeamOffice`）顶栏标题：`团队工位` + 常驻状态圆点统计（如 `6 空闲`）+ 右侧 `管理团队` 按钮。
   - 主地板（`.gtd-office-room[data-seats="6"]`）严格渲染 6 个常驻工位：`Control`、`Planner`、`Sensor`、`Worker-A`、`Worker-B`、`Judge`。
-  - **禁止出现第 7 张空桌或灰色占位工位**：当无临时专家运行中时，访客位容器完全卸载（不占高度）。
-  - **徽标隔离规则**：即使 `Challenger` 未启用或尚未触发，`管理团队` 按钮上的待绑定角标（`pendingTeamCount`）保持隐去，不把临时专家算作「待绑定窗口」。
-- **线框结构（360px / >=640px 共享语义）**：
-
-```text
-+-------------------------------------------------------------------+
-| 团队工位  ● 6 空闲                                [ 管理团队 ]    |
-+-------------------------------------------------------------------+
-|  [Control]         [Planner]         [Sensor]                     |
-|   本窗 | 空闲        远端 | 空闲       新窗 | 空闲                |
-|                                                                   |
-|  [Worker-A]        [Worker-B]        [Judge]                      |
-|   新窗 | 空闲        新窗 | 空闲       远端 | 空闲                |
-+-------------------------------------------------------------------+
-| (无临时专家任务运行，底部不渲染第 7 工位与访客位)                 |
-+-------------------------------------------------------------------+
-```
-
+  - **禁止出现第 7 张空桌或灰色占位工位**：当无临时岗位运行中时，临时工位不渲染（0 高度）。
+  - **徽标隔离规则**：即使 `Challenger` 未启用或尚未触发，`管理团队` 按钮上的待绑定角标（`pendingTeamCount`）保持隐去，不把临时岗位算作「待绑定窗口」。
 - **高保真视觉预览**：详见 [01-idle-desktop-and-360px.png](assets/01-idle-desktop-and-360px.png)
 
 ---
 
-### 5.2 画面二：临时专家进场执行中（同场景双工位区划分）
+### 5.2 画面二：临时岗位进场执行中（统一员工样式 + 3 处克制动效标记）
 
-- **同场景双工位区划分规范（Spec-Rev r4）**：
-  - **全部工位共处同一张 `.gtd-office-room` 像素办公室画布内**，**严禁**在办公室地板外面下方另挂独立横条卡片，也**严禁**将常驻 6 工位从 `2x3` 改排为 `4+3`：
-  1. **常驻工位区（Resident Zone）**：100% 保留原有木地板主区、6 个常驻角色（`Control` / `Planner` / `Sensor` / `Worker-A` / `Worker-B` / `Judge`）像素头像、名牌、气泡与 **`2x3` 排布**（零重画、零改风格），左上角配轻量区名铭牌 `常驻工位区 | 6 固定工位 (2x3)`；
-  2. **临时工位区（访客协作区，Temporary / Visitor Zone）**：在同一 `.gtd-office-room` 场景内向下延展的木地板上铺设柔和浅天青色调圆角虚线地毯（`border-dashed border-sky-500/65 bg-sky-500/[0.14]`），顶部设轻量分区铭牌 `临时工位区` + `访客协作区 | 按需进场，完事自动退场` 及右侧策略说明 `空闲态整区收起，不留空桌`。
-- **多临时专家可扩展规则与空闲态策略**：
-  - **多专家并排扩展**：常规宽屏（`680px`）下地毯区采用与上方 3 列对齐的横向弹性/多列排布，自然容纳 1 个（Wave 1 默认 `Challenger` 活跃）到多个并排临时专家（Wave 2 如 `Security` / `UX` / `Perf` 按需同场并发），**完全不挤压常驻 `2x3` 工位区**；
-  - **360px 窄屏自适应**：常驻工位区保持 `2x3` 不变；同场景下方浅天青地毯区自动切换为紧凑 2 列/纵向自适应排布，`Challenger` 铭牌、`临时 | 只读评审`、`antigravity`、`gemini-2.5-pro` 与进度条全量清晰可读、零截断、零横向溢出；
-  - **空闲态零占位策略**：当无任何临时专家处于执行中时，「临时工位区」浅天青地毯整区卸载收起（0 高度），办公室回退为纯净 `2x3` 6 常驻工位画面（如画面一）；设计图中 `Security` 与 `+ 更多临时专家槽位` 仅用于表达 Wave 2 多专家扩展容量，实际运行时仅按触发活跃实例动态渲染，空闲或未启用时不强行占位。
-- **必须展示的 6 项字段与视觉区分**：
-  1. **临时工位容器与像素头像**：地毯区内 `Challenger` 工位外框与名牌使用天青虚线边框（`border-dashed border-sky-500/75`），内嵌同比例像素临时专家工位角色头像
-  2. **角色名与只读身份徽章**：`Challenger` + `临时 | 只读评审`（`Badge variant="info"`）
-  3. **目标端（`hostId`）**：复用 `RoleHostBadge`，如 `antigravity`
-  4. **模型名**：等宽芯片，如 `gemini-2.5-pro`（与目标端共同组成异构身份一眼可见）
-  5. **当前在审单号**：工位上方天青虚线气泡展示可点击 `#101`（点击打开 `TaskSheet`）与标题摘要
-  6. **进度与耗时**：气泡内展示 `只读评审 1/2 | 42s`（伴随 2 段式步骤条）
-- **交互规则**：
-  - 点击临时工位气泡或 `#101` -> 打开 `#101` `TaskSheet`；
-  - 点击右上角「管理团队」或临时工位入口 -> 打开「管理团队 (TeamSheet)」并聚焦下区「临时专家 -> Challenger」卡片；
-  - **不提供**「绑定本窗口 / 解除绑定」菜单项。
-- **线框结构（680px 常驻 2x3 + 地毯区 3 列扩展示意 vs 360px 窄屏常驻 2x3 + 地毯区紧凑排布）**：
+- **100% 统一视觉规范（Spec-Rev r5）**：
+  - 复用真实 `src/ui/components/TeamOffice.tsx` 与 `src/ui/office.css`（`.gtd-office-room`）；
+  - `Challenger` 与 6 个常驻角色共用**完全相同的**像素角色桌椅、铭牌背景（`--card`）、字体、圆角、任务气泡（`.gtd-desk-bubble`）与响应式排布（`680px` 自然排布为 `4 + 3`，`360px` 自然折行为 `3 + 3 + 1`）；
+  - **严禁**画虚线蓝大框、**严禁**画双区地毯或分区分隔。
+- **仅通过 3 处克制动效标记区分临时岗位**（全部遵循 `@media (prefers-reduced-motion: reduce)` 自动降级为静态）：
+  1. **进/退场微浮淡入淡出（240ms）**：空闲时不留第 7 空桌；触发进入时以 `240ms` `opacity 0 -> 1` + `translateY(6px -> 0)` 浮现，完成后自动归档并以 `240ms` 淡出退场（见图底部 3 帧动效示意条）；
+  2. **铭牌内「2.4s 呼吸天青微点 + `临时` `Badge`」**：复用标准 `Badge variant="info"`，保持铭牌尺寸与网格对齐不被破坏；
+  3. **底座 3s 低饱和天青呼吸光环**：在像素头像底座位置（同 `.gtd-office-here-glow` 结构）叠加 3s 低饱和天青光环，亮/暗色均柔和克制、不改变卡片尺寸。
+- **线框结构（680px `4 + 3` 与 360px `3 + 3 + 1` 同源排布）**：
 
 ```text
-[常规宽度 680px：同一 .gtd-office-room 内划分「常驻工位区 2x3」+「临时工位区」]
-+-------------------------------------------------------------------+
-| 团队工位  ● 1 忙碌  ● 5 空闲  [1 临时工位]        [ 管理团队 ]    |
-+-------------------------------------------------------------------+
-| [常驻工位区 | 6 固定工位 (2x3)]                                   |
-|  [Control]         [Planner]         [Sensor]                     |
-|   本窗|空闲         他窗|空闲         新窗|空闲                   |
-|                    [#101 编码 3/5]                                |
-|  [Worker-A]        [Worker-B]        [Judge]                      |
-|   新窗|空闲         新窗|忙碌         远端|空闲                   |
-|                                                                   |
-| + - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - + |
-| | [临时工位区] 访客协作区 | 按需进场     空闲态整区收起，不留空桌 | |
-| | +-------------------+  +-------------------+  +-------------+ | |
-| | | [#101 评审 1/2|42s]|  | [Wave 2 扩展示意] |  | + 更多槽位  | | |
-| | | [像素机器人]      |  | [Security 虚影]   |  | UX / Perf   | | |
-| | | Challenger        |  | Security          |  | 并发时并排  | | |
-| | | [临时 | 只读评审] |  | [临时 | 安全审计] |  | 空闲不占位  | | |
-| | | antigravity       |  | codex | 按需进场  |  |             | | |
-| | | gemini-2.5-pro    |  |                   |  |             | | |
-| | +-------------------+  +-------------------+  +-------------+ | |
-| + - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - + |
-+-------------------------------------------------------------------+
-
-[360px 窄屏（Light / Dark）：常驻 2x3 不变 + 地毯区紧凑自适应]
-+--------------------------------------+
-| 团队工位 ●1忙碌 ●5空闲 [1临时工位]   |
-+--------------------------------------+
-| [常驻工位区 | 6 固定工位 (2x3)]      |
-| [Control]    [Planner]    [Sensor]   |
-| [Worker-A]   [Worker-B]   [Judge]    |
-| + - - - - - - - - - - - - - - - - +  |
-| | [临时工位区] 访客协作区  空闲收起|  |
-| | +--------------+ +-------------+ |  |
-| | | [#101 1/2|42s]| | Wave 2 示意 | |  |
-| | | [像素机器人] | | [Security]  | |  |
-| | | Challenger   | | Security    | |  |
-| | | [临时|只读]  | | 扩展|触发占位| |  |
-| | | antigravity  | | 如 UX/Sec   | |  |
-| | |gemini-2.5-pro| | 支持并排    | |  |
-| | +--------------+ +-------------+ |  |
-| + - - - - - - - - - - - - - - - - +  |
-+--------------------------------------+
+[常规宽度 680px：TeamOffice.tsx 原生 .gtd-office-room (4 + 3)，无虚线大框/无双区地毯]
++------------------------------------------------------------------------+
+| 团队工位  ● 2 忙碌  ● 5 空闲                                [ 管理团队 ] |
++------------------------------------------------------------------------+
+|   [Control]        [Planner]          [Sensor]           [Worker-A]    |
+|   ●本窗 | 空闲      他窗 | 空闲         新窗 | 空闲         新窗 | 空闲   |
+|   @antigravity     @antigravity       @codex             @codex        |
+|                                                                        |
+|         [#101 编码 3/5]                     [#101 评审 1/2]             |
+|         [Worker-B]         [Judge]          [Challenger [• 临时]]      |
+|         新窗 | 忙碌         远端 | 空闲       新窗 | 忙碌 (底座天青光环)   |
+|         @codex             @antigravity     @antigravity               |
++------------------------------------------------------------------------+
+| 3 帧动效示意: [1. 进场浮现 240ms] -> [2. 在席双呼吸] -> [3. 归档淡出 240ms] |
++------------------------------------------------------------------------+
 ```
 
 - **高保真视觉预览（680px Light + 360px Light/Dark）**：详见 [02-guest-active-light-dark.png](assets/02-guest-active-light-dark.png)
@@ -190,29 +138,27 @@ flowchart TD
 
 - **退场即时反馈**：
   - `Challenger` 将只读评审意见回写 GitHub（例如 `#101` PR 评论）并由宿主执行 `archiveSession` 后：
-    1. 办公室内的「临时工位区（访客协作区）」立即整体收起退场，办公室恢复纯净 6 常驻工位（`2x3`）；
+    1. 办公室内的 `Challenger` 工位以 `240ms` 淡出退场，办公室恢复纯净 6 常驻工位；
     2. 弹出 1 条轻量 Toast：`Challenger 已完成 #101 评审并自动归档会话`。
 - **双处可回查归档回执（零 `conversationId` / 零私有链接泄露）**：
-  1. **活动与运行（`ActivityView` -> 「最近派发与临时专家回执」）**：
-     - 列表行左侧徽标：`已归档`（`Badge variant="success"`，若策略为 `keep` 则显示 `已保留` `variant="secondary"`）+ `临时 | 只读评审`（`Badge variant="outline"`）+ `Challenger -> #101`；
-     - 右侧时间戳：`刚刚` + 折叠箭头；
-     - 展开 `CollapsibleContent` 展示：`目标端：antigravity | 模型：gemini-2.5-pro | 轮次：1/2 | 回收：archiveSession 已归档` 与结论摘要卡片：`结论：建议通过（已补充 1 条边界空值说明）`。
-  2. **任务详情（`TaskSheet` -> 「动态」Tab）**：
-     - 在对应任务（如 `#101`）的「调度与评审回执」块中保留同一条结构化摘要，方便审阅人从任务视角直接回查临时专家的历史介入记录。
+  1. **活动与运行（`ActivityView` -> 「最近派发与临时专家回执」）**：展示 `已归档`（或 `已保留`）+ `临时 | 只读评审` + `Challenger -> #101`，展开可查目标端、模型、轮次与结论摘要。
+  2. **任务详情（`TaskSheet` -> 「动态」Tab）**：在对应任务（如 `#101`）的调度回执块中保留同一条结构化摘要。
 - **高保真视觉预览**：详见 [03-exit-archive-receipt.png](assets/03-exit-archive-receipt.png)
 
 ---
 
-### 5.4 画面四：「管理团队 (`TeamSheet`)」同面板上下分区（现有常驻列表零改动 + 追加临时专家）
+### 5.4 画面四：「管理团队 (`TeamSheet`)」100% 复用单列列表
 
-- **同源保留原则（现有 `TeamSheet.tsx` 布局与样式零改动，仅增量追加 `临时专家` 分区）**：
-  - 点击 `TeamOffice` 右上角「管理团队」打开 `TeamSheet`（面板标题沿用现有 `团队成员` 与副标题 `本仓库的全部角色与窗口去向，点击查看详情与设置`）。
-  - **严格保留现有 `src/ui/components/TeamSheet.tsx` 的 100% 原始样式、布局、行结构、状态徽章、池槽位、端侧标识、操作按钮与底部「+ 新增自定义角色」按钮零改动**（严禁重画为 2x3 网格，严禁引入 `常驻团队 | 临时专家` 分段 Tabs 或折叠隐藏）。
-  - 在**同一个滚动面板（`SheetBody`）内**、原有常驻角色 `<ItemGroup>` 列表之后，仅增量追加一条 `<Separator />` 与下区「**临时专家**」分区。
-- **上下分区层次与视觉区分**：
-  1. **上区（现有常驻团队 `<ItemGroup>` 原样保留）**：保持单列圆角卡片与 `divide-y` 分割线列表，逐行展示 `Control`、`Planner`、`Sensor`、`Worker`（池模式 `已就绪 2/2`）、`Judge` 的头像、状态徽标、GitHub 账号徽标、窗口去向与目标端徽标、`渠道` 按钮与右箭头。
-  2. **分隔线 + 下区「临时专家」**：使用 `<Separator />` 与上方实线 `<ItemGroup>` 清晰区隔；分区标题为 `临时专家` + 天青虚线徽标 `按需临时`，右侧/换行副标题 `按需进场，用完归档，不绑固定窗口`；内置 **`Challenger`** 配置卡片采用天青虚线轻量边框（`border-dashed border-sky-500/45 bg-sky-500/[0.04]`），其下方附 Wave 2 `+ 新增临时专家（Wave 2 规划中）` 虚线占位入口。
-- **线框结构（现有 `TeamSheet.tsx` 原样 + 下方追加 `临时专家` 分区，零 Tab）**：
+- **100% 复用单列 `<ItemGroup>`（Spec-Rev r5）**：
+  - 点击 `TeamOffice` 右上角「管理团队」打开真实 `src/ui/components/TeamSheet.tsx`（标题 `团队成员` / `本仓库的全部角色与窗口去向，点击查看详情与设置`）。
+  - **彻底取消** `Separator`、独立「临时专家」大分区、虚线天青配置卡片与 Wave 2 虚线占位块，**彻底取消**双 Tab 拆分。
+  - 直接把 `Challenger`（以及后续自定义临时岗位）与 `Control` / `Planner` / `Sensor` / `Worker` / `Judge` **平级放入同一个原有 `<ItemGroup>` 单列列表中**，样式、行高、字体、间距、头像与右箭头 `>` 完全一致。
+  - **临时岗位行内最小正交标记**：
+    1. 标题行仅多一枚同款轻量 `临时` `Badge`（前置 2.4s 呼吸小点）；
+    2. 窗口状态固定显示 `新窗`（不显示 `本窗` / `他窗`，不出现「绑定 / 绑本窗口」按钮）；
+    3. 底部保持原有 `+ 新增自定义角色` **单一按钮**（不新增第二个新增按钮）；
+    4. 360px Light/Dark 下零裁切、零横向溢出（含 `Control` 行 `#ctrl` 完整显示）。
+- **线框结构（540px 与 360px 共用单列 `<ItemGroup>`）**：
 
 ```text
 +-------------------------------------------------------------------+
@@ -220,86 +166,59 @@ flowchart TD
 | 本仓库的全部角色与窗口去向，点击查看详情与设置                    |
 +-------------------------------------------------------------------+
 | +---------------------------------------------------------------+ |
-| | (O) Control  [已就绪] [@acme-bot]                   [渠道]  > | |
-| |     ● 本窗  @antigravity  ● #ctrl-demo                        | |
+| | (O) Control    [已就绪] [@acme-bot]                 [渠道]  > | |
+| |     ● 本窗  @antigravity  ● #ctrl                             | |
 | +---------------------------------------------------------------+ |
-| | (E) Planner  [已就绪] [@acme-bot]                           > | |
+| | (E) Planner    [已就绪] [@acme-bot]                         > | |
 | |     他窗  @antigravity  Planner 规划窗口                      | |
 | +---------------------------------------------------------------+ |
-| | (R) Sensor   [已就绪] [@acme-bot]                           > | |
+| | (R) Sensor     [已就绪] [@acme-bot]                         > | |
 | |     ✦ 新窗  @codex                                            | |
 | +---------------------------------------------------------------+ |
-| | (<) Worker   [已就绪 2/2] [@acme-bot]                       > | |
+| | (<) Worker     [已就绪 2/2] [@acme-bot]                     > | |
 | |     ✦ 新窗  @codex                                            | |
 | +---------------------------------------------------------------+ |
-| | (J) Judge    [已就绪] [@acme-bot]                           > | |
+| | (J) Judge      [已就绪] [@acme-bot]                         > | |
 | |     远端  @antigravity  固定窗口（远端节点）                  | |
 | +---------------------------------------------------------------+ |
-| ----------------------------------------------------------------- |
-| 临时专家 [按需临时]                按需进场，用完归档，不绑固定窗口 |
-| + - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - + |
-| | [访客] Challenger [内置] [只读评审]                  [Switch] | |
-| |        在 PR 评审前提供独立异构挑战视角                       | |
-| | [!] 未形成异构审查（codex / gpt-5.4 与 Worker 重合）          | |
-| | ✦ 上下文模式：每次任务自动新开干净上下文，用完即收，不支持绑窗 | |
-| | 目标端 (hostId)   [在线]    会话回收策略                      | |
-| | [codex (local)        v]    [自动归档 (archive，默认)      v] | |
-| | 主模型 (model)              降级回退链 (fallbackModels)       | |
-| | [gpt-5.4               ]    [gemini-2.5-pro, flash          ] | |
-| | 触发规则预览（Wave 1 内置只读）                               | |
-| | 触发时机：PR 进入 stage:judge 前 | 最大往返：2 轮 | 只读评审   | |
-| |                                                  [ 保存设置 ] | |
-| + - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - + |
-| + - - - + 新增临时专家（Wave 2 规划中） - - - - - - - - - - - - + |
+| | (B) Challenger [• 临时] [已就绪] [@acme-bot]                > | |
+| |     ✦ 新窗  @codex                                            | |
+| +---------------------------------------------------------------+ |
 +-------------------------------------------------------------------+
 | [                    + 新增自定义角色                           ] |
 +-------------------------------------------------------------------+
 ```
 
-- **Wave 1 内置 `Challenger` 配置卡片字段与精确文案**：
-  - **卡片头**：`Challenger` + 徽标 `内置` + 徽标 `只读评审` + 右侧启用 `Switch`（`aria-label="启用 Challenger 临时专家"`）
-  - **异构告警态（条件渲染 `Alert variant="warning"`）**：
-    - 当 `Challenger` 解析后的 `hostId + model` 与当前仓库主要产物作者（如 `Worker`）相同时，卡片顶部立即展示：
-    - 标题：`未形成异构审查`
-    - 描述：`Challenger 当前与 Worker 使用相同宿主（codex）与模型（gpt-5.4），难以提供独立挑战视角；建议切换为不同宿主或模型。`
-  - **不可绑窗说明条（替代固定窗口输入）**：
-    - **严禁出现** `routeMode` 下拉、`conversationId` 输入框或「绑定本窗口」按钮；
-    - 在目标端与上下文区块展示一行轻提示（`bg-muted/40 border border-border rounded-md px-2.5 py-1.5 text-[11px] text-muted-foreground`）：
-      `上下文模式：每次任务自动新开干净上下文，用完即收，不支持绑定固定窗口。`
-  - **表单控件**：
-    1. `目标端 (hostId)`：复用 `HostTargetSelect`（含在线/离线徽标与 `pull-only` 兼容禁用说明）
-    2. `主模型 (model)`：等宽 `Input`，如 `gemini-2.5-pro`
-    3. `降级回退链 (fallbackModels)`：等宽 `Input`，逗号分隔，如 `gemini-2.5-flash, gpt-5.4-mini`
-    4. `触发规则预览`：只读摘要卡：`触发时机：PR 进入 stage:judge 前 | 最大往返：2 轮 | 权限：仅只读评审评论`
-    5. `会话回收策略`：`Select`（默认 `自动归档（推荐）` `archive`；可选 `保留会话供复核` `keep`）
-    6. 底部操作：`保存设置`（主按钮，仅改动脏字段时高亮）
-- **Wave 2 预留占位**：
-  - 在 `Challenger` 卡片下方展示虚线占位块：`+ 新增临时专家（Wave 2 规划中）`（置灰不可点击），附说明：`Wave 1 仅开放内置 Challenger，自定义临时专家模板与多专家编排将在 Wave 2 提供。`
 - **高保真视觉预览**：
-  - 常规宽度（540px Light + Dark 同面板对照）：详见 [04-team-manage-ephemeral-config.png](assets/04-team-manage-ephemeral-config.png)
-  - 360px 窄屏（Light + Dark 完整纵向布局）：详见 [04b-team-manage-360px.png](assets/04b-team-manage-360px.png)
+  - 常规宽度（540px Light + Dark）：详见 [04-team-manage-ephemeral-config.png](assets/04-team-manage-ephemeral-config.png)
+  - 360px 窄屏（Light + Dark，零裁切零溢出）：详见 [04b-team-manage-360px.png](assets/04b-team-manage-360px.png)
 
 ---
 
 ### 5.5 画面五：异常态与 360px 窄屏适配
 
-1. **异常态 A：目标端离线 / 模型不可用**
-   - 当配置的目标宿主离线或主模型与回退链均不可用时：
-     - **配置卡片**：在 `HostTargetSelect` 下方与卡片顶部显示 `Alert variant="destructive"`（模型不可用）或 `Alert variant="warning"`（目标端离线）：
-       `目标端离线（codex-remote）：临时专家暂时无法新开审查会话，请恢复宿主连接或切换至其他在线宿主。`
-       `模型不可用（model-x）：主模型及回退链均不可达，本次自动触发已跳过。`
-     - **办公室 / 活动视图**：不生成空占位的死桌；若任务处于等待或跳过状态，在 `ActivityView` 记录一条带 `告警` 徽标的跳过/失败回执。
-2. **异常态 B：与上游往返达到熔断上限**
-   - 当 `Challenger` 与上游作者（如 `Worker-B`）针对同一 PR 往返达到上限（默认 `2/2` 轮）仍未收敛时：
-     - 访客位切换为熔断提示态（`Alert variant="warning"`）并随后退场归档；
-     - `ActivityView` 与 `TaskSheet` 展示醒目熔断回执：
-       `已达往返熔断上限（2/2 轮）：#102 的评审意见未收敛，已停止自动重审并转交人工确认（stage:human-gate）。`
-3. **360px 窄屏布局约束（内宽 336px）**：
-   - 所有行头标题与徽标组必须加 `min-w-0 flex-wrap gap-1`，徽标带 `max-w-full shrink-0`；
-   - 访客位卡片在 `<= 420px` 下固定分两行到三行排布，绝不把 `hostId`、`model`、单号挤在同一行导致截断或撑出横向滚动条；
-   - 配置表单所有字段采用 `grid-cols-1` 垂直堆叠，`SelectTrigger` / `Input` 必须带 `w-full min-w-0`；
-   - 长模型名与报错文本统一启用 `[overflow-wrap:anywhere]`，确保 0 横向溢出（`scrollWidth <= clientWidth`）。
+1. **异常态 A：目标端离线 / 模型不可用**：`RoleDetailSheet` / `HostTargetSelect` 显示 `Alert variant="warning"`（离线）或 `Alert variant="destructive"`（模型不可用），办公室不生成死桌，并在 `ActivityView` 记录带 `告警` 徽标的跳过回执。
+2. **异常态 B：与上游往返达到熔断上限**：达到默认 `2/2` 轮未收敛时，停止自动重审并转交 `stage:human-gate`，工位按 `240ms` 淡出归档，`ActivityView` 与 `TaskSheet` 写入熔断回执。
+3. **360px 窄屏约束（内宽 336px）**：行头标题与徽标组加 `min-w-0 flex-wrap gap-1`，长模型名与告警正文启用 `[overflow-wrap:anywhere]`，确保 `scrollWidth <= clientWidth`。
 - **高保真视觉预览（含亮/暗语义色板标注）**：详见 [05-exceptions-360px-and-palette.png](assets/05-exceptions-360px-and-palette.png)
+
+---
+
+### 5.6 画面六：复用 `RoleDetailSheet`（临时岗位详情与新建类型选择）
+
+- **完全复用 `src/ui/components/RoleDetailSheet.tsx`（仅按 `lifecycle === 'ephemeral'` 体现最小正交差异）**：
+  - 用户点击 `TeamSheet` 中任意临时岗位行（如 `Challenger`）即打开复用的 `RoleDetailSheet`（含 `概览` 与 `设置` 双 Tab）：
+  1. **隐藏固定绑窗入口 + 简短说明**：
+     - 在 `概览` Tab 的「接收窗口」区块隐去「绑定 / 更换 / 解除」按钮，在 `设置` Tab 隐去 `per-role` 固定绑窗选项与 `Conversation ID` 输入框；
+     - 统一展示一行轻提示：`临时岗位：每次任务自动新开干净窗口，用完自动归档`。
+  2. **复用原有表单并增量展示 3 项关键信息**：
+     - **复用表单**：保留并复用原有目标端（`HostTargetSelect` / `hostId`）、`显示名称`、`Unit 单元标识`、`启用该角色订阅` 开关、`主模型`（`model`）、`降级回退链`（`fallbackModels`）、`GitHub 账户` 与底部 `删除角色` / `保存` 按钮；
+     - **增量 1 — `未形成异构` 黄色轻提示**：当 `hostId + model` 与产物作者（如 `Worker`）重合时，顶部显示 `Alert variant="warning"`：`未形成异构`；
+     - **增量 2 — 会话回收策略**：下拉选择器（默认 `自动归档 (archive)` / 可选 `保留会话 (keep)`）；
+     - **增量 3 — 触发规则预览**：只读摘要卡展示触发时机（如 `监听 PR | ALL: stage:judge | 最大往返: 2 轮 | 权限: 只读评审`）。
+  3. **`+ 新增自定义角色` 岗位类型单选**：
+     - 点击 `TeamSheet` 底部唯一 `+ 新增自定义角色` 按钮打开 `RoleDetailSheet`（新建态）时，顶部新增单选 `岗位类型：固定岗位 | 临时岗位`；选中 `临时岗位` 后即自动隐去固定绑窗配置、应用默认 `archive` 回收策略并复用同一套保存链路。
+- **高保真视觉预览（540px Light/Dark + 360px Overview + 新建角色类型单选）**：详见 [06-role-detail-ephemeral.png](assets/06-role-detail-ephemeral.png)
 
 ---
 
@@ -309,36 +228,35 @@ flowchart TD
 
 | 组件区域 | 360px 规则 | 禁止事项 |
 | --- | --- | --- |
-| `TeamOffice` 同场景双工位区 | 常驻区维持 `2x3` 原样不变；同场景下方浅天青地毯「临时工位区」在 360px 自适应紧凑排布，名牌与徽标 `flex-wrap` 零截断 | 禁止把常驻 6 工位改排为 `4+3`，禁止在地板外下方另画孤立长横条，禁止空闲态保留地毯占位或第 7 空桌 |
-| `TeamSheet` 同面板上下分区 | 现有 `TeamSheet.tsx` 布局与样式零改动（保持单列 `<ItemGroup>` 与原样行结构/标题/底部按钮），下方追加 `<Separator />` + 天青虚线 `Challenger` 卡片，直滚一体 | 严禁重画 2x3 网格、严禁拆分为分段 Tabs 或折叠隐藏「临时专家」分区 |
-| `Challenger` 配置表单 | 全量字段 `grid-cols-1`，按钮底部全宽或右对齐自适应 | 禁止双列硬编码 `w-24` 挤压长模型名 |
-| `Alert` 告警卡片 | 图标 `shrink-0`，正文 `min-w-0 flex-1 [overflow-wrap:anywhere]` | 禁止单行 `truncate` 截断异构/熔断原因 |
+| `TeamOffice` 统一工位 | 复用 `.gtd-office-room` 原生自适应（680px `4 + 3`，360px `3 + 3 + 1`），铭牌 `临时` 角标不撑破宽度，底座光环不改变工位盒尺寸 | 禁止画虚线蓝大框、禁止画双区地毯/分区分隔、禁止空闲态留第 7 空桌 |
+| `TeamSheet` 单列列表 | 100% 复用 `<ItemGroup>` 单列行与底部唯一 `+ 新增自定义角色` 按钮，`#ctrl` 与 `临时` 角标零截断零溢出 | 禁止追加 `Separator` + 独立「临时专家」分区、禁止画虚线表单卡或双 Tab |
+| `RoleDetailSheet` 详情与设置 | 全量表单字段 `grid-cols-1 sm:grid-cols-2`，360px 自动单列堆叠，`SelectTrigger` / `Input` 带 `w-full min-w-0` | 禁止出现「绑定固定窗口 / Conversation ID」入口 |
+| `Alert` 告警卡片 | 图标 `shrink-0`，正文 `min-w-0 flex-1 [overflow-wrap:anywhere]` | 禁止单行 `truncate` 截断「未形成异构」或熔断原因 |
 
 ### 6.2 Wave 1 vs Wave 2 边界
 
 | 能力项 | Wave 1（本次确认范围） | Wave 2（后续演进预留） |
 | --- | --- | --- |
-| 角色范围 | 仅内置 `Challenger` 临时专家 | 开放「+ 新增临时专家」自定义创建与模板库 |
+| 角色范围 | 内置 `Challenger`（`lifecycle: 'ephemeral'`） | 通过 `+ 新增自定义角色` 单选 `临时岗位` 创建自定义临时专家 |
 | 权限模式 | 强制只读评审（`read-only`） | 按角色声明细分只读 / 建议补丁权限 |
-| 触发规则 | 内置规则预览（PR 进入 `stage:judge` 前）与开关 | 可视化编辑标签/阶段/条件触发规则 |
-| 会话回收 | 全局/角色级 `archive`（默认）或 `keep` | 支持按专家配置保留时长与手动批量归档 |
-| 异构检测 | 校验 `Challenger` 与 `Worker` 的 `hostId + model` 重合告警 | 扩展多专家矩阵间的模型家族异构评分 |
+| 触发规则 | `RoleDetailSheet` 展示触发规则预览与启停开关 | 复用标签规则编辑器自定义触发条件 |
+| 会话回收 | `archive`（默认）或 `keep` | 支持按专家配置保留时长与批量归档 |
+| 异构检测 | 校验 `Challenger` 与 `Worker` 的 `hostId + model` 重合轻提示 | 扩展多专家矩阵间的模型家族异构评分 |
 
 ### 6.3 Anti-Goals（明确不做）
 
 1. **不在本设计单修改任何 `src/**`、`package.json`、`scripts/**` 或 `factory/**`**；须人类确认后再拆分实现切片。
-2. **不将 `Challenger` 画成常驻第 7 张空桌，也不把常驻 6 工位从 `2x3` 改排为 `4+3` 或画在地板外独立横条里**；空闲态办公室必须严格维持纯净 6 常驻工位（`2x3`）。
-3. **不在临时专家配置表单中暴露「绑定固定窗口」「绑定本窗口」「Conversation ID」入口**。
-4. **不在 UI 中暴露未脱敏 `conversationId`、Token 或私有附件 `downloadUrl`**。
-5. **不在 `管理团队 (TeamSheet)` 中拆分为 `常驻团队 | 临时专家` 分段 Tabs 或折叠隐藏「临时专家」分区，且不重画或改动现有 `TeamSheet.tsx` 常驻团队区域的布局与样式**。
+2. **严禁再画虚线蓝大框、双工位区地毯分区、双 Tab 或独立的「临时专家」大表单块**。
+3. **严禁修改现有固定岗位 `TeamOffice.tsx` / `TeamSheet.tsx` / `RoleDetailSheet.tsx` 的视觉风格或另起第二套新增按钮**。
+4. **不在临时岗位表单中暴露「绑定固定窗口」「绑定本窗口」「Conversation ID」入口**；不在 UI 中暴露未脱敏 `conversationId`、Token 或私有附件 `downloadUrl`。
 
 ---
 
 ## 7. 供 `yuec` 确认的决策清单
 
-请确认以下 4 项设计拍板后，再拆分 Wave 1 实现切片：
+请确认以下 4 项 `Spec-Rev: r5` 终版设计后，再拆分代码实现切片：
 
-1. **办公室同场景双工位区划分**：常驻工位区 100% 保持现有 `2x3` 木地板主区不变；仅在有临时专家活跃时，在同一 `.gtd-office-room` 场景内延展木地板并展开浅天青地毯「临时工位区（访客协作区）」（支持 `Challenger` 与 Wave 2 多临时专家并排扩展），空闲时整区收起不留空桌，是否认可？
-2. **配置入口位置**：保留现有 `TeamSheet.tsx` 标题、单列 `<ItemGroup>` 常驻列表与底部「+ 新增自定义角色」布局零改动，仅在同面板常驻列表下方追加 `<Separator />` + 「临时专家」分区（零 Tab，默认直滚同屏可见），是否认可？
-3. **不可绑窗与回收策略**：表单隐去固定绑窗入口并附说明，回收策略仅开放 `自动归档 (archive, 默认)` 与 `保留 (keep)`（Wave 1 不暴露高危 `delete`），是否认可？
-4. **异构告警与熔断默认阈值**：`hostId + model` 与 `Worker` 相同时触发 `未形成异构` 黄色告警（不硬阻断）；默认往返熔断上限 `2` 轮后转 `stage:human-gate`，是否认可？
+1. **统一办公室样式 + 3 处克制动效**：`Challenger` 与 6 个常驻角色 100% 共用 `.gtd-office-room` 像素工位/铭牌/气泡风格（无虚线大框、无双区地毯），仅以「进退场 240ms 微浮淡入淡出」「铭牌 2.4s 微点 + `临时` Badge」「底座 3s 低饱和天青光环」区分，空闲不留空桌，是否认可？
+2. **TeamSheet 单列列表平级展示**：取消 `Separator` 与下方独立「临时专家」表单块，直接把 `Challenger` 平级放入原有 `<ItemGroup>`（仅多 `临时` 角标与固定 `新窗` 状态），底部保留唯一 `+ 新增自定义角色` 按钮，是否认可？
+3. **复用 `RoleDetailSheet` 承载详情与设置**：点击 `Challenger` 打开完全复用的 `RoleDetailSheet.tsx`，仅按 `lifecycle === 'ephemeral'` 隐藏绑窗入口并附禁绑说明、增量展示 `archive / keep` 回收策略、触发规则预览与 `未形成异构` 轻提示，并在 `+ 新增自定义角色` 提供 `岗位类型：固定岗位 | 临时岗位` 单选，是否认可？
+4. **默认阈值**：回收策略默认 `archive`（可选 `keep`），`hostId + model` 与 `Worker` 重合时提示 `未形成异构`（不硬阻断），默认往返熔断上限 `2` 轮后转 `stage:human-gate`，是否认可？
