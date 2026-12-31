@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BOOLEAN_FLAGS, CLI_COMMANDS, parseArgs } from '../src/cli/commands.mjs';
 import { COMMAND_HELP } from '../src/cli/help.mjs';
+import { runMergeQueueCliCommand } from '../src/cli/merge-queue.mjs';
 import { setChannelSecret } from '../src/shared/channels/secret-store.mjs';
 import { createDefaultConfig, saveConfig } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
@@ -105,320 +106,330 @@ globalThis.fetch = async (input, init = {}) => {
 };
 `;
 
+function runFakeGhHandler(args, state, io) {
+  function pickFields(obj, rawFields) {
+    if (!rawFields) return obj;
+    const out = {};
+    for (const field of String(rawFields).split(',').map((s) => s.trim()).filter(Boolean)) {
+      out[field] = obj[field];
+    }
+    return out;
+  }
+  function emitApi(status, data, includeHeaders) {
+    const body = JSON.stringify(data);
+    if (includeHeaders) {
+      io.writeStdout(`HTTP/2.0 ${status} Status\nContent-Type: application/json; charset=utf-8\n\n${body}`);
+    } else {
+      io.writeStdout(`${body}\n`);
+    }
+    return status >= 400 ? 1 : 0;
+  }
+  function flagValue(name) {
+    const idx = args.indexOf(name);
+    return idx >= 0 ? args[idx + 1] : '';
+  }
+  function flagValues(name) {
+    const out = [];
+    for (let i = 0; i < args.length; i += 1) {
+      if (args[i] === name && args[i + 1] !== undefined) out.push(args[i + 1]);
+    }
+    return out;
+  }
+  function toRestIssue(issue) {
+    return {
+      number: issue.number,
+      title: issue.title || '',
+      body: issue.body || '',
+      state: String(issue.state || 'open').toLowerCase(),
+      labels: (issue.labels || []).map((l) => (typeof l === 'string' ? { name: l } : l)),
+      user: { login: issue.author?.login || 'worker-bot' },
+      html_url: issue.url || (`https://github.com/${state.repo}/issues/${issue.number}`),
+      sub_issues_summary: issue.sub_issues_summary || { total: (issue.sub_issues || []).length },
+    };
+  }
+  function toGraphqlIssue(issue) {
+    return {
+      number: issue.number,
+      title: issue.title || '',
+      body: issue.body || '',
+      state: String(issue.state || 'open').toUpperCase(),
+      labels: (issue.labels || []).map((l) => (typeof l === 'string' ? { name: l } : l)),
+      author: { login: issue.author?.login || 'worker-bot' },
+      url: issue.url || (`https://github.com/${state.repo}/issues/${issue.number}`),
+    };
+  }
+  function toRestReview(r) {
+    return {
+      id: r.id,
+      state: r.state,
+      body: r.body || '',
+      commit_id: r.commit_id || r.commit?.oid || '',
+      submitted_at: r.submitted_at || r.submittedAt || '2026-12-31T01:00:00Z',
+      user: { login: r.user?.login || r.author?.login || 'judge-bot' },
+    };
+  }
+  function toGraphqlPr(pr) {
+    return {
+      number: pr.number,
+      title: pr.title || '',
+      body: pr.body || '',
+      state: String(pr.state || 'OPEN').toUpperCase(),
+      isDraft: Boolean(pr.isDraft),
+      mergeable: pr.mergeable ?? 'MERGEABLE',
+      mergeStateStatus: pr.mergeStateStatus ?? 'CLEAN',
+      headRefOid: pr.headRefOid,
+      headRefName: pr.headRefName || (`work/pr-${pr.number}`),
+      baseRefName: pr.baseRefName || 'main',
+      author: { login: pr.author?.login || 'worker-bot' },
+      statusCheckRollup: pr.statusCheckRollup,
+      reviews: (pr.reviews || []).map((r) => ({
+        id: r.id,
+        state: r.state,
+        body: r.body || '',
+        commit: { oid: r.commit?.oid || r.commit_id || '' },
+        submittedAt: r.submittedAt || r.submitted_at || '2026-12-31T01:00:00Z',
+        author: { login: r.author?.login || r.user?.login || 'judge-bot' },
+      })),
+      files: (pr.files || []).map((f) => ({ path: f.filename || f.path || '' })),
+      mergeCommit: pr.mergeCommit || null,
+      url: pr.url || (`https://github.com/${state.repo}/pull/${pr.number}`),
+      labels: (pr.labels || []).map((l) => (typeof l === 'string' ? { name: l } : l)),
+    };
+  }
+
+  if (args[0] === '--version') {
+    io.writeStdout('gh version 2.65.0\n');
+    return 0;
+  }
+  if (args[0] === 'auth' && args[1] === 'token') {
+    io.log('auth_token');
+    io.writeStdout('fake-gh-cli-token-not-real\n');
+    return 0;
+  }
+  if (args[0] === 'auth' && args[1] === 'status') {
+    io.log('auth_status');
+    io.writeStdout('Logged in to github.com as judge-bot\n');
+    return 0;
+  }
+  if (args[0] === 'api') {
+    const includeHeaders = args.includes('-i') || args.includes('--include');
+    const method = (flagValue('-X') || flagValue('--method') || 'GET').toUpperCase();
+    const endpoint = args.find((a) => a.startsWith('/repos/') || a === '/user' || a === 'user') || '';
+    const urlObj = new URL(endpoint.startsWith('/') ? endpoint : `/${endpoint}`, 'https://api.github.com');
+    const pathname = urlObj.pathname;
+    const page = Number(urlObj.searchParams.get('page') || '1');
+    if (method !== 'GET') {
+      const labelMatch = pathname.match(/\/issues\/(\d+)\/labels$/);
+      if (labelMatch) {
+        io.log('issue_edit', { number: Number(labelMatch[1]), method, endpoint });
+        if (state.failIssueEdit) {
+          io.writeStderr('simulated issue label API failure\n');
+          return 1;
+        }
+        return emitApi(200, [], includeHeaders);
+      }
+      const issuePatch = pathname.match(/\/issues\/(\d+)$/);
+      if (issuePatch) {
+        const num = Number(issuePatch[1]);
+        io.log('issue_close', { number: num, method, endpoint });
+        if (state.failIssueClose) {
+          io.writeStderr('simulated issue close API failure\n');
+          return 1;
+        }
+        if (state.issues[String(num)]) state.issues[String(num)].state = 'closed';
+        io.saveState();
+        return emitApi(200, toRestIssue(state.issues[String(num)] || { number: num, state: 'closed' }), includeHeaders);
+      }
+      io.log('api_write', { method, endpoint });
+      return emitApi(200, { ok: true }, includeHeaders);
+    }
+    io.log('api_read', { endpoint });
+    if (pathname === '/user') return emitApi(200, { login: 'judge-bot' }, includeHeaders);
+    const blockedMatch = pathname.match(/\/issues\/(\d+)\/dependencies\/blocked_by$/);
+    if (blockedMatch) {
+      const num = blockedMatch[1];
+      if (state.blockedByStatus && state.blockedByStatus >= 400) {
+        return emitApi(state.blockedByStatus, { message: 'Forbidden' }, includeHeaders);
+      }
+      const items = page === 1 ? (state.blockedByByIssue?.[num] || []) : [];
+      return emitApi(200, items, includeHeaders);
+    }
+    const subMatch = pathname.match(/\/issues\/(\d+)\/sub_issues$/);
+    if (subMatch) {
+      const issue = state.issues[subMatch[1]];
+      return emitApi(200, page === 1 ? (issue?.sub_issues || []) : [], includeHeaders);
+    }
+    const reviewsMatch = pathname.match(/\/pulls\/(\d+)\/reviews$/);
+    if (reviewsMatch) {
+      const pr = state.prs.find((p) => String(p.number) === reviewsMatch[1]);
+      return emitApi(200, page === 1 ? (pr?.reviews || []).map(toRestReview) : [], includeHeaders);
+    }
+    const filesMatch = pathname.match(/\/pulls\/(\d+)\/files$/);
+    if (filesMatch) {
+      const pr = state.prs.find((p) => String(p.number) === filesMatch[1]);
+      const files = pr?.files || [];
+      if (page === 1) return emitApi(200, files, includeHeaders);
+      return emitApi(200, [], includeHeaders);
+    }
+    const prMatch = pathname.match(/\/pulls\/(\d+)$/);
+    if (prMatch) {
+      const pr = state.prs.find((p) => String(p.number) === prMatch[1]);
+      if (!pr) return emitApi(404, { message: 'Not Found' }, includeHeaders);
+      return emitApi(200, { ...pr, user: { login: pr.author?.login || 'worker-bot' }, head: { sha: pr.headRefOid } }, includeHeaders);
+    }
+    if (pathname.endsWith('/pulls')) {
+      const perPage = Math.max(1, Number(urlObj.searchParams.get('per_page') || '30'));
+      const open = state.prs.filter((p) => String(p.state || 'OPEN').toUpperCase() === 'OPEN');
+      const start = (page - 1) * perPage;
+      const slice = open.slice(start, start + perPage).map((p) => ({
+        ...p,
+        state: 'open',
+        user: { login: p.author?.login || 'worker-bot' },
+        head: { ref: p.headRefName || (`work/pr-${p.number}`), sha: p.headRefOid },
+        base: { ref: p.baseRefName || 'main' },
+        html_url: p.url || (`https://github.com/${state.repo}/pull/${p.number}`),
+      }));
+      return emitApi(200, slice, includeHeaders);
+    }
+    const issueMatch = pathname.match(/\/issues\/(\d+)$/);
+    if (issueMatch) {
+      const num = issueMatch[1];
+      if (state.failIssueApiNumbers?.includes(Number(num))) {
+        return emitApi(500, { message: 'Simulated GitHub issue API failure' }, includeHeaders);
+      }
+      const issue = state.issues[num];
+      if (!issue) return emitApi(404, { message: 'Not Found' }, includeHeaders);
+      return emitApi(200, toRestIssue(issue), includeHeaders);
+    }
+    return emitApi(404, { message: `Unhandled fake gh api endpoint: ${endpoint}` }, includeHeaders);
+  }
+  if (args[0] === 'pr' && args[1] === 'list') {
+    io.log('pr_list');
+    const limit = Number(flagValue('--limit') || '30');
+    const open = state.prs
+      .filter((p) => String(p.state || 'OPEN').toUpperCase() === 'OPEN')
+      .slice(0, Number.isFinite(limit) && limit > 0 ? limit : 30)
+      .map(toGraphqlPr);
+    const fields = flagValue('--json');
+    io.writeStdout(`${JSON.stringify(open.map((p) => pickFields(p, fields)))}\n`);
+    return 0;
+  }
+  if (args[0] === 'pr' && args[1] === 'view') {
+    const num = Number(args[2]);
+    io.log('pr_view', { number: num });
+    const basePr = state.prs.find((p) => p.number === num);
+    if (!basePr) {
+      io.writeStderr(`PR #${num} not found\n`);
+      return 1;
+    }
+    const override = state.prViewOverrides?.[String(num)] || null;
+    const pr = override ? { ...basePr, ...override } : basePr;
+    io.writeStdout(`${JSON.stringify(pickFields(toGraphqlPr(pr), flagValue('--json')))}\n`);
+    return 0;
+  }
+  if (args[0] === 'pr' && args[1] === 'merge') {
+    const num = Number(args[2]);
+    const matchSha = flagValue('--match-head-commit');
+    const hasSquash = args.includes('--squash');
+    io.log('pr_merge', { number: num, matchSha, hasSquash });
+    const pr = state.prs.find((p) => p.number === num);
+    if (!pr) return 1;
+    pr.state = 'MERGED';
+    pr.mergeCommit = { oid: state.mergedSha };
+    if (state.dirtyRepoFileOnMerge) {
+      io.appendFile(state.dirtyRepoFileOnMerge, ' ');
+    }
+    if (state.createUntrackedFileOnMerge) {
+      io.writeFile(state.createUntrackedFileOnMerge, 'untracked note created mid-merge\n');
+    }
+    if (state.autoCloseOnMerge && /closes\s+#(\d+)/i.test(pr.body || '')) {
+      const m = (pr.body || '').match(/closes\s+#(\d+)/i);
+      const linked = state.issues[m[1]];
+      if (linked) linked.state = 'closed';
+    }
+    io.saveState();
+    return 0;
+  }
+  if (args[0] === 'issue' && args[1] === 'view') {
+    const num = Number(args[2]);
+    io.log('issue_view', { number: num });
+    if (state.failIssueApiNumbers?.includes(num)) {
+      io.writeStderr('Simulated GitHub issue view failure\n');
+      return 1;
+    }
+    const issue = state.issues[String(num)];
+    if (!issue) {
+      io.writeStderr(`Issue #${num} not found\n`);
+      return 1;
+    }
+    io.writeStdout(`${JSON.stringify(pickFields(toGraphqlIssue(issue), flagValue('--json')))}\n`);
+    return 0;
+  }
+  if (args[0] === 'issue' && args[1] === 'edit') {
+    const num = Number(args[2]);
+    const addLabels = flagValues('--add-label').flatMap((v) => v.split(',').map((s) => s.trim()).filter(Boolean));
+    const removeLabels = flagValues('--remove-label').flatMap((v) => v.split(',').map((s) => s.trim()).filter(Boolean));
+    io.log('issue_edit', { number: num, addLabels, removeLabels });
+    if (state.failIssueEdit || (Array.isArray(state.failIssueEditNumbers) && state.failIssueEditNumbers.includes(num))) {
+      io.writeStderr('simulated gh issue edit failure\n');
+      return 1;
+    }
+    const issue = state.issues[String(num)];
+    if (issue) {
+      const set = new Set((issue.labels || []).map((l) => (typeof l === 'string' ? l : l.name)));
+      for (const r of removeLabels) set.delete(r);
+      for (const a of addLabels) set.add(a);
+      issue.labels = [...set];
+      io.saveState();
+    }
+    return 0;
+  }
+  if (args[0] === 'issue' && args[1] === 'close') {
+    const num = Number(args[2]);
+    io.log('issue_close', { number: num });
+    if (state.failIssueClose) {
+      io.writeStderr('simulated gh issue close failure\n');
+      return 1;
+    }
+    const issue = state.issues[String(num)];
+    if (issue) {
+      issue.state = 'closed';
+      io.saveState();
+    }
+    return 0;
+  }
+  if (args[0] === 'issue' && args[1] === 'comment') {
+    io.log('issue_comment', { number: Number(args[2]) });
+    return 0;
+  }
+  io.log('unhandled');
+  io.writeStderr(`Unhandled fake gh args: ${JSON.stringify(args)}\n`);
+  return 2;
+}
+
 const FAKE_GH_SCRIPT = `#!/usr/bin/env node
 const fs = require('node:fs');
+const path = require('node:path');
 
 const stateFile = process.env.FAKE_GH_STATE_FILE;
 const logFile = process.env.FAKE_GH_LOG_FILE;
 const args = process.argv.slice(2);
 const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
 
-function log(kind, extra = {}) {
-  fs.appendFileSync(logFile, JSON.stringify({ kind, args, ...extra }) + '\\n');
-}
-function saveState() {
-  fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
-}
-function pickFields(obj, rawFields) {
-  if (!rawFields) return obj;
-  const out = {};
-  for (const field of String(rawFields).split(',').map((s) => s.trim()).filter(Boolean)) {
-    out[field] = obj[field];
-  }
-  return out;
-}
-function emitApi(status, data, includeHeaders) {
-  const body = JSON.stringify(data);
-  if (includeHeaders) {
-    process.stdout.write('HTTP/2.0 ' + status + ' Status\\nContent-Type: application/json; charset=utf-8\\n\\n' + body);
-  } else {
-    process.stdout.write(body + '\\n');
-  }
-  if (status >= 400) process.exit(1);
-}
-function flagValue(name) {
-  const idx = args.indexOf(name);
-  return idx >= 0 ? args[idx + 1] : '';
-}
-function flagValues(name) {
-  const out = [];
-  for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === name && args[i + 1] !== undefined) out.push(args[i + 1]);
-  }
-  return out;
-}
-function toRestIssue(issue) {
-  return {
-    number: issue.number,
-    title: issue.title || '',
-    body: issue.body || '',
-    state: String(issue.state || 'open').toLowerCase(),
-    labels: (issue.labels || []).map((l) => (typeof l === 'string' ? { name: l } : l)),
-    user: { login: issue.author?.login || 'worker-bot' },
-    html_url: issue.url || ('https://github.com/' + state.repo + '/issues/' + issue.number),
-    sub_issues_summary: issue.sub_issues_summary || { total: (issue.sub_issues || []).length },
-  };
-}
-function toGraphqlIssue(issue) {
-  return {
-    number: issue.number,
-    title: issue.title || '',
-    body: issue.body || '',
-    state: String(issue.state || 'open').toUpperCase(),
-    labels: (issue.labels || []).map((l) => (typeof l === 'string' ? { name: l } : l)),
-    author: { login: issue.author?.login || 'worker-bot' },
-    url: issue.url || ('https://github.com/' + state.repo + '/issues/' + issue.number),
-  };
-}
-function toRestReview(r) {
-  return {
-    id: r.id,
-    state: r.state,
-    body: r.body || '',
-    commit_id: r.commit_id || r.commit?.oid || '',
-    submitted_at: r.submitted_at || r.submittedAt || '2026-12-31T01:00:00Z',
-    user: { login: r.user?.login || r.author?.login || 'judge-bot' },
-  };
-}
-function toGraphqlPr(pr) {
-  return {
-    number: pr.number,
-    title: pr.title || '',
-    body: pr.body || '',
-    state: String(pr.state || 'OPEN').toUpperCase(),
-    isDraft: Boolean(pr.isDraft),
-    mergeable: pr.mergeable ?? 'MERGEABLE',
-    mergeStateStatus: pr.mergeStateStatus ?? 'CLEAN',
-    headRefOid: pr.headRefOid,
-    headRefName: pr.headRefName || ('work/pr-' + pr.number),
-    baseRefName: pr.baseRefName || 'main',
-    author: { login: pr.author?.login || 'worker-bot' },
-    statusCheckRollup: pr.statusCheckRollup,
-    reviews: (pr.reviews || []).map((r) => ({
-      id: r.id,
-      state: r.state,
-      body: r.body || '',
-      commit: { oid: r.commit?.oid || r.commit_id || '' },
-      submittedAt: r.submittedAt || r.submitted_at || '2026-12-31T01:00:00Z',
-      author: { login: r.author?.login || r.user?.login || 'judge-bot' },
-    })),
-    files: (pr.files || []).map((f) => ({ path: f.filename || f.path || '' })),
-    mergeCommit: pr.mergeCommit || null,
-    url: pr.url || ('https://github.com/' + state.repo + '/pull/' + pr.number),
-    labels: (pr.labels || []).map((l) => (typeof l === 'string' ? { name: l } : l)),
-  };
-}
+${runFakeGhHandler.toString()}
 
-if (args[0] === '--version') {
-  console.log('gh version 2.65.0');
-  process.exit(0);
-}
-if (args[0] === 'auth' && args[1] === 'token') {
-  log('auth_token');
-  console.log('fake-gh-cli-token-not-real');
-  process.exit(0);
-}
-if (args[0] === 'auth' && args[1] === 'status') {
-  log('auth_status');
-  console.log('Logged in to github.com as judge-bot');
-  process.exit(0);
-}
-if (args[0] === 'api') {
-  const includeHeaders = args.includes('-i') || args.includes('--include');
-  const method = (flagValue('-X') || flagValue('--method') || 'GET').toUpperCase();
-  const endpoint = args.find((a) => a.startsWith('/repos/') || a === '/user' || a === 'user') || '';
-  const urlObj = new URL(endpoint.startsWith('/') ? endpoint : '/' + endpoint, 'https://api.github.com');
-  const pathname = urlObj.pathname;
-  const page = Number(urlObj.searchParams.get('page') || '1');
-  if (method !== 'GET') {
-    const labelMatch = pathname.match(/\\/issues\\/(\\d+)\\/labels$/);
-    if (labelMatch) {
-      log('issue_edit', { number: Number(labelMatch[1]), method, endpoint });
-      if (state.failIssueEdit) {
-        process.stderr.write('simulated issue label API failure\\n');
-        process.exit(1);
-      }
-      return emitApi(200, [], includeHeaders);
-    }
-    const issuePatch = pathname.match(/\\/issues\\/(\\d+)$/);
-    if (issuePatch) {
-      const num = Number(issuePatch[1]);
-      log('issue_close', { number: num, method, endpoint });
-      if (state.failIssueClose) {
-        process.stderr.write('simulated issue close API failure\\n');
-        process.exit(1);
-      }
-      if (state.issues[String(num)]) state.issues[String(num)].state = 'closed';
-      saveState();
-      return emitApi(200, toRestIssue(state.issues[String(num)] || { number: num, state: 'closed' }), includeHeaders);
-    }
-    log('api_write', { method, endpoint });
-    return emitApi(200, { ok: true }, includeHeaders);
-  }
-  log('api_read', { endpoint });
-  if (pathname === '/user') return emitApi(200, { login: 'judge-bot' }, includeHeaders);
-  const blockedMatch = pathname.match(/\\/issues\\/(\\d+)\\/dependencies\\/blocked_by$/);
-  if (blockedMatch) {
-    const num = blockedMatch[1];
-    if (state.blockedByStatus && state.blockedByStatus >= 400) {
-      return emitApi(state.blockedByStatus, { message: 'Forbidden' }, includeHeaders);
-    }
-    const items = page === 1 ? (state.blockedByByIssue?.[num] || []) : [];
-    return emitApi(200, items, includeHeaders);
-  }
-  const subMatch = pathname.match(/\\/issues\\/(\\d+)\\/sub_issues$/);
-  if (subMatch) {
-    const issue = state.issues[subMatch[1]];
-    return emitApi(200, page === 1 ? (issue?.sub_issues || []) : [], includeHeaders);
-  }
-  const reviewsMatch = pathname.match(/\\/pulls\\/(\\d+)\\/reviews$/);
-  if (reviewsMatch) {
-    const pr = state.prs.find((p) => String(p.number) === reviewsMatch[1]);
-    return emitApi(200, page === 1 ? (pr?.reviews || []).map(toRestReview) : [], includeHeaders);
-  }
-  const filesMatch = pathname.match(/\\/pulls\\/(\\d+)\\/files$/);
-  if (filesMatch) {
-    const pr = state.prs.find((p) => String(p.number) === filesMatch[1]);
-    const files = pr?.files || [];
-    if (page === 1) return emitApi(200, files, includeHeaders);
-    return emitApi(200, [], includeHeaders);
-  }
-  const prMatch = pathname.match(/\\/pulls\\/(\\d+)$/);
-  if (prMatch) {
-    const pr = state.prs.find((p) => String(p.number) === prMatch[1]);
-    if (!pr) return emitApi(404, { message: 'Not Found' }, includeHeaders);
-    return emitApi(200, { ...pr, user: { login: pr.author?.login || 'worker-bot' }, head: { sha: pr.headRefOid } }, includeHeaders);
-  }
-  if (pathname.endsWith('/pulls')) {
-    const perPage = Math.max(1, Number(urlObj.searchParams.get('per_page') || '30'));
-    const open = state.prs.filter((p) => String(p.state || 'OPEN').toUpperCase() === 'OPEN');
-    const start = (page - 1) * perPage;
-    const slice = open.slice(start, start + perPage).map((p) => ({
-      ...p,
-      state: 'open',
-      user: { login: p.author?.login || 'worker-bot' },
-      head: { ref: p.headRefName || ('work/pr-' + p.number), sha: p.headRefOid },
-      base: { ref: p.baseRefName || 'main' },
-      html_url: p.url || ('https://github.com/' + state.repo + '/pull/' + p.number),
-    }));
-    return emitApi(200, slice, includeHeaders);
-  }
-  const issueMatch = pathname.match(/\\/issues\\/(\\d+)$/);
-  if (issueMatch) {
-    const num = issueMatch[1];
-    if (state.failIssueApiNumbers?.includes(Number(num))) {
-      return emitApi(500, { message: 'Simulated GitHub issue API failure' }, includeHeaders);
-    }
-    const issue = state.issues[num];
-    if (!issue) return emitApi(404, { message: 'Not Found' }, includeHeaders);
-    return emitApi(200, toRestIssue(issue), includeHeaders);
-  }
-  return emitApi(404, { message: 'Unhandled fake gh api endpoint: ' + endpoint }, includeHeaders);
-}
-if (args[0] === 'pr' && args[1] === 'list') {
-  log('pr_list');
-  const limit = Number(flagValue('--limit') || '30');
-  const open = state.prs
-    .filter((p) => String(p.state || 'OPEN').toUpperCase() === 'OPEN')
-    .slice(0, Number.isFinite(limit) && limit > 0 ? limit : 30)
-    .map(toGraphqlPr);
-  const fields = flagValue('--json');
-  process.stdout.write(JSON.stringify(open.map((p) => pickFields(p, fields))) + '\\n');
-  process.exit(0);
-}
-if (args[0] === 'pr' && args[1] === 'view') {
-  const num = Number(args[2]);
-  log('pr_view', { number: num });
-  const basePr = state.prs.find((p) => p.number === num);
-  if (!basePr) {
-    process.stderr.write('PR #' + num + ' not found\\n');
-    process.exit(1);
-  }
-  const override = state.prViewOverrides?.[String(num)] || null;
-  const pr = override ? { ...basePr, ...override } : basePr;
-  process.stdout.write(JSON.stringify(pickFields(toGraphqlPr(pr), flagValue('--json'))) + '\\n');
-  process.exit(0);
-}
-if (args[0] === 'pr' && args[1] === 'merge') {
-  const num = Number(args[2]);
-  const matchSha = flagValue('--match-head-commit');
-  const hasSquash = args.includes('--squash');
-  log('pr_merge', { number: num, matchSha, hasSquash });
-  const pr = state.prs.find((p) => p.number === num);
-  if (!pr) process.exit(1);
-  pr.state = 'MERGED';
-  pr.mergeCommit = { oid: state.mergedSha };
-  if (state.dirtyRepoFileOnMerge) {
-    fs.appendFileSync(state.dirtyRepoFileOnMerge, ' ');
-  }
-  if (state.createUntrackedFileOnMerge) {
-    const p = state.createUntrackedFileOnMerge;
-    fs.mkdirSync(require('node:path').dirname(p), { recursive: true });
-    fs.writeFileSync(p, 'untracked note created mid-merge\\n');
-  }
-  if (state.autoCloseOnMerge && /closes\\s+#(\\d+)/i.test(pr.body || '')) {
-    const m = (pr.body || '').match(/closes\\s+#(\\d+)/i);
-    const linked = state.issues[m[1]];
-    if (linked) linked.state = 'closed';
-  }
-  saveState();
-  process.exit(0);
-}
-if (args[0] === 'issue' && args[1] === 'view') {
-  const num = Number(args[2]);
-  log('issue_view', { number: num });
-  if (state.failIssueApiNumbers?.includes(num)) {
-    process.stderr.write('Simulated GitHub issue view failure\\n');
-    process.exit(1);
-  }
-  const issue = state.issues[String(num)];
-  if (!issue) {
-    process.stderr.write('Issue #' + num + ' not found\\n');
-    process.exit(1);
-  }
-  process.stdout.write(JSON.stringify(pickFields(toGraphqlIssue(issue), flagValue('--json'))) + '\\n');
-  process.exit(0);
-}
-if (args[0] === 'issue' && args[1] === 'edit') {
-  const num = Number(args[2]);
-  const addLabels = flagValues('--add-label').flatMap((v) => v.split(',').map((s) => s.trim()).filter(Boolean));
-  const removeLabels = flagValues('--remove-label').flatMap((v) => v.split(',').map((s) => s.trim()).filter(Boolean));
-  log('issue_edit', { number: num, addLabels, removeLabels });
-  if (state.failIssueEdit || (Array.isArray(state.failIssueEditNumbers) && state.failIssueEditNumbers.includes(num))) {
-    process.stderr.write('simulated gh issue edit failure\\n');
-    process.exit(1);
-  }
-  const issue = state.issues[String(num)];
-  if (issue) {
-    const set = new Set((issue.labels || []).map((l) => (typeof l === 'string' ? l : l.name)));
-    for (const r of removeLabels) set.delete(r);
-    for (const a of addLabels) set.add(a);
-    issue.labels = [...set];
-    saveState();
-  }
-  process.exit(0);
-}
-if (args[0] === 'issue' && args[1] === 'close') {
-  const num = Number(args[2]);
-  log('issue_close', { number: num });
-  if (state.failIssueClose) {
-    process.stderr.write('simulated gh issue close failure\\n');
-    process.exit(1);
-  }
-  const issue = state.issues[String(num)];
-  if (issue) {
-    issue.state = 'closed';
-    saveState();
-  }
-  process.exit(0);
-}
-if (args[0] === 'issue' && args[1] === 'comment') {
-  log('issue_comment', { number: Number(args[2]) });
-  process.exit(0);
-}
-log('unhandled');
-process.stderr.write('Unhandled fake gh args: ' + JSON.stringify(args) + '\\n');
-process.exit(2);
+const exitCode = runFakeGhHandler(args, state, {
+  log: (kind, extra = {}) => fs.appendFileSync(logFile, JSON.stringify({ kind, args, ...extra }) + '\\n'),
+  saveState: () => fs.writeFileSync(stateFile, JSON.stringify(state, null, 2)),
+  writeStdout: (s) => process.stdout.write(s),
+  writeStderr: (s) => process.stderr.write(s),
+  appendFile: (p, text) => fs.appendFileSync(p, text),
+  writeFile: (p, text) => {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, text);
+  },
+});
+process.exit(exitCode);
 `;
 
 function gitExec(cwd, args, env = process.env) {
@@ -495,7 +506,84 @@ function makeGreenScenario(overrides = {}) {
   };
 }
 
-function createIsolatedEnv(t, { pkgName = 'github-task-dispatch', repoSlug = REPO_SLUG, slackBound = true, anchored = true, anchoredIssueNumber = 10, configureRepoLocalPath = true, failBuild = false } = {}) {
+const TEMPLATE_CACHE = { full: null, tiny: null };
+
+test.after(() => {
+  for (const key of ['full', 'tiny']) {
+    const entry = TEMPLATE_CACHE[key];
+    if (entry?.root) {
+      fs.rmSync(entry.root, { recursive: true, force: true });
+    }
+    TEMPLATE_CACHE[key] = null;
+  }
+});
+
+function ensureRepoTemplate(kind) {
+  if (TEMPLATE_CACHE[kind]) return TEMPLATE_CACHE[kind];
+  const tplRoot = fs.mkdtempSync(path.join(os.tmpdir(), `gtd-mq-tpl-${kind}-`));
+  const originBare = path.join(tplRoot, 'origin.git');
+  const primaryRepo = path.join(tplRoot, 'repo');
+  const originRemoteUrl = `https://github.com/${REPO_SLUG}.git`;
+  const gitEnv = {
+    ...process.env,
+    HOME: tplRoot,
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+  fs.writeFileSync(
+    path.join(tplRoot, '.gitconfig'),
+    `[user]\n  name = Test\n  email = test@example.com\n[url "file://${originBare}"]\n  insteadOf = ${originRemoteUrl}\n`
+  );
+  gitExec(tplRoot, ['init', '--bare', '-b', 'main', originBare], gitEnv);
+  fs.mkdirSync(primaryRepo, { recursive: true });
+  gitExec(primaryRepo, ['init', '-b', 'main'], gitEnv);
+
+  if (kind === 'full') {
+    for (const rel of ['package.json', 'package-lock.json', 'README.md', 'plugin.json', 'mcp_config.json', 'hooks.json', 'assets', 'bin', 'rules', 'skills', 'sidecars', 'adapters', 'scripts', 'src/shared', 'src/cli', 'src/control', 'src/client', 'src/sidecar', 'src/server']) {
+      fs.cpSync(path.join(PROJECT_ROOT, rel), path.join(primaryRepo, rel), { recursive: true });
+    }
+    fs.mkdirSync(path.join(primaryRepo, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(primaryRepo, 'dist', 'app.html'), '<html><body>v1</body></html>');
+    fs.mkdirSync(path.join(primaryRepo, 'src', 'server'), { recursive: true });
+    const smokeTools = ['open_task_dispatch', 'window_handshake', 'ui_get_state', 'ui_action', 'ui_channel_action'];
+    fs.writeFileSync(
+      path.join(primaryRepo, 'src', 'server', 'mcp-server.mjs'),
+      `import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const tools = ${JSON.stringify(smokeTools)}.map((name) => ({ name, inputSchema: { type: 'object' } }));
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'stub', version: '1.0.0' } } }) + '\\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools } }) + '\\n');
+  }
+});
+`
+    );
+  } else {
+    fs.mkdirSync(path.join(primaryRepo, 'scripts'), { recursive: true });
+    fs.mkdirSync(path.join(primaryRepo, 'src', 'shared'), { recursive: true });
+    fs.writeFileSync(path.join(primaryRepo, 'package.json'), JSON.stringify({ name: 'github-task-dispatch', version: '0.0.0-test', type: 'module' }, null, 2));
+    fs.writeFileSync(path.join(primaryRepo, 'plugin.json'), JSON.stringify({ name: 'github-task-dispatch', version: '0.0.0-test' }, null, 2));
+    fs.writeFileSync(path.join(primaryRepo, 'README.md'), '# test\n');
+    fs.writeFileSync(path.join(primaryRepo, 'scripts', 'install-local.mjs'), 'process.exit(0);\n');
+    fs.writeFileSync(path.join(primaryRepo, 'src', 'shared', '.gitkeep'), '');
+  }
+
+  gitExec(primaryRepo, ['add', '.'], gitEnv);
+  gitExec(primaryRepo, ['commit', '-m', 'chore: seed'], gitEnv);
+  gitExec(primaryRepo, ['remote', 'add', 'origin', originRemoteUrl], gitEnv);
+  gitExec(primaryRepo, ['push', '-u', 'origin', 'main'], gitEnv);
+  const initialHead = gitExec(primaryRepo, ['rev-parse', 'HEAD'], gitEnv);
+  TEMPLATE_CACHE[kind] = { root: tplRoot, originBare, primaryRepo, initialHead };
+  return TEMPLATE_CACHE[kind];
+}
+
+function createIsolatedEnv(t, { pkgName = 'github-task-dispatch', repoSlug = REPO_SLUG, slackBound = true, anchored = true, anchoredIssueNumber = 10, configureRepoLocalPath = true, failBuild = false, useFullTemplate = false, withWorktree = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-mq-e2e-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -559,58 +647,49 @@ process.exit(0);
     { mode: 0o755 }
   );
 
-  // Set up isolated bare origin + primary main checkout with real install-local.mjs + linked worktree.
+  // Copy isolated bare origin + primary main checkout from lazy template (no hardlinks) with per-instance insteadOf.
   const gitEnv = { ...process.env, HOME: tmpHome, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
   const originRemoteUrl = `https://github.com/${repoSlug}.git`;
   fs.writeFileSync(
     path.join(tmpHome, '.gitconfig'),
     `[user]\n  name = Test\n  email = test@example.com\n[url "file://${originBare}"]\n  insteadOf = ${originRemoteUrl}\n`
   );
-  gitExec(root, ['init', '--bare', '-b', 'main', originBare], gitEnv);
-  fs.mkdirSync(primaryRepo, { recursive: true });
-  gitExec(primaryRepo, ['init', '-b', 'main'], gitEnv);
-  for (const rel of ['package.json', 'package-lock.json', 'README.md', 'plugin.json', 'mcp_config.json', 'hooks.json', 'assets', 'bin', 'rules', 'skills', 'sidecars', 'adapters', 'scripts', 'src/shared', 'src/cli', 'src/control', 'src/client', 'src/sidecar', 'src/server']) {
-    fs.cpSync(path.join(PROJECT_ROOT, rel), path.join(primaryRepo, rel), { recursive: true });
+  const tpl = ensureRepoTemplate(useFullTemplate ? 'full' : 'tiny');
+  fs.cpSync(tpl.originBare, originBare, { recursive: true });
+  fs.cpSync(tpl.primaryRepo, primaryRepo, { recursive: true });
+
+  let initialHead = tpl.initialHead;
+  if (repoSlug !== REPO_SLUG) {
+    gitExec(primaryRepo, ['remote', 'set-url', 'origin', originRemoteUrl], gitEnv);
   }
-  const repoPkg = JSON.parse(fs.readFileSync(path.join(primaryRepo, 'package.json'), 'utf8'));
-  repoPkg.name = pkgName;
-  fs.writeFileSync(path.join(primaryRepo, 'package.json'), JSON.stringify(repoPkg, null, 2));
-  fs.mkdirSync(path.join(primaryRepo, 'dist'), { recursive: true });
-  fs.writeFileSync(path.join(primaryRepo, 'dist', 'app.html'), '<html><body>v1</body></html>');
-  fs.mkdirSync(path.join(primaryRepo, 'src', 'server'), { recursive: true });
-  const smokeTools = ['open_task_dispatch', 'window_handshake', 'ui_get_state', 'ui_action', 'ui_channel_action'];
-  fs.writeFileSync(
-    path.join(primaryRepo, 'src', 'server', 'mcp-server.mjs'),
-    `import readline from 'node:readline';
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-const tools = ${JSON.stringify(smokeTools)}.map((name) => ({ name, inputSchema: { type: 'object' } }));
-rl.on('line', (line) => {
-  if (!line.trim()) return;
-  const msg = JSON.parse(line);
-  if (msg.method === 'initialize') {
-    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'stub', version: '1.0.0' } } }) + '\\n');
-  } else if (msg.method === 'tools/list') {
-    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools } }) + '\\n');
+  if (pkgName !== 'github-task-dispatch') {
+    const repoPkg = JSON.parse(fs.readFileSync(path.join(primaryRepo, 'package.json'), 'utf8'));
+    repoPkg.name = pkgName;
+    fs.writeFileSync(path.join(primaryRepo, 'package.json'), JSON.stringify(repoPkg, null, 2));
+    gitExec(primaryRepo, ['add', 'package.json'], gitEnv);
+    gitExec(primaryRepo, ['commit', '-m', 'chore: customize pkg'], gitEnv);
+    gitExec(primaryRepo, ['push', '-f', 'origin', 'main'], gitEnv);
+    initialHead = gitExec(primaryRepo, ['rev-parse', 'HEAD'], gitEnv);
   }
-});
-`
-  );
-  gitExec(primaryRepo, ['add', '.'], gitEnv);
-  gitExec(primaryRepo, ['commit', '-m', 'chore: seed'], gitEnv);
-  gitExec(primaryRepo, ['remote', 'add', 'origin', originRemoteUrl], gitEnv);
-  gitExec(primaryRepo, ['push', '-u', 'origin', 'main'], gitEnv);
-  const initialHead = gitExec(primaryRepo, ['rev-parse', 'HEAD'], gitEnv);
-  gitExec(primaryRepo, ['worktree', 'add', '-b', 'work/issue-99', worktreeDir, 'main'], gitEnv);
+  if (withWorktree) {
+    gitExec(primaryRepo, ['worktree', 'add', '-b', 'work/issue-99', worktreeDir, 'main'], gitEnv);
+  }
 
   // Untracked factory/ file inside primary main must be tolerated.
   fs.mkdirSync(path.join(primaryRepo, 'factory', 'playbooks'), { recursive: true });
   fs.writeFileSync(path.join(primaryRepo, 'factory', 'playbooks', 'control.md'), '# local\n');
 
+  let advanceSeq = 0;
   const advanceOrigin = () => {
-    gitExec(root, ['clone', originBare, seedClone], gitEnv);
-    fs.writeFileSync(path.join(seedClone, 'README.md'), 'merged update\n');
+    advanceSeq += 1;
+    if (!fs.existsSync(seedClone)) {
+      gitExec(root, ['clone', originBare, seedClone], gitEnv);
+    } else {
+      gitExec(seedClone, ['pull', '--ff-only', 'origin', 'main'], gitEnv);
+    }
+    fs.writeFileSync(path.join(seedClone, 'README.md'), `merged update ${advanceSeq}\n`);
     gitExec(seedClone, ['add', 'README.md'], gitEnv);
-    gitExec(seedClone, ['commit', '-m', 'feat: squash merged'], gitEnv);
+    gitExec(seedClone, ['commit', '-m', `feat: squash merged ${advanceSeq}`], gitEnv);
     gitExec(seedClone, ['push', 'origin', 'main'], gitEnv);
     return gitExec(seedClone, ['rev-parse', 'HEAD'], gitEnv);
   };
@@ -686,29 +765,106 @@ rl.on('line', (line) => {
     fs.writeFileSync(ghLogFile, '');
     fs.writeFileSync(npmLogFile, '');
     fs.writeFileSync(slackLogFile, '');
-    const res = spawnSync(process.execPath, ['--import', pathToFileURL(fetchStubFile).href, BIN_PATH, ...cliArgs], {
-      cwd: primaryRepo,
-      env: { ...baseEnv, ...extraEnv },
-      encoding: 'utf8',
+    return new Promise((resolve, reject) => {
+      execFile(
+        process.execPath,
+        ['--import', pathToFileURL(fetchStubFile).href, BIN_PATH, ...cliArgs],
+        {
+          cwd: primaryRepo,
+          env: { ...baseEnv, ...extraEnv },
+          encoding: 'utf8',
+          maxBuffer: 25 * 1024 * 1024,
+        },
+        (err, stdout = '', stderr = '') => {
+          if (err && err.code === 'ENOENT') {
+            reject(err);
+            return;
+          }
+          let parsed = null;
+          try {
+            parsed = JSON.parse(String(stdout || '').trim());
+          } catch {
+            parsed = null;
+          }
+          const status = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
+          resolve({
+            status,
+            stdout: String(stdout || ''),
+            stderr: String(stderr || ''),
+            data: parsed,
+            ghLogs: readJsonl(ghLogFile),
+            npmLogs: readJsonl(npmLogFile),
+            slackLogs: readJsonl(slackLogFile),
+          });
+        }
+      );
     });
-    let parsed = null;
-    try {
-      parsed = JSON.parse((res.stdout || '').trim());
-    } catch {
-      parsed = null;
-    }
-    return {
-      status: res.status,
-      stdout: res.stdout || '',
-      stderr: res.stderr || '',
-      data: parsed,
-      ghLogs: readJsonl(ghLogFile),
-      npmLogs: readJsonl(npmLogFile),
-      slackLogs: readJsonl(slackLogFile),
-    };
   };
 
-  return { root, tmpHome, dataDir, dbPath, stateFile, agyDir, codexDir, primaryRepo, worktreeDir, initialHead, advanceOrigin, runMergeQueue, gitEnv };
+  const runMergeQueueInProcess = async (cliArgs, scenario) => {
+    const parsed = parseArgs(cliArgs);
+    assert.equal(parsed.positionals[0], 'merge-queue');
+    assert.equal(parsed.positionals[1], 'run');
+    assert.equal(parsed.flags.sync, false, 'runMergeQueueInProcess is strictly limited to --no-sync --no-notify');
+    assert.equal(parsed.flags.notify, false, 'runMergeQueueInProcess is strictly limited to --no-sync --no-notify');
+
+    const state = JSON.parse(JSON.stringify(scenario));
+    const ghLogs = [];
+    const saveState = () => fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+    saveState();
+
+    const execFn = async (_bin, args) => {
+      let stdout = '';
+      let stderr = '';
+      const exitCode = runFakeGhHandler(args, state, {
+        log: (kind, extra = {}) => ghLogs.push({ kind, args, ...extra }),
+        saveState,
+        writeStdout: (s) => { stdout += s; },
+        writeStderr: (s) => { stderr += s; },
+        appendFile: (p, text) => fs.appendFileSync(p, text),
+        writeFile: (p, text) => {
+          fs.mkdirSync(path.dirname(p), { recursive: true });
+          fs.writeFileSync(p, text);
+        },
+      });
+      if (exitCode !== 0) {
+        throw Object.assign(new Error(stderr.trim() || `fake gh exited with code ${exitCode}`), {
+          code: exitCode,
+          status: exitCode,
+          stdout,
+          stderr,
+        });
+      }
+      return { stdout, stderr };
+    };
+
+    const runDb = new DispatchDb(dbPath);
+    try {
+      const res = await runMergeQueueCliCommand({
+        db: runDb,
+        cfg,
+        flags: parsed.flags,
+        extraPos: parsed.positionals.slice(2),
+        cwd: primaryRepo,
+        env: baseEnv,
+        execFn,
+        secretsPath: path.join(dataDir, 'github-secrets.json'),
+      });
+      return {
+        status: res.exitCode,
+        stdout: JSON.stringify(res.data),
+        stderr: '',
+        data: res.data,
+        ghLogs,
+        npmLogs: [],
+        slackLogs: [],
+      };
+    } finally {
+      runDb.close();
+    }
+  };
+
+  return { root, tmpHome, dataDir, dbPath, stateFile, agyDir, codexDir, primaryRepo, worktreeDir, initialHead, advanceOrigin, runMergeQueue, runMergeQueueInProcess, gitEnv };
 }
 
 test('CLI registration, flags, help, line budgets, and Slice 3 doc contracts are wired', () => {
@@ -757,10 +913,11 @@ test('CLI registration, flags, help, line budgets, and Slice 3 doc contracts are
   }
 });
 
-test('E2E positive: full merge-queue run merges, re-reads mergedSha, labels done, closes parent, syncs 2 hosts, and notifies Slack thread', (t) => {
-  const ctx = createIsolatedEnv(t);
+test.describe('Merge Queue CLI E2E', { concurrency: 3 }, () => {
+test('E2E positive: full merge-queue run merges, re-reads mergedSha, labels done, closes parent, syncs 2 hosts, and notifies Slack thread', async (t) => {
+  const ctx = createIsolatedEnv(t, { useFullTemplate: true });
   const newOriginSha = ctx.advanceOrigin();
-  const res = ctx.runMergeQueue(
+  const res = await ctx.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9'],
     makeGreenScenario({ mergedSha: newOriginSha })
   );
@@ -803,7 +960,7 @@ test('E2E positive: full merge-queue run merges, re-reads mergedSha, labels done
   assert.equal(blocks.some((b) => b?.type === 'actions'), false, 'Receipt must use noDecision (no action buttons)');
 });
 
-test('E2E positive: --dry-run executes zero write ops, keeps DB KV unchanged, and --no-sync --no-notify skips sync and Slack', (t) => {
+test('E2E positive: --dry-run executes zero write ops, keeps DB KV unchanged, and --no-sync --no-notify skips sync and Slack', async (t) => {
   const ctx = createIsolatedEnv(t, { configureRepoLocalPath: false });
   const readAllKv = () => {
     const db = new DispatchDb(ctx.dbPath);
@@ -819,7 +976,7 @@ test('E2E positive: --dry-run executes zero write ops, keeps DB KV unchanged, an
   const kvBefore = readAllKv();
   assert.equal(kvBefore.repoLocalPaths, null);
 
-  const dryRes = ctx.runMergeQueue(
+  const dryRes = await ctx.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--dry-run'],
     makeGreenScenario()
   );
@@ -833,7 +990,7 @@ test('E2E positive: --dry-run executes zero write ops, keeps DB KV unchanged, an
   assert.equal(dryRes.slackLogs.length, 0);
   assert.equal(fs.existsSync(path.join(ctx.agyDir, 'dist', 'app.html')), false);
 
-  const skipRes = ctx.runMergeQueue(
+  const skipRes = await ctx.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-sync', '--no-notify'],
     makeGreenScenario(),
     { FAKE_SLACK_FAIL_POST: '1', FAKE_FAIL_BUILD: '1' }
@@ -846,7 +1003,7 @@ test('E2E positive: --dry-run executes zero write ops, keeps DB KV unchanged, an
   assert.equal(gitExec(ctx.primaryRepo, ['rev-parse', 'HEAD'], ctx.gitEnv), ctx.initialHead);
 });
 
-test('E2E negative: pre-merge gates fail closed with exact code and zero merge writes', (t) => {
+test('E2E negative: pre-merge gates fail closed with exact code and zero merge writes', async (t) => {
   const ctx = createIsolatedEnv(t);
   const base = makeGreenScenario;
   const cases = [
@@ -862,7 +1019,7 @@ test('E2E negative: pre-merge gates fail closed with exact code and zero merge w
     ['Spec-Rev mismatch', 'SPEC_REV_MISMATCH', (() => { const s = base(); s.prs[0].body = 'Spec-Rev: r2\n\nCloses #10\n'; return s; })()],
   ];
   for (const [label, expectedCode, scenario] of cases) {
-    const res = ctx.runMergeQueue(['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-sync', '--no-notify'], scenario);
+    const res = await ctx.runMergeQueueInProcess(['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-sync', '--no-notify'], scenario);
     assert.equal(res.status, 1, `${label}: expected exit 1, got ${res.status} (${res.stdout})`);
     assert.equal(res.data?.ok, false, `${label}: expected ok=false`);
     assert.equal(res.data?.code, expectedCode, `${label}: expected ${expectedCode}, got ${res.data?.code}`);
@@ -870,9 +1027,9 @@ test('E2E negative: pre-merge gates fail closed with exact code and zero merge w
   }
 });
 
-test('E2E negative: post-merge label, sync, and notify failures return partial=true with mergedSha and failedStep', (t) => {
+test('E2E negative: post-merge label, sync, and notify failures return partial=true with mergedSha and failedStep', async (t) => {
   const ctxLabel = createIsolatedEnv(t);
-  const labelRes = ctxLabel.runMergeQueue(
+  const labelRes = await ctxLabel.runMergeQueueInProcess(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-sync', '--no-notify'],
     makeGreenScenario({ failIssueEdit: true })
   );
@@ -884,7 +1041,7 @@ test('E2E negative: post-merge label, sync, and notify failures return partial=t
 
   const ctxSync = createIsolatedEnv(t, { failBuild: true });
   const syncSha = ctxSync.advanceOrigin();
-  const syncRes = ctxSync.runMergeQueue(
+  const syncRes = await ctxSync.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-notify'],
     makeGreenScenario({ mergedSha: syncSha })
   );
@@ -894,9 +1051,9 @@ test('E2E negative: post-merge label, sync, and notify failures return partial=t
   assert.equal(syncRes.data?.mergedSha, syncSha);
   assert.equal(syncRes.data?.failedStep, 'sync');
 
-  const ctxNotify = createIsolatedEnv(t);
+  const ctxNotify = createIsolatedEnv(t, { useFullTemplate: true });
   const notifySha = ctxNotify.advanceOrigin();
-  const notifyRes = ctxNotify.runMergeQueue(
+  const notifyRes = await ctxNotify.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10'],
     makeGreenScenario({ mergedSha: notifySha }),
     { FAKE_SLACK_FAIL_POST: '1' }
@@ -908,9 +1065,9 @@ test('E2E negative: post-merge label, sync, and notify failures return partial=t
   assert.equal(notifyRes.data?.failedStep, 'notify');
 });
 
-test('E2E negative: non-plugin repo, linked worktree, and dirty tracked tree fail closed without installing', (t) => {
+test('E2E negative: non-plugin repo, linked worktree, and dirty tracked tree fail closed without installing', async (t) => {
   const nonPlugin = createIsolatedEnv(t, { pkgName: 'some-other-app', repoSlug: OTHER_REPO_SLUG });
-  const npRes = nonPlugin.runMergeQueue(
+  const npRes = await nonPlugin.runMergeQueue(
     ['merge-queue', 'run', '--repo', OTHER_REPO_SLUG, '--number', '10', '--no-notify'],
     makeGreenScenario({ repo: OTHER_REPO_SLUG })
   );
@@ -918,8 +1075,8 @@ test('E2E negative: non-plugin repo, linked worktree, and dirty tracked tree fai
   assert.equal(npRes.data?.ok, false);
   assert.equal(fs.existsSync(path.join(nonPlugin.agyDir, 'dist', 'app.html')), false);
 
-  const ctxWt = createIsolatedEnv(t);
-  const wtRes = ctxWt.runMergeQueue(
+  const ctxWt = createIsolatedEnv(t, { withWorktree: true });
+  const wtRes = await ctxWt.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--local-path', ctxWt.worktreeDir, '--no-notify'],
     makeGreenScenario()
   );
@@ -930,7 +1087,7 @@ test('E2E negative: non-plugin repo, linked worktree, and dirty tracked tree fai
 
   const ctxDirty = createIsolatedEnv(t);
   fs.writeFileSync(path.join(ctxDirty.primaryRepo, 'README.md'), 'dirty tracked change\n');
-  const dirtyRes = ctxDirty.runMergeQueue(
+  const dirtyRes = await ctxDirty.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-notify'],
     makeGreenScenario()
   );
@@ -940,9 +1097,9 @@ test('E2E negative: non-plugin repo, linked worktree, and dirty tracked tree fai
   assert.equal(fs.existsSync(path.join(ctxDirty.agyDir, 'dist', 'app.html')), false);
 });
 
-test('E2E boundary: missing Slack binding/anchor sets notifySkipped and open/failing parent sets parentCloseSkipped with exit 0', (t) => {
+test('E2E boundary: missing Slack binding/anchor sets notifySkipped and open/failing parent sets parentCloseSkipped with exit 0', async (t) => {
   const noSlack = createIsolatedEnv(t, { slackBound: false });
-  const noSlackRes = noSlack.runMergeQueue(
+  const noSlackRes = await noSlack.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-sync'],
     makeGreenScenario()
   );
@@ -952,7 +1109,7 @@ test('E2E boundary: missing Slack binding/anchor sets notifySkipped and open/fai
   assert.equal(noSlackRes.slackLogs.length, 0);
 
   const noAnchor = createIsolatedEnv(t, { slackBound: true, anchored: false });
-  const noAnchorRes = noAnchor.runMergeQueue(
+  const noAnchorRes = await noAnchor.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-sync'],
     makeGreenScenario()
   );
@@ -964,7 +1121,7 @@ test('E2E boundary: missing Slack binding/anchor sets notifySkipped and open/fai
   const openChild = makeGreenScenario();
   openChild.issues['9'].body = 'Spec-Rev: r1\n\n> **状态：跟踪态**\n\n| 子单 | 状态 |\n| --- | --- |\n| #10 | open |\n| #11 | open |\n';
   openChild.issues['11'] = { number: 11, title: 'Sibling', body: '', state: 'open', labels: ['stage:work'] };
-  const openParentRes = noSlack.runMergeQueue(
+  const openParentRes = await noSlack.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
     openChild
   );
@@ -975,7 +1132,7 @@ test('E2E boundary: missing Slack binding/anchor sets notifySkipped and open/fai
 
   const apiFail = makeGreenScenario({ failIssueApiNumbers: [11] });
   apiFail.issues['9'].body = 'Spec-Rev: r1\n\n> **状态：跟踪态**\n\n| 子单 | 状态 |\n| --- | --- |\n| #10 | open |\n| #11 | open |\n';
-  const apiFailRes = noSlack.runMergeQueue(
+  const apiFailRes = await noSlack.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
     apiFail
   );
@@ -985,7 +1142,7 @@ test('E2E boundary: missing Slack binding/anchor sets notifySkipped and open/fai
   assert.equal(apiFailRes.ghLogs.some((e) => e.kind === 'issue_close' && e.number === 9), false);
 });
 
-test('E2E negative regression: >200 PR pagination ambiguity, non-main base branch, and PR detail issue mismatch block before merge or label', (t) => {
+test('E2E negative regression: >200 PR pagination ambiguity, non-main base branch, and PR detail issue mismatch block before merge or label', async (t) => {
   const ctx = createIsolatedEnv(t);
 
   // 1) 201 open PRs where #1 and #201 both link issue #10
@@ -995,7 +1152,7 @@ test('E2E negative regression: >200 PR pagination ambiguity, non-main base branc
     prs201.push({ ...basePr, number: n, title: `feat: filler #${n}`, body: `Spec-Rev: r1\n\nCloses #${1000 + n}\n` });
   }
   prs201.push({ ...basePr, number: 201, title: 'feat: duplicate (#10)', body: 'Spec-Rev: r1\n\nCloses #10\n' });
-  const ambigRes = ctx.runMergeQueue(
+  const ambigRes = await ctx.runMergeQueueInProcess(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-sync', '--no-notify'],
     makeGreenScenario({ prs: prs201 })
   );
@@ -1006,7 +1163,7 @@ test('E2E negative regression: >200 PR pagination ambiguity, non-main base branc
   // 2) PR targeting non-main base branch ("release")
   const nonMain = makeGreenScenario();
   nonMain.prs[0].baseRefName = 'release';
-  const nonMainRes = ctx.runMergeQueue(
+  const nonMainRes = await ctx.runMergeQueueInProcess(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-sync', '--no-notify'],
     nonMain
   );
@@ -1024,7 +1181,7 @@ test('E2E negative regression: >200 PR pagination ambiguity, non-main base branc
     },
   });
   detailMismatch.prs[0].title = 'feat: list title';
-  const mismatchRes = ctx.runMergeQueue(
+  const mismatchRes = await ctx.runMergeQueueInProcess(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-sync', '--no-notify'],
     detailMismatch
   );
@@ -1033,10 +1190,10 @@ test('E2E negative regression: >200 PR pagination ambiguity, non-main base branc
   assert.equal(mismatchRes.ghLogs.some((e) => ['pr_merge', 'issue_edit'].includes(e.kind)), false);
 });
 
-test('E2E negative regression: sync stops before build/install when HEAD lacks mergedSha or tracked plugin.json is dirtied during merge', (t) => {
+test('E2E negative regression: sync stops before build/install when HEAD lacks mergedSha or tracked plugin.json is dirtied during merge', async (t) => {
   // 1) origin/main did not advance yet -> pull succeeds as up-to-date, HEAD lacks mergedSha
   const ctxStale = createIsolatedEnv(t);
-  const staleRes = ctxStale.runMergeQueue(
+  const staleRes = await ctxStale.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10'],
     makeGreenScenario({ mergedSha: SQUASH_SHA })
   );
@@ -1053,7 +1210,7 @@ test('E2E negative regression: sync stops before build/install when HEAD lacks m
   // 2) merge mutates tracked plugin.json -> pre-pull verification catches dirty working tree before build/install
   const ctxDirtyMerge = createIsolatedEnv(t);
   const newOriginSha = ctxDirtyMerge.advanceOrigin();
-  const dirtyPluginRes = ctxDirtyMerge.runMergeQueue(
+  const dirtyPluginRes = await ctxDirtyMerge.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10'],
     makeGreenScenario({
       mergedSha: newOriginSha,
@@ -1071,14 +1228,14 @@ test('E2E negative regression: sync stops before build/install when HEAD lacks m
   assert.equal(fs.existsSync(path.join(ctxDirtyMerge.agyDir, 'dist', 'app.html')), false);
 });
 
-test('E2E boundary regression: parent close enforces child membership, parent blocking labels, close-before-label ordering, and ignores non-child tables', (t) => {
+test('E2E boundary regression: parent close enforces child membership, parent blocking labels, close-before-label ordering, and ignores non-child tables', async (t) => {
   const ctx = createIsolatedEnv(t, { slackBound: false });
 
   // 1) Parent #9 only tracks closed #11 (not #10) -> must skip closing #9
   const mismatchParent = makeGreenScenario();
   mismatchParent.issues['9'].body = 'Spec-Rev: r1\n\n> **状态：跟踪态**\n\n| 子单 | 状态 |\n| --- | --- |\n| #11 | closed |\n';
   mismatchParent.issues['11'] = { number: 11, title: 'Other', body: '', state: 'closed', labels: ['stage:done'] };
-  const mismatchRes = ctx.runMergeQueue(
+  const mismatchRes = await ctx.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
     mismatchParent
   );
@@ -1091,7 +1248,7 @@ test('E2E boundary regression: parent close enforces child membership, parent bl
   // 2) Parent #9 carries blocking labels 叫停 + stage:human-gate -> must not edit labels or close #9
   const blockedParent = makeGreenScenario();
   blockedParent.issues['9'].labels.push('叫停', 'stage:human-gate');
-  const blockedRes = ctx.runMergeQueue(
+  const blockedRes = await ctx.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
     blockedParent
   );
@@ -1102,7 +1259,7 @@ test('E2E boundary regression: parent close enforces child membership, parent bl
   assert.equal(blockedRes.ghLogs.some((e) => (e.kind === 'issue_close' || e.kind === 'issue_edit') && e.number === 9), false);
 
   // 3) gh issue close #9 fails -> must not leave stage:done or strip parent labels
-  const closeFailRes = ctx.runMergeQueue(
+  const closeFailRes = await ctx.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
     makeGreenScenario({ failIssueClose: true })
   );
@@ -1130,7 +1287,7 @@ test('E2E boundary regression: parent close enforces child membership, parent bl
     '| --- | --- |',
     '| #99 | external reference |',
   ].join('\n');
-  const unrelatedRes = ctx.runMergeQueue(
+  const unrelatedRes = await ctx.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
     unrelatedTable
   );
@@ -1140,12 +1297,12 @@ test('E2E boundary regression: parent close enforces child membership, parent bl
   assert.equal(unrelatedRes.ghLogs.some((e) => e.kind === 'issue_close' && e.number === 9), true);
 });
 
-test('E2E boundary regression: Slack receipt ignores quoted/unrelated issue anchors and sets notifySkipped=true', (t) => {
+test('E2E boundary regression: Slack receipt ignores quoted/unrelated issue anchors and sets notifySkipped=true', async (t) => {
   const ctx = createIsolatedEnv(t, { slackBound: true, anchored: true, anchoredIssueNumber: 11 });
   const scenario = makeGreenScenario();
   scenario.prs[0].body = 'Spec-Rev: r1\n\n> Closes #11\n\nCloses #10\n';
 
-  const res = ctx.runMergeQueue(
+  const res = await ctx.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-sync'],
     scenario
   );
@@ -1156,7 +1313,7 @@ test('E2E boundary regression: Slack receipt ignores quoted/unrelated issue anch
   assert.equal(res.slackLogs.length, 0);
 });
 
-test('E2E boundary regression: cross-repo sub_issues and cross-repo tracking links never close parent #9', (t) => {
+test('E2E boundary regression: cross-repo sub_issues and cross-repo tracking links never close parent #9', async (t) => {
   const ctx = createIsolatedEnv(t, { slackBound: false });
 
   // 1) Parent #9 tracks same-repo #10 in table + external other/repo#11 (open) in sub_issues, while same-repo #11 is closed
@@ -1172,7 +1329,7 @@ test('E2E boundary regression: cross-repo sub_issues and cross-repo tracking lin
       html_url: 'https://github.com/other/repo/issues/11',
     },
   ];
-  const mixedRes = ctx.runMergeQueue(
+  const mixedRes = await ctx.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
     mixedCrossRepo
   );
@@ -1195,7 +1352,7 @@ test('E2E boundary regression: cross-repo sub_issues and cross-repo tracking lin
       html_url: 'https://github.com/other/repo/issues/10',
     },
   ];
-  const extSubRes = ctx.runMergeQueue(
+  const extSubRes = await ctx.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
     onlyExternalSub
   );
@@ -1208,7 +1365,7 @@ test('E2E boundary regression: cross-repo sub_issues and cross-repo tracking lin
 
   const onlyExternalTable = makeGreenScenario();
   onlyExternalTable.issues['9'].body = 'Spec-Rev: r1\n\n> **状态：跟踪态**\n\n| 子单 | 状态 |\n| --- | --- |\n| [#10](https://github.com/other/repo/issues/10) | closed |\n';
-  const extTableRes = ctx.runMergeQueue(
+  const extTableRes = await ctx.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9', '--no-sync'],
     onlyExternalTable
   );
@@ -1220,12 +1377,12 @@ test('E2E boundary regression: cross-repo sub_issues and cross-repo tracking lin
   assert.equal(extTableRes.ghLogs.some((e) => (e.kind === 'issue_close' || e.kind === 'issue_edit') && e.number === 9), false);
 });
 
-test('E2E negative regression: untracked files outside factory/ fail before merge or during sync without installing', (t) => {
+test('E2E negative regression: untracked files outside factory/ fail before merge or during sync without installing', async (t) => {
   // 1) Pre-existing untracked src/shared/extra-note.txt (alongside tolerated factory/) rejects before merge
   const ctxPre = createIsolatedEnv(t);
   const extraPre = path.join(ctxPre.primaryRepo, 'src', 'shared', 'extra-note.txt');
   fs.writeFileSync(extraPre, 'stray untracked note\n');
-  const preRes = ctxPre.runMergeQueue(
+  const preRes = await ctxPre.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10'],
     makeGreenScenario()
   );
@@ -1241,7 +1398,7 @@ test('E2E negative regression: untracked files outside factory/ fail before merg
   const ctxMid = createIsolatedEnv(t);
   const newOriginSha = ctxMid.advanceOrigin();
   const extraMid = path.join(ctxMid.primaryRepo, 'src', 'shared', 'extra-note.txt');
-  const midRes = ctxMid.runMergeQueue(
+  const midRes = await ctxMid.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10'],
     makeGreenScenario({ mergedSha: newOriginSha, createUntrackedFileOnMerge: extraMid })
   );
@@ -1257,11 +1414,11 @@ test('E2E negative regression: untracked files outside factory/ fail before merg
   assert.equal(fs.existsSync(path.join(ctxMid.codexDir, 'src', 'shared', 'extra-note.txt')), false);
 });
 
-test('E2E origin host regression: mismatched gitHost fails dry-run and run, while same-host SSH/HTTPS succeed', (t) => {
+test('E2E origin host regression: mismatched gitHost fails dry-run and run, while same-host SSH/HTTPS succeed', async (t) => {
   // 1) Same owner/repo on different gitHost (ghe.example.com vs github.com) must fail closed in --dry-run and normal run
   const ctxDiffHost = createIsolatedEnv(t);
   gitExec(ctxDiffHost.primaryRepo, ['remote', 'set-url', 'origin', `https://ghe.example.com/${REPO_SLUG}.git`], ctxDiffHost.gitEnv);
-  const dryDiffRes = ctxDiffHost.runMergeQueue(
+  const dryDiffRes = await ctxDiffHost.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--local-path', ctxDiffHost.primaryRepo, '--dry-run'],
     makeGreenScenario()
   );
@@ -1270,7 +1427,7 @@ test('E2E origin host regression: mismatched gitHost fails dry-run and run, whil
   assert.equal(dryDiffRes.data?.code, 'ORIGIN_HOST_MISMATCH');
   assert.equal(dryDiffRes.ghLogs.some((e) => e.kind === 'pr_merge'), false);
 
-  const runDiffRes = ctxDiffHost.runMergeQueue(
+  const runDiffRes = await ctxDiffHost.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--local-path', ctxDiffHost.primaryRepo],
     makeGreenScenario()
   );
@@ -1280,12 +1437,12 @@ test('E2E origin host regression: mismatched gitHost fails dry-run and run, whil
   assert.equal(runDiffRes.ghLogs.some((e) => e.kind === 'pr_merge'), false);
 
   // 2) Same-host SSH remote (git@github.com:...) passes --dry-run and full run
-  const ctxSsh = createIsolatedEnv(t);
+  const ctxSsh = createIsolatedEnv(t, { useFullTemplate: true });
   const sshUrl = `git@github.com:${REPO_SLUG}.git`;
   const originBare = path.join(ctxSsh.root, 'origin.git');
   fs.appendFileSync(path.join(ctxSsh.tmpHome, '.gitconfig'), `[url "file://${originBare}"]\n  insteadOf = ${sshUrl}\n`);
   gitExec(ctxSsh.primaryRepo, ['remote', 'set-url', 'origin', sshUrl], ctxSsh.gitEnv);
-  const sshDryRes = ctxSsh.runMergeQueue(
+  const sshDryRes = await ctxSsh.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--local-path', ctxSsh.primaryRepo, '--dry-run'],
     makeGreenScenario()
   );
@@ -1293,7 +1450,7 @@ test('E2E origin host regression: mismatched gitHost fails dry-run and run, whil
   assert.equal(sshDryRes.data?.syncPlan?.skipped, false);
 
   const newOriginSha = ctxSsh.advanceOrigin();
-  const sshRunRes = ctxSsh.runMergeQueue(
+  const sshRunRes = await ctxSsh.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--local-path', ctxSsh.primaryRepo],
     makeGreenScenario({ mergedSha: newOriginSha })
   );
@@ -1302,10 +1459,10 @@ test('E2E origin host regression: mismatched gitHost fails dry-run and run, whil
   assert.equal(sshRunRes.data?.mergedSha, newOriginSha);
 });
 
-test('E2E boundary regression: parent close succeeded but parent label edit failed updates Slack receipt accurately', (t) => {
-  const ctx = createIsolatedEnv(t);
+test('E2E boundary regression: parent close succeeded but parent label edit failed updates Slack receipt accurately', async (t) => {
+  const ctx = createIsolatedEnv(t, { useFullTemplate: true });
   const newOriginSha = ctx.advanceOrigin();
-  const res = ctx.runMergeQueue(
+  const res = await ctx.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--parent', '9'],
     makeGreenScenario({ mergedSha: newOriginSha, failIssueEditNumbers: [9] })
   );
@@ -1325,4 +1482,5 @@ test('E2E boundary regression: parent close succeeded but parent label edit fail
   assert.equal(postCall.body.text.includes('已汇总关闭并标记 `stage:done`'), false, 'Receipt must not falsely claim stage:done succeeded');
   assert.match(postCall.body.text, /#9/);
   assert.match(postCall.body.text, /stage:done.*失败|失败.*stage:done/);
+});
 });
