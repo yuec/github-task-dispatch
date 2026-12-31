@@ -1,0 +1,340 @@
+import { normalizeConversationId } from './config.mjs';
+import {
+  DEFAULT_SPECIALIST_MAX_ROUNDS,
+  evaluateHeterogeneityWarning,
+  getBuiltinChallengerTemplate,
+  isEphemeralSpecialist,
+  projectSpecialistConfig,
+} from './ephemeral-specialist.mjs';
+import { redactSensitiveText } from './github-projects-helpers.mjs';
+import { parseScopeKey, resolveScopeComponents, resolveSubscriptionScopeKey } from './scope-key.mjs';
+
+export const EPHEMERAL_SPECIALIST_RECEIPTS_KV = 'ephemeral_specialist_receipts';
+export const EPHEMERAL_SPECIALIST_ROUNDS_KV = 'ephemeral_specialist_rounds';
+export const EPHEMERAL_SPECIALIST_SESSIONS_KV = 'ephemeral_specialist_sessions';
+export const MAX_RECEIPTS_PER_SCOPE = 200;
+
+export const ALLOWED_SPECIALIST_ERROR_CODES = new Set([
+  'offline',
+  'model_unavailable',
+  'create_session_failed',
+  'timed_out',
+  'no_linked_pr',
+  'ambiguous_linked_prs',
+  'missing_head_sha',
+  'pr_list_failed',
+  'pr_list_truncated',
+  'github_account_auth_failed',
+  'archive_failed',
+  'circuit_broken',
+  'human_gate_label_failed',
+  'circuit_break_comment_failed',
+  'stale_claim',
+  'unknown_error',
+]);
+
+const isPlainObject = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+
+function cleanStr(value) {
+  return typeof value === 'string'
+    ? value.trim()
+    : value === undefined || value === null
+      ? ''
+      : String(value).trim();
+}
+
+export function normalizeSpecialistErrorCode(rawCode, fallback = 'unknown_error') {
+  const clean = cleanStr(rawCode).toLowerCase();
+  if (!clean) return fallback === '' ? '' : fallback;
+  return ALLOWED_SPECIALIST_ERROR_CODES.has(clean) ? clean : fallback;
+}
+
+export function sanitizeSpecialistText(raw = '', { extraPrefixes = [], knownSecretValues = [] } = {}) {
+  let text = redactSensitiveText(String(raw || ''));
+  text = text.replace(/\btok_[A-Za-z0-9_-]{6,}\b/g, '[REDACTED_TOKEN]');
+  const secrets = Array.from(
+    new Set(
+      (Array.isArray(knownSecretValues) ? knownSecretValues : Array.from(knownSecretValues || []))
+        .map(cleanStr)
+        .filter(Boolean)
+    )
+  ).sort((a, b) => b.length - a.length);
+  for (const secret of secrets) {
+    if (text.includes(secret)) {
+      text = text.split(secret).join('[REDACTED_CONV]');
+    }
+  }
+  for (const prefix of Array.isArray(extraPrefixes) ? extraPrefixes : []) {
+    const clean = cleanStr(prefix);
+    if (clean && text.includes(clean)) {
+      text = text.split(clean).join('[REDACTED_PATH]');
+    }
+  }
+  return text.trim();
+}
+
+function sanitizeHeterogeneityWarning(raw, opts = {}) {
+  if (!isPlainObject(raw)) return null;
+  return {
+    sameHostModel: Boolean(raw.sameHostModel),
+    matchedUnit: sanitizeSpecialistText(raw.matchedUnit || '', opts),
+    hostId: cleanStr(raw.hostId),
+    model: cleanStr(raw.model),
+    message: sanitizeSpecialistText(raw.message || '', opts),
+  };
+}
+
+export function sanitizeSpecialistReceipt(raw = {}, opts = {}) {
+  const src = isPlainObject(raw) ? raw : {};
+  const knownSecrets = [...(Array.isArray(opts.knownSecretValues) ? opts.knownSecretValues : [])];
+  for (const convField of [src.conversationId, src.sessionId, src.targetConversationId, src.convId]) {
+    const cleanConv = cleanStr(convField);
+    if (cleanConv) knownSecrets.push(cleanConv);
+  }
+  const sanitizeOpts = { ...opts, knownSecretValues: knownSecrets };
+  return {
+    scopeKey: cleanStr(src.scopeKey),
+    repo: cleanStr(src.repo),
+    issueNumber: Number(src.issueNumber || 0),
+    subscriptionId: cleanStr(src.subscriptionId),
+    unit: sanitizeSpecialistText(src.unit || 'Challenger', sanitizeOpts),
+    verdict: cleanStr(src.verdict).toLowerCase(),
+    round: Number(src.round || 0),
+    maxRounds: Number(src.maxRounds || DEFAULT_SPECIALIST_MAX_ROUNDS),
+    headSha: cleanStr(src.headSha).toLowerCase(),
+    heterogeneityWarning: sanitizeHeterogeneityWarning(src.heterogeneityWarning, sanitizeOpts),
+    cleanupStatus: cleanStr(src.cleanupStatus),
+    status: cleanStr(src.status),
+    errorCode: normalizeSpecialistErrorCode(src.errorCode, ''),
+    summary: sanitizeSpecialistText(src.summary || '', sanitizeOpts),
+    createdAtMs: Number(src.createdAtMs || 0),
+  };
+}
+
+export function collectKnownSpecialistSessionIds(db) {
+  if (!db || typeof db.getKv !== 'function') return [];
+  const ids = new Set();
+  const roundsMap = db.getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
+  if (isPlainObject(roundsMap)) {
+    for (const r of Object.values(roundsMap)) {
+      if (isPlainObject(r) && !r.__resetWatermark) {
+        const sid = normalizeConversationId(r.sessionId || '');
+        if (sid) ids.add(sid);
+      }
+    }
+  }
+  const sessionsMap = db.getKv(EPHEMERAL_SPECIALIST_SESSIONS_KV, {});
+  if (isPlainObject(sessionsMap)) {
+    for (const sid of Object.keys(sessionsMap)) {
+      const cleanId = normalizeConversationId(sid);
+      if (cleanId) ids.add(cleanId);
+    }
+  }
+  return Array.from(ids);
+}
+
+function buildSanitizedActiveGuest(roundsMap, scopeKey, subId, unit, nowMs) {
+  let latest = null;
+  for (const entry of Object.values(isPlainObject(roundsMap) ? roundsMap : {})) {
+    if (!isPlainObject(entry) || entry.__resetWatermark) continue;
+    if (entry.status !== 'in_flight') continue;
+    if (cleanStr(entry.scopeKey) !== scopeKey) continue;
+    if (subId && cleanStr(entry.subscriptionId) !== subId) continue;
+    if (Number(entry.deadlineMs || 0) <= nowMs) continue;
+    if (!latest || Number(entry.createdAtMs || 0) >= Number(latest.createdAtMs || 0)) {
+      latest = entry;
+    }
+  }
+  if (!latest) return null;
+  return {
+    active: true,
+    scopeKey,
+    subscriptionId: cleanStr(latest.subscriptionId || subId),
+    unit: cleanStr(unit || 'Challenger'),
+    issueNumber: Number(latest.issueNumber || 0),
+    round: Number(latest.round || 1),
+    maxRounds: Number(latest.maxRounds || DEFAULT_SPECIALIST_MAX_ROUNDS),
+    headSha: cleanStr(latest.headSha).toLowerCase(),
+    status: 'in_flight',
+    deadlineMs: Number(latest.deadlineMs || 0),
+  };
+}
+
+function collectScopeSubs(allSubs, scopeKey) {
+  return (Array.isArray(allSubs) ? allSubs : []).filter((sub) => {
+    if (!isPlainObject(sub)) return false;
+    return resolveSubscriptionScopeKey(sub) === scopeKey;
+  });
+}
+
+function resolveScopeRepoName(cfg, scopeKey, scopedSubs) {
+  const fromScope = parseScopeKey(scopeKey)?.repo;
+  if (fromScope) return fromScope;
+  const repoEntry = (Array.isArray(cfg?.repos) ? cfg.repos : []).find(
+    (r) => (r?.scopeKey || resolveScopeComponents(r)?.scopeKey) === scopeKey
+  );
+  if (repoEntry?.repo) return cleanStr(repoEntry.repo);
+  const subRepo = scopedSubs.find((s) => cleanStr(s?.repo))?.repo;
+  return cleanStr(subRepo);
+}
+
+export function projectEphemeralSpecialists(
+  baseState,
+  { db = null, cfg = null, scopeKey = '', centerHostId = '', extraPrefixes = [], nowMs = Date.now() } = {}
+) {
+  if (!isPlainObject(baseState)) return baseState;
+  const allSubs = [
+    ...(Array.isArray(cfg?.subscriptions) ? cfg.subscriptions : []),
+    ...(Array.isArray(baseState?.config?.subscriptions) ? baseState.config.subscriptions : []),
+    ...(Array.isArray(baseState?.subscriptions) ? baseState.subscriptions : []),
+  ];
+  const dedupedSubs = [];
+  const seenSubIds = new Set();
+  for (const sub of allSubs) {
+    if (!isPlainObject(sub)) continue;
+    const id = cleanStr(sub.id);
+    if (id && seenSubIds.has(id)) continue;
+    if (id) seenSubIds.add(id);
+    dedupedSubs.push(sub);
+  }
+
+  const ephemeralSubIds = new Set(
+    dedupedSubs.filter((s) => isEphemeralSpecialist(s)).map((s) => cleanStr(s.id)).filter(Boolean)
+  );
+
+  let nextAgentStates = baseState.agentStates;
+  let nextSyncSummary = baseState.syncSummary;
+  if (isPlainObject(baseState.agentStates)) {
+    nextAgentStates = {};
+    nextSyncSummary = isPlainObject(baseState.syncSummary) ? { ...baseState.syncSummary } : null;
+    for (const [sk, agents] of Object.entries(baseState.agentStates)) {
+      if (!Array.isArray(agents)) {
+        nextAgentStates[sk] = agents;
+        continue;
+      }
+      const filtered = agents.filter(
+        (a) =>
+          a &&
+          !ephemeralSubIds.has(cleanStr(a.subscriptionId)) &&
+          cleanStr(a.lifecycle).toLowerCase() !== 'ephemeral'
+      );
+      nextAgentStates[sk] = filtered;
+      if (nextSyncSummary && isPlainObject(nextSyncSummary[sk])) {
+        nextSyncSummary[sk] = {
+          ...nextSyncSummary[sk],
+          activeAgentCount: filtered.filter((a) => a.status === 'busy').length,
+          totalAgentCount: filtered.length,
+        };
+      }
+    }
+  }
+
+  let nextPendingRebinds = baseState.pendingRebinds;
+  if (isPlainObject(baseState.pendingRebinds) && Array.isArray(baseState.pendingRebinds.items)) {
+    const filteredItems = baseState.pendingRebinds.items.filter(
+      (item) => !ephemeralSubIds.has(cleanStr(item?.subscriptionId))
+    );
+    nextPendingRebinds = {
+      ...baseState.pendingRebinds,
+      items: filteredItems,
+      totalCount: filteredItems.length,
+      pendingCount: filteredItems.filter((i) => i.status === 'pending').length,
+    };
+  }
+
+  const cleanScopeKey = cleanStr(scopeKey);
+  const targetScopes = cleanScopeKey
+    ? [cleanScopeKey]
+    : Array.from(
+        new Set([
+          ...(Array.isArray(baseState.configuredScopeKeys) ? baseState.configuredScopeKeys : []),
+          ...Object.keys(isPlainObject(nextAgentStates) ? nextAgentStates : {}),
+        ])
+      ).filter(Boolean);
+
+  const roundsMap = db && typeof db.getKv === 'function' ? db.getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {}) : {};
+  const rawReceipts =
+    db && typeof db.getKv === 'function' ? db.getKv(EPHEMERAL_SPECIALIST_RECEIPTS_KV, []) : [];
+  const knownConvIds = collectKnownSpecialistSessionIds(db);
+  const sanitizeOpts = { extraPrefixes, knownSecretValues: knownConvIds };
+
+  const ephemeralSpecialists = [];
+  for (const sk of targetScopes) {
+    const scopeSubs = collectScopeSubs(dedupedSubs, sk);
+    const residentSubs = scopeSubs.filter((s) => !isEphemeralSpecialist(s));
+    const specialistSubs = scopeSubs.filter((s) => isEphemeralSpecialist(s));
+    const repo = resolveScopeRepoName(cfg || baseState.config, sk, scopeSubs);
+
+    if (specialistSubs.length === 0) {
+      const tpl = getBuiltinChallengerTemplate({ scopeKey: sk, repo, enabled: false, hostId: centerHostId });
+      ephemeralSpecialists.push({
+        subscriptionId: tpl.id,
+        scopeKey: sk,
+        repo,
+        name: tpl.name,
+        unit: tpl.unit,
+        enabled: false,
+        isTemplate: true,
+        lifecycle: 'ephemeral',
+        routeMode: 'ephemeral',
+        hostId: tpl.hostId,
+        nodeId: tpl.nodeId,
+        model: tpl.model,
+        fallbackModels: tpl.fallbackModels,
+        specialist: tpl.specialist,
+        heterogeneityWarning: evaluateHeterogeneityWarning(tpl, residentSubs, { centerHostId }),
+        activeGuest: null,
+      });
+      continue;
+    }
+
+    for (const sub of specialistSubs) {
+      const specialist = projectSpecialistConfig(sub.specialist);
+      const heterogeneityWarning = sanitizeHeterogeneityWarning(
+        evaluateHeterogeneityWarning(sub, residentSubs, { centerHostId }),
+        sanitizeOpts
+      );
+      const activeGuest = buildSanitizedActiveGuest(roundsMap, sk, cleanStr(sub.id), sub.unit, nowMs);
+      ephemeralSpecialists.push({
+        subscriptionId: cleanStr(sub.id),
+        scopeKey: sk,
+        repo: cleanStr(sub.repo || repo),
+        name: cleanStr(sub.name || sub.unit || 'Challenger'),
+        unit: cleanStr(sub.unit || sub.name || 'Challenger'),
+        enabled: sub.enabled !== false,
+        isTemplate: false,
+        lifecycle: 'ephemeral',
+        routeMode: 'ephemeral',
+        hostId: cleanStr(sub.hostId),
+        nodeId: cleanStr(sub.nodeId),
+        model: cleanStr(sub.model || 'pro'),
+        fallbackModels: Array.isArray(sub.fallbackModels) ? sub.fallbackModels.map(cleanStr).filter(Boolean) : [],
+        specialist,
+        heterogeneityWarning,
+        activeGuest,
+      });
+    }
+  }
+
+  const targetScopeSet = new Set(targetScopes);
+  const receiptsList = Array.isArray(rawReceipts)
+    ? rawReceipts
+    : isPlainObject(rawReceipts)
+      ? Object.values(rawReceipts).flatMap((v) => (Array.isArray(v) ? v : isPlainObject(v) ? [v] : []))
+      : [];
+  const ephemeralReceipts = receiptsList
+    .filter((r) => isPlainObject(r))
+    .map((r) => sanitizeSpecialistReceipt(r, sanitizeOpts))
+    .filter((r) => targetScopeSet.size === 0 || !r.scopeKey || targetScopeSet.has(r.scopeKey))
+    .slice(-MAX_RECEIPTS_PER_SCOPE)
+    .reverse();
+
+  return {
+    ...baseState,
+    agentStates: nextAgentStates,
+    ...(nextSyncSummary ? { syncSummary: nextSyncSummary } : {}),
+    ...(nextPendingRebinds ? { pendingRebinds: nextPendingRebinds } : {}),
+    ephemeralSpecialists,
+    ephemeralReceipts,
+  };
+}

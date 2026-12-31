@@ -1,23 +1,40 @@
+import crypto from 'node:crypto';
 import { normalizeConversationId } from './config.mjs';
 import {
   DEFAULT_SPECIALIST_MAX_ROUNDS,
-  evaluateHeterogeneityWarning,
-  getBuiltinChallengerTemplate,
   isEphemeralSpecialist,
   projectSpecialistConfig,
 } from './ephemeral-specialist.mjs';
-import { redactSensitiveText } from './github-projects-helpers.mjs';
+import {
+  ALLOWED_SPECIALIST_ERROR_CODES,
+  EPHEMERAL_SPECIALIST_RECEIPTS_KV,
+  EPHEMERAL_SPECIALIST_ROUNDS_KV,
+  EPHEMERAL_SPECIALIST_SESSIONS_KV,
+  MAX_RECEIPTS_PER_SCOPE,
+  collectKnownSpecialistSessionIds,
+  normalizeSpecialistErrorCode,
+  projectEphemeralSpecialists,
+  sanitizeSpecialistReceipt,
+  sanitizeSpecialistText,
+} from './ephemeral-specialist-projection.mjs';
 import { runImmediateKvTx } from './pending-rebinds-store.mjs';
-import { parseScopeKey, resolveScopeComponents, resolveSubscriptionScopeKey } from './scope-key.mjs';
 
-export const EPHEMERAL_SPECIALIST_RECEIPTS_KV = 'ephemeral_specialist_receipts';
-export const EPHEMERAL_SPECIALIST_ROUNDS_KV = 'ephemeral_specialist_rounds';
-export const EPHEMERAL_SPECIALIST_SESSIONS_KV = 'ephemeral_specialist_sessions';
+export {
+  ALLOWED_SPECIALIST_ERROR_CODES,
+  EPHEMERAL_SPECIALIST_RECEIPTS_KV,
+  EPHEMERAL_SPECIALIST_ROUNDS_KV,
+  EPHEMERAL_SPECIALIST_SESSIONS_KV,
+  collectKnownSpecialistSessionIds,
+  normalizeSpecialistErrorCode,
+  projectEphemeralSpecialists,
+  sanitizeSpecialistReceipt,
+  sanitizeSpecialistText,
+};
 
-const MAX_RECEIPTS_PER_SCOPE = 200;
 const MAX_RECEIPTS_GLOBAL = 1000;
 const MAX_ROUND_ENTRIES = 500;
 const MAX_SESSION_MARKERS = 2000;
+const RESET_WATERMARK_PREFIX = '__reset__:';
 
 const isPlainObject = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 
@@ -27,62 +44,6 @@ function cleanStr(value) {
     : value === undefined || value === null
       ? ''
       : String(value).trim();
-}
-
-export function sanitizeSpecialistText(raw = '', { extraPrefixes = [], knownSecretValues = [] } = {}) {
-  let text = redactSensitiveText(String(raw || ''));
-  text = text.replace(/\btok_[A-Za-z0-9_-]{6,}\b/g, '[REDACTED_TOKEN]');
-  for (const secret of Array.isArray(knownSecretValues) ? knownSecretValues : []) {
-    const clean = cleanStr(secret);
-    if (clean && text.includes(clean)) {
-      text = text.split(clean).join('[REDACTED_CONV]');
-    }
-  }
-  for (const prefix of Array.isArray(extraPrefixes) ? extraPrefixes : []) {
-    const clean = cleanStr(prefix);
-    if (clean && text.includes(clean)) {
-      text = text.split(clean).join('[REDACTED_PATH]');
-    }
-  }
-  return text.trim();
-}
-
-function sanitizeHeterogeneityWarning(raw, opts = {}) {
-  if (!isPlainObject(raw)) return null;
-  return {
-    sameHostModel: Boolean(raw.sameHostModel),
-    matchedUnit: sanitizeSpecialistText(raw.matchedUnit || '', opts),
-    hostId: cleanStr(raw.hostId),
-    model: cleanStr(raw.model),
-    message: sanitizeSpecialistText(raw.message || '', opts),
-  };
-}
-
-export function sanitizeSpecialistReceipt(raw = {}, opts = {}) {
-  const src = isPlainObject(raw) ? raw : {};
-  const knownSecrets = [...(Array.isArray(opts.knownSecretValues) ? opts.knownSecretValues : [])];
-  for (const convField of [src.conversationId, src.sessionId, src.targetConversationId]) {
-    const cleanConv = cleanStr(convField);
-    if (cleanConv) knownSecrets.push(cleanConv);
-  }
-  const sanitizeOpts = { ...opts, knownSecretValues: knownSecrets };
-  return {
-    scopeKey: cleanStr(src.scopeKey),
-    repo: cleanStr(src.repo),
-    issueNumber: Number(src.issueNumber || 0),
-    subscriptionId: cleanStr(src.subscriptionId),
-    unit: sanitizeSpecialistText(src.unit || 'Challenger', sanitizeOpts),
-    verdict: cleanStr(src.verdict).toLowerCase(),
-    round: Number(src.round || 0),
-    maxRounds: Number(src.maxRounds || DEFAULT_SPECIALIST_MAX_ROUNDS),
-    headSha: cleanStr(src.headSha).toLowerCase(),
-    heterogeneityWarning: sanitizeHeterogeneityWarning(src.heterogeneityWarning, sanitizeOpts),
-    cleanupStatus: cleanStr(src.cleanupStatus),
-    status: cleanStr(src.status),
-    errorCode: cleanStr(src.errorCode),
-    summary: sanitizeSpecialistText(src.summary || '', sanitizeOpts),
-    createdAtMs: Number(src.createdAtMs || 0),
-  };
 }
 
 function trimReceipts(list) {
@@ -108,25 +69,114 @@ function trimRoundsMap(roundsMap) {
   );
   if (entries.length <= MAX_ROUND_ENTRIES) return Object.fromEntries(entries);
   entries.sort((a, b) => {
-    const aLive = a[1].status === 'in_flight' ? 1 : 0;
-    const bLive = b[1].status === 'in_flight' ? 1 : 0;
+    const aLive = a[1].status === 'in_flight' || a[1].status === 'circuit_break_pending' ? 2 : a[1].__resetWatermark ? 1 : 0;
+    const bLive = b[1].status === 'in_flight' || b[1].status === 'circuit_break_pending' ? 2 : b[1].__resetWatermark ? 1 : 0;
     if (aLive !== bLive) return bLive - aLive;
-    return Number(b[1].updatedAtMs || b[1].createdAtMs || 0) - Number(a[1].updatedAtMs || a[1].createdAtMs || 0);
+    return (
+      Number(b[1].updatedAtMs || b[1].createdAtMs || b[1].resetAtMs || 0) -
+      Number(a[1].updatedAtMs || a[1].createdAtMs || a[1].resetAtMs || 0)
+    );
   });
   return Object.fromEntries(entries.slice(0, MAX_ROUND_ENTRIES));
 }
 
-function trimSessionsMap(sessionsMap) {
+function collectScannableSessionIds(db, entries) {
+  const inScanWindow = new Set();
+  const inDispatchLog = new Set();
+  if (!db) return { inScanWindow, inDispatchLog };
+
+  if (typeof db.listEphemeralDispatchSessions === 'function') {
+    for (const s of db.listEphemeralDispatchSessions({ limit: 500 }) || []) {
+      const id = normalizeConversationId(s?.conversationId || '');
+      if (id) {
+        inScanWindow.add(id);
+        inDispatchLog.add(id);
+      }
+    }
+    const scopeKeys = new Set(entries.map(([, v]) => cleanStr(v?.scopeKey)).filter(Boolean));
+    for (const sk of scopeKeys) {
+      for (const s of db.listEphemeralDispatchSessions({ scopeKey: sk, limit: 500 }) || []) {
+        const id = normalizeConversationId(s?.conversationId || '');
+        if (id) {
+          inScanWindow.add(id);
+          inDispatchLog.add(id);
+        }
+      }
+    }
+  }
+
+  if (db.conn && typeof db.conn.prepare === 'function') {
+    try {
+      const rows = db.conn
+        .prepare(
+          `SELECT DISTINCT TRIM(target_conversation_id) AS id
+           FROM dispatch_log
+           WHERE route_mode = 'ephemeral' AND TRIM(target_conversation_id) != ''`
+        )
+        .all();
+      for (const r of rows) {
+        const id = normalizeConversationId(r?.id || '');
+        if (id) inDispatchLog.add(id);
+      }
+    } catch (err) {
+      if (!/no such table/i.test(String(err?.message || ''))) {
+        console.warn('[ephemeral-specialist] dispatch_log scan skipped:', err?.message || err);
+      }
+    }
+  }
+
+  return { inScanWindow, inDispatchLog };
+}
+
+function trimSessionsMap(sessionsMap, db = null) {
   const entries = Object.entries(isPlainObject(sessionsMap) ? sessionsMap : {}).filter(([, v]) =>
     isPlainObject(v)
   );
   if (entries.length <= MAX_SESSION_MARKERS) return Object.fromEntries(entries);
-  entries.sort((a, b) => Number(b[1].createdAtMs || 0) - Number(a[1].createdAtMs || 0));
+
+  const { inScanWindow, inDispatchLog } = collectScannableSessionIds(db, entries);
+  const cleanupLog =
+    db && typeof db.getKv === 'function' ? db.getKv('ephemeral_session_cleanups', {}) : {};
+  const cleanMap = isPlainObject(cleanupLog) ? cleanupLog : {};
+
+  const score = (id) => {
+    const cleanStatus = cleanStr(cleanMap[id]?.status).toLowerCase();
+    if (inScanWindow.has(id)) {
+      if (cleanStatus === 'deleted') return 2;
+      if (cleanStatus === 'archived' || cleanStatus === 'not_found') return 4;
+      return 5;
+    }
+    if (inDispatchLog.has(id)) {
+      return cleanStatus === 'deleted' ? 2 : 3;
+    }
+    return 1;
+  };
+
+  entries.sort((a, b) => {
+    const diff = score(b[0]) - score(a[0]);
+    if (diff !== 0) return diff;
+    return Number(b[1].createdAtMs || 0) - Number(a[1].createdAtMs || 0);
+  });
   return Object.fromEntries(entries.slice(0, MAX_SESSION_MARKERS));
 }
 
 export function buildSpecialistRoundKey(scopeKey, issueNumber, subscriptionId, headSha) {
   return `${cleanStr(scopeKey)}|${Number(issueNumber)}|${cleanStr(subscriptionId)}|${cleanStr(headSha).toLowerCase()}`;
+}
+
+function buildResetWatermarkKey(scopeKey, issueNumber, subscriptionId) {
+  return `${RESET_WATERMARK_PREFIX}${cleanStr(scopeKey)}|${Number(issueNumber)}|${cleanStr(subscriptionId)}`;
+}
+
+export function collectChallengerEventUids(events = []) {
+  const out = [];
+  for (const ev of Array.isArray(events) ? events : []) {
+    const body = String(ev?.body || '');
+    if (!body.includes('factory:challenger')) continue;
+    const uid = cleanStr(ev?.event_uid);
+    if (uid) out.push(uid);
+  }
+  return Array.from(new Set(out)).slice(-200);
 }
 
 export function appendSpecialistReceipt(
@@ -135,9 +185,10 @@ export function appendSpecialistReceipt(
   { nowMs = Date.now(), knownSecretValues = [], dedupeConsecutiveSkip = false } = {}
 ) {
   if (!db) return null;
+  const mergedSecrets = [...collectKnownSpecialistSessionIds(db), ...knownSecretValues];
   const sanitized = sanitizeSpecialistReceipt(
     { ...receipt, createdAtMs: Number(receipt?.createdAtMs || nowMs) },
-    { knownSecretValues }
+    { knownSecretValues: mergedSecrets }
   );
   runImmediateKvTx(db, ({ getKv, setKv }) => {
     const prev = getKv(EPHEMERAL_SPECIALIST_RECEIPTS_KV, []);
@@ -182,13 +233,16 @@ export function recordSpecialistSessionOwnership(
     number: Number(number || 0),
     createdAtMs: Number(nowMs || Date.now()),
   };
-  runImmediateKvTx(db, ({ getKv, setKv }) => {
+  return runImmediateKvTx(db, ({ getKv, setKv }) => {
     const prev = getKv(EPHEMERAL_SPECIALIST_SESSIONS_KV, {});
     const map = isPlainObject(prev) ? { ...prev } : {};
+    if (isPlainObject(map[cleanId])) {
+      return map[cleanId];
+    }
     map[cleanId] = record;
-    setKv(EPHEMERAL_SPECIALIST_SESSIONS_KV, trimSessionsMap(map), nowMs);
+    setKv(EPHEMERAL_SPECIALIST_SESSIONS_KV, trimSessionsMap(map, db), nowMs);
+    return record;
   });
-  return record;
 }
 
 export function getSpecialistSessionMarker(db, sessionId) {
@@ -205,7 +259,7 @@ function findRoundEntryBySessionId(db, sessionId) {
   const raw = db.getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
   if (!isPlainObject(raw)) return null;
   for (const entry of Object.values(raw)) {
-    if (!isPlainObject(entry)) continue;
+    if (!isPlainObject(entry) || entry.__resetWatermark) continue;
     if (normalizeConversationId(entry.sessionId || '') === cleanId) {
       return entry;
     }
@@ -221,19 +275,10 @@ export function isDeleteForbiddenForSession(db, cfg, entry) {
 
   if (subId && Array.isArray(cfg?.subscriptions)) {
     const sub = cfg.subscriptions.find((s) => s && s.id === subId) || null;
-    if (isEphemeralSpecialist(sub)) {
-      return true;
-    }
+    if (isEphemeralSpecialist(sub)) return true;
   }
-
-  if (sessionId && getSpecialistSessionMarker(db, sessionId)) {
-    return true;
-  }
-
-  if (sessionId && findRoundEntryBySessionId(db, sessionId)) {
-    return true;
-  }
-
+  if (sessionId && getSpecialistSessionMarker(db, sessionId)) return true;
+  if (sessionId && findRoundEntryBySessionId(db, sessionId)) return true;
   return false;
 }
 
@@ -245,20 +290,13 @@ export function resolveSpecialistCleanupPolicy(db, cfg, entry) {
 
   if (subId && Array.isArray(cfg?.subscriptions)) {
     const sub = cfg.subscriptions.find((s) => s && s.id === subId) || null;
-    if (isEphemeralSpecialist(sub)) {
-      return projectSpecialistConfig(sub.specialist).cleanupPolicy;
-    }
+    if (isEphemeralSpecialist(sub)) return projectSpecialistConfig(sub.specialist).cleanupPolicy;
   }
-
   const marker = sessionId ? getSpecialistSessionMarker(db, sessionId) : null;
   if (marker) {
     return cleanStr(marker.cleanupPolicy).toLowerCase() === 'keep' ? 'keep' : 'archive';
   }
-
-  if (sessionId && findRoundEntryBySessionId(db, sessionId)) {
-    return 'archive';
-  }
-
+  if (sessionId && findRoundEntryBySessionId(db, sessionId)) return 'archive';
   return '';
 }
 
@@ -268,7 +306,7 @@ export function collectActiveSpecialistSessionIds(db, _cfg, nowMs = Date.now()) 
   if (!isPlainObject(raw)) return [];
   const active = new Set();
   for (const entry of Object.values(raw)) {
-    if (!isPlainObject(entry)) continue;
+    if (!isPlainObject(entry) || entry.__resetWatermark) continue;
     if (entry.status !== 'in_flight') continue;
     const deadlineMs = Number(entry.deadlineMs || 0);
     if (!Number.isFinite(deadlineMs) || deadlineMs <= nowMs) continue;
@@ -280,19 +318,22 @@ export function collectActiveSpecialistSessionIds(db, _cfg, nowMs = Date.now()) 
 
 export function syncSpecialistIssueReset(
   db,
-  { scopeKey, issueNumber, subscriptionId, isHumanGate = false, specRev = '', nowMs = Date.now() }
+  { scopeKey, issueNumber, subscriptionId, isHumanGate = false, specRev = '', existingEvents = [], nowMs = Date.now() }
 ) {
-  if (!db) return { reset: false, reason: '' };
+  if (!db) return { reset: false, reason: '', clearedSessions: [] };
   const cleanScope = cleanStr(scopeKey);
   const cleanSub = cleanStr(subscriptionId);
   const num = Number(issueNumber);
   const cleanSpecRev = cleanStr(specRev);
+  const wmKey = buildResetWatermarkKey(cleanScope, num, cleanSub);
+  const eventUids = collectChallengerEventUids(existingEvents);
+
   return runImmediateKvTx(db, ({ getKv, setKv }) => {
     const prev = getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
     const map = isPlainObject(prev) ? { ...prev } : {};
     const matchingKeys = [];
     for (const [k, v] of Object.entries(map)) {
-      if (!isPlainObject(v)) continue;
+      if (!isPlainObject(v) || v.__resetWatermark) continue;
       if (
         cleanStr(v.scopeKey) === cleanScope &&
         Number(v.issueNumber) === num &&
@@ -302,7 +343,7 @@ export function syncSpecialistIssueReset(
       }
     }
     if (matchingKeys.length === 0) {
-      return { reset: false, reason: '' };
+      return { reset: false, reason: '', clearedSessions: [] };
     }
 
     const exitedHumanGate =
@@ -312,29 +353,48 @@ export function syncSpecialistIssueReset(
     );
 
     if (exitedHumanGate || specRevChanged) {
+      const clearedSessions = [];
+      const priorExcluded = Array.isArray(map[wmKey]?.excludedEventUids) ? map[wmKey].excludedEventUids : [];
+      const mergedUids = new Set([...priorExcluded, ...eventUids]);
       for (const k of matchingKeys) {
+        const entry = map[k];
+        if (entry?.status === 'in_flight' && normalizeConversationId(entry.sessionId || '')) {
+          clearedSessions.push(normalizeConversationId(entry.sessionId));
+        }
+        for (const uid of Array.isArray(entry?.excludedEventUids) ? entry.excludedEventUids : []) {
+          mergedUids.add(uid);
+        }
         delete map[k];
       }
-      setKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, map, nowMs);
+      map[wmKey] = {
+        __resetWatermark: true,
+        scopeKey: cleanScope,
+        issueNumber: num,
+        subscriptionId: cleanSub,
+        specRev: cleanSpecRev,
+        resetAtMs: nowMs,
+        updatedAtMs: nowMs,
+        excludedEventUids: Array.from(mergedUids).slice(-200),
+      };
+      setKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, trimRoundsMap(map), nowMs);
       return {
         reset: true,
         reason: exitedHumanGate ? 'human_gate_exited' : 'spec_rev_changed',
+        clearedSessions,
       };
     }
 
     if (isHumanGate) {
       let updated = false;
       for (const k of matchingKeys) {
-        if (!map[k]?.inHumanGate) {
+        if (map[k]?.labelsTransitioned && !map[k]?.inHumanGate) {
           map[k] = { ...map[k], inHumanGate: true, updatedAtMs: nowMs };
           updated = true;
         }
       }
-      if (updated) {
-        setKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, map, nowMs);
-      }
+      if (updated) setKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, map, nowMs);
     }
-    return { reset: false, reason: '' };
+    return { reset: false, reason: '', clearedSessions: [] };
   });
 }
 
@@ -347,7 +407,7 @@ export function listRoundsForIssueSub(db, scopeKey, issueNumber, subscriptionId)
   const num = Number(issueNumber);
   return Object.entries(raw)
     .filter(([, v]) => {
-      if (!isPlainObject(v)) return false;
+      if (!isPlainObject(v) || v.__resetWatermark) return false;
       return (
         cleanStr(v.scopeKey) === cleanScope &&
         Number(v.issueNumber) === num &&
@@ -366,6 +426,7 @@ export function claimSpecialistRoundSlot(
     headSha,
     maxRounds = DEFAULT_SPECIALIST_MAX_ROUNDS,
     specRev = '',
+    existingEvents = [],
     deadlineMs,
     nowMs = Date.now(),
   }
@@ -375,27 +436,38 @@ export function claimSpecialistRoundSlot(
   const cleanSub = cleanStr(subscriptionId);
   const cleanSha = cleanStr(headSha).toLowerCase();
   const num = Number(issueNumber);
+  const wmKey = buildResetWatermarkKey(cleanScope, num, cleanSub);
+  const currentEventUids = collectChallengerEventUids(existingEvents);
 
   return runImmediateKvTx(db, ({ getKv, setKv }) => {
     const prev = getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
     const map = isPlainObject(prev) ? { ...prev } : {};
-    if (isPlainObject(map[roundKey])) {
+    if (isPlainObject(map[roundKey]) && !map[roundKey].__resetWatermark) {
       return { claimed: false, roundKey, entry: map[roundKey] };
     }
     let maxPrevRound = 0;
+    const priorExcluded = new Set(currentEventUids);
+    const wm = isPlainObject(map[wmKey]) && map[wmKey].__resetWatermark ? map[wmKey] : null;
+    if (wm) {
+      for (const uid of Array.isArray(wm.excludedEventUids) ? wm.excludedEventUids : []) {
+        priorExcluded.add(uid);
+      }
+    }
     for (const v of Object.values(map)) {
-      if (!isPlainObject(v)) continue;
+      if (!isPlainObject(v) || v.__resetWatermark) continue;
       if (
         cleanStr(v.scopeKey) === cleanScope &&
         Number(v.issueNumber) === num &&
         cleanStr(v.subscriptionId) === cleanSub &&
-        (v.status === 'completed' || v.status === 'in_flight')
+        (v.status === 'completed' || v.status === 'in_flight' || v.status === 'circuit_break_pending')
       ) {
         maxPrevRound = Math.max(maxPrevRound, Number(v.round || 0));
       }
     }
     const nextRound = maxPrevRound + 1;
+    const minCreatedAtMs = Math.max(Number(nowMs || 0), Number(wm?.resetAtMs || 0));
     const entry = {
+      claimId: crypto.randomUUID(),
       scopeKey: cleanScope,
       issueNumber: num,
       subscriptionId: cleanSub,
@@ -407,6 +479,12 @@ export function claimSpecialistRoundSlot(
       specRev: cleanStr(specRev),
       inHumanGate: false,
       circuitBroken: false,
+      labelsTransitioned: false,
+      commentPosted: false,
+      sessionCleaned: false,
+      escalationToken: '',
+      minCreatedAtMs,
+      excludedEventUids: Array.from(priorExcluded).slice(-200),
       deadlineMs: Number(deadlineMs),
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
@@ -417,230 +495,40 @@ export function claimSpecialistRoundSlot(
   });
 }
 
-export function updateSpecialistRoundEntry(db, roundKey, patchOrFn, nowMs = Date.now()) {
-  if (!db || !roundKey) return null;
+export function transitionSpecialistRoundEntry(
+  db,
+  roundKey,
+  { expectedClaimId, expectedRound, expectedStatus, allowedStatuses, patchOrFn } = {},
+  nowMs = Date.now()
+) {
+  if (!db || !roundKey) return { transitioned: false, entry: null };
   return runImmediateKvTx(db, ({ getKv, setKv }) => {
     const prev = getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {});
     const map = isPlainObject(prev) ? { ...prev } : {};
-    const existing = isPlainObject(map[roundKey]) ? map[roundKey] : null;
-    if (!existing) return null;
+    const existing = isPlainObject(map[roundKey]) && !map[roundKey].__resetWatermark ? map[roundKey] : null;
+    if (!existing) return { transitioned: false, entry: null };
+    if (expectedClaimId !== undefined && existing.claimId !== expectedClaimId) {
+      return { transitioned: false, entry: existing };
+    }
+    if (expectedRound !== undefined && Number(existing.round) !== Number(expectedRound)) {
+      return { transitioned: false, entry: existing };
+    }
+    if (expectedStatus !== undefined && existing.status !== expectedStatus) {
+      return { transitioned: false, entry: existing };
+    }
+    if (Array.isArray(allowedStatuses) && !allowedStatuses.includes(existing.status)) {
+      return { transitioned: false, entry: existing };
+    }
     const patch = typeof patchOrFn === 'function' ? patchOrFn(existing) : patchOrFn;
-    if (!isPlainObject(patch)) return existing;
+    if (!isPlainObject(patch)) return { transitioned: false, entry: existing };
     const updated = { ...existing, ...patch, updatedAtMs: nowMs };
     map[roundKey] = updated;
     setKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, trimRoundsMap(map), nowMs);
-    return updated;
+    return { transitioned: true, entry: updated };
   });
 }
 
-function buildSanitizedActiveGuest(roundsMap, scopeKey, subId, unit, nowMs) {
-  let latest = null;
-  for (const entry of Object.values(isPlainObject(roundsMap) ? roundsMap : {})) {
-    if (!isPlainObject(entry)) continue;
-    if (entry.status !== 'in_flight') continue;
-    if (cleanStr(entry.scopeKey) !== scopeKey) continue;
-    if (subId && cleanStr(entry.subscriptionId) !== subId) continue;
-    if (Number(entry.deadlineMs || 0) <= nowMs) continue;
-    if (!latest || Number(entry.createdAtMs || 0) >= Number(latest.createdAtMs || 0)) {
-      latest = entry;
-    }
-  }
-  if (!latest) return null;
-  return {
-    active: true,
-    scopeKey,
-    subscriptionId: cleanStr(latest.subscriptionId || subId),
-    unit: cleanStr(unit || 'Challenger'),
-    issueNumber: Number(latest.issueNumber || 0),
-    round: Number(latest.round || 1),
-    maxRounds: Number(latest.maxRounds || DEFAULT_SPECIALIST_MAX_ROUNDS),
-    headSha: cleanStr(latest.headSha).toLowerCase(),
-    status: 'in_flight',
-    deadlineMs: Number(latest.deadlineMs || 0),
-  };
-}
-
-function collectScopeSubs(allSubs, scopeKey) {
-  return (Array.isArray(allSubs) ? allSubs : []).filter((sub) => {
-    if (!isPlainObject(sub)) return false;
-    const sk = resolveSubscriptionScopeKey(sub);
-    return sk === scopeKey;
-  });
-}
-
-function resolveScopeRepoName(cfg, scopeKey, scopedSubs) {
-  const fromScope = parseScopeKey(scopeKey)?.repo;
-  if (fromScope) return fromScope;
-  const repoEntry = (Array.isArray(cfg?.repos) ? cfg.repos : []).find(
-    (r) => (r?.scopeKey || resolveScopeComponents(r)?.scopeKey) === scopeKey
-  );
-  if (repoEntry?.repo) return cleanStr(repoEntry.repo);
-  const subRepo = scopedSubs.find((s) => cleanStr(s?.repo))?.repo;
-  return cleanStr(subRepo);
-}
-
-export function projectEphemeralSpecialists(
-  baseState,
-  { db = null, cfg = null, scopeKey = '', centerHostId = '', extraPrefixes = [], nowMs = Date.now() } = {}
-) {
-  if (!isPlainObject(baseState)) return baseState;
-  const allSubs = [
-    ...(Array.isArray(cfg?.subscriptions) ? cfg.subscriptions : []),
-    ...(Array.isArray(baseState?.config?.subscriptions) ? baseState.config.subscriptions : []),
-    ...(Array.isArray(baseState?.subscriptions) ? baseState.subscriptions : []),
-  ];
-  const dedupedSubs = [];
-  const seenSubIds = new Set();
-  for (const sub of allSubs) {
-    if (!isPlainObject(sub)) continue;
-    const id = cleanStr(sub.id);
-    if (id && seenSubIds.has(id)) continue;
-    if (id) seenSubIds.add(id);
-    dedupedSubs.push(sub);
-  }
-
-  const ephemeralSubIds = new Set(
-    dedupedSubs.filter((s) => isEphemeralSpecialist(s)).map((s) => cleanStr(s.id)).filter(Boolean)
-  );
-
-  let nextAgentStates = baseState.agentStates;
-  let nextSyncSummary = baseState.syncSummary;
-  if (isPlainObject(baseState.agentStates)) {
-    nextAgentStates = {};
-    nextSyncSummary = isPlainObject(baseState.syncSummary) ? { ...baseState.syncSummary } : null;
-    for (const [sk, agents] of Object.entries(baseState.agentStates)) {
-      if (!Array.isArray(agents)) {
-        nextAgentStates[sk] = agents;
-        continue;
-      }
-      const filtered = agents.filter(
-        (a) =>
-          a &&
-          !ephemeralSubIds.has(cleanStr(a.subscriptionId)) &&
-          cleanStr(a.lifecycle).toLowerCase() !== 'ephemeral'
-      );
-      nextAgentStates[sk] = filtered;
-      if (nextSyncSummary && isPlainObject(nextSyncSummary[sk])) {
-        nextSyncSummary[sk] = {
-          ...nextSyncSummary[sk],
-          activeAgentCount: filtered.filter((a) => a.status === 'busy').length,
-          totalAgentCount: filtered.length,
-        };
-      }
-    }
-  }
-
-  let nextPendingRebinds = baseState.pendingRebinds;
-  if (isPlainObject(baseState.pendingRebinds) && Array.isArray(baseState.pendingRebinds.items)) {
-    const filteredItems = baseState.pendingRebinds.items.filter(
-      (item) => !ephemeralSubIds.has(cleanStr(item?.subscriptionId))
-    );
-    nextPendingRebinds = {
-      ...baseState.pendingRebinds,
-      items: filteredItems,
-      totalCount: filteredItems.length,
-      pendingCount: filteredItems.filter((i) => i.status === 'pending').length,
-    };
-  }
-
-  const cleanScopeKey = cleanStr(scopeKey);
-  const targetScopes = cleanScopeKey
-    ? [cleanScopeKey]
-    : Array.from(
-        new Set([
-          ...(Array.isArray(baseState.configuredScopeKeys) ? baseState.configuredScopeKeys : []),
-          ...Object.keys(isPlainObject(nextAgentStates) ? nextAgentStates : {}),
-        ])
-      ).filter(Boolean);
-
-  const roundsMap = db && typeof db.getKv === 'function' ? db.getKv(EPHEMERAL_SPECIALIST_ROUNDS_KV, {}) : {};
-  const rawReceipts =
-    db && typeof db.getKv === 'function' ? db.getKv(EPHEMERAL_SPECIALIST_RECEIPTS_KV, []) : [];
-  const knownConvIds = [];
-  if (isPlainObject(roundsMap)) {
-    for (const r of Object.values(roundsMap)) {
-      if (isPlainObject(r) && cleanStr(r.sessionId)) knownConvIds.push(cleanStr(r.sessionId));
-    }
-  }
-  const sanitizeOpts = { extraPrefixes, knownSecretValues: knownConvIds };
-
-  const ephemeralSpecialists = [];
-  for (const sk of targetScopes) {
-    const scopeSubs = collectScopeSubs(dedupedSubs, sk);
-    const residentSubs = scopeSubs.filter((s) => !isEphemeralSpecialist(s));
-    const specialistSubs = scopeSubs.filter((s) => isEphemeralSpecialist(s));
-    const repo = resolveScopeRepoName(cfg || baseState.config, sk, scopeSubs);
-
-    if (specialistSubs.length === 0) {
-      const tpl = getBuiltinChallengerTemplate({ scopeKey: sk, repo, enabled: false, hostId: centerHostId });
-      ephemeralSpecialists.push({
-        subscriptionId: tpl.id,
-        scopeKey: sk,
-        repo,
-        name: tpl.name,
-        unit: tpl.unit,
-        enabled: false,
-        isTemplate: true,
-        lifecycle: 'ephemeral',
-        routeMode: 'ephemeral',
-        hostId: tpl.hostId,
-        nodeId: tpl.nodeId,
-        model: tpl.model,
-        fallbackModels: tpl.fallbackModels,
-        specialist: tpl.specialist,
-        heterogeneityWarning: evaluateHeterogeneityWarning(tpl, residentSubs, { centerHostId }),
-        activeGuest: null,
-      });
-      continue;
-    }
-
-    for (const sub of specialistSubs) {
-      const specialist = projectSpecialistConfig(sub.specialist);
-      const heterogeneityWarning = sanitizeHeterogeneityWarning(
-        evaluateHeterogeneityWarning(sub, residentSubs, { centerHostId }),
-        sanitizeOpts
-      );
-      const activeGuest = buildSanitizedActiveGuest(roundsMap, sk, cleanStr(sub.id), sub.unit, nowMs);
-      ephemeralSpecialists.push({
-        subscriptionId: cleanStr(sub.id),
-        scopeKey: sk,
-        repo: cleanStr(sub.repo || repo),
-        name: cleanStr(sub.name || sub.unit || 'Challenger'),
-        unit: cleanStr(sub.unit || sub.name || 'Challenger'),
-        enabled: sub.enabled !== false,
-        isTemplate: false,
-        lifecycle: 'ephemeral',
-        routeMode: 'ephemeral',
-        hostId: cleanStr(sub.hostId),
-        nodeId: cleanStr(sub.nodeId),
-        model: cleanStr(sub.model || 'pro'),
-        fallbackModels: Array.isArray(sub.fallbackModels) ? sub.fallbackModels.map(cleanStr).filter(Boolean) : [],
-        specialist,
-        heterogeneityWarning,
-        activeGuest,
-      });
-    }
-  }
-
-  const targetScopeSet = new Set(targetScopes);
-  const receiptsList = Array.isArray(rawReceipts)
-    ? rawReceipts
-    : isPlainObject(rawReceipts)
-      ? Object.values(rawReceipts).flatMap((v) => (Array.isArray(v) ? v : isPlainObject(v) ? [v] : []))
-      : [];
-  const ephemeralReceipts = receiptsList
-    .filter((r) => isPlainObject(r))
-    .map((r) => sanitizeSpecialistReceipt(r, sanitizeOpts))
-    .filter((r) => targetScopeSet.size === 0 || !r.scopeKey || targetScopeSet.has(r.scopeKey))
-    .slice(-MAX_RECEIPTS_PER_SCOPE)
-    .reverse();
-
-  return {
-    ...baseState,
-    agentStates: nextAgentStates,
-    ...(nextSyncSummary ? { syncSummary: nextSyncSummary } : {}),
-    ...(nextPendingRebinds ? { pendingRebinds: nextPendingRebinds } : {}),
-    ephemeralSpecialists,
-    ephemeralReceipts,
-  };
+export function updateSpecialistRoundEntry(db, roundKey, patchOrFn, nowMs = Date.now()) {
+  const res = transitionSpecialistRoundEntry(db, roundKey, { patchOrFn }, nowMs);
+  return res.transitioned ? res.entry : null;
 }

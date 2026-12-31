@@ -1524,3 +1524,127 @@ test('Slice 2: ephemeral-cleanup.mjs strictly iterates filteredSessions without 
     env.cleanup();
   }
 });
+
+test('Slice 2: immutable ownership and full-capacity 2000-entry trimming keep scannable orphans delete-forbidden across all 3 paths', async () => {
+  const { registerSidecarActions } = await import('../src/server/actions/sidecar.mjs');
+  const { closeSharedDb } = await import('../src/shared/db.mjs');
+  const { opCleanupSessions } = await import('../src/shared/operations/session.mjs');
+  const { createStateRuntime } = await import('../src/server/state.mjs');
+  const { recordSpecialistSessionOwnership, resolveSpecialistCleanupPolicy } = await import(
+    '../src/shared/ephemeral-specialist-state.mjs'
+  );
+
+  const env = makeTempEnv('gtd-s2-fullcap-');
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = env.dir;
+  closeSharedDb();
+
+  try {
+    const t0 = 1_700_730_000_000;
+    const scopeKey = 'github.com|default|acme/app';
+    const cfg = makeBaseCfg({
+      ephemeralSessionCleanup: 'delete',
+      ephemeralSessionCleanupUpdatedAt: t0 - 120_000,
+    });
+    saveConfig(cfg, env.cfgPath);
+
+    // 1. Immutability: second write for same sessionId cannot overwrite first keep ownership
+    recordSpecialistSessionOwnership(
+      env.db,
+      { sessionId: 'conv-immutable-keep', subscriptionId: 'sub:acme__app:chal-keep', cleanupPolicy: 'keep', scopeKey, number: 900 },
+      t0 - 20_000
+    );
+    recordSpecialistSessionOwnership(
+      env.db,
+      { sessionId: 'conv-immutable-keep', subscriptionId: 'sub:acme__app:chal-other-arch', cleanupPolicy: 'archive', scopeKey, number: 900 },
+      t0 - 10_000
+    );
+    assert.equal(resolveSpecialistCleanupPolicy(env.db, cfg, { conversationId: 'conv-immutable-keep' }), 'keep');
+
+    // 2. Full capacity (2000 entries) with scannable orphan as oldest, then add 2001st entry (no rounds KV)
+    seedItem(env.db, { number: 901, state: 'closed', labels: [], stage: '', updatedAtMs: t0 - 10_000 });
+    seedDispatch(env.db, {
+      eventKey: 'ev-901-orphan',
+      subscriptionId: 'sub:acme__app:deleted-challenger',
+      unit: 'Challenger',
+      number: 901,
+      conversationId: 'conv-chal-orphan-oldest',
+      nowMs: t0 - 15_000,
+    });
+    // Positive case: normal Worker session finished after baseline
+    seedItem(env.db, { number: 902, state: 'closed', labels: [], stage: '', updatedAtMs: t0 - 10_000 });
+    seedDispatch(env.db, {
+      eventKey: 'ev-902-worker',
+      number: 902,
+      conversationId: 'conv-worker-fullcap-del',
+      nowMs: t0 - 15_000,
+    });
+
+    const sessionsMap = {
+      'conv-chal-orphan-oldest': {
+        subscriptionId: 'sub:acme__app:deleted-challenger',
+        cleanupPolicy: 'archive',
+        scopeKey,
+        number: 901,
+        createdAtMs: 1000,
+      },
+    };
+    for (let i = 0; i < 1999; i += 1) {
+      sessionsMap[`conv-pad-${i}`] = {
+        subscriptionId: 'sub:acme__app:deleted-challenger',
+        cleanupPolicy: 'archive',
+        scopeKey,
+        number: 1000 + i,
+        createdAtMs: 2000 + i,
+      };
+    }
+    env.db.setKv('ephemeral_specialist_sessions', sessionsMap, t0 - 15_000);
+    recordSpecialistSessionOwnership(
+      env.db,
+      { sessionId: 'conv-chal-2001', subscriptionId: 'sub:acme__app:deleted-challenger', cleanupPolicy: 'archive', scopeKey, number: 903 },
+      t0 - 5_000
+    );
+
+    const afterTrim = env.db.getKv('ephemeral_specialist_sessions', {});
+    assert.ok(Object.keys(afterTrim).length <= 2000);
+    assert.ok(afterTrim['conv-chal-orphan-oldest'], 'scannable orphan must survive 2000-entry trim');
+
+    // Path 1: global delete
+    const mockGlobal = makeMockAdapter();
+    await cleanupFinishedEphemeralSessions(env.db, cfg, { nowMs: t0, hostAdapter: mockGlobal.adapter });
+    assert.equal(mockGlobal.calls.some((c) => c.op === 'delete' && c.sessionId === 'conv-worker-fullcap-del'), true);
+    assert.equal(mockGlobal.calls.some((c) => c.op === 'delete' && c.sessionId === 'conv-chal-orphan-oldest'), false);
+    assert.equal(mockGlobal.calls.some((c) => c.op === 'archive' && c.sessionId === 'conv-chal-orphan-oldest'), true);
+
+    // Path 2: CLI opCleanupSessions delete
+    const mockCli = makeMockAdapter();
+    await opCleanupSessions(env.db, cfg, { mode: 'delete', dryRun: false, hostAdapter: mockCli.adapter, nowMs: t0 + 1000 });
+    assert.equal(mockCli.calls.some((c) => c.op === 'delete' && c.sessionId === 'conv-chal-orphan-oldest'), false);
+
+    // Path 3: UI ui_cleanup_ephemeral_sessions delete
+    env.db.setKv('ephemeral_session_cleanups', {}, t0 + 2000);
+    const mockUi = makeMockAdapter();
+    const handlers = new Map();
+    const stateRuntime = createStateRuntime({
+      hostAdapter: mockUi.adapter,
+      sidecarWatch: { health: () => ({ running: true, status: 'ok', lastTickAt: t0, lastError: '', updatedAt: t0, stale: false }), close: () => {} },
+      slackOAuthManager: { getStatus: () => ({ active: false }) },
+      server: {},
+    });
+    registerSidecarActions((name, _def, handler) => handlers.set(name, handler), {
+      hostAdapter: mockUi.adapter,
+      sidecarWatch: { check: async () => {} },
+      startManagedSidecar: async () => {},
+      stateRuntime,
+    });
+    const uiRes = await handlers.get('ui_cleanup_ephemeral_sessions')({ repo: 'acme/app', mode: 'delete', dryRun: false }, {});
+    assert.equal(mockUi.calls.some((c) => c.op === 'delete' && c.sessionId === 'conv-worker-fullcap-del'), true);
+    assert.equal(mockUi.calls.some((c) => c.op === 'delete' && c.sessionId === 'conv-chal-orphan-oldest'), false);
+    assert.equal(uiRes?.structuredContent?.deleteForbiddenApplied, true);
+  } finally {
+    closeSharedDb();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    env.cleanup();
+  }
+});
