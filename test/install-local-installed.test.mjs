@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -302,6 +302,129 @@ test('install:installed fails closed when target bundle or Codex plugin cache is
       }),
     /Missing dist\/app\.html in codex \(plugin cache\)/
   );
+});
+
+function runInstallSpawn(scriptPath, args, env, cwd = PROJECT_ROOT) {
+  return spawnSync(process.execPath, [scriptPath, ...args], {
+    cwd,
+    env,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+test('install:installed --json emits pure single-line JSON without npm/dsh/codex stdout pollution', (t) => {
+  const { tmpHome, binDir, env } = createStubEnv(t);
+  const npmNoisyStub = path.join(binDir, 'npm');
+  fs.writeFileSync(
+    npmNoisyStub,
+    `#!/bin/sh
+echo "NPM_NOISE_STDOUT_LINE_1"
+echo "NPM_NOISE_STDOUT_LINE_2"
+if [ ! -e "$PWD/node_modules" ]; then
+  ln -s ${JSON.stringify(path.join(PROJECT_ROOT, 'node_modules'))} "$PWD/node_modules"
+fi
+exit 0
+`,
+    { mode: 0o755 }
+  );
+  const dshNoisyStub = path.join(binDir, 'dsh-stub.sh');
+  fs.writeFileSync(
+    dshNoisyStub,
+    `#!/bin/sh
+echo "DSH_NOISE_STDOUT_LINE"
+exit 0
+`,
+    { mode: 0o755 }
+  );
+
+  const agyDir = path.join(tmpHome, '.gemini', 'config', 'plugins', 'github-task-dispatch');
+  const codexDir = path.join(tmpHome, '.github-task-dispatch', 'installs', 'codex');
+  fs.mkdirSync(agyDir, { recursive: true });
+  fs.mkdirSync(codexDir, { recursive: true });
+
+  // 2 installed (antigravity + codex) + 1 missing (deepseek-harness) -> ok: true
+  const res = runInstallSpawn(INSTALL_SCRIPT, ['--host', 'installed', '--json'], env);
+  assert.equal(res.status, 0, `Expected exit 0, got ${res.status} (stdout=${res.stdout}, stderr=${res.stderr})`);
+  const lines = res.stdout.trim().split('\n').filter(Boolean);
+  assert.equal(lines.length, 1, `Expected single-line JSON stdout, got ${lines.length} lines: ${res.stdout}`);
+  const parsed = JSON.parse(lines[0]);
+  assert.equal(parsed.ok, true);
+  assert.equal(Array.isArray(parsed.synced), true);
+  assert.equal(parsed.synced.length, 2);
+  assert.equal(Array.isArray(parsed.failed), true);
+  assert.equal(parsed.failed.length, 0);
+  assert.equal(Array.isArray(parsed.skipped), true);
+  assert.equal(parsed.skipped.length, 1);
+  assert.equal(parsed.skipped[0].hostId, 'deepseek-harness');
+  assert.equal(parsed.skipped[0].reason, 'install directory does not exist');
+  for (const item of parsed.synced) {
+    assert.ok(item.label, 'synced entry must include label');
+    assert.ok(item.bundleDir, 'synced entry must include bundleDir');
+    assert.ok(Number.isInteger(item.appHtmlSize) && item.appHtmlSize > 0, 'synced entry must include positive appHtmlSize');
+    assert.equal(item.toolCount, 5);
+    assert.ok(Number.isInteger(item.maxToolNameLength) && item.maxToolNameLength > 0 && item.maxToolNameLength <= 30);
+  }
+
+  // DeepSeek Harness installed with noisy dsh stdout -> still pure single-line JSON
+  const dshHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-dsh-json-home-'));
+  t.after(() => fs.rmSync(dshHome, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dshHome, '.github-task-dispatch', 'installs', 'deepseek-harness'), { recursive: true });
+  const dshRes = runInstallSpawn(INSTALL_SCRIPT, ['--host', 'installed', '--json'], {
+    ...env,
+    GITHUB_TASK_DISPATCH_HOME: dshHome,
+  });
+  assert.equal(dshRes.status, 0, `Expected exit 0 for dsh --json, got ${dshRes.status} (stdout=${dshRes.stdout}, stderr=${dshRes.stderr})`);
+  const dshLines = dshRes.stdout.trim().split('\n').filter(Boolean);
+  assert.equal(dshLines.length, 1, `Expected single-line JSON stdout for dsh, got: ${dshRes.stdout}`);
+  const dshParsed = JSON.parse(dshLines[0]);
+  assert.equal(dshParsed.ok, true);
+  assert.equal(dshParsed.synced.length, 1);
+  assert.equal(dshParsed.failed.length, 0);
+});
+
+test('install:installed --json emits valid single-line JSON with ok=false and exit code 1 on failures', (t) => {
+  const { tmpHome, env } = createStubEnv(t);
+
+  // Case 1: 0 installed hosts
+  const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-empty-json-home-'));
+  t.after(() => fs.rmSync(emptyHome, { recursive: true, force: true }));
+  const zeroRes = runInstallSpawn(INSTALL_SCRIPT, ['--host', 'installed', '--json'], {
+    ...env,
+    GITHUB_TASK_DISPATCH_HOME: emptyHome,
+  });
+  assert.equal(zeroRes.status, 1, `Expected exit 1 when 0 hosts installed, got ${zeroRes.status}`);
+  const zeroLines = zeroRes.stdout.trim().split('\n').filter(Boolean);
+  assert.equal(zeroLines.length, 1, `Expected single-line JSON stdout on failure, got: ${zeroRes.stdout}`);
+  const zeroParsed = JSON.parse(zeroLines[0]);
+  assert.equal(zeroParsed.ok, false);
+  assert.equal(Array.isArray(zeroParsed.synced), true);
+  assert.equal(zeroParsed.synced.length, 0);
+  assert.equal(Array.isArray(zeroParsed.skipped), true);
+  assert.equal(zeroParsed.skipped.length, 3);
+  assert.equal(Array.isArray(zeroParsed.failed), true);
+
+  // Case 2: invalid flag combination (--uninstall --host installed --json)
+  const badFlagRes = runInstallSpawn(INSTALL_SCRIPT, ['--host', 'installed', '--uninstall', '--json'], env);
+  assert.equal(badFlagRes.status, 1);
+  const badFlagLines = badFlagRes.stdout.trim().split('\n').filter(Boolean);
+  assert.equal(badFlagLines.length, 1, `Expected single-line JSON stdout on arg error, got: ${badFlagRes.stdout}`);
+  const badFlagParsed = JSON.parse(badFlagLines[0]);
+  assert.equal(badFlagParsed.ok, false);
+  assert.equal(Array.isArray(badFlagParsed.synced), true);
+  assert.equal(Array.isArray(badFlagParsed.skipped), true);
+  assert.equal(Array.isArray(badFlagParsed.failed), true);
+
+  // Case 3: installed host override conflict -> still valid single-line JSON
+  const overrideRes = runInstallSpawn(INSTALL_SCRIPT, ['--host', 'installed', '--json'], {
+    ...env,
+    GITHUB_TASK_DISPATCH_INSTALL_DIR: path.join(tmpHome, 'override'),
+  });
+  assert.equal(overrideRes.status, 1);
+  const overrideLines = overrideRes.stdout.trim().split('\n').filter(Boolean);
+  assert.equal(overrideLines.length, 1, `Expected single-line JSON stdout on override error, got: ${overrideRes.stdout}`);
+  const overrideParsed = JSON.parse(overrideLines[0]);
+  assert.equal(overrideParsed.ok, false);
 });
 
 test('three-host convergence docs and AGENTS.md §4 exclude OpenCode and document new capabilities', () => {
