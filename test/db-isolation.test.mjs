@@ -260,6 +260,7 @@ test('src/shared/db.mjs facade preserves exports and src/shared/db/*.mjs remain 
     'escalations.mjs',
     'prune-orphans.mjs',
     'purge.mjs',
+    'delivery-audit.mjs',
   ];
   const actualFiles = fs
     .readdirSync(dbDir)
