@@ -43,6 +43,7 @@ export interface ResolveRoleHostDisplayInput {
   centerHostId?: string;
   hostRuntimes?: HostRuntimeItem[];
   controlOnline?: boolean;
+  nowMs?: number;
 }
 
 export interface RoleHostDisplayResult {
@@ -61,6 +62,28 @@ const ONLINE_AVAILABILITY: HostAvailabilityResult = {
 };
 
 /**
+ * Determine whether a host plugin heartbeat entry is alive regardless of CLI dispatchability (`runtimeAvailable`).
+ * Keeps compatibility with simplified fixtures where `ttlMs` / `lastHeartbeatAt` may be omitted.
+ */
+export function isHostPluginAlive(
+  r: HostRuntimeItem | null | undefined,
+  nowMs = Date.now()
+): boolean {
+  if (!r || typeof r !== 'object') return false;
+  if (r.status === 'offline') return false;
+  if (r.online === true) return true;
+  if (r.status === 'online') {
+    const hb = Number(r.lastHeartbeatAt);
+    const ttl = Number(r.ttlMs);
+    if (Number.isFinite(hb) && Number.isFinite(ttl) && ttl > 0) {
+      return hb + ttl > nowMs;
+    }
+    if (r.online === undefined) return true;
+  }
+  return false;
+}
+
+/**
  * Evaluate host plugin availability (`online` / `runtime_unavailable` / `offline`)
  * from `hostRuntimes` while preserving the online Center exemption.
  */
@@ -72,6 +95,7 @@ export function resolveHostAvailability(
   const cleanNode = String(target?.nodeId || '').trim();
   const cleanHost = String(target?.hostId || '').trim();
   const centerNodeId = String(ctx?.centerNodeId || '').trim();
+  const nowMs = ctx?.nowMs ?? Date.now();
   if ((!cleanNode && !cleanHost) || !Array.isArray(hostRuntimes)) {
     return ONLINE_AVAILABILITY;
   }
@@ -80,12 +104,10 @@ export function resolveHostAvailability(
     (r) => (!cleanNode || r.nodeId === cleanNode) && (!cleanHost || r.hostId === cleanHost)
   );
   if (matched.length > 0) {
-    const onlineMatches = matched.filter((r) =>
-      r.online !== undefined ? Boolean(r.online) : r.status === 'online'
-    );
-    if (onlineMatches.length > 0) {
-      const hasAvailable = onlineMatches.some((r) => r.runtimeAvailable !== false);
-      const latestHb = Math.max(0, ...onlineMatches.map((r) => Number(r.lastHeartbeatAt || 0) || 0));
+    const aliveMatches = matched.filter((r) => isHostPluginAlive(r, nowMs));
+    if (aliveMatches.length > 0) {
+      const hasAvailable = aliveMatches.some((r) => r.runtimeAvailable !== false);
+      const latestHb = Math.max(0, ...aliveMatches.map((r) => Number(r.lastHeartbeatAt || 0) || 0));
       return hasAvailable
         ? { state: 'online', offline: false, runtimeUnavailable: false, lastHeartbeatAt: latestHb }
         : { state: 'runtime_unavailable', offline: false, runtimeUnavailable: true, lastHeartbeatAt: latestHb };
@@ -138,6 +160,7 @@ function resolveRoleHostInternal({
   centerHostId = '',
   hostRuntimes,
   controlOnline,
+  nowMs,
 }: ResolveRoleHostDisplayInput): { display: RoleHostDisplayResult; availability: HostAvailabilityResult } {
   const cleanCenterNodeId = String(centerNodeId || '').trim();
   const cleanCenterHostId = String(centerHostId || '').trim();
@@ -149,7 +172,60 @@ function resolveRoleHostInternal({
       ? String(member?.hostId || '').trim()
       : String(member?.hostId || sub.hostId || '').trim();
 
-  const ctx: TargetHostCheckContext = { centerNodeId: cleanCenterNodeId, controlOnline };
+  // For pool roles, resolve every enabled member's effective target before aggregating instead of short-circuiting on parent target.
+  if (!member && sub.routeMode === 'pool') {
+    const enabledMembers = (sub.poolMembers || []).filter((m) => m.enabled !== false);
+    if (enabledMembers.length > 0) {
+      const memberResults = enabledMembers.map((m) =>
+        resolveRoleHostInternal({
+          sub,
+          member: m,
+          centerNodeId: cleanCenterNodeId,
+          centerHostId: cleanCenterHostId,
+          hostRuntimes,
+          controlOnline,
+          nowMs,
+        })
+      );
+      const memberAvailabilities = memberResults.map((r) => r.availability);
+      const allOffline = memberAvailabilities.every((a) => a.offline);
+      const hasAnyOnline = memberAvailabilities.some((a) => !a.offline && !a.runtimeUnavailable);
+      const allRuntimeUnavailable = !allOffline && !hasAnyOnline;
+      const latestHb = allOffline
+        ? Math.max(0, ...memberAvailabilities.map((a) => a.lastHeartbeatAt))
+        : allRuntimeUnavailable
+          ? Math.max(0, ...memberAvailabilities.filter((a) => !a.offline).map((a) => a.lastHeartbeatAt))
+          : 0;
+      const poolAvail: HostAvailabilityResult = {
+        state: allOffline ? 'offline' : allRuntimeUnavailable ? 'runtime_unavailable' : 'online',
+        offline: allOffline,
+        runtimeUnavailable: allRuntimeUnavailable,
+        lastHeartbeatAt: latestHb,
+      };
+      const first = memberResults[0].display;
+      const agrees =
+        Boolean(first.label) &&
+        memberResults.every(
+          (r) =>
+            r.display.label === first.label &&
+            r.display.source === first.source &&
+            r.display.offline === first.offline &&
+            Boolean(r.availability.runtimeUnavailable) === Boolean(memberResults[0].availability.runtimeUnavailable)
+        );
+      if (agrees) {
+        return {
+          display: { label: first.label, source: first.source, offline: poolAvail.offline, rawNodeId, rawHostId },
+          availability: poolAvail,
+        };
+      }
+      return {
+        display: { label: '', source: 'none', offline: poolAvail.offline, rawNodeId, rawHostId },
+        availability: poolAvail,
+      };
+    }
+  }
+
+  const ctx: TargetHostCheckContext = { centerNodeId: cleanCenterNodeId, controlOnline, nowMs };
   const explicitAvailability = resolveHostAvailability({ nodeId: rawNodeId, hostId: rawHostId }, hostRuntimes, ctx);
 
   // 1. Explicit target configuration takes precedence over inferred/bound defaults.
@@ -211,7 +287,8 @@ function resolveRoleHostInternal({
         cleanCenterNodeId,
         cleanCenterHostId,
         hostRuntimes,
-        controlOnline
+        controlOnline,
+        nowMs
       );
       return {
         display: {
@@ -227,52 +304,6 @@ function resolveRoleHostInternal({
     return {
       display: { label: '', source: 'none', offline: false, rawNodeId, rawHostId },
       availability: ONLINE_AVAILABILITY,
-    };
-  }
-
-  if (sub.routeMode === 'pool') {
-    const enabledMembers = (sub.poolMembers || []).filter((m) => m.enabled !== false);
-    const resolvedLabels = new Set<string>();
-    const resolvedSources = new Set<RoleHostDisplaySource>();
-    const memberAvailabilities: HostAvailabilityResult[] = [];
-    for (const m of enabledMembers) {
-      const mRes = resolveRoleHostInternal({
-        sub,
-        member: m,
-        centerNodeId: cleanCenterNodeId,
-        centerHostId: cleanCenterHostId,
-        hostRuntimes,
-        controlOnline,
-      });
-      memberAvailabilities.push(mRes.availability);
-      if (mRes.display.label) {
-        resolvedLabels.add(mRes.display.label);
-        resolvedSources.add(mRes.display.source);
-      }
-    }
-    const allOffline = memberAvailabilities.length > 0 && memberAvailabilities.every((a) => a.offline);
-    const allRuntimeUnavailable =
-      !allOffline && memberAvailabilities.length > 0 && memberAvailabilities.every((a) => a.runtimeUnavailable);
-    const latestHb = allOffline
-      ? Math.max(0, ...memberAvailabilities.map((a) => a.lastHeartbeatAt))
-      : 0;
-    const poolAvail: HostAvailabilityResult = {
-      state: allOffline ? 'offline' : allRuntimeUnavailable ? 'runtime_unavailable' : 'online',
-      offline: allOffline,
-      runtimeUnavailable: allRuntimeUnavailable,
-      lastHeartbeatAt: latestHb,
-    };
-    if (resolvedLabels.size === 1) {
-      const [onlyLabel] = Array.from(resolvedLabels);
-      const source = resolvedSources.size === 1 ? Array.from(resolvedSources)[0] : 'center-default';
-      return {
-        display: { label: onlyLabel, source, offline: poolAvail.offline, rawNodeId, rawHostId },
-        availability: poolAvail,
-      };
-    }
-    return {
-      display: { label: '', source: 'none', offline: poolAvail.offline, rawNodeId, rawHostId },
-      availability: poolAvail,
     };
   }
 
@@ -299,7 +330,8 @@ function resolveRoleHostInternal({
       cleanCenterNodeId,
       cleanCenterHostId,
       hostRuntimes,
-      controlOnline
+      controlOnline,
+      nowMs
     );
     return {
       display: {
@@ -323,7 +355,8 @@ function resolveCenterDefaultRuntimeAvailability(
   cleanCenterNodeId: string,
   cleanCenterHostId: string,
   hostRuntimes: HostRuntimeItem[] | undefined,
-  controlOnline: boolean | undefined
+  controlOnline: boolean | undefined,
+  nowMs?: number
 ): HostAvailabilityResult {
   // Never flag implicit center-default targets offline on control_offline; only surface runtime_unavailable when online.
   if (controlOnline === false || !cleanCenterNodeId || !Array.isArray(hostRuntimes)) {
@@ -332,7 +365,7 @@ function resolveCenterDefaultRuntimeAvailability(
   const avail = resolveHostAvailability(
     { nodeId: cleanCenterNodeId, hostId: cleanCenterHostId },
     hostRuntimes,
-    { centerNodeId: cleanCenterNodeId, controlOnline }
+    { centerNodeId: cleanCenterNodeId, controlOnline, nowMs }
   );
   return avail.runtimeUnavailable ? avail : ONLINE_AVAILABILITY;
 }
@@ -427,8 +460,13 @@ export function describeRoleBindingDisplay(input: BindingDisplayInput): RoleBind
   let host: RoleBindingHostDisplay;
   if (disagrees) {
     const allOffline = hosts.length > 0 && hosts.every((h) => h.offline);
-    const allUnavailable = !allOffline && hosts.length > 0 && hosts.every((h) => Boolean(h.runtimeUnavailable));
-    const latestHb = allOffline ? Math.max(0, ...hosts.map((h) => Number(h.lastHeartbeatAt || 0) || 0)) : 0;
+    const hasAnyOnline = hosts.some((h) => !h.offline && !h.runtimeUnavailable);
+    const allUnavailable = !allOffline && hosts.length > 0 && !hasAnyOnline;
+    const latestHb = allOffline
+      ? Math.max(0, ...hosts.map((h) => Number(h.lastHeartbeatAt || 0) || 0))
+      : allUnavailable
+        ? Math.max(0, ...hosts.filter((h) => !h.offline).map((h) => Number(h.lastHeartbeatAt || 0) || 0))
+        : 0;
     host = {
       label: '',
       source: 'none',

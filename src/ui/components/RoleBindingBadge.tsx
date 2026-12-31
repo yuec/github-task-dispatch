@@ -42,7 +42,7 @@ export function RoleHostBadge({ host, className, children }: {
   children: string;
 }) {
   const { label, source, offline, runtimeUnavailable, availability } = host;
-  if (!label && !offline) return null;
+  if (!label && !offline && !runtimeUnavailable) return null;
   const resolvedAvailability = availability || (offline ? 'offline' : runtimeUnavailable ? 'runtime_unavailable' : 'online');
   const isWarning = Boolean(offline || runtimeUnavailable);
   const Icon = runtimeUnavailable
@@ -75,7 +75,7 @@ export function RoleHostBadge({ host, className, children }: {
 
 export function RoleBindingBadge({ display }: { display: RoleBindingDisplay }) {
   const { windows, host, description } = display;
-  if (!windows.length && !host.label && !host.offline) return null;
+  if (!windows.length && !host.label && !host.offline && !host.runtimeUnavailable) return null;
   const hint = formatHostStatusHint(host);
   const tooltipText = [description, hint].filter(Boolean).join('\n');
   const ariaLabel = [description, hint].filter(Boolean).join(' | ');
@@ -104,7 +104,8 @@ export function RoleReadinessBadge({ readiness, display, pool }: {
 }) {
   // Keep pool counts, but don't repeat a warning already shown on either axis.
   if (readiness.state === 'needs_bind' && !pool) return null;
-  if (readiness.state === 'offline' && display.host.label && display.host.offline) return null;
+  if (readiness.state === 'offline' && display.host.offline) return null;
+  if (readiness.label === 'CLI 不可用' && display.host.runtimeUnavailable) return null;
   const binding = readiness.state === 'binding';
   return (
     <Badge variant={readiness.variant} className={cn('shrink-0', binding && 'animate-pulse')}>

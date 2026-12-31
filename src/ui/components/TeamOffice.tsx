@@ -538,7 +538,7 @@ function MemberDesk({
                   {taskCount && <span className="@max-[156px]/plate:hidden">{taskCount}</span>}
                 </span>
                 {reserveHostSlot && (
-                  display && (display.host.label || isHostOffline) ? (
+                  display && (display.host.label || isHostOffline || isRuntimeUnavailable) ? (
                     <span className="gtd-office-host-slot mt-0.5 flex h-4 max-w-full min-w-0 items-center justify-center">
                       <RoleHostBadge host={display.host} className="h-4 px-1 py-0 text-[9px] @max-[84px]/plate:px-0.5 @max-[84px]/plate:text-[8px]">
                         {display.host.offline ? '目标离线' : display.host.runtimeUnavailable ? 'CLI 不可用' : display.host.label}
@@ -616,7 +616,7 @@ export function TeamOffice(props: OfficeProps) {
     ...desk, ...resolveDeskHostTarget(desk, props),
   }));
   const hasAnyTargetHost = visible.some(
-    desk => Boolean(desk.display?.host.label || (desk.display?.host.offline && desk.status !== 'disabled'))
+    desk => Boolean(desk.display?.host.label || ((desk.display?.host.offline || desk.display?.host.runtimeUnavailable) && desk.status !== 'disabled'))
   );
   const hasAnyPendingRebind = visible.some((desk) =>
     Boolean(findPendingRebind(props.pendingRebinds, desk.agent.subscriptionId, desk.member?.memberId || ''))

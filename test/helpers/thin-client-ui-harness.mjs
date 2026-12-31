@@ -387,7 +387,7 @@ export {
   isTargetHostOffline,
   resolveRepoAgentStates,
 } from '@/lib/status';
-export { resolveRoleHostDisplay } from '@/lib/binding-status';
+export { resolveRoleHostAvailability, resolveRoleHostDisplay } from '@/lib/binding-status';
 `,
     'utf8'
   );
