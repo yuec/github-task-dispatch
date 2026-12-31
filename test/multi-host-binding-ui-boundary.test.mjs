@@ -598,9 +598,17 @@ test('Boundary: isTargetHostOffline, isBoundToLocalWindow, TeamOffice/TeamSheet/
   const recheckBtn = appB2.findAll((el) => el.tag === 'button' && appB2.textOf(el).includes('重新检查'))[0];
   assert.ok(recheckBtn, 'Expected 重新检查 button in health alert');
   appB2.clickElement(recheckBtn);
-  await waitB2Text((txt) => txt.includes('目标离线'));
+  await waitB2Text(
+    (txt) =>
+      txt.includes('离线') &&
+      appB2.findAll((el) => el.props?.['data-desk'] === 'sub:ctrl' && el.props?.['data-host-offline'] === 'true').length >= 1
+  );
   const ctrlOfflineDesk = appB2.findAll((el) => el.props?.['data-desk'] === 'sub:ctrl')[0];
   assert.ok(ctrlOfflineDesk, 'Expected Control desk when offline');
+  assert.equal(ctrlOfflineDesk.props['data-host-offline'], 'true');
+  assert.ok(appB2.textOf(ctrlOfflineDesk).includes('离线'));
+  assert.ok(appB2.textOf(ctrlOfflineDesk).includes('antigravity'));
+  assert.ok(String(ctrlOfflineDesk.props['aria-label'] || '').includes('目标离线: antigravity'));
   assert.ok(
     appB2.findAll((el) => el.props?.['data-target-offline'] === 'true', ctrlOfflineDesk).length >= 1,
     'Offline Center must mark Control desk data-target-offline="true"'
@@ -767,8 +775,19 @@ test('Boundary: resolveRoleHostDisplay truth table, TeamOffice/TeamSheet/RoleDet
       hostRuntimes: [],
       controlOnline: true,
     }),
+    { label: codexNodeId, source: 'bound', offline: true, rawNodeId: '', rawHostId: '' },
+    'Remote boundNodeId with empty boundHostId must NOT fall back to centerHostId and must report offline when missing from hostRuntimes'
+  );
+  assert.deepEqual(
+    ui.resolveRoleHostDisplay({
+      sub: mkSub({ routeMode: 'per-role', windowBound: true, boundNodeId: codexNodeId, boundHostId: '' }),
+      centerNodeId,
+      centerHostId: 'antigravity',
+      hostRuntimes: [{ nodeId: codexNodeId, hostId: 'codex', online: true, status: 'online' }],
+      controlOnline: true,
+    }),
     { label: codexNodeId, source: 'bound', offline: false, rawNodeId: '', rawHostId: '' },
-    'Remote boundNodeId with empty boundHostId must NOT fall back to centerHostId'
+    'Remote boundNodeId with online hostRuntimes entry must report online without falling back to centerHostId'
   );
 
   // 3. Ephemeral, notify-only, active-pane, unbound per-role/member, disabled
@@ -1155,4 +1174,225 @@ test('Boundary: resolveRoleHostDisplay truth table, TeamOffice/TeamSheet/RoleDet
     'keepPrevCachedSnapshot offline fallback must preserve cached centerHostId'
   );
   sessMount.unmount();
+});
+
+test('Issue #403 boundary: boundNodeId/boundHostId offline detection, runtime_unavailable separation, Center exemption, and pool aggregation', async (t) => {
+  const ui = await bundleThinClientUiHarness(t);
+  const centerNodeId = 'node:center00001111';
+  const remoteNodeId = 'node:remote00002222';
+  const baseRules = {
+    itemKinds: ['issue'],
+    allLabels: [],
+    anyLabels: [],
+    excludeLabels: [],
+    wakeAgentIds: [],
+    watchMentions: [],
+    allowSelfWakeMarkers: true,
+    respectLeases: true,
+    bestOf2Enabled: false,
+    bestOf2Slots: [],
+  };
+  const mkSub = (overrides = {}) => ({
+    id: overrides.id || 'sub:judge',
+    repo: 'acme/alpha',
+    scopeKey: SCOPE_ALPHA,
+    name: overrides.name || 'Judge',
+    unit: overrides.unit || 'Judge',
+    role: overrides.role || 'judge',
+    enabled: overrides.enabled !== false,
+    routeMode: overrides.routeMode || 'per-role',
+    conversationId: overrides.conversationId ?? '',
+    windowBound: overrides.windowBound,
+    boundNodeId: overrides.boundNodeId ?? '',
+    boundHostId: overrides.boundHostId ?? '',
+    nodeId: overrides.nodeId ?? '',
+    hostId: overrides.hostId ?? '',
+    maxConcurrent: 1,
+    model: 'inherit',
+    fallbackModels: [],
+    playbookPath: '',
+    promptTemplate: '',
+    cooldownSec: 20,
+    rules: baseRules,
+    poolMembers: overrides.poolMembers || [],
+  });
+
+  // AC-1: bound remote role with empty sub.nodeId/sub.hostId and offline runtime -> offline: true
+  const boundJudge = mkSub({
+    id: 'sub:judge',
+    name: 'Judge',
+    unit: 'Judge',
+    role: 'judge',
+    routeMode: 'per-role',
+    windowBound: true,
+    boundNodeId: remoteNodeId,
+    boundHostId: 'codex',
+    nodeId: '',
+    hostId: '',
+  });
+  const offlineRuntimes = [
+    { nodeId: centerNodeId, hostId: 'antigravity', online: true, status: 'online', runtimeAvailable: true },
+    { nodeId: remoteNodeId, hostId: 'codex', online: false, status: 'offline', runtimeAvailable: false, lastHeartbeatAt: Date.now() - 180_000 },
+  ];
+  assert.equal(
+    ui.resolveRoleHostDisplay({ sub: boundJudge, centerNodeId, centerHostId: 'antigravity', hostRuntimes: offlineRuntimes, controlOnline: true }).offline,
+    true
+  );
+  assert.equal(
+    ui.getRoleReadiness(boundJudge, null, offlineRuntimes, { centerNodeId, controlOnline: true }).state,
+    'offline'
+  );
+
+  // AC-3: bound Center role with empty hostRuntimes & controlOnline=true stays online
+  const boundCtrl = mkSub({
+    id: 'sub:ctrl',
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    windowBound: true,
+    boundNodeId: centerNodeId,
+    boundHostId: 'antigravity',
+  });
+  assert.equal(
+    ui.resolveRoleHostDisplay({ sub: boundCtrl, centerNodeId, centerHostId: 'antigravity', hostRuntimes: [], controlOnline: true }).offline,
+    false
+  );
+
+  // AC-4: mixed pool keeps aggregate non-offline; all-offline pool (even heterogeneous hosts) marks aggregate offline
+  const mixedPool = mkSub({
+    id: 'sub:worker-mixed',
+    name: 'Worker',
+    unit: 'Worker',
+    role: 'worker',
+    routeMode: 'pool',
+    poolMembers: [
+      { memberId: 'w-a', unit: 'Worker-A', windowMode: 'bound', windowBound: true, conversationId: '', boundNodeId: remoteNodeId, boundHostId: 'codex', model: 'inherit', fallbackModels: [], modelFamily: '', capabilities: [], maxConcurrent: 1, enabled: true },
+      { memberId: 'w-b', unit: 'Worker-B', windowMode: 'ephemeral', windowBound: false, model: 'inherit', fallbackModels: [], modelFamily: '', capabilities: [], maxConcurrent: 1, enabled: true },
+      { memberId: 'w-disabled', unit: 'Worker-Disabled', windowMode: 'bound', windowBound: true, boundNodeId: remoteNodeId, boundHostId: 'codex', model: 'inherit', fallbackModels: [], modelFamily: '', capabilities: [], maxConcurrent: 1, enabled: false },
+    ],
+  });
+  assert.equal(
+    ui.resolveRoleHostDisplay({ sub: mixedPool, centerNodeId, centerHostId: 'antigravity', hostRuntimes: offlineRuntimes, controlOnline: true }).offline,
+    false
+  );
+  assert.equal(
+    ui.getRoleReadiness(mixedPool, null, offlineRuntimes, { centerNodeId, controlOnline: true }).state,
+    'ready'
+  );
+
+  const allOfflinePool = mkSub({
+    id: 'sub:worker-all-off',
+    name: 'WorkerOff',
+    unit: 'WorkerOff',
+    role: 'worker',
+    routeMode: 'pool',
+    poolMembers: [
+      { memberId: 'w-1', unit: 'Worker-1', windowMode: 'bound', windowBound: true, conversationId: '', boundNodeId: remoteNodeId, boundHostId: 'codex', model: 'inherit', fallbackModels: [], modelFamily: '', capabilities: [], maxConcurrent: 1, enabled: true },
+      { memberId: 'w-2', unit: 'Worker-2', windowMode: 'bound', windowBound: true, conversationId: '', boundNodeId: 'node:other-off', boundHostId: 'other-cli', model: 'inherit', fallbackModels: [], modelFamily: '', capabilities: [], maxConcurrent: 1, enabled: true },
+    ],
+  });
+  assert.equal(
+    ui.resolveRoleHostDisplay({ sub: allOfflinePool, centerNodeId, centerHostId: 'antigravity', hostRuntimes: offlineRuntimes, controlOnline: true }).offline,
+    true
+  );
+  assert.equal(
+    ui.getRoleReadiness(allOfflinePool, null, offlineRuntimes, { centerNodeId, controlOnline: true }).state,
+    'offline'
+  );
+
+  // AC-2 boundary: real DB projection where runtimeAvailable=false yields online=false with status='online' and fresh TTL
+  const baseNow = Date.now();
+  const dbProjectedRuntimes = [
+    { nodeId: centerNodeId, hostId: 'antigravity', online: false, status: 'online', runtimeAvailable: false, lastHeartbeatAt: baseNow - 5_000, ttlMs: 90_000 },
+    { nodeId: remoteNodeId, hostId: 'codex', online: false, status: 'online', runtimeAvailable: false, lastHeartbeatAt: baseNow - 5_000, ttlMs: 90_000 },
+  ];
+  assert.equal(
+    ui.isTargetHostOffline({ nodeId: remoteNodeId, hostId: 'codex' }, dbProjectedRuntimes, { centerNodeId, controlOnline: true, nowMs: baseNow }),
+    false,
+    'Explicit remote target with fresh status=online & runtimeAvailable=false must NOT be marked offline'
+  );
+  assert.equal(
+    ui.resolveRoleHostDisplay({ sub: boundJudge, centerNodeId, centerHostId: 'antigravity', hostRuntimes: dbProjectedRuntimes, controlOnline: true, nowMs: baseNow }).offline,
+    false
+  );
+  assert.equal(
+    ui.getRoleReadiness(boundJudge, null, dbProjectedRuntimes, { centerNodeId, controlOnline: true, nowMs: baseNow }).label,
+    'CLI 不可用'
+  );
+  assert.equal(
+    ui.resolveRoleHostAvailability({ sub: boundCtrl, centerNodeId, centerHostId: 'antigravity', hostRuntimes: dbProjectedRuntimes, controlOnline: true, nowMs: baseNow }).state,
+    'runtime_unavailable',
+    'Online Center with runtimeAvailable=false must NOT drop CLI 不可用 warning'
+  );
+  // Exact TTL boundary equality (lastHeartbeatAt + ttlMs === nowMs) flips to offline
+  assert.equal(
+    ui.isTargetHostOffline({ nodeId: remoteNodeId, hostId: 'codex' }, dbProjectedRuntimes, { centerNodeId, controlOnline: true, nowMs: baseNow - 5_000 + 90_000 }),
+    true
+  );
+
+  // AC-4 boundary: parent offline + online member override -> ready; parent online + all members offline -> offline
+  const onlineRuntimes = [
+    { nodeId: centerNodeId, hostId: 'antigravity', online: true, status: 'online', runtimeAvailable: true, lastHeartbeatAt: baseNow - 5_000, ttlMs: 90_000 },
+    { nodeId: remoteNodeId, hostId: 'codex', online: false, status: 'online', runtimeAvailable: true, lastHeartbeatAt: baseNow - 120_000, ttlMs: 90_000 },
+  ];
+  const poolParentOffOverrideOn = mkSub({
+    id: 'sub:pool-p-off',
+    name: 'PoolPOff',
+    unit: 'PoolPOff',
+    role: 'worker',
+    routeMode: 'pool',
+    nodeId: remoteNodeId,
+    hostId: 'codex',
+    poolMembers: [
+      { memberId: 'm-on', unit: 'W-On', windowMode: 'bound', windowBound: true, nodeId: centerNodeId, hostId: 'antigravity', boundNodeId: centerNodeId, boundHostId: 'antigravity', model: 'inherit', fallbackModels: [], modelFamily: '', capabilities: [], maxConcurrent: 1, enabled: true },
+      { memberId: 'm-off', unit: 'W-Off', windowMode: 'bound', windowBound: true, boundNodeId: remoteNodeId, boundHostId: 'codex', model: 'inherit', fallbackModels: [], modelFamily: '', capabilities: [], maxConcurrent: 1, enabled: true },
+    ],
+  });
+  assert.equal(
+    ui.resolveRoleHostDisplay({ sub: poolParentOffOverrideOn, centerNodeId, centerHostId: 'antigravity', hostRuntimes: onlineRuntimes, controlOnline: true }).offline,
+    false
+  );
+  assert.equal(
+    ui.getRoleReadiness(poolParentOffOverrideOn, null, onlineRuntimes, { centerNodeId, controlOnline: true }).label,
+    '已就绪 1/2'
+  );
+
+  const poolParentOnOverrideAllOff = mkSub({
+    id: 'sub:pool-p-on',
+    name: 'PoolPOn',
+    unit: 'PoolPOn',
+    role: 'worker',
+    routeMode: 'pool',
+    nodeId: centerNodeId,
+    hostId: 'antigravity',
+    poolMembers: [
+      { memberId: 'm-exp', unit: 'W-Exp', windowMode: 'bound', windowBound: true, nodeId: remoteNodeId, hostId: 'codex', boundNodeId: remoteNodeId, boundHostId: 'codex', model: 'inherit', fallbackModels: [], modelFamily: '', capabilities: [], maxConcurrent: 1, enabled: true },
+      { memberId: 'm-miss', unit: 'W-Miss', windowMode: 'bound', windowBound: true, nodeId: 'node:missing-403', hostId: 'other-cli', boundNodeId: 'node:missing-403', boundHostId: 'other-cli', model: 'inherit', fallbackModels: [], modelFamily: '', capabilities: [], maxConcurrent: 1, enabled: true },
+    ],
+  });
+  assert.equal(
+    ui.resolveRoleHostDisplay({ sub: poolParentOnOverrideAllOff, centerNodeId, centerHostId: 'antigravity', hostRuntimes: onlineRuntimes, controlOnline: true }).offline,
+    true
+  );
+  assert.equal(
+    ui.getRoleReadiness(poolParentOnOverrideAllOff, null, onlineRuntimes, { centerNodeId, controlOnline: true }).state,
+    'offline'
+  );
+
+  // AC-4 boundary: all-offline homogeneous pool with mixed binding sources (bound vs explicit) preserves label regardless of order
+  const boundOffMember = { memberId: 'm-bound-codex', unit: 'W-B', windowMode: 'bound', windowBound: true, conversationId: 'conv-bound-off', boundNodeId: remoteNodeId, boundHostId: 'codex', model: 'inherit', fallbackModels: [], modelFamily: '', capabilities: [], maxConcurrent: 1, enabled: true };
+  const explicitOffMember = { memberId: 'm-exp-codex', unit: 'W-E', windowMode: 'ephemeral', windowBound: false, nodeId: remoteNodeId, hostId: 'codex', model: 'inherit', fallbackModels: [], modelFamily: '', capabilities: [], maxConcurrent: 1, enabled: true };
+  for (const members of [[boundOffMember, explicitOffMember], [explicitOffMember, boundOffMember]]) {
+    const sameOffMixedSource = mkSub({
+      id: 'sub:pool-same-off-mixed-src',
+      name: 'SameOffMixedSrc',
+      unit: 'SameOffMixedSrc',
+      role: 'worker',
+      routeMode: 'pool',
+      poolMembers: members,
+    });
+    const res = ui.resolveRoleHostDisplay({ sub: sameOffMixedSource, centerNodeId, centerHostId: 'antigravity', hostRuntimes: onlineRuntimes, controlOnline: true });
+    assert.equal(res.offline, true);
+    assert.equal(res.label, 'codex');
+  }
 });

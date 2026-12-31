@@ -123,8 +123,11 @@
 .gtd-office-desk[data-status="unbound"] .gtd-office-state { color: #a15c07; font-weight: 600; }
 .gtd-office-desk[data-status="disabled"] .gtd-office-person { filter: grayscale(1) opacity(.58); }
 .gtd-office-desk[data-status="unbound"] .gtd-office-person { filter: saturate(.45); }
+.gtd-office-desk[data-host-offline="true"] .gtd-office-person { filter: grayscale(.85) opacity(.55); }
+.gtd-office-desk[data-host-offline="true"] .gtd-office-state { color: #a15c07; font-weight: 600; }
 [data-theme="dark"] .gtd-office-desk[data-status="busy"] .gtd-office-state { color: #6ee7b7; }
 [data-theme="dark"] .gtd-office-desk[data-status="unbound"] .gtd-office-state { color: #fcd34d; }
+[data-theme="dark"] .gtd-office-desk[data-host-offline="true"] .gtd-office-state { color: #fcd34d; }
 
 /* The room is opt-in. Extend only the floor when more desks are revealed. */
 .gtd-office-room {

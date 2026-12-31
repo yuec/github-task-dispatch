@@ -10,6 +10,7 @@ import {
   Pin,
   Plug,
   Users,
+  WifiOff,
   Zap,
 } from 'lucide-react';
 import type {
@@ -25,7 +26,7 @@ import type {
   SubscriptionConfig,
 } from '@/types';
 import { findPendingRebind, formatPendingRebindLabel } from '@/lib/binding-status';
-import { describeRoleBindingDisplay, safeConversationTitle } from '@/lib/role-binding-display';
+import { describeRoleBindingDisplay, formatHostStatusHint, safeConversationTitle } from '@/lib/role-binding-display';
 import { RoleHostBadge, RoleWindowTag } from '@/components/RoleBindingBadge';
 import {
   buildMemberBindTarget,
@@ -459,21 +460,34 @@ function MemberDesk({
         : null
     : null;
   const convId = office.thisWindow?.convId || '';
-  const runtime = status === 'busy' && !tasks.length
-    ? (agent.claimedInboxCount ? '投递中' : '对话中')
-    : label;
+  const isHostOffline = Boolean(display?.host.offline) && status !== 'disabled';
+  const isRuntimeUnavailable = !isHostOffline && Boolean(display?.host.runtimeUnavailable) && status !== 'disabled';
+  const hostAvailability = isHostOffline ? 'offline' : isRuntimeUnavailable ? 'runtime_unavailable' : 'online';
+  const hostHint = status !== 'disabled' ? formatHostStatusHint(display?.host) : '';
+  const StatusIcon = isHostOffline ? WifiOff : Icon;
+  const runtime = isHostOffline
+    ? '离线'
+    : status === 'busy' && !tasks.length
+      ? (agent.claimedInboxCount ? '投递中' : '对话中')
+      : label;
   const taskCount = tasks.length > 1 ? tasks.length + ' 项' : '';
   // The plate itself is the container. Reserve space for the complete runtime
   // label before showing the prefix text or a multi-task count.
-  const longStatus = status === 'stalled';
-  const mediumStatus = runtime.length === 3 && status !== 'unbound';
+  const longStatus = !isHostOffline && status === 'stalled';
+  const mediumStatus = !isHostOffline && runtime.length === 3 && status !== 'unbound';
   const prefixClass = longStatus ? '@max-[118px]/plate:hidden'
     : mediumStatus ? '@max-[96px]/plate:hidden' : '@max-[84px]/plate:hidden';
-  const plateWidth = taskCount ? 'w-[172px]' : longStatus ? 'w-[132px]' : mediumStatus ? 'w-[110px]' : 'w-[100px]';
+  const plateWidth = taskCount
+    ? 'w-fit min-w-[min(172px,100%)] max-w-full'
+    : longStatus
+      ? 'w-fit min-w-[min(132px,100%)] max-w-full'
+      : mediumStatus
+        ? 'w-fit min-w-[min(110px,100%)] max-w-full'
+        : 'w-fit min-w-[min(100px,100%)] max-w-full';
   const pendingLabel = formatPendingRebindLabel(
     findPendingRebind(office.pendingRebinds, agent.subscriptionId, member?.memberId || '')
   );
-  const description = [display?.description, display && status === 'unbound' ? '' : runtime, taskCount, pendingLabel]
+  const description = [display?.description, hostHint, display && status === 'unbound' && !isHostOffline ? '' : runtime, taskCount, pendingLabel]
     .filter(Boolean).join(' | ');
   const detail = [name, description, action.label].join('，');
   const avatar = resolveRoleBotAvatar(sub, office.channelAccountAvatars);
@@ -484,6 +498,8 @@ function MemberDesk({
     <div
       className="gtd-office-station"
       data-this-window={isThisWindow ? 'true' : undefined}
+      data-host-offline={isHostOffline ? 'true' : undefined}
+      data-host-availability={hostAvailability}
     >
       {queue}
       {tasks.map(task => (
@@ -498,9 +514,11 @@ function MemberDesk({
               data-desk={member?.memberId ?? agent.subscriptionId}
               data-status={status}
               data-this-window={isThisWindow ? 'true' : undefined}
+              data-host-offline={isHostOffline ? 'true' : undefined}
+              data-host-availability={hostAvailability}
               aria-label={detail}
               aria-haspopup={action.open ? 'dialog' : undefined}
-              className="gtd-office-desk"
+              className="gtd-office-desk @container/plate"
               disabled={!action.open}
               onClick={action.open}
             >
@@ -517,19 +535,26 @@ function MemberDesk({
                   </span>
                 )}
               </span>
-              <span className={cn('gtd-office-nameplate @container/plate', plateWidth)}>
+              <span className={cn('gtd-office-nameplate', plateWidth)}>
                 <span className="block max-w-full truncate font-semibold">{name}</span>
                 <span className="gtd-office-state" data-window-binding={status === 'unbound' ? kind : undefined}>
                   {kind && status !== 'unbound' && <RoleWindowTag kind={kind} deskLabelClass={prefixClass} />}
-                  <Icon aria-hidden="true" className={cn('size-3', longStatus && '@max-[88px]/plate:hidden')} />
+                  <StatusIcon aria-hidden="true" className={cn('size-3', longStatus && '@max-[88px]/plate:hidden')} />
                   {runtime}
                   {taskCount && <span className="@max-[156px]/plate:hidden">{taskCount}</span>}
                 </span>
                 {reserveHostSlot && (
-                  display?.host.label ? (
-                    <span className="gtd-office-host-slot mt-0.5 flex h-4 max-w-full min-w-0 items-center justify-center">
-                      <RoleHostBadge host={display.host} className="h-4 px-1 py-0 text-[9px] @max-[84px]/plate:px-0.5 @max-[84px]/plate:text-[8px]">
-                        {display.host.offline ? '目标离线' : display.host.label}
+                  display && (display.host.label || isHostOffline || isRuntimeUnavailable) ? (
+                    <span className="gtd-office-host-slot mt-0.5 flex min-h-4 max-w-full min-w-0 items-center justify-center">
+                      <RoleHostBadge
+                        host={display.host}
+                        wrap={isHostOffline}
+                        className={cn(
+                          'px-1 text-[9px] @max-[84px]/plate:px-0.5 @max-[84px]/plate:text-[8px]',
+                          isHostOffline ? 'min-h-4 py-0.5' : 'h-4 py-0'
+                        )}
+                      >
+                        {display.host.offline ? (display.host.label || '目标离线') : display.host.runtimeUnavailable ? 'CLI 不可用' : display.host.label}
                       </RoleHostBadge>
                     </span>
                   ) : (
@@ -603,7 +628,9 @@ export function TeamOffice(props: OfficeProps) {
   const visible = (showAll ? desks : desks.slice(0, 6)).map(desk => ({
     ...desk, ...resolveDeskHostTarget(desk, props),
   }));
-  const hasAnyTargetHost = visible.some(desk => desk.display?.host.label);
+  const hasAnyTargetHost = visible.some(
+    desk => Boolean(desk.display?.host.label || ((desk.display?.host.offline || desk.display?.host.runtimeUnavailable) && desk.status !== 'disabled'))
+  );
   const hasAnyPendingRebind = visible.some((desk) =>
     Boolean(findPendingRebind(props.pendingRebinds, desk.agent.subscriptionId, desk.member?.memberId || ''))
   );
