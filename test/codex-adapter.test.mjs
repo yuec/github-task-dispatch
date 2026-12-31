@@ -1877,6 +1877,62 @@ test('codexAdapter checkDeliveries paginates thread/turns/list with cycle and pa
   assert.equal(capRes.size, 0, 'page 10 must remain beyond bounded cap');
   assert.ok(capCount >= 3 && capCount <= 5, `expected bounded page cap in [3, 5], got ${capCount}`);
 
+  // 3b. Early-exit when all target IDs are matched on page 1 even if page 2 is malformed (both checkDeliveries and recovering)
+  const hitId = 'gtd-page1-early-hit';
+  const cliEarly = mockCodex(t, {
+    mode: 'busy',
+    turnsPages: [
+      {
+        data: [{ status: 'completed', items: [{ type: 'userMessage', clientId: hitId }] }],
+        nextCursor: 'bad-p2',
+      },
+      {
+        cursor: 'bad-p2',
+        data: {},
+        nextCursor: null,
+      },
+    ],
+  });
+  const earlyReceipts = await codexAdapter.checkDeliveries(
+    [{ conversationId: threadId, deliveryId: hitId }],
+    { env: cliEarly.env }
+  );
+  assert.equal(earlyReceipts.get(hitId), 'sent', 'page 1 hit must not be lost to malformed page 2');
+  assert.equal(cliEarly.requests('thread/turns/list').length, 1, 'must stop paging once all target IDs are found');
+
+  // Recovering lookup sharing readTurns also stops early on page 1 hit
+  const recoverProbe = await codexAdapter.sendMessage({
+    conversationId: threadId,
+    prompt: 'recover-early',
+    eventKey: 'evt-recover-early',
+    recovering: true,
+    env: cliEarly.env,
+  }).catch(() => null);
+  assert.equal(recoverProbe, null, 'unfound ID still propagates malformed page 2 error');
+  const recoverDeliveryId = matched.deliveryId;
+  const cliRecoverEarly = mockCodex(t, {
+    turnsPages: [
+      {
+        data: [{ status: 'completed', items: [{ type: 'userMessage', clientId: recoverDeliveryId }] }],
+        nextCursor: 'bad-p2',
+      },
+      {
+        cursor: 'bad-p2',
+        data: {},
+        nextCursor: null,
+      },
+    ],
+  });
+  const recoverEarlyHit = await codexAdapter.sendMessage({
+    conversationId: threadId,
+    prompt: 'recover',
+    eventKey: 'evt-recover-page3',
+    recovering: true,
+    env: cliRecoverEarly.env,
+  });
+  assert.equal(recoverEarlyHit.status, 'sent', 'recovering must return page 1 hit when page 2 is malformed');
+  assert.equal(cliRecoverEarly.requests('thread/turns/list').length, 1);
+
   // 4. Preserve catch-allowlist comment in codex-adapter.mjs
   const adapterSrc = fs.readFileSync(
     path.join(PROJECT_ROOT, 'src', 'shared', 'hosts', 'adapters', 'codex-adapter.mjs'),

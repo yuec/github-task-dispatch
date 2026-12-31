@@ -1300,8 +1300,10 @@ test('Issue #420 E2E: queued deliveries without completion converge via checkDel
     db.getDispatchByEventKey('evt:420-q-eph')?.status === 'sent'
   , 1500);
   assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 4202 }).length, 0, 'queued->failed must release occupancy');
+  const ephProbeRecords = probeCalls.flat().filter((item) => item.deliveryId === 'gtd-evt:420-q-eph');
+  assert.ok(ephProbeRecords.length >= 1, 'ephemeral probe must hit at least once');
   assert.ok(
-    probeCalls[0].some((item) => item.conversationId === CONV_NEW && item.deliveryId === 'gtd-evt:420-q-eph'),
+    ephProbeRecords.every((item) => item.conversationId === CONV_NEW),
     'ephemeral probe must use sessionId as conversationId'
   );
   assert.ok(
@@ -1635,6 +1637,361 @@ test('Issue #420 unit: pendingAcks same-key overwrite race guards delete and bac
         0,
         `${staleOutcome}: newer sent entry must retry on its own backoff schedule`
       );
+    } finally {
+      worker.stop();
+    }
+  }
+});
+
+test('Issue #420 regression: 409 on ack retry drops probe (including in-flight), flushPendingAcks skips settled entries, and stop/start rejects stale sendMessage', async (t) => {
+  // 1. 409 during retry of queued or started ack drops probe
+  for (const scenario of ['queued-retry-409', 'started-retry-409']) {
+    const clock = createFakeScheduler(t);
+    const acks = [];
+    const probeCalls = [];
+    const claimQueue = [
+      { eventKey: `e:r1:${scenario}`, deliveryId: `d:r1:${scenario}`, scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' },
+    ];
+    let queuedAttempts = 0;
+    let startedAttempts = 0;
+    let probeStep = 0;
+
+    const fakeClient = {
+      getState: () => ({ connectionState: 'online', localNodeId: 'node:r1', configuredScopeKeys: [SCOPE_A] }),
+      subscribeEvents: () => () => {},
+      async claimPendingDispatch() {
+        const next = claimQueue.shift() || null;
+        return { dispatch: next, dispatches: next ? [next] : [] };
+      },
+      async ackPendingDispatch(payload) {
+        acks.push({ ...payload });
+        if (scenario === 'queued-retry-409' && payload.status === 'queued') {
+          queuedAttempts += 1;
+          if (queuedAttempts === 1) throw new Error('transient queued');
+          throw make409Error();
+        }
+        if (scenario === 'started-retry-409' && payload.status === 'started') {
+          startedAttempts += 1;
+          if (startedAttempts === 1) throw new Error('transient started');
+          throw make409Error();
+        }
+        return { ok: true };
+      },
+    };
+    const fakeAdapter = {
+      id: 'codex',
+      capabilities: { dispatchTransport: 'cli-session', receiptProbe: 'api' },
+      async checkDeliveries(items) {
+        probeCalls.push(items.map((i) => i.deliveryId));
+        probeStep += 1;
+        if (scenario === 'started-retry-409') {
+          return new Map([['gtd-r1', probeStep === 1 ? 'started' : 'sent']]);
+        }
+        return new Map([['gtd-r1', 'sent']]);
+      },
+      async sendMessage() { return { status: 'queued', deliveryId: 'gtd-r1' }; },
+    };
+
+    const worker = createRemoteDispatchWorker({
+      client: fakeClient,
+      hostAdapter: fakeAdapter,
+      identity: { nodeId: 'node:r1' },
+      fallbackScanIntervalMs: 30_000,
+      backoffStepsMs: [1000, 2000],
+      scheduleFn: clock.scheduleFn,
+      clearScheduleFn: clock.clearScheduleFn,
+    });
+    try {
+      worker.start();
+      await waitFor(() => acks.length >= 1);
+
+      if (scenario === 'queued-retry-409') {
+        await clock.fireDue(1000);
+        await waitFor(() => queuedAttempts === 2 && worker.getStatus().pendingAckCount === 0);
+        await clock.fireDue(30_000);
+        assert.equal(probeCalls.length, 0, 'queued retry 409 must drop probe before next checkDeliveries');
+        assert.equal(acks.some((a) => a.status === 'sent'), false);
+      } else {
+        await clock.fireDue(30_000);
+        await waitFor(() => startedAttempts === 1 && worker.getStatus().pendingAckCount === 1);
+        await clock.fireDue(1000);
+        await waitFor(() => startedAttempts === 2 && worker.getStatus().pendingAckCount === 0);
+        await clock.fireDue(30_000);
+        assert.equal(probeCalls.length, 1, 'started retry 409 must drop probe before next checkDeliveries');
+        assert.equal(acks.some((a) => a.status === 'sent'), false);
+      }
+    } finally {
+      worker.stop();
+    }
+  }
+
+  // 1b. Explicit in-flight checkDeliveries invalidation on 409 + same-key protection for newer started entry
+  {
+    const clock = createFakeScheduler(t);
+    let listener = null;
+    const acks = [];
+    const probeCalls = [];
+    let resolveProbe;
+    let queuedAttempts = 0;
+    const claimQueue = [
+      { eventKey: 'e:inflight-409', deliveryId: 'd:inflight-409', scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' },
+    ];
+    const fakeClient = {
+      getState: () => ({ connectionState: 'online', localNodeId: 'node:inf', configuredScopeKeys: [SCOPE_A] }),
+      subscribeEvents: (fn) => { listener = fn; return () => { listener = null; }; },
+      async claimPendingDispatch() {
+        const next = claimQueue.shift() || null;
+        return { dispatch: next, dispatches: next ? [next] : [] };
+      },
+      async ackPendingDispatch(payload) {
+        acks.push({ ...payload });
+        if (payload.status === 'queued') {
+          queuedAttempts += 1;
+          if (queuedAttempts === 1) throw new Error('transient queued');
+          throw make409Error();
+        }
+        return { ok: true };
+      },
+    };
+    const fakeAdapter = {
+      id: 'codex',
+      capabilities: { dispatchTransport: 'cli-session', receiptProbe: 'api' },
+      async checkDeliveries(items) {
+        probeCalls.push(items.map((i) => i.deliveryId));
+        return new Promise((res) => { resolveProbe = res; });
+      },
+      async sendMessage() { return { status: 'queued', deliveryId: 'gtd-inf-409' }; },
+    };
+    const worker = createRemoteDispatchWorker({
+      client: fakeClient,
+      hostAdapter: fakeAdapter,
+      identity: { nodeId: 'node:inf' },
+      fallbackScanIntervalMs: 500,
+      backoffStepsMs: [2000],
+      scheduleFn: clock.scheduleFn,
+      clearScheduleFn: clock.clearScheduleFn,
+    });
+    try {
+      worker.start();
+      await waitFor(() => queuedAttempts === 1 && worker.getStatus().pendingAckCount === 1);
+      // At +500ms, fallbackTimer fires checkDeliveries (in-flight), while queued ack retry is still at +2000ms
+      await clock.fireDue(500);
+      await waitFor(() => probeCalls.length === 1 && Boolean(resolveProbe));
+      // At +2000ms, ackRetryTimer retries queued ack -> 409 ACK_REJECTED -> must drop probe
+      await clock.fireDue(1500);
+      await waitFor(() => queuedAttempts === 2 && worker.getStatus().pendingAckCount === 0);
+      // Now in-flight checkDeliveries resolves with 'sent' -> must be ignored!
+      resolveProbe(new Map([['gtd-inf-409', 'sent']]));
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      assert.equal(acks.some((a) => a.status === 'sent'), false, 'in-flight checkDeliveries result must be invalidated after 409 drop');
+    } finally {
+      worker.stop();
+    }
+  }
+
+  // 1c. Same-key overwrite protection: stale queued 409 must NOT drop newer probe when pendingAcks holds newer entry
+  {
+    const clock = createFakeScheduler(t);
+    let listener = null;
+    const acks = [];
+    const probeCalls = [];
+    let settleStaleQueued;
+    let queuedAttempts = 0;
+    let probeStep = 0;
+    const claimQueue = [
+      { eventKey: 'e:samekey-409', deliveryId: 'd:samekey-409', scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' },
+    ];
+    const fakeClient = {
+      getState: () => ({ connectionState: 'online', localNodeId: 'node:sk', configuredScopeKeys: [SCOPE_A] }),
+      subscribeEvents: (fn) => { listener = fn; return () => { listener = null; }; },
+      async claimPendingDispatch() {
+        const next = claimQueue.shift() || null;
+        return { dispatch: next, dispatches: next ? [next] : [] };
+      },
+      async ackPendingDispatch(payload) {
+        acks.push({ ...payload });
+        if (payload.status === 'queued') {
+          queuedAttempts += 1;
+          if (queuedAttempts === 1) throw new Error('transient queued');
+          return new Promise((_, rej) => { settleStaleQueued = rej; });
+        }
+        if (payload.status === 'started') throw new Error('transient started');
+        return { ok: true };
+      },
+    };
+    const fakeAdapter = {
+      id: 'codex',
+      capabilities: { dispatchTransport: 'cli-session', receiptProbe: 'api' },
+      async checkDeliveries(items) {
+        probeCalls.push(items.map((i) => i.deliveryId));
+        probeStep += 1;
+        return new Map([['gtd-sk-409', probeStep === 1 ? 'started' : 'sent']]);
+      },
+      async sendMessage() { return { status: 'queued', deliveryId: 'gtd-sk-409' }; },
+    };
+    const worker = createRemoteDispatchWorker({
+      client: fakeClient,
+      hostAdapter: fakeAdapter,
+      identity: { nodeId: 'node:sk' },
+      fallbackScanIntervalMs: 1500,
+      backoffStepsMs: [500],
+      scheduleFn: clock.scheduleFn,
+      clearScheduleFn: clock.clearScheduleFn,
+    });
+    try {
+      worker.start();
+      await waitFor(() => queuedAttempts === 1 && worker.getStatus().pendingAckCount === 1);
+      await clock.fireDue(500);
+      await waitFor(() => queuedAttempts === 2 && Boolean(settleStaleQueued));
+      // While stale queued retry is suspended, probe fires and observes started -> overwrites pendingAcks with newer started entry
+      await clock.fireDue(1000);
+      await waitFor(() => acks.some((a) => a.status === 'started'));
+      // Now stale queued retry settles with 409 -> MUST NOT drop newer probe or delete newer pendingAcks entry
+      settleStaleQueued(make409Error());
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      assert.equal(worker.getStatus().pendingAckCount, 1, 'stale queued 409 must not delete newer started ack entry');
+      await clock.fireDue(1500);
+      await waitFor(() => acks.some((a) => a.status === 'sent'));
+    } finally {
+      worker.stop();
+    }
+  }
+
+  // 2. flushPendingAcks snapshot staleness: A retry suspended while B settles to sent must NOT resend B:started
+  {
+    const clock = createFakeScheduler(t);
+    let listener = null;
+    const acks = [];
+    let retryResolveA;
+    let aAttempts = 0;
+    let bAttempts = 0;
+    let probeReadyB = false;
+    const claimQueue = [
+      { eventKey: 'e:snap-B', deliveryId: 'd:snap-B', scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' },
+      { eventKey: 'e:snap-A', deliveryId: 'd:snap-A', scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' },
+    ];
+    const fakeClient = {
+      getState: () => ({ connectionState: 'online', localNodeId: 'node:snap', configuredScopeKeys: [SCOPE_A] }),
+      subscribeEvents: (fn) => { listener = fn; return () => { listener = null; }; },
+      async claimPendingDispatch() {
+        const next = claimQueue.shift() || null;
+        return { dispatch: next, dispatches: next ? [next] : [] };
+      },
+      async ackPendingDispatch(payload) {
+        acks.push({ eventKey: payload.eventKey, status: payload.status });
+        if (payload.eventKey === 'e:snap-A' && payload.status === 'started') {
+          aAttempts += 1;
+          if (aAttempts === 1) throw new Error('transient A');
+          return new Promise((res) => { retryResolveA = res; });
+        }
+        if (payload.eventKey === 'e:snap-B' && payload.status === 'started') {
+          bAttempts += 1;
+          if (bAttempts === 1) throw new Error('transient B');
+          return { ok: true };
+        }
+        return { ok: true };
+      },
+    };
+    const fakeAdapter = {
+      id: 'codex',
+      capabilities: { dispatchTransport: 'cli-session', receiptProbe: 'api' },
+      async checkDeliveries() {
+        if (probeReadyB) return new Map([['gtd-snap-B', 'sent']]);
+        return bAttempts === 0 ? new Map([['gtd-snap-B', 'started']]) : new Map();
+      },
+      async sendMessage(args) {
+        if (args.eventKey === 'e:snap-A') return { status: 'started', deliveryId: 'gtd-snap-A', completion: new Promise(() => {}) };
+        return { status: 'queued', deliveryId: 'gtd-snap-B' };
+      },
+    };
+    const worker = createRemoteDispatchWorker({
+      client: fakeClient,
+      hostAdapter: fakeAdapter,
+      identity: { nodeId: 'node:snap' },
+      fallbackScanIntervalMs: 1000,
+      backoffStepsMs: [3000],
+      scheduleFn: clock.scheduleFn,
+      clearScheduleFn: clock.clearScheduleFn,
+    });
+    try {
+      worker.start();
+      await waitFor(() => aAttempts === 1 && acks.some((a) => a.eventKey === 'e:snap-B' && a.status === 'queued'));
+      // At +1000ms, probe sees B -> started, which fails transiently -> pendingAcks has [A:started, B:started]
+      await clock.fireDue(1000);
+      await waitFor(() => bAttempts === 1);
+      // Advance to +4000ms so both A (due 3000) and B (due 4000) are due; flushPendingAcks snapshots [A, B] and pauses on A
+      await clock.fireDue(3000);
+      await waitFor(() => aAttempts === 2 && Boolean(retryResolveA));
+      // Before A resolves, B probes -> sent and settles!
+      probeReadyB = true;
+      await clock.fireDue(1000);
+      await waitFor(() => acks.some((a) => a.eventKey === 'e:snap-B' && a.status === 'sent'));
+      const bStartedCountBeforeRelease = acks.filter((a) => a.eventKey === 'e:snap-B' && a.status === 'started').length;
+      // Release A retry -> loop moves to stale snapshot entry B:started -> MUST skip it!
+      retryResolveA({ ok: true });
+      await waitFor(() => worker.getStatus().pendingAckCount === 0);
+      await new Promise((r) => setImmediate(r));
+      assert.equal(
+        acks.filter((a) => a.eventKey === 'e:snap-B' && a.status === 'started').length,
+        bStartedCountBeforeRelease,
+        'flushPendingAcks must not send stale B:started after B:sent settled'
+      );
+    } finally {
+      worker.stop();
+    }
+  }
+
+  // 3. stop() + start() while sendMessage is pending must not send queued ack or enter pendingProbes on new generation
+  {
+    const clock = createFakeScheduler(t);
+    const acks = [];
+    const probeCalls = [];
+    let resolvePendingSend;
+    const claimQueue = [
+      { eventKey: 'e:stale-gen', deliveryId: 'd:stale-gen', scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' },
+    ];
+    const fakeClient = {
+      getState: () => ({ connectionState: 'online', localNodeId: 'node:gen', configuredScopeKeys: [SCOPE_A] }),
+      subscribeEvents: () => () => {},
+      async claimPendingDispatch() {
+        const next = claimQueue.shift() || null;
+        return { dispatch: next, dispatches: next ? [next] : [] };
+      },
+      async ackPendingDispatch(payload) { acks.push({ ...payload }); return { ok: true }; },
+    };
+    const fakeAdapter = {
+      id: 'codex',
+      capabilities: { dispatchTransport: 'cli-session', receiptProbe: 'api' },
+      async checkDeliveries(items) {
+        probeCalls.push(items.map((i) => i.deliveryId));
+        return new Map([['gtd-stale-gen', 'sent']]);
+      },
+      async sendMessage() {
+        return new Promise((res) => { resolvePendingSend = res; });
+      },
+    };
+    const worker = createRemoteDispatchWorker({
+      client: fakeClient,
+      hostAdapter: fakeAdapter,
+      identity: { nodeId: 'node:gen' },
+      fallbackScanIntervalMs: 500,
+      scheduleFn: clock.scheduleFn,
+      clearScheduleFn: clock.clearScheduleFn,
+    });
+    try {
+      worker.start();
+      await waitFor(() => Boolean(resolvePendingSend));
+      worker.stop();
+      worker.start();
+      resolvePendingSend({ status: 'queued', deliveryId: 'gtd-stale-gen' });
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      await clock.fireDue(500);
+      await new Promise((r) => setImmediate(r));
+      assert.equal(acks.length, 0, 'stale sendMessage settling after stop/start must not send queued or sent ack');
+      assert.equal(probeCalls.length, 0, 'stale sendMessage settling after stop/start must not enqueue probe');
     } finally {
       worker.stop();
     }

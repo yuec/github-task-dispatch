@@ -134,7 +134,7 @@ export function createRemoteDispatchWorker({
     } catch (err) {
       const rejected = isAckRejectedError(err);
       if (pendingAcks.get(key) === entry) {
-        if (rejected) pendingAcks.delete(key);
+        if (rejected) { pendingAcks.delete(key); deliveryProbe.drop(key); }
         else {
           entry.attempts = initial ? 1 : entry.attempts + 1;
           entry.nextRetryAt = Date.now() + effectiveBackoffSteps[Math.min(entry.attempts - 1, effectiveBackoffSteps.length - 1)];
@@ -152,7 +152,7 @@ export function createRemoteDispatchWorker({
     const now = Date.now();
     for (const [key, entry] of [...pendingAcks.entries()]) {
       if (!isOnline()) return false;
-      if (!entry.inFlight && entry.nextRetryAt <= now) await attemptAck(key, entry, false);
+      if (pendingAcks.get(key) === entry && !entry.inFlight && entry.nextRetryAt <= now) await attemptAck(key, entry, false);
     }
     if (pendingAcks.size > 0) { if (isOnline()) armAckRetryTimer(); return false; }
     ackRetryTimer = clearTimer(ackRetryTimer);
@@ -183,6 +183,7 @@ export function createRemoteDispatchWorker({
   }
 
   async function executeClaimedDispatch(dispatch) {
+    const dispatchGen = runGen;
     const routeMode = String(dispatch?.routeMode || '').trim();
     const adapterId = String(hostAdapter?.id || '').trim();
     const baseAck = { eventKey: dispatch.eventKey, deliveryId: dispatch.deliveryId, hostId: adapterId };
@@ -208,9 +209,14 @@ export function createRemoteDispatchWorker({
     }
     let res;
     try { res = await invokeHostAdapter(effectiveDispatch, routeMode, targetConvId); } catch (err) {
+      if (dispatchGen !== runGen || stopped) return true;
       const detail = sanitizeWorkerDetail(err?.message || err) || 'Host adapter execution failed';
       await sendOrEnqueueAck({ ...baseAck, ...(targetConvId ? { conversationId: targetConvId } : {}), status: 'failed', success: false, detail });
       return false;
+    }
+    if (dispatchGen !== runGen || stopped) {
+      if (typeof res?.completion?.catch === 'function') res.completion.catch(() => {});
+      return true;
     }
 
     failureBackoffAttempt = 0;
@@ -224,7 +230,6 @@ export function createRemoteDispatchWorker({
       : null;
     if (!completionPromise && res?.completion && typeof res.completion.catch === 'function') res.completion.catch(() => {});
     const ackBase = { ...baseAck, ...(targetConvId ? { conversationId: targetConvId } : {}), ...(sessionId ? { sessionId } : {}) };
-    const dispatchGen = runGen;
     const ackOutcome = await sendOrEnqueueAck({ ...ackBase, status, success: status !== 'failed', ...(safeDetail ? { detail: safeDetail } : {}) });
     if (completionPromise && dispatchGen === runGen && !stopped) {
       const task = completionPromise

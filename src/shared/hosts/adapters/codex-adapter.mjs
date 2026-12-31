@@ -170,8 +170,10 @@ export const codexAdapter = Object.freeze({
     return withCodexStdio(runtime(env, timeoutMs), async ({ request }) => {
       for (const [threadId, items] of Map.groupBy(pending, (item) => item.conversationId)) {
         if (!UUID_RE.test(threadId)) continue;
+        const targetIds = new Set(items.map((item) => item.deliveryId).filter(Boolean));
+        if (targetIds.size === 0) continue;
         try {
-          const receipts = await readTurns(request, threadId);
+          const receipts = await readTurns(request, threadId, targetIds);
           for (const item of items) {
             const status = receipts.get(item.deliveryId);
             if (status) results.set(item.deliveryId, status);
@@ -262,8 +264,10 @@ function runtime(env, timeoutMs) {
 
 const MAX_TURN_PAGES = 5;
 
-async function readTurns(request, threadId) {
+async function readTurns(request, threadId, targetIds = null) {
   const receipts = new Map();
+  const remaining = targetIds instanceof Set ? new Set(targetIds) : null;
+  if (remaining && remaining.size === 0) return receipts;
   const seenCursors = new Set();
   let cursor;
   for (let pageIndex = 0; pageIndex < MAX_TURN_PAGES; pageIndex += 1) {
@@ -280,9 +284,11 @@ async function readTurns(request, threadId) {
       for (const item of turn.items || []) {
         if (item.type === 'userMessage' && item.clientId && !receipts.has(item.clientId)) {
           receipts.set(item.clientId, status);
+          remaining?.delete(item.clientId);
         }
       }
     }
+    if (remaining && remaining.size === 0) break;
     const nextCursor = typeof page.nextCursor === 'string' ? page.nextCursor : '';
     if (!nextCursor || seenCursors.has(nextCursor)) break;
     seenCursors.add(nextCursor);
@@ -300,7 +306,7 @@ async function lookupDelivery(request, threadId, deliveryId) {
     if (page.data.some((entry) => entry.clientUserMessageId === deliveryId)) return 'queued';
     cursor = page.nextCursor;
   } while (cursor);
-  return (await readTurns(request, threadId)).get(deliveryId);
+  return (await readTurns(request, threadId, new Set([deliveryId]))).get(deliveryId);
 }
 
 async function deliver({

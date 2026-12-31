@@ -157,6 +157,10 @@ export function createRemoteDeliveryProbe({
     }
   }
 
+  function drop(key) {
+    return pendingProbes.delete(key);
+  }
+
   function stop() {
     generation += 1;
     probingToken = null;
@@ -165,6 +169,7 @@ export function createRemoteDeliveryProbe({
 
   return {
     enqueue,
+    drop,
     probeDue,
     stop,
     getCount: () => pendingProbes.size,
