@@ -40,6 +40,7 @@ import {
 import { runFlowCliCommand } from './business-flows.mjs';
 import { runControlCliCommand } from './control.mjs';
 import { runDbPruneCommand } from './db-prune.mjs';
+import { runMergeQueueCliCommand } from './merge-queue.mjs';
 import { runFactorySyncPlaybooks } from './playbook-sync.mjs';
 import { runTaskSyncSpec } from './spec-sync.mjs';
 
@@ -1342,6 +1343,9 @@ export async function runCli(
     case 'flow render':
     case 'flow history': {
       return runFlowCliCommand(commandKey, { db, cfg, flags, extraPos, cwd, env });
+    }
+    case 'merge-queue run': {
+      return runMergeQueueCliCommand({ db, cfg, flags, extraPos, cwd, env, execFn, secretsPath });
     }
   }
 

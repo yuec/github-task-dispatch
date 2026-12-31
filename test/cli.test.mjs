@@ -593,7 +593,8 @@ rl.on('line', (line) => {
 
     const removeRepoRes = JSON.parse(runBin(['repo', 'remove', '--repo', 'acme/cli-repo'], { dataDir }));
     assert.equal(removeRepoRes.removed, true);
-    assert.equal(CLI_COMMANDS.length, 55);
+    assert.equal(CLI_COMMANDS.length, 56);
+    assert.equal(CLI_COMMANDS.includes('merge-queue run'), true);
     assert.equal(CLI_COMMANDS.includes('db prune-orphans'), true);
     assert.equal(CLI_COMMANDS.includes('sessions cleanup'), true);
     assert.equal(CLI_COMMANDS.includes('channel anchor'), true);

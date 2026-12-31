@@ -41,6 +41,7 @@ export const COMMAND_HELP = {
     '  flow init|validate|diff|render|history       Manage Business Flow Map v1 specs, receipts, and history',
     '  db prune-orphans [--data-dir <dir>] [flags]  Inspect (--dry-run) or prune orphan DB rows safely',
     '  control init|claim|pair|peers|daemon|scope-map Manage Control Plane identity, claim, pairing, peers, daemon, and scope mappings',
+    '  merge-queue run --repo <r> --number <n>    Verify gates, squash merge PR, sync main & hosts, notify',
     '',
     'Run "dispatch <command> --help" for command details.',
   ].join('\n'),
@@ -132,5 +133,9 @@ export const COMMAND_HELP = {
     '  control scope-map set [--data-dir <dir>] --cluster-id <id> --remote-scope-key <sk> --local-scope-key <sk>',
     '  control scope-map remove [--data-dir <dir>] --cluster-id <id> --remote-scope-key <sk>',
     '  control scope-map check [--data-dir <dir>] [--cluster-id <id>]',
+  ].join('\n'),
+  'merge-queue': [
+    'merge-queue commands:',
+    '  merge-queue run --repo <owner/repo> --number <n> [--parent <m>] [--sub <id>] [--account <id>] [--local-path <dir>] [--dry-run] [--no-sync] [--no-notify]',
   ].join('\n'),
 };

@@ -545,7 +545,7 @@ process.exit(0);
   gitExec(root, ['init', '--bare', '-b', 'main', originBare], gitEnv);
   fs.mkdirSync(primaryRepo, { recursive: true });
   gitExec(primaryRepo, ['init', '-b', 'main'], gitEnv);
-  for (const rel of ['package.json', 'package-lock.json', 'README.md', 'plugin.json', 'mcp_config.json', 'hooks.json', 'assets', 'bin', 'rules', 'skills', 'sidecars', 'adapters', 'scripts', 'src/shared', 'src/cli', 'src/control', 'src/client', 'src/sidecar']) {
+  for (const rel of ['package.json', 'package-lock.json', 'README.md', 'plugin.json', 'mcp_config.json', 'hooks.json', 'assets', 'bin', 'rules', 'skills', 'sidecars', 'adapters', 'scripts', 'src/shared', 'src/cli', 'src/control', 'src/client', 'src/sidecar', 'src/server']) {
     fs.cpSync(path.join(PROJECT_ROOT, rel), path.join(primaryRepo, rel), { recursive: true });
   }
   const repoPkg = JSON.parse(fs.readFileSync(path.join(primaryRepo, 'package.json'), 'utf8'));

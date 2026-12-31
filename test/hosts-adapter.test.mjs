@@ -2351,7 +2351,7 @@ test('static boundaries: hosts layer has zero business imports, mcp-server drops
     ['@modelcontextprotocol/ext-apps', '@modelcontextprotocol/sdk', 'zod']
   );
 
-  assert.equal(CLI_COMMANDS.length, 55);
+  assert.equal(CLI_COMMANDS.length, 56);
   assert.equal(CLI_COMMANDS.includes('control init'), true);
 
   // Zero U+00B7 in src/ and new test files

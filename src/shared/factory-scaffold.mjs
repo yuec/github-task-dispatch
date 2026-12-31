@@ -136,7 +136,7 @@ export function renderControlPlaybook(repo, cliCommand) {
      - 若因 \`rework_limit_exceeded\`（触发 \`maxRework\` 默认 \`3\` 轮返工上限熔断）转入 \`stage:blocked\`，严禁未经排查直接移除 \`stage:blocked\`、跳过 Judge 或强制合并；须汇总历次 \`rc:*\` 归因与阻断摘要，向人类提交简洁决策卡片，待人类明确确认根因与修复路径并执行 \`${cliCommand} task release-slot --repo "${repo}" --number <N> --reset-rework\`（再移除 \`stage:blocked\`）后，流转回对应上游 stage（\`stage:spec\` / \`stage:plan\` / \`stage:work\`）；
      - 其余情况可自动解除则清理阻碍并流转回对应 stage，否则向人类提交决策卡片等待指示。
    - \`stage:human-gate\`：处理完人工审批拍板（含方案审批、合并放行或非合并类拍板）后，**必须立即在 GitHub 摘除 \`stage:human-gate\` 并流转至下一阶段（\`stage:plan\` / \`stage:work\` / \`stage:merge-queue\` / \`stage:done\`）**，严禁处理完毕后仍残留 \`stage:human-gate\`；**凡人工已明确批准（或关联 PR 已全合并）的事项，补建追踪单或推进合入时严禁再挂 \`stage:human-gate\`**，直接流转 \`stage:judge\` / \`stage:merge-queue\`；确需在 GitHub 留痕以配合通知抑制时，可使用标准 \`<!-- gtd:approved -->\` / \`<!-- gtd:approved {"by":"reviewer"} -->\` 注释标记（撤销时用 \`{"status":"revoked"}\`），但讨论或引用示例时严禁把字面量放到反引号外误用。
-   - \`stage:merge-queue\`：核验 CI 与 Judge 意见均绿灯后，推进合入并标记 \`stage:done\`；**父跟踪单收口与下游解锁**：合入某父跟踪单的全部子单（核对全部子单编号与依赖末节点均已合入）后，须立即汇总关闭该父跟踪单并标记 \`stage:done\`，确保依赖该父单的下游阶段及时解锁（再按 Rolling-Wave 放行下一波次 \`stage:plan\`）。
+   - \`stage:merge-queue\`：优先使用 \`${cliCommand} merge-queue run --repo "${repo}" --number <N> [--parent <M>] [--dry-run]\` 执行确定性门禁核验、squash 合入、标记 \`stage:done\`、父跟踪单收口、主仓 \`main\` 同步安装与 Slack 线程回执；缺少 \`factory:judge\` 结构化裁决标记的老 PR 会 fail-closed 拒合（须 Judge 按最新 commit 补签或回退人工合并）。模板更新后请提醒维护者执行 \`dispatch.mjs factory sync-playbooks --apply --repo ${repo}\` 同步本地 \`factory/playbooks/control.md\` 与 \`judge.md\`。**父跟踪单收口与下游解锁**：合入某父跟踪单的全部子单（核对全部子单编号与依赖末节点均已合入）后，须立即汇总关闭该父跟踪单并标记 \`stage:done\`，确保依赖该父单的下游阶段及时解锁（再按 Rolling-Wave 放行下一波次 \`stage:plan\`）。
 
 ${renderSpecContractSection('control')}
 
