@@ -482,7 +482,11 @@ export function TasksView({
           <button
             type="button"
             aria-pressed={viewMode === 'stations'}
-            onClick={() => setViewMode('stations')}
+            onClick={() => {
+              setViewMode('stations');
+              setStageSeg('all');
+              setSimpleSeg('all');
+            }}
             className={cn(
               'inline-flex cursor-pointer items-center justify-center whitespace-nowrap rounded-sm border-b-0 px-2 py-1 text-[11px] leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
               viewMode === 'stations'

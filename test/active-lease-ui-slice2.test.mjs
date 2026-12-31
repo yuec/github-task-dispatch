@@ -135,6 +135,7 @@ const makeTaskItem = (overrides = {}) => {
 
 const loadSlice2Bundle = (harness) => harness.loadBundle({
   exports: [
+    `export { resolveRepoAgentStates } from '@/lib/status';`,
     `export { ActivitySheet } from '@/components/ActivitySheet';`,
     `export { ActivityView } from '@/components/ActivityView';`,
     `export { RoleDetailSheet } from '@/components/RoleDetailSheet';`,
@@ -592,13 +593,43 @@ test('RoleStationsView & TasksView: activeTasks with local occupancy and expired
     assert.ok(stationsMounted.textOf().includes('#105'), 'Valid lease task #105 must remain visible');
     stationsMounted.unmount();
 
-    // Integrated TasksView test: 阶段列表 -> 进行中 -> 角色工位 keeps count = 3 and excludes #101
+    // Direct RoleStationsView filter check: active filter strictly excludes expired local #101 and keeps #201/#202/#203
     const viewTasks = [
       makeTaskItem({ number: 101, stage: '', labels: [], title: 'Expired Local 101', active_leases: { default: { status: 'active', expiresAt: past1sIso } } }),
       makeTaskItem({ number: 201, stage: 'stage:work', labels: ['stage:work'], title: 'Staged Work 201' }),
       makeTaskItem({ number: 202, stage: 'stage:work', labels: ['stage:work'], title: 'Staged Work 202' }),
       makeTaskItem({ number: 203, stage: '', labels: [], title: 'Valid Lease 203', active_leases: { default: { status: 'active', expiresAt: futureIso, unit: 'Worker-B' } } }),
     ];
+    const directAgentStates = ui.resolveRepoAgentStates({
+      repo: REPO,
+      subscriptions: [poolSub],
+      tasks: viewTasks,
+      occupancies: [makeOccupancy({ number: 101, member_id: 'm-a', unit: 'Worker-A', expires_at: NOW + 600_000 })],
+    });
+    const directStationsMounted = await harness.mount(
+      (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleStationsView, p)),
+      {
+        repo: REPO,
+        tasks: viewTasks,
+        subscriptions: [poolSub],
+        agentStates: directAgentStates,
+        hasActiveFilter: true,
+        matchesFilter: (c) => Boolean(c.stage) || Boolean(c.hasLeases),
+        onInspectTask: () => {},
+      },
+      { ui }
+    );
+    const directStationsText = directStationsMounted.textOf();
+    assert.equal(directStationsText.includes('Expired Local 101'), false, 'RoleStationsView active filter must exclude expired #101');
+    assert.ok(
+      directStationsText.includes('Staged Work 201') &&
+        directStationsText.includes('Staged Work 202') &&
+        directStationsText.includes('Valid Lease 203'),
+      'RoleStationsView active filter must keep staged tasks and valid lease #203'
+    );
+    directStationsMounted.unmount();
+
+    // Integrated TasksView test: 阶段列表 -> 进行中 3 / 阻塞 0 -> 角色工位 resets filter to 'all' and returns to TeamOffice
     const viewMounted = await harness.mount(
       (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TasksView, p)),
       {
@@ -606,6 +637,7 @@ test('RoleStationsView & TasksView: activeTasks with local occupancy and expired
         tasks: viewTasks,
         subscriptions: [poolSub],
         occupancies: [makeOccupancy({ number: 101, member_id: 'm-a', unit: 'Worker-A', expires_at: NOW + 600_000 })],
+        officeActions: {},
         onInspectTask: () => {},
       },
       { ui }
@@ -624,10 +656,26 @@ test('RoleStationsView & TasksView: activeTasks with local occupancy and expired
     assert.ok(stagesText.includes('Valid Lease 203'), '阶段列表 进行中 must include valid lease #203');
 
     clickTab('角色工位');
-    const stationsText = viewMounted.textOf();
-    assert.ok(stationsText.includes('进行中 3'), 'Switching to 角色工位 must preserve 进行中 3');
-    assert.equal(stationsText.includes('Expired Local 101'), false, '角色工位 进行中 must also exclude #101');
-    assert.ok(stationsText.includes('Staged Work 201') && stationsText.includes('Staged Work 202') && stationsText.includes('Valid Lease 203'));
+    const stationsBtn = viewMounted.findAll((el) => el.tag === 'button' && viewMounted.textOf(el).trim() === '角色工位')[0];
+    assert.equal(stationsBtn?.props?.['aria-pressed'], true, '角色工位 must become active');
+    assert.equal(viewMounted.findAll((el) => el.props?.role === 'tablist').length, 0, 'Row 2 filter tabs must hide in deskMode');
+    assert.ok(
+      viewMounted.findAll((el) => el.props?.['aria-label'] === '成员工位').length > 0,
+      'Clicking 角色工位 from 阶段列表 -> 进行中 3 must return to TeamOffice'
+    );
+
+    // Also verify empty 阻塞 0 filter -> 角色工位 resets back to TeamOffice instead of EmptyState
+    clickTab('阶段列表');
+    clickTab('阻塞 0');
+    assert.ok(viewMounted.textOf().includes('清除筛选'), '阻塞 0 in 阶段列表 must show EmptyState');
+    clickTab('角色工位');
+    assert.equal(viewMounted.findAll((el) => el.props?.role === 'tablist').length, 0, 'Row 2 filter tabs must hide after resetting from 阻塞 0');
+    assert.equal(viewMounted.textOf().includes('清除筛选'), false, 'EmptyState must not remain after returning to 角色工位');
+    assert.ok(
+      viewMounted.findAll((el) => el.props?.['aria-label'] === '成员工位').length > 0,
+      'Clicking 角色工位 from empty 阻塞 0 must return to TeamOffice'
+    );
+    viewMounted.unmount();
   } finally {
     Date.now = realNow;
   }
