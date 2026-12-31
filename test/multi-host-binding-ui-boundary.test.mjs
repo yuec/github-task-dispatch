@@ -1378,4 +1378,21 @@ test('Issue #403 boundary: boundNodeId/boundHostId offline detection, runtime_un
     ui.getRoleReadiness(poolParentOnOverrideAllOff, null, onlineRuntimes, { centerNodeId, controlOnline: true }).state,
     'offline'
   );
+
+  // AC-4 boundary: all-offline homogeneous pool with mixed binding sources (bound vs explicit) preserves label regardless of order
+  const boundOffMember = { memberId: 'm-bound-codex', unit: 'W-B', windowMode: 'bound', windowBound: true, conversationId: 'conv-bound-off', boundNodeId: remoteNodeId, boundHostId: 'codex', model: 'inherit', fallbackModels: [], modelFamily: '', capabilities: [], maxConcurrent: 1, enabled: true };
+  const explicitOffMember = { memberId: 'm-exp-codex', unit: 'W-E', windowMode: 'ephemeral', windowBound: false, nodeId: remoteNodeId, hostId: 'codex', model: 'inherit', fallbackModels: [], modelFamily: '', capabilities: [], maxConcurrent: 1, enabled: true };
+  for (const members of [[boundOffMember, explicitOffMember], [explicitOffMember, boundOffMember]]) {
+    const sameOffMixedSource = mkSub({
+      id: 'sub:pool-same-off-mixed-src',
+      name: 'SameOffMixedSrc',
+      unit: 'SameOffMixedSrc',
+      role: 'worker',
+      routeMode: 'pool',
+      poolMembers: members,
+    });
+    const res = ui.resolveRoleHostDisplay({ sub: sameOffMixedSource, centerNodeId, centerHostId: 'antigravity', hostRuntimes: onlineRuntimes, controlOnline: true });
+    assert.equal(res.offline, true);
+    assert.equal(res.label, 'codex');
+  }
 });

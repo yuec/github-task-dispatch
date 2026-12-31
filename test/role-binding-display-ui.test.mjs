@@ -1797,3 +1797,195 @@ test('Issue #403 AC-2 multi-host Center readiness consistency: default centerHos
   assert.ok(mAnti && mixedDetail.textOf(mAnti).includes('antigravity') && !mixedDetail.textOf(mAnti).includes('CLI 不可用'));
   mixedDetail.unmount();
 });
+
+test('Issue #403 r2 round-3: offline long host/node badge wraps without truncate and mixed-source same-host all-offline pool preserves label in both orders', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-r2-wrap-pool-' });
+  const ui = await harness.loadBundle({
+    entryCode: `
+      export { TooltipProvider } from '@/components/ui/tooltip';
+      export { TeamOffice } from '@/components/TeamOffice';
+      export { TeamSheet } from '@/components/TeamSheet';
+      export { RoleDetailSheet } from '@/components/RoleDetailSheet';
+      export { describeRoleBindingDisplay, resolveRoleHostDisplay } from '@/lib/role-binding-display';
+    `,
+  });
+
+  const nowMs = Date.now();
+  const NODE_DEEPSEEK = 'node:peer-deepseek-403';
+  const NODE_LONG = 'node:b38ecbaa5531a273';
+  const hostRuntimes = [
+    { nodeId: NODE_CENTER, hostId: 'antigravity', online: true, status: 'online', runtimeAvailable: true, lastHeartbeatAt: nowMs - 2_000, ttlMs: 90_000 },
+    { nodeId: NODE_PEER, hostId: 'codex', online: false, status: 'online', runtimeAvailable: true, lastHeartbeatAt: nowMs - 125_000, ttlMs: 90_000 },
+    { nodeId: NODE_DEEPSEEK, hostId: 'deepseek-harness', online: false, status: 'online', runtimeAvailable: true, lastHeartbeatAt: nowMs - 125_000, ttlMs: 90_000 },
+    { nodeId: NODE_LONG, hostId: 'codex', online: false, status: 'online', runtimeAvailable: true, lastHeartbeatAt: nowMs - 125_000, ttlMs: 90_000 },
+  ];
+
+  const baseCtx = {
+    thisWindowConvId: SECRET_CONV_THIS,
+    localNodeId: NODE_CENTER,
+    localHostId: 'antigravity',
+    centerNodeId: NODE_CENTER,
+    centerHostId: 'antigravity',
+    hostRuntimes,
+    controlOnline: true,
+    isThinClient: false,
+    nowMs,
+  };
+
+  // 1. Mixed-source (bound + explicit) same-target all-offline pool preserves label in BOTH aggregation paths & BOTH orders
+  const memberBound = { memberId: 'mb', unit: 'W-Bound', windowMode: 'bound', windowBound: true, conversationId: SECRET_CONV_REMOTE, boundNodeId: NODE_PEER, boundHostId: 'codex', maxConcurrent: 1, enabled: true };
+  const memberExplicit = { memberId: 'me', unit: 'W-Explicit', windowMode: 'ephemeral', windowBound: false, nodeId: NODE_PEER, hostId: 'codex', maxConcurrent: 1, enabled: true };
+  const poolMixedOrder = makeSub({
+    id: 'sub:pool-mixed-order',
+    name: 'MixedOrderPool',
+    unit: 'MixedOrderPool',
+    role: 'worker',
+    routeMode: 'pool',
+    poolMembers: [memberBound, memberExplicit],
+  });
+  const poolReversedOrder = makeSub({
+    id: 'sub:pool-rev-order',
+    name: 'RevOrderPool',
+    unit: 'RevOrderPool',
+    role: 'worker',
+    routeMode: 'pool',
+    poolMembers: [memberExplicit, memberBound],
+  });
+  const poolHetero = makeSub({
+    id: 'sub:pool-hetero',
+    name: 'HeteroPool',
+    unit: 'HeteroPool',
+    role: 'worker',
+    routeMode: 'pool',
+    poolMembers: [
+      memberBound,
+      { memberId: 'mh', unit: 'W-DeepSeek', windowMode: 'ephemeral', windowBound: false, nodeId: NODE_DEEPSEEK, hostId: 'deepseek-harness', maxConcurrent: 1, enabled: true },
+    ],
+  });
+  const poolMixedOnline = makeSub({
+    id: 'sub:pool-mixed-online',
+    name: 'MixedOnlinePool',
+    unit: 'MixedOnlinePool',
+    role: 'worker',
+    routeMode: 'pool',
+    poolMembers: [
+      memberBound,
+      { memberId: 'mo', unit: 'W-Online', windowMode: 'ephemeral', windowBound: false, nodeId: NODE_CENTER, hostId: 'antigravity', maxConcurrent: 1, enabled: true },
+    ],
+  });
+
+  for (const [label, pool] of [['forward', poolMixedOrder], ['reverse', poolReversedOrder]]) {
+    const rDisplay = ui.resolveRoleHostDisplay({ sub: pool, ...baseCtx });
+    assert.equal(rDisplay.offline, true, `${label} resolveRoleHostDisplay must be offline`);
+    assert.equal(rDisplay.label, 'codex', `${label} resolveRoleHostDisplay must keep common codex label across bound+explicit`);
+
+    const dDisplay = ui.describeRoleBindingDisplay({ sub: pool, ...baseCtx });
+    assert.equal(dDisplay.host.offline, true, `${label} describeRoleBindingDisplay must be offline`);
+    assert.equal(dDisplay.host.label, 'codex', `${label} describeRoleBindingDisplay must keep common codex label across bound+explicit`);
+  }
+
+  // Heterogeneous all-offline pool must NOT fabricate a host label; mixed online/offline pool must stay non-offline
+  assert.equal(ui.resolveRoleHostDisplay({ sub: poolHetero, ...baseCtx }).label, '');
+  assert.equal(ui.describeRoleBindingDisplay({ sub: poolHetero, ...baseCtx }).host.label, '');
+  assert.equal(ui.resolveRoleHostDisplay({ sub: poolMixedOnline, ...baseCtx }).offline, false);
+  assert.equal(ui.describeRoleBindingDisplay({ sub: poolMixedOnline, ...baseCtx }).host.offline, false);
+
+  // 2. TeamOffice renders wrapped non-truncated offline badges for deepseek-harness & long node fallback, plus mixed-source pools
+  const judgeDeepseek = makeSub({
+    id: 'sub:judge-ds',
+    name: 'Judge',
+    unit: 'Judge',
+    role: 'judge',
+    windowBound: true,
+    conversationId: SECRET_CONV_REMOTE,
+    boundNodeId: NODE_DEEPSEEK,
+    boundHostId: 'deepseek-harness',
+  });
+  const workerLongNode = makeSub({
+    id: 'sub:worker-long-node',
+    name: 'Sensor',
+    unit: 'Sensor',
+    role: 'sensor',
+    windowBound: true,
+    conversationId: SECRET_CONV_OTHER,
+    boundNodeId: NODE_LONG,
+    boundHostId: '',
+  });
+  const onlineAnti = makeSub({
+    id: 'sub:ctrl-online',
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    windowBound: true,
+    conversationId: SECRET_CONV_THIS,
+    boundNodeId: NODE_CENTER,
+    boundHostId: 'antigravity',
+  });
+
+  const officeSubs = [onlineAnti, judgeDeepseek, workerLongNode, poolMixedOrder, poolReversedOrder, poolHetero];
+  const officeAgents = officeSubs.map((s) => ({ ...makeAgent(s), memberStates: [] }));
+  const officeMounted = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamOffice, p)),
+    {
+      agents: officeAgents,
+      blocked: new Set(),
+      subscriptions: new Map(officeSubs.map((s) => [s.id, s])),
+      channelAccountAvatars: {},
+      hostRuntimes,
+      pendingRebinds: [],
+      thisWindow: { convId: SECRET_CONV_THIS, source: 'host', identifiedAt: 1 },
+      localNodeId: NODE_CENTER,
+      localHostId: 'antigravity',
+      centerNodeId: NODE_CENTER,
+      centerHostId: 'antigravity',
+      controlOnline: true,
+      isThinClient: false,
+      conversationTitles: {},
+      onInspect: () => {},
+      onQueue: () => {},
+      onOpenRoleDetail: () => {},
+      onOpenBindDialog: () => {},
+    }
+  );
+  t.after(() => officeMounted.unmount());
+
+  const deskById = (id) => officeMounted.findAll((el) => el.tag === 'button' && el.props?.['data-desk'] === id)[0];
+
+  for (const [deskId, expectedLabel] of [
+    ['sub:judge-ds', 'deepseek-harness'],
+    ['sub:worker-long-node', NODE_LONG],
+    ['sub:pool-mixed-order', 'codex'],
+    ['sub:pool-rev-order', 'codex'],
+  ]) {
+    const desk = deskById(deskId);
+    assert.ok(desk, `Expected desk ${deskId}`);
+    assert.equal(desk.props['data-host-offline'], 'true');
+    const plate = officeMounted.findAll((el) => String(el.props?.className || '').includes('gtd-office-nameplate'), desk)[0];
+    assert.ok(plate && String(plate.props.className).includes('w-fit') && !String(plate.props.className).includes('w-[100px]'), `${deskId} nameplate must allow dynamic fit width`);
+    const slot = officeMounted.findAll((el) => String(el.props?.className || '').includes('gtd-office-host-slot'), desk)[0];
+    assert.ok(slot && String(slot.props.className).includes('min-h-4') && !/(?:^|\s)h-4(?:\s|$)/.test(String(slot.props.className)), `${deskId} host slot must use min-h-4 for wrapped height`);
+    const badge = officeMounted.findAll((el) => el.props?.['data-target-offline'] === 'true', desk)[0];
+    assert.ok(badge, `${deskId} must render offline badge`);
+    assert.equal(officeMounted.textOf(badge), expectedLabel);
+    assert.equal(String(badge.props.className).includes('overflow-hidden'), false, `${deskId} wrapped offline badge must NOT hide overflow`);
+    assert.ok(String(badge.props.className).includes('whitespace-normal'), `${deskId} offline badge must wrap`);
+    const labelSpan = badge.children.find((c) => c?.tag === 'span');
+    assert.ok(labelSpan && String(labelSpan.props.className).includes('[overflow-wrap:anywhere]') && !String(labelSpan.props.className).includes('truncate'), `${deskId} offline badge span must wrap instead of truncate`);
+  }
+
+  // Heterogeneous offline pool must stay 目标离线 without fabricating a host name
+  const heteroDesk = deskById('sub:pool-hetero');
+  const heteroBadge = officeMounted.findAll((el) => el.props?.['data-target-offline'] === 'true', heteroDesk)[0];
+  assert.equal(officeMounted.textOf(heteroBadge), '目标离线');
+
+  // Online desk badge keeps truncate class for long-online compatibility
+  const ctrlDesk = deskById('sub:ctrl-online');
+  const ctrlBadge = officeMounted.findAll((el) => el.props?.['data-target-host'] === 'antigravity', ctrlDesk)[0];
+  const ctrlSpan = ctrlBadge.children.find((c) => c?.tag === 'span');
+  assert.ok(String(ctrlSpan?.props?.className || '').includes('truncate'));
+  officeMounted.unmount();
+
+  // Line-count ratchet verification
+  assert.ok(countFileLines(path.join(PROJECT_ROOT, 'src/ui/lib/binding-status.ts')) <= 800);
+  assert.ok(countFileLines(path.join(PROJECT_ROOT, 'src/ui/components/TeamOffice.tsx')) <= 800);
+});

@@ -209,18 +209,24 @@ function resolveRoleHostInternal({
         lastHeartbeatAt: latestHb,
       };
       const first = memberResults[0].display;
-      const agrees =
+      const sameLabel =
         Boolean(first.label) &&
-        memberResults.every(
-          (r) =>
-            r.display.label === first.label &&
-            r.display.source === first.source &&
-            r.display.offline === first.offline &&
-            Boolean(r.availability.runtimeUnavailable) === Boolean(memberResults[0].availability.runtimeUnavailable)
-        );
-      if (agrees) {
+        memberResults.every((r) => r.display.label === first.label);
+      const sameSource = memberResults.every((r) => r.display.source === first.source);
+      const sameAvailability = memberResults.every(
+        (r) =>
+          r.display.offline === first.offline &&
+          Boolean(r.availability.runtimeUnavailable) === Boolean(memberResults[0].availability.runtimeUnavailable)
+      );
+      if (sameLabel && sameAvailability && (sameSource || allOffline || allRuntimeUnavailable)) {
         return {
-          display: { label: first.label, source: first.source, offline: poolAvail.offline, rawNodeId, rawHostId },
+          display: {
+            label: first.label,
+            source: sameSource ? first.source : 'none',
+            offline: poolAvail.offline,
+            rawNodeId,
+            rawHostId,
+          },
           availability: poolAvail,
         };
       }
@@ -441,7 +447,7 @@ function describeHost({ source, label, offline, runtimeUnavailable }: RoleBindin
   const text = source === 'bound' ? '绑定端侧 ' + label
     : source === 'explicit' ? '指定端侧 ' + label
     : source === 'center-default' ? '默认 Center（' + label + '），未指定固定端侧'
-    : '未指定端侧';
+    : label ? '目标端侧 ' + label : '未指定端侧';
   if (offline) return text + (label ? ' | 目标离线: ' + label : ' | 目标离线');
   if (runtimeUnavailable) return text + (label ? ' | CLI 不可用: ' + label : ' | CLI 不可用');
   return text;
@@ -454,25 +460,33 @@ export function describeRoleBindingDisplay(input: BindingDisplayInput): RoleBind
   const displays = members.map(member => describeWindow({ ...input, member }));
   const windows = [...new Set(displays.flatMap(d => d.windows))];
   const hosts = displays.map(d => d.host);
-  // The same host name can come from pins and defaults. Only show a common
-  // capsule when the enabled members agree on both source and availability.
+  // Keep common host label when all enabled members are offline (or runtime-unavailable)
+  // on the same target even if one member came from window binding and another from explicit config.
   const first = hosts[0];
-  const disagrees = first && hosts.some(h =>
-    h.label !== first.label ||
-    h.source !== first.source ||
-    h.offline !== first.offline ||
-    Boolean(h.runtimeUnavailable) !== Boolean(first.runtimeUnavailable)
+  const allOffline = hosts.length > 0 && hosts.every((h) => h.offline);
+  const hasAnyOnline = hosts.some((h) => !h.offline && !h.runtimeUnavailable);
+  const allUnavailable = !allOffline && hosts.length > 0 && !hasAnyOnline;
+  const latestHb = allOffline
+    ? Math.max(0, ...hosts.map((h) => Number(h.lastHeartbeatAt || 0) || 0))
+    : allUnavailable
+      ? Math.max(0, ...hosts.filter((h) => !h.offline).map((h) => Number(h.lastHeartbeatAt || 0) || 0))
+      : 0;
+  const sameLabel = Boolean(first?.label) && hosts.every((h) => h.label === first.label);
+  const sameSource = Boolean(first) && hosts.every((h) => h.source === first.source);
+  const sameAvailability = Boolean(first) && hosts.every(
+    (h) =>
+      h.offline === first.offline &&
+      Boolean(h.runtimeUnavailable) === Boolean(first.runtimeUnavailable)
   );
+  const agrees = Boolean(first) && sameLabel && sameAvailability && (sameSource || allOffline || allUnavailable);
   let host: RoleBindingHostDisplay;
-  if (disagrees) {
-    const allOffline = hosts.length > 0 && hosts.every((h) => h.offline);
-    const hasAnyOnline = hosts.some((h) => !h.offline && !h.runtimeUnavailable);
-    const allUnavailable = !allOffline && hosts.length > 0 && !hasAnyOnline;
-    const latestHb = allOffline
-      ? Math.max(0, ...hosts.map((h) => Number(h.lastHeartbeatAt || 0) || 0))
-      : allUnavailable
-        ? Math.max(0, ...hosts.filter((h) => !h.offline).map((h) => Number(h.lastHeartbeatAt || 0) || 0))
-        : 0;
+  if (agrees && first) {
+    host = {
+      ...first,
+      source: sameSource ? first.source : 'none',
+      lastHeartbeatAt: allOffline || allUnavailable ? latestHb : first.lastHeartbeatAt,
+    };
+  } else if (first) {
     host = {
       label: '',
       source: 'none',
@@ -481,8 +495,6 @@ export function describeRoleBindingDisplay(input: BindingDisplayInput): RoleBind
       runtimeUnavailable: allUnavailable,
       lastHeartbeatAt: latestHb,
     };
-  } else if (first) {
-    host = first;
   } else {
     const resolved = resolveRoleHostInternal(input);
     host = {

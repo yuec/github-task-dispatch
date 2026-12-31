@@ -477,7 +477,13 @@ function MemberDesk({
   const mediumStatus = !isHostOffline && runtime.length === 3 && status !== 'unbound';
   const prefixClass = longStatus ? '@max-[118px]/plate:hidden'
     : mediumStatus ? '@max-[96px]/plate:hidden' : '@max-[84px]/plate:hidden';
-  const plateWidth = taskCount ? 'w-[172px]' : longStatus ? 'w-[132px]' : mediumStatus ? 'w-[110px]' : 'w-[100px]';
+  const plateWidth = taskCount
+    ? 'w-fit min-w-[min(172px,100%)] max-w-full'
+    : longStatus
+      ? 'w-fit min-w-[min(132px,100%)] max-w-full'
+      : mediumStatus
+        ? 'w-fit min-w-[min(110px,100%)] max-w-full'
+        : 'w-fit min-w-[min(100px,100%)] max-w-full';
   const pendingLabel = formatPendingRebindLabel(
     findPendingRebind(office.pendingRebinds, agent.subscriptionId, member?.memberId || '')
   );
@@ -512,7 +518,7 @@ function MemberDesk({
               data-host-availability={hostAvailability}
               aria-label={detail}
               aria-haspopup={action.open ? 'dialog' : undefined}
-              className="gtd-office-desk"
+              className="gtd-office-desk @container/plate"
               disabled={!action.open}
               onClick={action.open}
             >
@@ -529,7 +535,7 @@ function MemberDesk({
                   </span>
                 )}
               </span>
-              <span className={cn('gtd-office-nameplate @container/plate', plateWidth)}>
+              <span className={cn('gtd-office-nameplate', plateWidth)}>
                 <span className="block max-w-full truncate font-semibold">{name}</span>
                 <span className="gtd-office-state" data-window-binding={status === 'unbound' ? kind : undefined}>
                   {kind && status !== 'unbound' && <RoleWindowTag kind={kind} deskLabelClass={prefixClass} />}
@@ -539,8 +545,15 @@ function MemberDesk({
                 </span>
                 {reserveHostSlot && (
                   display && (display.host.label || isHostOffline || isRuntimeUnavailable) ? (
-                    <span className="gtd-office-host-slot mt-0.5 flex h-4 max-w-full min-w-0 items-center justify-center">
-                      <RoleHostBadge host={display.host} className="h-4 px-1 py-0 text-[9px] @max-[84px]/plate:px-0.5 @max-[84px]/plate:text-[8px]">
+                    <span className="gtd-office-host-slot mt-0.5 flex min-h-4 max-w-full min-w-0 items-center justify-center">
+                      <RoleHostBadge
+                        host={display.host}
+                        wrap={isHostOffline}
+                        className={cn(
+                          'px-1 text-[9px] @max-[84px]/plate:px-0.5 @max-[84px]/plate:text-[8px]',
+                          isHostOffline ? 'min-h-4 py-0.5' : 'h-4 py-0'
+                        )}
+                      >
                         {display.host.offline ? (display.host.label || '目标离线') : display.host.runtimeUnavailable ? 'CLI 不可用' : display.host.label}
                       </RoleHostBadge>
                     </span>

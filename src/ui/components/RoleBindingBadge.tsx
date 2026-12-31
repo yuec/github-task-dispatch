@@ -36,9 +36,10 @@ export function RoleWindowTag({ kind, deskLabelClass }: {
   );
 }
 
-export function RoleHostBadge({ host, className, children }: {
+export function RoleHostBadge({ host, className, wrap = false, children }: {
   host: RoleBindingDisplay['host'];
   className?: string;
+  wrap?: boolean;
   children: string;
 }) {
   const { label, source, offline, runtimeUnavailable, availability } = host;
@@ -62,7 +63,8 @@ export function RoleHostBadge({ host, className, children }: {
       data-target-offline={offline ? 'true' : undefined}
       data-host-availability={resolvedAvailability}
       className={cn(
-        'max-w-full min-w-0 gap-0.5 overflow-hidden font-mono',
+        'max-w-full min-w-0 gap-0.5 font-mono',
+        wrap ? 'h-auto min-h-4 whitespace-normal text-center leading-[1.15]' : 'overflow-hidden',
         className,
         !isWarning && (source === 'center-default'
           ? 'border-dashed border-muted-foreground/60 text-muted-foreground'
@@ -70,7 +72,7 @@ export function RoleHostBadge({ host, className, children }: {
       )}
     >
       {Icon && <Icon aria-hidden="true" className="size-2.5 shrink-0" />}
-      <span className="min-w-0 truncate">{children}</span>
+      <span className={cn('min-w-0', wrap ? '[overflow-wrap:anywhere]' : 'truncate')}>{children}</span>
     </Badge>
   );
 }
