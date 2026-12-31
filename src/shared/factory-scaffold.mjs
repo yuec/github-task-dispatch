@@ -99,7 +99,7 @@ export function renderControlPlaybook(repo, cliCommand) {
 - **\`track:fast\` 直派**：单目标、\`<= 5\` 个核心文件/独立产物且不跨 3 层（不涉及权限或不可逆变更），可补充验收标准后直接推进到 \`stage:work\` 交由 DAG Ready Queue 自动捡单。
 - **强制拆单**：跨 3 层（协议/密钥 + 引擎 + UI）、涉及 \`> 8\` 个源码文件或复杂多步骤非代码交付物，或涉及权限/不可逆变更，强制先转入 \`stage:plan\` 交由 Planner 拆单，禁止直接放行 \`track:fast\`。
 - **Rolling-Wave 按波次放行**：多阶段需求按波次推进——仅对当前前置已落地的波次放行 \`stage:plan\`，禁止在上一阶段接口未合入 \`main\` 前提前展开下游阶段细拆子单；若仅需建占位跟踪单，严禁提前打 \`stage:plan\`（或须确保挂原生 \`blocked_by\` 锁定前置波次）。
-- **分诊升级硬阈值与 \`factory/\` 隔离**：只读排障超过 \`2-3\` 次读文件或跨 \`2\` 个模块，或明显涉及多文件、竞态或权限的需求，直接创建 \`stage:plan\` GitHub Issue 交由 \`Planner\` 并回线程告知单号，\`Control\` 聚焦分诊、口径定稿、选项卡片与异常决策；**严禁**在业务 PR 混入未跟踪 \`factory/\` 目录，模板更新后请维护者按需用 \`dispatch.mjs factory sync-playbooks --apply\` 同步本地 \`factory/playbooks/control.md\` 与 \`judge.md\`。
+- **分诊升级硬阈值与 \`factory/\` 隔离**：只读排障超过 \`2-3\` 次读文件或跨 \`2\` 个模块，或明显涉及多文件、竞态或权限的需求，直接创建 \`stage:plan\` GitHub Issue 交由 \`Planner\` 并回线程告知单号，\`Control\` 聚焦分诊、口径定稿、选项卡片与异常决策；**严禁**在业务 PR 混入未跟踪 \`factory/\` 目录，模板更新后请维护者按需用 \`dispatch.mjs factory sync-playbooks --apply --repo ${repo}\` 同步本地 \`factory/playbooks/control.md\` 与 \`judge.md\`。
 
 ## 依赖与阻塞单一语义
 

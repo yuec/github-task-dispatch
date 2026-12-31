@@ -9,7 +9,8 @@ import {
   hasMergedLinkedPrState,
 } from '../src/shared/channels/engine/human-gate-suppression.mjs';
 import { pushControlEscalationsForRepo, setChannelSecret } from '../src/shared/channels/index.mjs';
-import { createDefaultConfig, upsertChannelAccount } from '../src/shared/config.mjs';
+import { runCli } from '../src/cli/run-cli.mjs';
+import { createDefaultConfig, saveConfig, upsertChannelAccount } from '../src/shared/config.mjs';
 import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import {
   buildFactoryScaffoldFiles,
@@ -581,29 +582,90 @@ test('AC-4: Control and Judge playbook templates forbid re-attaching stage:human
   }
 });
 
-test('Slice 1: Control triage hard threshold and Judge factory:judge verdict marker contract', () => {
+test('Slice 1: Control triage hard threshold and Judge factory:judge verdict marker contract', async () => {
   const controlMd = renderControlPlaybook('acme/slice1-demo', 'node /opt/gtd/bin/dispatch.mjs');
+  const otherControlMd = renderControlPlaybook('octo/other-demo', 'node /opt/gtd/bin/dispatch.mjs');
   const judgeMd = renderJudgePlaybook('acme/slice1-demo');
   const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
   const rulesContent = fs.readFileSync(path.join(rootDir, 'rules', 'AGENTS.md'), 'utf8');
   const channelSkill = fs.readFileSync(path.join(rootDir, 'skills', 'dispatch-channel', 'SKILL.md'), 'utf8');
   const scaffoldSrc = fs.readFileSync(path.join(rootDir, 'src', 'shared', 'factory-scaffold.mjs'), 'utf8');
 
-  // Positive assertions: Control triage hard threshold + factory/ isolation
+  // Positive assertions: Control triage hard threshold + factory/ isolation + scoped --repo in sync command
   assert.match(
     controlMd,
     /2-3`?\s*次读文件.*2`?\s*个模块.*多文件、竞态或权限.*stage:plan.*Planner/s
   );
   assert.match(
     controlMd,
-    /严禁.*业务 PR 混入未跟踪 `factory\/`.*dispatch\.mjs factory sync-playbooks --apply.*control\.md.*judge\.md/s
+    /严禁.*业务 PR 混入未跟踪 `factory\/`.*dispatch\.mjs factory sync-playbooks --apply --repo acme\/slice1-demo.*control\.md.*judge\.md/s
+  );
+  assert.match(
+    otherControlMd,
+    /dispatch\.mjs factory sync-playbooks --apply --repo octo\/other-demo/
   );
   assert.match(
     rulesContent,
-    /2-3`?\s*file reads.*> 2`?\s*modules.*multi-file.*race conditions.*permissions.*stage:plan.*Planner/s
+    /2-3`?\s*file reads.*2 or more modules.*multi-file.*race conditions.*permissions.*stage:plan.*Planner/s
   );
   assert.match(rulesContent, /Never modify or commit untracked `factory\/`/);
-  assert.match(channelSkill, /2-3`?\s*file reads.*> 2`?\s*modules.*stage:plan.*Planner/s);
+  assert.match(channelSkill, /2-3`?\s*file reads.*2 or more modules.*stage:plan.*Planner/s);
+
+  // Boundary assertions: reject strict > 2 modules so reading 1 file in each of 2 modules triggers escalation
+  assert.doesNotMatch(
+    rulesContent,
+    />\s*2`?\s*modules/,
+    'rules/AGENTS.md must escalate at 2 or more modules, not strictly > 2 modules'
+  );
+  assert.doesNotMatch(
+    channelSkill,
+    />\s*2`?\s*modules/,
+    'skills/dispatch-channel/SKILL.md must escalate at 2 or more modules, not strictly > 2 modules'
+  );
+  const twoModuleReadCase = { fileReads: 2, modules: 2 };
+  assert.equal(twoModuleReadCase.modules >= 2, true, '2 reads across 2 modules must satisfy 2 or more modules');
+  assert.equal(twoModuleReadCase.modules > 2, false, 'strict > 2 would miss 2-module read-only troubleshooting');
+
+  // Verify the rendered sync command executes in dry-run preview without touching disk
+  const syncCmdMatch = controlMd.match(/`dispatch\.mjs (factory sync-playbooks [^`]+)`/);
+  assert.ok(syncCmdMatch, 'Control playbook must render runnable factory sync-playbooks command');
+  const syncArgs = syncCmdMatch[1].split(/\s+/).filter(Boolean);
+  assert.deepEqual(syncArgs, ['factory', 'sync-playbooks', '--apply', '--repo', 'acme/slice1-demo']);
+
+  const env = makeTempEnv('gtd-slice1-sync-');
+  const workDir = path.join(env.dir, 'repo');
+  const dataDir = path.join(env.dir, 'data');
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  const cfgPath = path.join(dataDir, 'config.json');
+  const cfg = createDefaultConfig();
+  cfg.repos = [
+    {
+      repo: 'acme/slice1-demo',
+      localPath: workDir,
+      enabled: true,
+    },
+  ];
+  saveConfig(cfg, cfgPath);
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dataDir;
+  try {
+    const previewRes = await runCli([...syncArgs, '--dry-run'], { cwd: workDir, configPath: cfgPath });
+    assert.equal(previewRes.data.ok, true);
+    assert.equal(previewRes.data.repo, 'acme/slice1-demo');
+    assert.equal(previewRes.data.dryRun, true);
+    assert.equal(previewRes.data.applied, false);
+    const relPaths = previewRes.data.files.map((f) => f.relPath);
+    assert.equal(relPaths.includes('factory/playbooks/control.md'), true);
+    assert.equal(relPaths.includes('factory/playbooks/judge.md'), true);
+    assert.equal(fs.existsSync(path.join(workDir, 'factory', 'playbooks', 'control.md')), false);
+    assert.equal(fs.existsSync(path.join(workDir, 'factory', 'playbooks', 'judge.md')), false);
+  } finally {
+    closeSharedDb();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    env.cleanup();
+  }
 
   // Positive assertions: Judge factory:judge verdict marker contract & backtick rule
   assert.match(
