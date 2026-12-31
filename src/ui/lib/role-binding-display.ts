@@ -1,12 +1,356 @@
-import type { AgentRuntimeStatus } from '@/types';
+import type {
+  AgentRuntimeStatus,
+  HostRuntimeItem,
+  PoolMemberConfig,
+  SubscriptionConfig,
+} from '@/types';
 import {
   isBoundToLocalWindow,
   isMemberWindowBound,
   isRoleWindowBound,
-  resolveRoleHostDisplay,
-  type ResolveRoleHostDisplayInput,
-  type RoleHostDisplayResult,
+  type TargetHostCheckContext,
 } from '@/lib/binding-status';
+import { formatElapsedDuration } from '@/lib/utils';
+
+export type HostAvailabilityState = 'online' | 'runtime_unavailable' | 'offline';
+
+export interface HostAvailabilityResult {
+  state: HostAvailabilityState;
+  offline: boolean;
+  runtimeUnavailable: boolean;
+  lastHeartbeatAt: number;
+}
+
+export type RoleHostDisplaySource = 'explicit' | 'bound' | 'center-default' | 'none';
+
+export interface RoleHostDisplayMemberLike {
+  memberId?: string;
+  unit?: string;
+  windowMode?: 'ephemeral' | 'bound';
+  conversationId?: string;
+  windowBound?: boolean;
+  boundNodeId?: string;
+  boundHostId?: string;
+  nodeId?: string;
+  hostId?: string;
+  enabled?: boolean;
+}
+
+export interface ResolveRoleHostDisplayInput {
+  sub: SubscriptionConfig;
+  member?: RoleHostDisplayMemberLike | null;
+  centerNodeId?: string;
+  centerHostId?: string;
+  hostRuntimes?: HostRuntimeItem[];
+  controlOnline?: boolean;
+}
+
+export interface RoleHostDisplayResult {
+  label: string;
+  source: RoleHostDisplaySource;
+  offline: boolean;
+  rawNodeId: string;
+  rawHostId: string;
+}
+
+const ONLINE_AVAILABILITY: HostAvailabilityResult = {
+  state: 'online',
+  offline: false,
+  runtimeUnavailable: false,
+  lastHeartbeatAt: 0,
+};
+
+/**
+ * Evaluate host plugin availability (`online` / `runtime_unavailable` / `offline`)
+ * from `hostRuntimes` while preserving the online Center exemption.
+ */
+export function resolveHostAvailability(
+  target: { nodeId?: string; hostId?: string },
+  hostRuntimes?: HostRuntimeItem[],
+  ctx: TargetHostCheckContext = {}
+): HostAvailabilityResult {
+  const cleanNode = String(target?.nodeId || '').trim();
+  const cleanHost = String(target?.hostId || '').trim();
+  const centerNodeId = String(ctx?.centerNodeId || '').trim();
+  if ((!cleanNode && !cleanHost) || !Array.isArray(hostRuntimes)) {
+    return ONLINE_AVAILABILITY;
+  }
+  const isOnlineCenter = ctx?.controlOnline !== false && Boolean(cleanNode) && cleanNode === centerNodeId;
+  const matched = hostRuntimes.filter(
+    (r) => (!cleanNode || r.nodeId === cleanNode) && (!cleanHost || r.hostId === cleanHost)
+  );
+  if (matched.length > 0) {
+    const onlineMatches = matched.filter((r) =>
+      r.online !== undefined ? Boolean(r.online) : r.status === 'online'
+    );
+    if (onlineMatches.length > 0) {
+      const hasAvailable = onlineMatches.some((r) => r.runtimeAvailable !== false);
+      const latestHb = Math.max(0, ...onlineMatches.map((r) => Number(r.lastHeartbeatAt || 0) || 0));
+      return hasAvailable
+        ? { state: 'online', offline: false, runtimeUnavailable: false, lastHeartbeatAt: latestHb }
+        : { state: 'runtime_unavailable', offline: false, runtimeUnavailable: true, lastHeartbeatAt: latestHb };
+    }
+    if (isOnlineCenter) {
+      return ONLINE_AVAILABILITY;
+    }
+    const latestHb = Math.max(0, ...matched.map((r) => Number(r.lastHeartbeatAt || 0) || 0));
+    return { state: 'offline', offline: true, runtimeUnavailable: false, lastHeartbeatAt: latestHb };
+  }
+  if (isOnlineCenter) {
+    return ONLINE_AVAILABILITY;
+  }
+  const offline = Boolean(cleanNode) || (Boolean(cleanHost) && hostRuntimes.length > 0);
+  return {
+    state: offline ? 'offline' : 'online',
+    offline,
+    runtimeUnavailable: false,
+    lastHeartbeatAt: 0,
+  };
+}
+
+function resolveBoundHostLabel(
+  boundHostId: string | undefined,
+  boundNodeId: string | undefined,
+  cleanCenterNodeId: string,
+  cleanCenterHostId: string,
+  offline: boolean,
+  rawNodeId: string,
+  rawHostId: string
+): RoleHostDisplayResult {
+  const boundHost = String(boundHostId || '').trim();
+  if (boundHost) {
+    return { label: boundHost, source: 'bound', offline, rawNodeId, rawHostId };
+  }
+  const boundNode = String(boundNodeId || '').trim();
+  if ((!boundNode || (cleanCenterNodeId && boundNode === cleanCenterNodeId)) && cleanCenterHostId) {
+    return { label: cleanCenterHostId, source: 'center-default', offline, rawNodeId, rawHostId };
+  }
+  if (boundNode) {
+    return { label: boundNode, source: 'bound', offline, rawNodeId, rawHostId };
+  }
+  return { label: '', source: 'none', offline, rawNodeId, rawHostId };
+}
+
+function resolveRoleHostInternal({
+  sub,
+  member,
+  centerNodeId = '',
+  centerHostId = '',
+  hostRuntimes,
+  controlOnline,
+}: ResolveRoleHostDisplayInput): { display: RoleHostDisplayResult; availability: HostAvailabilityResult } {
+  const cleanCenterNodeId = String(centerNodeId || '').trim();
+  const cleanCenterHostId = String(centerHostId || '').trim();
+  const subNodeId = String(sub.nodeId || '').trim();
+  const memberNodeId = String(member?.nodeId || '').trim();
+  const rawNodeId = memberNodeId || subNodeId;
+  const rawHostId =
+    memberNodeId && memberNodeId !== subNodeId
+      ? String(member?.hostId || '').trim()
+      : String(member?.hostId || sub.hostId || '').trim();
+
+  const ctx: TargetHostCheckContext = { centerNodeId: cleanCenterNodeId, controlOnline };
+  const explicitAvailability = resolveHostAvailability({ nodeId: rawNodeId, hostId: rawHostId }, hostRuntimes, ctx);
+
+  // 1. Explicit target configuration takes precedence over inferred/bound defaults.
+  if (rawHostId) {
+    return {
+      display: { label: rawHostId, source: 'explicit', offline: explicitAvailability.offline, rawNodeId, rawHostId },
+      availability: explicitAvailability,
+    };
+  }
+  if (rawNodeId) {
+    if (cleanCenterNodeId && rawNodeId === cleanCenterNodeId && cleanCenterHostId) {
+      const centerAvail = resolveHostAvailability(
+        { nodeId: rawNodeId, hostId: cleanCenterHostId },
+        hostRuntimes,
+        ctx
+      );
+      const effectiveAvail = centerAvail.runtimeUnavailable ? centerAvail : explicitAvailability;
+      return {
+        display: {
+          label: cleanCenterHostId,
+          source: 'center-default',
+          offline: effectiveAvail.offline,
+          rawNodeId,
+          rawHostId,
+        },
+        availability: effectiveAvail,
+      };
+    }
+    return {
+      display: { label: rawNodeId, source: 'explicit', offline: explicitAvailability.offline, rawNodeId, rawHostId },
+      availability: explicitAvailability,
+    };
+  }
+
+  // 2. Implicit targets resolved by member or subscription mode.
+  if (member) {
+    if (
+      member.windowMode !== 'ephemeral' &&
+      isMemberWindowBound({ conversationId: member.conversationId || '', windowBound: member.windowBound })
+    ) {
+      const boundNode = String(member.boundNodeId || (!member.boundHostId ? sub.boundNodeId : '') || '').trim();
+      const boundHost = String(member.boundHostId || '').trim();
+      const boundAvail = resolveHostAvailability({ nodeId: boundNode, hostId: boundHost }, hostRuntimes, ctx);
+      return {
+        display: resolveBoundHostLabel(
+          member.boundHostId,
+          member.boundNodeId || sub.boundNodeId,
+          cleanCenterNodeId,
+          cleanCenterHostId,
+          boundAvail.offline,
+          rawNodeId,
+          rawHostId
+        ),
+        availability: boundAvail,
+      };
+    }
+    if (member.windowMode === 'ephemeral') {
+      const centerAvail = resolveCenterDefaultRuntimeAvailability(
+        cleanCenterNodeId,
+        cleanCenterHostId,
+        hostRuntimes,
+        controlOnline
+      );
+      return {
+        display: {
+          label: cleanCenterHostId,
+          source: cleanCenterHostId ? 'center-default' : 'none',
+          offline: false,
+          rawNodeId,
+          rawHostId,
+        },
+        availability: centerAvail,
+      };
+    }
+    return {
+      display: { label: '', source: 'none', offline: false, rawNodeId, rawHostId },
+      availability: ONLINE_AVAILABILITY,
+    };
+  }
+
+  if (sub.routeMode === 'pool') {
+    const enabledMembers = (sub.poolMembers || []).filter((m) => m.enabled !== false);
+    const resolvedLabels = new Set<string>();
+    const resolvedSources = new Set<RoleHostDisplaySource>();
+    const memberAvailabilities: HostAvailabilityResult[] = [];
+    for (const m of enabledMembers) {
+      const mRes = resolveRoleHostInternal({
+        sub,
+        member: m,
+        centerNodeId: cleanCenterNodeId,
+        centerHostId: cleanCenterHostId,
+        hostRuntimes,
+        controlOnline,
+      });
+      memberAvailabilities.push(mRes.availability);
+      if (mRes.display.label) {
+        resolvedLabels.add(mRes.display.label);
+        resolvedSources.add(mRes.display.source);
+      }
+    }
+    const allOffline = memberAvailabilities.length > 0 && memberAvailabilities.every((a) => a.offline);
+    const allRuntimeUnavailable =
+      !allOffline && memberAvailabilities.length > 0 && memberAvailabilities.every((a) => a.runtimeUnavailable);
+    const latestHb = allOffline
+      ? Math.max(0, ...memberAvailabilities.map((a) => a.lastHeartbeatAt))
+      : 0;
+    const poolAvail: HostAvailabilityResult = {
+      state: allOffline ? 'offline' : allRuntimeUnavailable ? 'runtime_unavailable' : 'online',
+      offline: allOffline,
+      runtimeUnavailable: allRuntimeUnavailable,
+      lastHeartbeatAt: latestHb,
+    };
+    if (resolvedLabels.size === 1) {
+      const [onlyLabel] = Array.from(resolvedLabels);
+      const source = resolvedSources.size === 1 ? Array.from(resolvedSources)[0] : 'center-default';
+      return {
+        display: { label: onlyLabel, source, offline: poolAvail.offline, rawNodeId, rawHostId },
+        availability: poolAvail,
+      };
+    }
+    return {
+      display: { label: '', source: 'none', offline: poolAvail.offline, rawNodeId, rawHostId },
+      availability: poolAvail,
+    };
+  }
+
+  if (sub.routeMode !== 'ephemeral' && isRoleWindowBound(sub)) {
+    const boundNode = String(sub.boundNodeId || '').trim();
+    const boundHost = String(sub.boundHostId || '').trim();
+    const boundAvail = resolveHostAvailability({ nodeId: boundNode, hostId: boundHost }, hostRuntimes, ctx);
+    return {
+      display: resolveBoundHostLabel(
+        sub.boundHostId,
+        sub.boundNodeId,
+        cleanCenterNodeId,
+        cleanCenterHostId,
+        boundAvail.offline,
+        rawNodeId,
+        rawHostId
+      ),
+      availability: boundAvail,
+    };
+  }
+
+  if (sub.routeMode === 'ephemeral' || sub.routeMode === 'notify-only') {
+    const centerAvail = resolveCenterDefaultRuntimeAvailability(
+      cleanCenterNodeId,
+      cleanCenterHostId,
+      hostRuntimes,
+      controlOnline
+    );
+    return {
+      display: {
+        label: cleanCenterHostId,
+        source: cleanCenterHostId ? 'center-default' : 'none',
+        offline: false,
+        rawNodeId,
+        rawHostId,
+      },
+      availability: centerAvail,
+    };
+  }
+
+  return {
+    display: { label: '', source: 'none', offline: false, rawNodeId, rawHostId },
+    availability: ONLINE_AVAILABILITY,
+  };
+}
+
+function resolveCenterDefaultRuntimeAvailability(
+  cleanCenterNodeId: string,
+  cleanCenterHostId: string,
+  hostRuntimes: HostRuntimeItem[] | undefined,
+  controlOnline: boolean | undefined
+): HostAvailabilityResult {
+  // Never flag implicit center-default targets offline on control_offline; only surface runtime_unavailable when online.
+  if (controlOnline === false || !cleanCenterNodeId || !Array.isArray(hostRuntimes)) {
+    return ONLINE_AVAILABILITY;
+  }
+  const avail = resolveHostAvailability(
+    { nodeId: cleanCenterNodeId, hostId: cleanCenterHostId },
+    hostRuntimes,
+    { centerNodeId: cleanCenterNodeId, controlOnline }
+  );
+  return avail.runtimeUnavailable ? avail : ONLINE_AVAILABILITY;
+}
+
+/**
+ * Resolve the authoritative execution/binding host badge label and offline state for a role or pool member
+ * across TeamOffice, TeamSheet, and RoleDetailSheet without ever passing synthetic targets to `isTargetHostOffline`.
+ */
+export function resolveRoleHostDisplay(input: ResolveRoleHostDisplayInput): RoleHostDisplayResult {
+  return resolveRoleHostInternal(input).display;
+}
+
+/**
+ * Resolve 3-state host plugin availability (`online` / `runtime_unavailable` / `offline`) and last heartbeat time.
+ */
+export function resolveRoleHostAvailability(input: ResolveRoleHostDisplayInput): HostAvailabilityResult {
+  return resolveRoleHostInternal(input).availability;
+}
 
 const windowDescriptions = {
   this: '已绑本窗',
@@ -26,18 +370,42 @@ interface BindingDisplayInput extends ResolveRoleHostDisplayInput {
   status?: AgentRuntimeStatus;
 }
 
+export interface RoleBindingHostDisplay extends Pick<RoleHostDisplayResult, 'label' | 'source' | 'offline'> {
+  availability?: HostAvailabilityState;
+  runtimeUnavailable?: boolean;
+  lastHeartbeatAt?: number;
+}
+
 export interface RoleBindingDisplay {
   windows: WindowBindingKind[];
-  host: Pick<RoleHostDisplayResult, 'label' | 'source' | 'offline'>;
+  host: RoleBindingHostDisplay;
   description: string;
 }
 
-function describeHost({ source, label, offline }: RoleBindingDisplay['host']) {
+export function formatHostStatusHint(
+  host?: Partial<RoleBindingHostDisplay> | null,
+  nowMs = Date.now()
+): string {
+  if (!host) return '';
+  if (host.offline) {
+    const hb = Number(host.lastHeartbeatAt || 0);
+    const ago = hb > 0 ? formatElapsedDuration(hb, nowMs) : '';
+    return ago ? `最近心跳 ${ago}前 | 请打开对应端侧插件` : '请打开对应端侧插件';
+  }
+  if (host.runtimeUnavailable) {
+    return 'CLI 不可用，请检查对应端侧运行环境';
+  }
+  return '';
+}
+
+function describeHost({ source, label, offline, runtimeUnavailable }: RoleBindingHostDisplay) {
   const text = source === 'bound' ? '绑定端侧 ' + label
     : source === 'explicit' ? '指定端侧 ' + label
     : source === 'center-default' ? '默认 Center（' + label + '），未指定固定端侧'
     : '未指定端侧';
-  return offline ? text + ' | 目标离线' : text;
+  if (offline) return text + ' | 目标离线';
+  if (runtimeUnavailable) return text + ' | CLI 不可用';
+  return text;
 }
 
 export function describeRoleBindingDisplay(input: BindingDisplayInput): RoleBindingDisplay {
@@ -50,9 +418,38 @@ export function describeRoleBindingDisplay(input: BindingDisplayInput): RoleBind
   // The same host name can come from pins and defaults. Only show a common
   // capsule when the enabled members agree on both source and availability.
   const first = hosts[0];
-  const host: RoleBindingDisplay['host'] = first && hosts.some(h =>
-    h.label !== first.label || h.source !== first.source || h.offline !== first.offline
-  ) ? { label: '', source: 'none', offline: false } : first ?? resolveRoleHostDisplay(input);
+  const disagrees = first && hosts.some(h =>
+    h.label !== first.label ||
+    h.source !== first.source ||
+    h.offline !== first.offline ||
+    Boolean(h.runtimeUnavailable) !== Boolean(first.runtimeUnavailable)
+  );
+  let host: RoleBindingHostDisplay;
+  if (disagrees) {
+    const allOffline = hosts.length > 0 && hosts.every((h) => h.offline);
+    const allUnavailable = !allOffline && hosts.length > 0 && hosts.every((h) => Boolean(h.runtimeUnavailable));
+    const latestHb = allOffline ? Math.max(0, ...hosts.map((h) => Number(h.lastHeartbeatAt || 0) || 0)) : 0;
+    host = {
+      label: '',
+      source: 'none',
+      offline: allOffline,
+      availability: allOffline ? 'offline' : allUnavailable ? 'runtime_unavailable' : 'online',
+      runtimeUnavailable: allUnavailable,
+      lastHeartbeatAt: latestHb,
+    };
+  } else if (first) {
+    host = first;
+  } else {
+    const resolved = resolveRoleHostInternal(input);
+    host = {
+      label: resolved.display.label,
+      source: resolved.display.source,
+      offline: resolved.display.offline,
+      availability: resolved.availability.state,
+      runtimeUnavailable: resolved.availability.runtimeUnavailable,
+      lastHeartbeatAt: resolved.availability.lastHeartbeatAt,
+    };
+  }
   const description = displays.length > 1
     ? displays.map((d, i) => members[i].unit + ' | ' + d.description).join('\n')
     : displays[0]?.description || describeHost(host);
@@ -65,11 +462,19 @@ function describeWindow(input: BindingDisplayInput): RoleBindingDisplay {
   const ephemeral = sub.routeMode === 'ephemeral' || member?.windowMode === 'ephemeral';
   // A stale conversation in a snapshot must not pin an automatic or unbound window.
   const detached = ephemeral || input.status === 'unbound';
-  const host = resolveRoleHostDisplay({
+  const resolved = resolveRoleHostInternal({
     ...input,
     sub: detached && !member ? { ...sub, windowBound: false } : sub,
     member: detached && member ? { ...member, windowBound: false } : member,
   });
+  const host: RoleBindingHostDisplay = {
+    label: resolved.display.label,
+    source: resolved.display.source,
+    offline: resolved.display.offline,
+    availability: resolved.availability.state,
+    runtimeUnavailable: resolved.availability.runtimeUnavailable,
+    lastHeartbeatAt: resolved.availability.lastHeartbeatAt,
+  };
   if (sub.routeMode === 'active-pane' || sub.routeMode === 'notify-only') {
     const mode = sub.routeMode === 'active-pane' ? '当前侧栏认领' : '仅桌面通知';
     return { windows: [], host, description: mode + ' | ' + describeHost(host) };

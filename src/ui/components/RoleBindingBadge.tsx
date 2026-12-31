@@ -1,7 +1,7 @@
 import * as React from 'react';
-import { Pin, Plug, Sparkles, Target } from 'lucide-react';
+import { AlertTriangle, Pin, Plug, Sparkles, Target } from 'lucide-react';
 import type { RoleReadiness } from '@/lib/binding-status';
-import type { RoleBindingDisplay, WindowBindingKind } from '@/lib/role-binding-display';
+import { formatHostStatusHint, type RoleBindingDisplay, type WindowBindingKind } from '@/lib/role-binding-display';
 import { cn } from '@/lib/utils';
 import { Badge } from '@/components/ui/badge';
 import { Spinner } from '@/components/ui/spinner';
@@ -41,19 +41,28 @@ export function RoleHostBadge({ host, className, children }: {
   className?: string;
   children: string;
 }) {
-  const { label, source, offline } = host;
-  if (!label) return null;
-  const Icon = source === 'bound' ? Pin : source === 'explicit' ? Target : null;
+  const { label, source, offline, runtimeUnavailable, availability } = host;
+  if (!label && !offline) return null;
+  const resolvedAvailability = availability || (offline ? 'offline' : runtimeUnavailable ? 'runtime_unavailable' : 'online');
+  const isWarning = Boolean(offline || runtimeUnavailable);
+  const Icon = runtimeUnavailable
+    ? AlertTriangle
+    : source === 'bound'
+      ? Pin
+      : source === 'explicit'
+        ? Target
+        : null;
   return (
     <Badge
-      variant={offline ? 'warning' : 'outline'}
-      data-target-host={label}
+      variant={isWarning ? 'warning' : 'outline'}
+      data-target-host={label || undefined}
       data-host-source={source}
       data-target-offline={offline ? 'true' : undefined}
+      data-host-availability={resolvedAvailability}
       className={cn(
         'max-w-full min-w-0 gap-0.5 overflow-hidden font-mono',
         className,
-        !offline && (source === 'center-default'
+        !isWarning && (source === 'center-default'
           ? 'border-dashed border-muted-foreground/60 text-muted-foreground'
           : 'border-solid bg-secondary/70')
       )}
@@ -66,16 +75,24 @@ export function RoleHostBadge({ host, className, children }: {
 
 export function RoleBindingBadge({ display }: { display: RoleBindingDisplay }) {
   const { windows, host, description } = display;
-  if (!windows.length && !host.label) return null;
+  if (!windows.length && !host.label && !host.offline) return null;
+  const hint = formatHostStatusHint(host);
+  const tooltipText = [description, hint].filter(Boolean).join('\n');
+  const ariaLabel = [description, hint].filter(Boolean).join(' | ');
+  const hostText = host.offline
+    ? (host.label ? '目标离线: ' + host.label : '目标离线')
+    : host.runtimeUnavailable
+      ? (host.label ? 'CLI 不可用: ' + host.label : 'CLI 不可用')
+      : host.label;
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <span role="img" aria-label={description} className="inline-flex max-w-full min-w-0 shrink-0 flex-wrap items-center gap-1 text-[11px]">
+        <span role="img" aria-label={ariaLabel} className="inline-flex max-w-full min-w-0 shrink-0 flex-wrap items-center gap-1 text-[11px]">
           {windows.map(kind => <RoleWindowTag key={kind} kind={kind} />)}
-          <RoleHostBadge host={host}>{host.offline ? '目标离线: ' + host.label : host.label}</RoleHostBadge>
+          <RoleHostBadge host={host}>{hostText}</RoleHostBadge>
         </span>
       </TooltipTrigger>
-      <TooltipContent className="whitespace-pre-line [overflow-wrap:anywhere]">{description}</TooltipContent>
+      <TooltipContent className="whitespace-pre-line [overflow-wrap:anywhere]">{tooltipText}</TooltipContent>
     </Tooltip>
   );
 }

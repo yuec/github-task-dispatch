@@ -81,175 +81,27 @@ export interface WindowAssignment {
   label: string;
 }
 
-export type RoleHostDisplaySource = 'explicit' | 'bound' | 'center-default' | 'none';
+import {
+  resolveRoleHostDisplay,
+  resolveRoleHostAvailability,
+  type HostAvailabilityResult,
+  type HostAvailabilityState,
+  type ResolveRoleHostDisplayInput,
+  type RoleHostDisplayMemberLike,
+  type RoleHostDisplayResult,
+  type RoleHostDisplaySource,
+} from './role-binding-display';
 
-export interface RoleHostDisplayMemberLike {
-  memberId?: string;
-  unit?: string;
-  windowMode?: 'ephemeral' | 'bound';
-  conversationId?: string;
-  windowBound?: boolean;
-  boundNodeId?: string;
-  boundHostId?: string;
-  nodeId?: string;
-  hostId?: string;
-  enabled?: boolean;
-}
-
-export interface ResolveRoleHostDisplayInput {
-  sub: SubscriptionConfig;
-  member?: RoleHostDisplayMemberLike | null;
-  centerNodeId?: string;
-  centerHostId?: string;
-  hostRuntimes?: HostRuntimeItem[];
-  controlOnline?: boolean;
-}
-
-export interface RoleHostDisplayResult {
-  label: string;
-  source: RoleHostDisplaySource;
-  offline: boolean;
-  rawNodeId: string;
-  rawHostId: string;
-}
-
-function resolveBoundHostLabel(
-  boundHostId: string | undefined,
-  boundNodeId: string | undefined,
-  cleanCenterNodeId: string,
-  cleanCenterHostId: string,
-  offline: boolean,
-  rawNodeId: string,
-  rawHostId: string
-): RoleHostDisplayResult {
-  const boundHost = String(boundHostId || '').trim();
-  if (boundHost) {
-    return { label: boundHost, source: 'bound', offline, rawNodeId, rawHostId };
-  }
-  const boundNode = String(boundNodeId || '').trim();
-  if ((!boundNode || (cleanCenterNodeId && boundNode === cleanCenterNodeId)) && cleanCenterHostId) {
-    return { label: cleanCenterHostId, source: 'center-default', offline, rawNodeId, rawHostId };
-  }
-  if (boundNode) {
-    return { label: boundNode, source: 'bound', offline, rawNodeId, rawHostId };
-  }
-  return { label: '', source: 'none', offline, rawNodeId, rawHostId };
-}
-
-/**
- * Resolve the authoritative execution/binding host badge label and offline state for a role or pool member
- * across TeamOffice, TeamSheet, and RoleDetailSheet without ever passing synthetic targets to `isTargetHostOffline`.
- */
-export function resolveRoleHostDisplay({
-  sub,
-  member,
-  centerNodeId = '',
-  centerHostId = '',
-  hostRuntimes,
-  controlOnline,
-}: ResolveRoleHostDisplayInput): RoleHostDisplayResult {
-  const cleanCenterNodeId = String(centerNodeId || '').trim();
-  const cleanCenterHostId = String(centerHostId || '').trim();
-  const subNodeId = String(sub.nodeId || '').trim();
-  const memberNodeId = String(member?.nodeId || '').trim();
-  const rawNodeId = memberNodeId || subNodeId;
-  const rawHostId =
-    memberNodeId && memberNodeId !== subNodeId
-      ? String(member?.hostId || '').trim()
-      : String(member?.hostId || sub.hostId || '').trim();
-
-  const offline = isTargetHostOffline(
-    { nodeId: rawNodeId, hostId: rawHostId },
-    hostRuntimes,
-    { centerNodeId: cleanCenterNodeId, controlOnline }
-  );
-
-  // 1. Explicit target configuration takes precedence over inferred/bound defaults.
-  if (rawHostId) {
-    return { label: rawHostId, source: 'explicit', offline, rawNodeId, rawHostId };
-  }
-  if (rawNodeId) {
-    if (cleanCenterNodeId && rawNodeId === cleanCenterNodeId && cleanCenterHostId) {
-      return { label: cleanCenterHostId, source: 'center-default', offline, rawNodeId, rawHostId };
-    }
-    return { label: rawNodeId, source: 'explicit', offline, rawNodeId, rawHostId };
-  }
-
-  // 2. Implicit targets resolved by member or subscription mode.
-  if (member) {
-    if (isMemberWindowBound({ conversationId: member.conversationId || '', windowBound: member.windowBound })) {
-      return resolveBoundHostLabel(
-        member.boundHostId,
-        member.boundNodeId || sub.boundNodeId,
-        cleanCenterNodeId,
-        cleanCenterHostId,
-        offline,
-        rawNodeId,
-        rawHostId
-      );
-    }
-    if (member.windowMode === 'ephemeral') {
-      return {
-        label: cleanCenterHostId,
-        source: cleanCenterHostId ? 'center-default' : 'none',
-        offline,
-        rawNodeId,
-        rawHostId,
-      };
-    }
-    return { label: '', source: 'none', offline, rawNodeId, rawHostId };
-  }
-
-  if (sub.routeMode === 'pool') {
-    const enabledMembers = (sub.poolMembers || []).filter((m) => m.enabled !== false);
-    const resolvedLabels = new Set<string>();
-    const resolvedSources = new Set<RoleHostDisplaySource>();
-    for (const m of enabledMembers) {
-      const mRes = resolveRoleHostDisplay({
-        sub,
-        member: m,
-        centerNodeId: cleanCenterNodeId,
-        centerHostId: cleanCenterHostId,
-        hostRuntimes,
-        controlOnline,
-      });
-      if (mRes.label) {
-        resolvedLabels.add(mRes.label);
-        resolvedSources.add(mRes.source);
-      }
-    }
-    if (resolvedLabels.size === 1) {
-      const [onlyLabel] = Array.from(resolvedLabels);
-      const source = resolvedSources.size === 1 ? Array.from(resolvedSources)[0] : 'center-default';
-      return { label: onlyLabel, source, offline, rawNodeId, rawHostId };
-    }
-    return { label: '', source: 'none', offline, rawNodeId, rawHostId };
-  }
-
-  if (isRoleWindowBound(sub)) {
-    return resolveBoundHostLabel(
-      sub.boundHostId,
-      sub.boundNodeId,
-      cleanCenterNodeId,
-      cleanCenterHostId,
-      offline,
-      rawNodeId,
-      rawHostId
-    );
-  }
-
-  if (sub.routeMode === 'ephemeral' || sub.routeMode === 'notify-only') {
-    return {
-      label: cleanCenterHostId,
-      source: cleanCenterHostId ? 'center-default' : 'none',
-      offline,
-      rawNodeId,
-      rawHostId,
-    };
-  }
-
-  return { label: '', source: 'none', offline, rawNodeId, rawHostId };
-}
+export {
+  resolveRoleHostAvailability,
+  resolveRoleHostDisplay,
+  type HostAvailabilityResult,
+  type HostAvailabilityState,
+  type ResolveRoleHostDisplayInput,
+  type RoleHostDisplayMemberLike,
+  type RoleHostDisplayResult,
+  type RoleHostDisplaySource,
+};
 
 /**
  * Determine whether a role subscription has a bound window, preferring Center's authoritative `windowBound`
@@ -341,8 +193,20 @@ export function getRoleReadiness(
   if (!sub.enabled) {
     return { state: 'disabled', label: '已停用', variant: 'secondary', ready: 0, total: 0 };
   }
-  if (isTargetHostOffline(sub, hostRuntimes, targetCtx)) {
-    return { state: 'offline', label: '目标离线', variant: 'warning', ready: 0, total: 1 };
+  if (
+    isTargetHostOffline(sub, hostRuntimes, targetCtx) ||
+    resolveRoleHostDisplay({
+      sub,
+      centerNodeId: targetCtx?.centerNodeId,
+      hostRuntimes,
+      controlOnline: targetCtx?.controlOnline,
+    }).offline
+  ) {
+    const total =
+      sub.routeMode === 'pool'
+        ? (sub.poolMembers || []).filter((m) => m.enabled !== false).length || 1
+        : 1;
+    return { state: 'offline', label: '目标离线', variant: 'warning', ready: 0, total };
   }
 
   if (sub.routeMode === 'per-role') {

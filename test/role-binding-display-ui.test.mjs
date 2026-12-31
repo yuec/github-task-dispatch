@@ -128,6 +128,7 @@ test('Issue #380 line limits and zero U+00B7 hygiene hold', () => {
     ['src/ui/lib/binding-status.ts', 800],
     ['src/ui/components/TeamSheet.tsx', 800],
     ['src/ui/components/RoleDetailSheet.tsx', 800],
+    ['src/ui/office.css', 800],
   ];
   for (const [relPath, maxLines] of checked) {
     const src = readSrc(relPath);
@@ -780,4 +781,265 @@ test('Issue #380 regression: fixed per-role RoleDetailSheet and TeamOffice/DeskM
   assert.ok(officeShortThis.textOf().includes('固定窗口'));
   assertNoFullIdAnywhere(officeShortThis, SHORT_CONV_ID, 'TeamOffice(this-window-short-id)');
   officeShortThis.unmount();
+});
+
+test('Issue #403 3-state host availability UI: bound offline desk greyed with heartbeat hint, runtime_unavailable kept full-color with CLI warning, mixed vs all-offline pool', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-host-avail-403-' });
+  const ui = await harness.loadBundle({
+    entryCode: `
+      export { TooltipProvider } from '@/components/ui/tooltip';
+      export { TeamOffice } from '@/components/TeamOffice';
+      export { TeamSheet } from '@/components/TeamSheet';
+      export { RoleDetailSheet } from '@/components/RoleDetailSheet';
+      export { describeRoleBindingDisplay, resolveRoleHostAvailability } from '@/lib/role-binding-display';
+    `,
+  });
+
+  const nowMs = Date.now();
+  const hostRuntimes = [
+    { nodeId: NODE_CENTER, hostId: 'antigravity', online: true, status: 'online', runtimeAvailable: true, lastHeartbeatAt: nowMs - 5_000 },
+    { nodeId: NODE_CENTER, hostId: 'codex', online: true, status: 'online', runtimeAvailable: false, lastHeartbeatAt: nowMs - 10_000 },
+    { nodeId: NODE_PEER, hostId: 'codex', online: false, status: 'offline', runtimeAvailable: false, lastHeartbeatAt: nowMs - 185_000 },
+  ];
+
+  // AC-1: bound Judge on offline remote codex with empty sub.nodeId/sub.hostId
+  const boundOfflineJudge = makeSub({
+    id: 'sub:judge-403',
+    name: 'Judge',
+    unit: 'Judge',
+    role: 'judge',
+    routeMode: 'per-role',
+    windowBound: true,
+    conversationId: SECRET_CONV_REMOTE,
+    boundNodeId: NODE_PEER,
+    boundHostId: 'codex',
+    nodeId: '',
+    hostId: '',
+  });
+  // AC-2: Planner on online Center codex with runtimeAvailable === false
+  const cliUnavailablePlanner = makeSub({
+    id: 'sub:plan-403',
+    name: 'Planner',
+    unit: 'Planner',
+    role: 'planner',
+    routeMode: 'per-role',
+    windowBound: true,
+    conversationId: SECRET_CONV_OTHER,
+    boundNodeId: NODE_CENTER,
+    boundHostId: 'codex',
+  });
+  // AC-3: Control on online Center with empty hostRuntimes check handled separately; here online antigravity
+  const onlineControl = makeSub({
+    id: 'sub:ctrl-403',
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    routeMode: 'per-role',
+    windowBound: true,
+    conversationId: SECRET_CONV_THIS,
+    boundNodeId: NODE_CENTER,
+    boundHostId: 'antigravity',
+  });
+  // AC-4: Mixed pool (one offline bound remote, one online ephemeral)
+  const mixedPool = makeSub({
+    id: 'sub:pool-403',
+    name: 'WorkerPool',
+    unit: 'WorkerPool',
+    role: 'worker',
+    routeMode: 'pool',
+    poolMembers: [
+      { memberId: 'w-off', unit: 'Worker-Off', windowMode: 'bound', windowBound: true, conversationId: SECRET_CONV_REMOTE, boundNodeId: NODE_PEER, boundHostId: 'codex', maxConcurrent: 1, enabled: true },
+      { memberId: 'w-on', unit: 'Worker-On', windowMode: 'ephemeral', windowBound: false, maxConcurrent: 1, enabled: true },
+    ],
+  });
+
+  const baseCtx = {
+    thisWindowConvId: SECRET_CONV_THIS,
+    localNodeId: NODE_CENTER,
+    localHostId: 'antigravity',
+    centerNodeId: NODE_CENTER,
+    centerHostId: 'antigravity',
+    hostRuntimes,
+    controlOnline: true,
+    isThinClient: false,
+  };
+
+  // Unit checks for 3-state availability & mixed pool
+  const judgeAvail = ui.resolveRoleHostAvailability({ sub: boundOfflineJudge, ...baseCtx });
+  assert.equal(judgeAvail.state, 'offline');
+  assert.equal(judgeAvail.offline, true);
+  assert.ok(judgeAvail.lastHeartbeatAt > 0);
+
+  const planAvail = ui.resolveRoleHostAvailability({ sub: cliUnavailablePlanner, ...baseCtx });
+  assert.equal(planAvail.state, 'runtime_unavailable');
+  assert.equal(planAvail.offline, false);
+  assert.equal(planAvail.runtimeUnavailable, true);
+
+  const mixedParentDisplay = ui.describeRoleBindingDisplay({ sub: mixedPool, ...baseCtx });
+  assert.equal(mixedParentDisplay.host.offline, false, 'Mixed pool parent must stay non-offline');
+
+  // TeamOffice renders all three states distinctly
+  const subs = [onlineControl, cliUnavailablePlanner, boundOfflineJudge, mixedPool];
+  const officeMounted = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamOffice, p)),
+    {
+      agents: subs.map((s) => makeAgent(s)),
+      blocked: new Set(),
+      subscriptions: new Map(subs.map((s) => [s.id, s])),
+      channelAccountAvatars: {},
+      hostRuntimes,
+      pendingRebinds: [],
+      thisWindow: { convId: SECRET_CONV_THIS, source: 'host', identifiedAt: 1 },
+      localNodeId: NODE_CENTER,
+      localHostId: 'antigravity',
+      centerNodeId: NODE_CENTER,
+      centerHostId: 'antigravity',
+      controlOnline: true,
+      isThinClient: false,
+      conversationTitles: {},
+      onInspect: () => {},
+      onQueue: () => {},
+      onOpenRoleDetail: () => {},
+      onOpenBindDialog: () => {},
+    }
+  );
+  t.after(() => officeMounted.unmount());
+
+  const deskById = (id) =>
+    officeMounted.findAll((el) => el.tag === 'button' && el.props?.['data-desk'] === id)[0];
+
+  const ctrlDesk = deskById('sub:ctrl-403');
+  const planDesk = deskById('sub:plan-403');
+  const judgeDesk = deskById('sub:judge-403');
+  const workerOffDesk = deskById('w-off');
+  const workerOnDesk = deskById('w-on');
+
+  assert.equal(ctrlDesk.props['data-host-offline'], undefined);
+  assert.equal(ctrlDesk.props['data-host-availability'], 'online');
+
+  assert.equal(planDesk.props['data-host-offline'], undefined, 'runtime_unavailable must NOT be greyed out as offline');
+  assert.equal(planDesk.props['data-host-availability'], 'runtime_unavailable');
+  assert.ok(officeMounted.textOf(planDesk).includes('CLI 不可用'));
+  assert.ok(String(planDesk.props['aria-label']).includes('CLI 不可用'));
+
+  assert.equal(judgeDesk.props['data-host-offline'], 'true');
+  assert.equal(judgeDesk.props['data-host-availability'], 'offline');
+  assert.equal(Boolean(judgeDesk.props.disabled), false, 'Offline desk must remain clickable');
+  assert.ok(officeMounted.textOf(judgeDesk).includes('离线'));
+  assert.ok(officeMounted.textOf(judgeDesk).includes('目标离线'));
+  assert.match(String(judgeDesk.props['aria-label']), /最近心跳 \d+[smhd]前 \| 请打开对应端侧插件/);
+
+  assert.equal(workerOffDesk.props['data-host-offline'], 'true');
+  assert.equal(workerOnDesk.props['data-host-offline'], undefined);
+  assertNoFullIdAnywhere(officeMounted, SECRET_CONV_REMOTE, 'TeamOffice-403');
+  officeMounted.unmount();
+
+  // TeamSheet & RoleDetailSheet surface 3-state badges consistently without leaking full conversationId
+  const teamMounted = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamSheet, p)),
+    {
+      open: true,
+      onOpenChange: () => {},
+      subscriptions: subs,
+      bindingWait: null,
+      thisWindow: { convId: SECRET_CONV_THIS, source: 'host', identifiedAt: 1 },
+      thisWindowHasRole: true,
+      conversationTitles: {},
+      hostRuntimes,
+      pendingRebinds: [],
+      centerNodeId: NODE_CENTER,
+      centerHostId: 'antigravity',
+      localNodeId: NODE_CENTER,
+      localHostId: 'antigravity',
+      controlOnline: true,
+      isThinClient: false,
+      onBindThisWindow: () => {},
+      onOpenBindDialog: () => {},
+      onOpenRoleDetail: () => {},
+      onOpenCreateCustom: () => {},
+    }
+  );
+  t.after(() => teamMounted.unmount());
+  const teamText = teamMounted.textOf();
+  assert.ok(teamText.includes('目标离线: codex'));
+  assert.ok(teamText.includes('CLI 不可用: codex'));
+  assert.equal(teamText.includes('目标离线: antigravity'), false);
+  assertNoFullIdAnywhere(teamMounted, SECRET_CONV_REMOTE, 'TeamSheet-403');
+  teamMounted.unmount();
+
+  const detailMounted = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleDetailSheet, p)),
+    {
+      sub: mixedPool,
+      repos: ['acme/app'],
+      occupancies: [],
+      conversationTitles: {},
+      bindingWait: null,
+      hostInfo: { id: 'antigravity', name: 'Antigravity' },
+      centerNodeId: NODE_CENTER,
+      centerHostId: 'antigravity',
+      localNodeId: NODE_CENTER,
+      controlOnline: true,
+      isThinClient: false,
+      hostRuntimes,
+      pendingRebinds: [],
+      thisWindowConvId: SECRET_CONV_THIS,
+      activeTab: 'overview',
+      onTabChange: () => {},
+      onClose: () => {},
+      onOpenBindDialog: () => {},
+      onUnbind: () => {},
+      onOpenHumanChannel: () => {},
+      onSaveSub: async () => {},
+      onDeleteSub: async () => {},
+    }
+  );
+  t.after(() => detailMounted.unmount());
+  const detailText = detailMounted.textOf();
+  assert.ok(detailText.includes('目标离线: codex'), 'RoleDetailSheet must mark offline pool member');
+  assert.ok(detailText.includes('antigravity'), 'RoleDetailSheet must keep online pool member');
+  assertNoFullIdAnywhere(detailMounted, SECRET_CONV_REMOTE, 'RoleDetailSheet-403');
+  detailMounted.unmount();
+
+  // AC-4 boundary: aggregate pool desk with all enabled members offline on heterogeneous hosts
+  const allOfflinePool = makeSub({
+    id: 'sub:pool-all-off-403',
+    name: 'AllOffPool',
+    unit: 'AllOffPool',
+    role: 'worker',
+    routeMode: 'pool',
+    poolMembers: [
+      { memberId: 'm1', unit: 'W1', windowMode: 'bound', windowBound: true, conversationId: SECRET_CONV_REMOTE, boundNodeId: NODE_PEER, boundHostId: 'codex', maxConcurrent: 1, enabled: true },
+      { memberId: 'm2', unit: 'W2', windowMode: 'bound', windowBound: true, conversationId: SECRET_CONV_OTHER, boundNodeId: 'node:missing', boundHostId: 'other-cli', maxConcurrent: 1, enabled: true },
+    ],
+  });
+  const aggAgent = { ...makeAgent(allOfflinePool), memberStates: [] };
+  const aggOffice = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamOffice, p)),
+    {
+      agents: [aggAgent],
+      blocked: new Set(),
+      subscriptions: new Map([[allOfflinePool.id, allOfflinePool]]),
+      channelAccountAvatars: {},
+      hostRuntimes,
+      pendingRebinds: [],
+      thisWindow: { convId: SECRET_CONV_THIS, source: 'host', identifiedAt: 1 },
+      localNodeId: NODE_CENTER,
+      localHostId: 'antigravity',
+      centerNodeId: NODE_CENTER,
+      centerHostId: 'antigravity',
+      controlOnline: true,
+      isThinClient: false,
+      conversationTitles: {},
+      onInspect: () => {},
+      onQueue: () => {},
+      onOpenRoleDetail: () => {},
+      onOpenBindDialog: () => {},
+    }
+  );
+  t.after(() => aggOffice.unmount());
+  const aggDesk = aggOffice.findAll((el) => el.tag === 'button' && el.props?.['data-desk'] === allOfflinePool.id)[0];
+  assert.equal(aggDesk.props['data-host-offline'], 'true');
+  assert.ok(aggOffice.textOf(aggDesk).includes('目标离线'));
+  aggOffice.unmount();
 });
