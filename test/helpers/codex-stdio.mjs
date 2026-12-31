@@ -68,6 +68,7 @@ function fixtureMain() {
         if (Array.isArray(cfg.turnsPages)) {
           const idx = params.cursor ? cfg.turnsPages.findIndex((p) => p.cursor === params.cursor) : 0;
           const page = idx >= 0 ? cfg.turnsPages[idx] : { data: [], nextCursor: null };
+          if (page.error) return fail(page.error);
           return ok({ data: page.data || [], nextCursor: page.nextCursor ?? null });
         }
         return ok({ data: cfg.turns || [], nextCursor: null });

@@ -1996,4 +1996,152 @@ test('Issue #420 regression: 409 on ack retry drops probe (including in-flight),
       worker.stop();
     }
   }
+
+  // 4a. stop() while claimPendingDispatch is pending: late claim must not invoke hostAdapter or send/enqueue acks
+  {
+    const clock = createFakeScheduler(t);
+    const acks = [];
+    const probeCalls = [];
+    const sentDispatches = [];
+    let resolvePendingClaim;
+    let claimCount = 0;
+    const fakeClient = {
+      getState: () => ({ connectionState: 'online', localNodeId: 'node:claim-stop', configuredScopeKeys: [SCOPE_A] }),
+      subscribeEvents: () => () => {},
+      async claimPendingDispatch() {
+        claimCount += 1;
+        if (claimCount === 1) {
+          return new Promise((res) => { resolvePendingClaim = res; });
+        }
+        return { dispatch: null, dispatches: [] };
+      },
+      async ackPendingDispatch(payload) { acks.push({ ...payload }); return { ok: true }; },
+    };
+    const fakeAdapter = {
+      id: 'codex',
+      capabilities: { dispatchTransport: 'cli-session', receiptProbe: 'api' },
+      async checkDeliveries(items) {
+        probeCalls.push(items.map((i) => i.deliveryId));
+        return new Map();
+      },
+      async sendMessage(args) {
+        sentDispatches.push(args.eventKey);
+        return { status: 'queued', deliveryId: `gtd-${args.eventKey}` };
+      },
+    };
+    const worker = createRemoteDispatchWorker({
+      client: fakeClient,
+      hostAdapter: fakeAdapter,
+      identity: { nodeId: 'node:claim-stop' },
+      fallbackScanIntervalMs: 500,
+      scheduleFn: clock.scheduleFn,
+      clearScheduleFn: clock.clearScheduleFn,
+    });
+    try {
+      worker.start();
+      await waitFor(() => Boolean(resolvePendingClaim));
+      worker.stop();
+      const staleTask = {
+        eventKey: 'e:claim-stop-old',
+        deliveryId: 'd:claim-stop-old',
+        scopeKey: SCOPE_A,
+        routeMode: 'per-role',
+        targetConversationId: CONV_A,
+        retryCount: 0,
+        prompt: 'old',
+        modelRequested: 'inherit',
+      };
+      resolvePendingClaim({ dispatch: staleTask, dispatches: [staleTask] });
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      assert.equal(sentDispatches.length, 0, 'stopped worker must not call sendMessage on late claim');
+      assert.equal(acks.length, 0, 'stopped worker must not emit acks on late claim');
+      assert.equal(worker.getStatus().pendingAckCount, 0, 'stopped worker must keep pendingAckCount at 0');
+      assert.equal(probeCalls.length, 0, 'stopped worker must not probe late claim');
+    } finally {
+      worker.stop();
+    }
+  }
+
+  // 4b. stop() + start() while claimPendingDispatch is pending: stale claim must not execute or probe, while new task converges
+  {
+    const clock = createFakeScheduler(t);
+    const acks = [];
+    const probeCalls = [];
+    const sentDispatches = [];
+    let resolveFirstClaim;
+    let claimCount = 0;
+    const newQueue = [];
+    const fakeClient = {
+      getState: () => ({ connectionState: 'online', localNodeId: 'node:claim-restart', configuredScopeKeys: [SCOPE_A] }),
+      subscribeEvents: () => () => {},
+      async claimPendingDispatch() {
+        claimCount += 1;
+        if (claimCount === 1) {
+          return new Promise((res) => { resolveFirstClaim = res; });
+        }
+        const next = newQueue.shift() || null;
+        return { dispatch: next, dispatches: next ? [next] : [] };
+      },
+      async ackPendingDispatch(payload) { acks.push({ ...payload }); return { ok: true }; },
+    };
+    const fakeAdapter = {
+      id: 'codex',
+      capabilities: { dispatchTransport: 'cli-session', receiptProbe: 'api' },
+      async checkDeliveries(items) {
+        probeCalls.push(items.map((i) => i.deliveryId));
+        return new Map(items.map((i) => [i.deliveryId, 'sent']));
+      },
+      async sendMessage(args) {
+        sentDispatches.push(args.eventKey);
+        return { status: 'queued', deliveryId: `gtd-${args.eventKey}` };
+      },
+    };
+    const worker = createRemoteDispatchWorker({
+      client: fakeClient,
+      hostAdapter: fakeAdapter,
+      identity: { nodeId: 'node:claim-restart' },
+      fallbackScanIntervalMs: 500,
+      scheduleFn: clock.scheduleFn,
+      clearScheduleFn: clock.clearScheduleFn,
+    });
+    try {
+      worker.start();
+      await waitFor(() => Boolean(resolveFirstClaim));
+      // Stop and restart BEFORE the first claim resolves; queue a new task for the new generation
+      worker.stop();
+      newQueue.push({
+        eventKey: 'e:claim-restart-new',
+        deliveryId: 'd:claim-restart-new',
+        scopeKey: SCOPE_A,
+        routeMode: 'per-role',
+        targetConversationId: CONV_A,
+        retryCount: 0,
+        prompt: 'new',
+        modelRequested: 'inherit',
+      });
+      worker.start();
+      const staleTask = {
+        eventKey: 'e:claim-restart-old',
+        deliveryId: 'd:claim-restart-old',
+        scopeKey: SCOPE_A,
+        routeMode: 'per-role',
+        targetConversationId: CONV_A,
+        retryCount: 0,
+        prompt: 'old',
+        modelRequested: 'inherit',
+      };
+      resolveFirstClaim({ dispatch: staleTask, dispatches: [staleTask] });
+      await waitFor(() => acks.some((a) => a.eventKey === 'e:claim-restart-new' && a.status === 'queued'));
+      await clock.fireDue(500);
+      await waitFor(() => acks.some((a) => a.eventKey === 'e:claim-restart-new' && a.status === 'sent'));
+
+      assert.deepEqual(sentDispatches, ['e:claim-restart-new'], 'only new generation task must call sendMessage');
+      assert.equal(acks.some((a) => a.eventKey === 'e:claim-restart-old'), false, 'stale claim must never emit acks across stop/start');
+      assert.equal(probeCalls.flat().includes('gtd-e:claim-restart-old'), false, 'stale claim must never enter probe queue');
+      assert.equal(probeCalls.flat().includes('gtd-e:claim-restart-new'), true, 'new task must probe and converge to sent');
+    } finally {
+      worker.stop();
+    }
+  }
 });

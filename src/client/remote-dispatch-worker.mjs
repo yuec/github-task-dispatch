@@ -171,8 +171,7 @@ export function createRemoteDispatchWorker({
   }
 
   const deliveryProbe = createRemoteDeliveryProbe({
-    hostAdapter, env, isOnline, sendAck: sendOrEnqueueAck,
-    probeIntervalMs: effectiveFallbackMs > 0 ? effectiveFallbackMs : DEFAULT_FALLBACK_SCAN_MS,
+    hostAdapter, env, isOnline, sendAck: sendOrEnqueueAck, probeIntervalMs: effectiveFallbackMs > 0 ? effectiveFallbackMs : DEFAULT_FALLBACK_SCAN_MS,
   });
 
   async function invokeHostAdapter(dispatch, routeMode, targetConvId) {
@@ -182,8 +181,7 @@ export function createRemoteDispatchWorker({
     return await hostAdapter.sendMessage({ ...common, conversationId: targetConvId });
   }
 
-  async function executeClaimedDispatch(dispatch) {
-    const dispatchGen = runGen;
+  async function executeClaimedDispatch(dispatch, dispatchGen = runGen) {
     const routeMode = String(dispatch?.routeMode || '').trim();
     const adapterId = String(hostAdapter?.id || '').trim();
     const baseAck = { eventKey: dispatch.eventKey, deliveryId: dispatch.deliveryId, hostId: adapterId };
@@ -210,8 +208,7 @@ export function createRemoteDispatchWorker({
     let res;
     try { res = await invokeHostAdapter(effectiveDispatch, routeMode, targetConvId); } catch (err) {
       if (dispatchGen !== runGen || stopped) return true;
-      const detail = sanitizeWorkerDetail(err?.message || err) || 'Host adapter execution failed';
-      await sendOrEnqueueAck({ ...baseAck, ...(targetConvId ? { conversationId: targetConvId } : {}), status: 'failed', success: false, detail });
+      await sendOrEnqueueAck({ ...baseAck, ...(targetConvId ? { conversationId: targetConvId } : {}), status: 'failed', success: false, detail: sanitizeWorkerDetail(err?.message || err) || 'Host adapter execution failed' });
       return false;
     }
     if (dispatchGen !== runGen || stopped) {
@@ -246,17 +243,19 @@ export function createRemoteDispatchWorker({
   async function drainSingleScope(scopeKey) {
     const adapterId = String(hostAdapter?.id || '').trim();
     while (isOnline()) {
-      if (!(await flushPendingAcks()) || !isOnline()) return true;
+      const claimGen = runGen;
+      if (!(await flushPendingAcks()) || stopped || claimGen !== runGen || !isOnline()) return true;
       let claimed;
-      try {
-        claimed = await client.claimPendingDispatch({ scopeKey, hostId: adapterId, routeModes: WORKER_ROUTE_MODES });
-      } catch {
+      try { claimed = await client.claimPendingDispatch({ scopeKey, hostId: adapterId, routeModes: WORKER_ROUTE_MODES }); } catch {
+        if (stopped || claimGen !== runGen) return true;
         if (isOnline()) armFailureBackoff(scopeKey);
         return false;
       }
+      if (stopped || claimGen !== runGen || !isOnline()) return true;
       const dispatch = claimed?.dispatch || claimed?.dispatches?.[0] || null;
       if (!dispatch) break;
-      if (!(await executeClaimedDispatch(dispatch))) {
+      if (!(await executeClaimedDispatch(dispatch, claimGen))) {
+        if (stopped || claimGen !== runGen) return true;
         armFailureBackoff(scopeKey);
         return false;
       }
@@ -267,22 +266,17 @@ export function createRemoteDispatchWorker({
   async function runDrain() {
     if (draining || !isOnline()) return;
     draining = true;
+    const drainGen = runGen;
     try {
-      while (isOnline()) {
-        if (!(await flushPendingAcks()) || !isOnline()) break;
+      while (isOnline() && drainGen === runGen) {
+        if (!(await flushPendingAcks()) || !isOnline() || drainGen !== runGen) break;
         let scopesToDrain;
-        if (scanAll) {
-          scanAll = false;
-          pendingScopes.clear();
-          scopesToDrain = collectScopeKeys(client.getState?.());
-        } else if (pendingScopes.size > 0) {
-          scopesToDrain = [...pendingScopes];
-          pendingScopes.clear();
-        } else break;
-
+        if (scanAll) { scanAll = false; pendingScopes.clear(); scopesToDrain = collectScopeKeys(client.getState?.()); }
+        else if (pendingScopes.size > 0) { scopesToDrain = [...pendingScopes]; pendingScopes.clear(); }
+        else break;
         let backedOff = false;
         for (const sk of scopesToDrain) {
-          if (!isOnline()) break;
+          if (!isOnline() || drainGen !== runGen) break;
           if (!(await drainSingleScope(sk))) { backedOff = true; break; }
         }
         if (backedOff) break;
@@ -290,7 +284,7 @@ export function createRemoteDispatchWorker({
     } finally {
       draining = false;
     }
-    if (isOnline() && !failureBackoffTimer && pendingAcks.size === 0 && (scanAll || pendingScopes.size > 0)) scheduleDrain();
+    if (isOnline() && !failureBackoffTimer && ((pendingAcks.size === 0 && (scanAll || pendingScopes.size > 0)) || drainGen !== runGen)) scheduleDrain();
   }
 
   function handleOnlineSignal() {

@@ -172,14 +172,15 @@ export const codexAdapter = Object.freeze({
         if (!UUID_RE.test(threadId)) continue;
         const targetIds = new Set(items.map((item) => item.deliveryId).filter(Boolean));
         if (targetIds.size === 0) continue;
+        const receipts = new Map();
         try {
-          const receipts = await readTurns(request, threadId, targetIds);
-          for (const item of items) {
-            const status = receipts.get(item.deliveryId);
-            if (status) results.set(item.deliveryId, status);
-          }
+          await readTurns(request, threadId, targetIds, receipts);
         } catch {
           // A missing thread or a transient read failure is not a reason to resubmit.
+        }
+        for (const item of items) {
+          const status = receipts.get(item.deliveryId);
+          if (status) results.set(item.deliveryId, status);
         }
       }
       return results;
@@ -264,8 +265,7 @@ function runtime(env, timeoutMs) {
 
 const MAX_TURN_PAGES = 5;
 
-async function readTurns(request, threadId, targetIds = null) {
-  const receipts = new Map();
+async function readTurns(request, threadId, targetIds = null, receipts = new Map()) {
   const remaining = targetIds instanceof Set ? new Set(targetIds) : null;
   if (remaining && remaining.size === 0) return receipts;
   const seenCursors = new Set();
@@ -281,8 +281,13 @@ async function readTurns(request, threadId, targetIds = null) {
     for (const turn of page.data) {
       // Another process may see an in-progress turn as interrupted on disk.
       const status = turn.status === 'completed' ? 'sent' : turn.status === 'failed' ? 'failed' : 'started';
-      for (const item of turn.items || []) {
-        if (item.type === 'userMessage' && item.clientId && !receipts.has(item.clientId)) {
+      for (const item of turn?.items || []) {
+        if (
+          item.type === 'userMessage' &&
+          item.clientId &&
+          (!remaining || remaining.has(item.clientId)) &&
+          !receipts.has(item.clientId)
+        ) {
           receipts.set(item.clientId, status);
           remaining?.delete(item.clientId);
         }

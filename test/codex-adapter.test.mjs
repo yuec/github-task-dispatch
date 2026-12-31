@@ -1933,6 +1933,114 @@ test('codexAdapter checkDeliveries paginates thread/turns/list with cycle and pa
   assert.equal(recoverEarlyHit.status, 'sent', 'recovering must return page 1 hit when page 2 is malformed');
   assert.equal(cliRecoverEarly.requests('thread/turns/list').length, 1);
 
+  // 3c. Partial batch hits on same thread must survive later-page failure (malformed data or RPC error)
+  const partialA = 'gtd-partial-a';
+  const partialB = 'gtd-partial-b';
+  const partialC = 'gtd-partial-c';
+
+  // Malformed page 2 (data: {})
+  const cliPartialMalformed = mockCodex(t, {
+    mode: 'busy',
+    turnsPages: [
+      {
+        data: [{ status: 'completed', items: [{ type: 'userMessage', clientId: partialA }] }],
+        nextCursor: 'p2',
+      },
+      {
+        cursor: 'p2',
+        data: {},
+        nextCursor: null,
+      },
+    ],
+  });
+  const partialMalformedRes = await codexAdapter.checkDeliveries(
+    [
+      { conversationId: threadId, deliveryId: partialA },
+      { conversationId: threadId, deliveryId: partialB },
+    ],
+    { env: cliPartialMalformed.env }
+  );
+  assert.equal(partialMalformedRes.get(partialA), 'sent', 'page 1 hit must survive malformed page 2');
+  assert.equal(partialMalformedRes.has(partialB), false, 'unhit item must remain unconfirmed');
+  assert.equal(cliPartialMalformed.requests('thread/turns/list').length, 2);
+
+  // RPC error on page 2
+  const cliPartialRpcErr = mockCodex(t, {
+    mode: 'busy',
+    turnsPages: [
+      {
+        data: [{ status: 'completed', items: [{ type: 'userMessage', clientId: partialA }] }],
+        nextCursor: 'p2',
+      },
+      {
+        cursor: 'p2',
+        error: 'transient turns rpc error',
+      },
+    ],
+  });
+  const partialRpcErrRes = await codexAdapter.checkDeliveries(
+    [
+      { conversationId: threadId, deliveryId: partialA },
+      { conversationId: threadId, deliveryId: partialB },
+    ],
+    { env: cliPartialRpcErr.env }
+  );
+  assert.equal(partialRpcErrRes.get(partialA), 'sent', 'page 1 hit must survive page 2 RPC error');
+  assert.equal(partialRpcErrRes.has(partialB), false, 'unhit item must remain unconfirmed after RPC error');
+  assert.equal(cliPartialRpcErr.requests('thread/turns/list').length, 2);
+
+  // Multi-page mixed hits + newest-page precedence before page 3 RPC error
+  const cliPartialMulti = mockCodex(t, {
+    mode: 'busy',
+    turnsPages: [
+      {
+        data: [{ status: 'completed', items: [{ type: 'userMessage', clientId: partialA }] }],
+        nextCursor: 'p2',
+      },
+      {
+        cursor: 'p2',
+        data: [
+          { status: 'inProgress', items: [{ type: 'userMessage', clientId: partialA }] },
+          { status: 'failed', items: [{ type: 'userMessage', clientId: partialB }] },
+        ],
+        nextCursor: 'p3',
+      },
+      {
+        cursor: 'p3',
+        error: 'page 3 rpc failure',
+      },
+    ],
+  });
+  const partialMultiRes = await codexAdapter.checkDeliveries(
+    [
+      { conversationId: threadId, deliveryId: partialA },
+      { conversationId: threadId, deliveryId: partialB },
+      { conversationId: threadId, deliveryId: partialC },
+    ],
+    { env: cliPartialMulti.env }
+  );
+  assert.equal(partialMultiRes.get(partialA), 'sent', 'newest page status must win across partial pages');
+  assert.equal(partialMultiRes.get(partialB), 'failed', 'page 2 hit must survive page 3 RPC error');
+  assert.equal(partialMultiRes.has(partialC), false, 'unhit item must stay absent after page 3 RPC error');
+  assert.equal(cliPartialMulti.requests('thread/turns/list').length, 3);
+
+  // Recovering single lookup still propagates error when unhit and later page fails via RPC error (no turn/start resubmit)
+  const cliRecoverRpcErr = mockCodex(t, {
+    turnsPages: [
+      { data: [], nextCursor: 'p2' },
+      { cursor: 'p2', error: 'transient turns rpc error' },
+    ],
+  });
+  const recoverRpcProbe = await codexAdapter.sendMessage({
+    conversationId: threadId,
+    prompt: 'recover-rpc-err',
+    eventKey: 'evt-recover-rpc-err',
+    recovering: true,
+    env: cliRecoverRpcErr.env,
+  }).catch(() => null);
+  assert.equal(recoverRpcProbe, null, 'unfound recovering lookup must still propagate RPC error');
+  assert.equal(cliRecoverRpcErr.requests('turn/start').length, 0, 'failed recovering lookup must not resubmit');
+
   // 4. Preserve catch-allowlist comment in codex-adapter.mjs
   const adapterSrc = fs.readFileSync(
     path.join(PROJECT_ROOT, 'src', 'shared', 'hosts', 'adapters', 'codex-adapter.mjs'),
