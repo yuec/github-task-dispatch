@@ -29,6 +29,7 @@ import {
   pruneOrphanPendingRebindsForSubscription,
   sanitizePendingRebindRecord,
 } from '../shared/operations/pending-rebinds.mjs';
+import { isEphemeralSpecialistErrorCode } from '../shared/ephemeral-specialist.mjs';
 import { parseScopeKey, resolveSubscriptionScopeKey } from '../shared/scope-key.mjs';
 import { publishDispatchQueued } from './events.mjs';
 import { createControlAutoPromoter, registerPendingRebindRoutes } from './pending-rebind-routes.mjs';
@@ -462,6 +463,9 @@ export function registerControlMutationRoutes(
               upserted = upsertSubscription(currentCfg, preparedSub, { ensureUniqueId: !incomingId });
             } catch (err) {
               if (err?.code === 'CHANNEL_CONFLICT') throw makeHttpError(409, 'CHANNEL_CONFLICT', err.message);
+              if (isEphemeralSpecialistErrorCode(err?.code)) {
+                throw makeHttpError(Number(err?.status) || 400, err.code, String(err?.message || err.code));
+              }
               throw makeHttpError(409, 'SUBSCRIPTION_CONFLICT', String(err?.message || err));
             }
             const { config: nextCfg, subscription: nextSub } = upserted;

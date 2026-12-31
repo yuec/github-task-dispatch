@@ -9,6 +9,10 @@ import {
 import { getTrustedPeer } from '../shared/db/cluster-state.mjs';
 import { getKv, setKv } from '../shared/db/coordination.mjs';
 import { isValidControlHostId } from '../shared/dispatch-routing.mjs';
+import {
+  assertEphemeralSpecialistTransition,
+  assertEphemeralSpecialistValid,
+} from '../shared/ephemeral-specialist.mjs';
 import { assertPerRoleSaveAllowed, pickRoleGuardErrorFields } from '../shared/role-bind-guard.mjs';
 import { resolveScopeComponents, resolveSubscriptionScopeKey } from '../shared/scope-key.mjs';
 import {
@@ -194,6 +198,14 @@ export function prepareSubscriptionForSave(conn, currentCfg, incomingSub, sender
     }
   }
 
+  const { lifecycle: effectiveLifecycle } = assertEphemeralSpecialistTransition(existing, incomingSub);
+  if (effectiveLifecycle === 'ephemeral') {
+    const candidate = existing
+      ? { ...existing, ...pickDefinedFields(incomingSub), id: existing.id, lifecycle: effectiveLifecycle }
+      : { ...pickDefinedFields(incomingSub), lifecycle: effectiveLifecycle };
+    assertEphemeralSpecialistValid(candidate);
+  }
+
   if (existing) {
     assertPerRoleSaveAllowed(existing, incomingSub, {
       callerNodeId: senderNodeId,
@@ -316,6 +328,7 @@ export function prepareSubscriptionForSave(conn, currentCfg, incomingSub, sender
     incomingId,
     preparedSub: {
       ...(existing ? { ...existing, ...pickDefinedFields(incomingSub), id: existing.id } : pickDefinedFields(incomingSub)),
+      ...(effectiveLifecycle === 'ephemeral' ? { lifecycle: 'ephemeral' } : {}),
       scopeKey: targetScopeKey,
       nodeId: nextSubNodeId,
       hostId: nextSubHostId,

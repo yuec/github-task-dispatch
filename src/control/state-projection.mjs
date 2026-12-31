@@ -429,7 +429,7 @@ function buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effecti
       maxConcurrent: Math.max(1, Math.min(20, Number(sub.maxConcurrent) || 1)), model: String(sub.model || 'inherit').trim() || 'inherit',
       fallbackModels: Array.isArray(sub.fallbackModels) ? sub.fallbackModels.map(String) : [],
       cooldownSec: Math.max(0, Math.min(3600, Number(sub.cooldownSec ?? 20))), rules: normalizeSubscriptionRules(sub.rules),
-      githubAccountId: String(sub.githubAccountId || '').trim(), poolMembers, ...(hc ? { humanChannel: hc } : {}), _ownerNode: ownerNode,
+      githubAccountId: String(sub.githubAccountId || '').trim(), poolMembers, ...(hc ? { humanChannel: hc } : {}), ...(sub.lifecycle === 'ephemeral' ? { lifecycle: 'ephemeral', ...(isPlainObject(sub.specialist) ? { specialist: sub.specialist } : {}) } : {}), _ownerNode: ownerNode,
     });
   }
   const resolveOwner = (entry, subIdOverride = '', fallback = effectiveCenterNodeId) => {

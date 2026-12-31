@@ -1,3 +1,16 @@
+import {
+  assertEphemeralSpecialistBindForbidden,
+  assertEphemeralSpecialistTransition,
+  assertEphemeralSpecialistValid,
+  isEphemeralSpecialist,
+} from './ephemeral-specialist.mjs';
+
+export {
+  assertEphemeralSpecialistBindForbidden,
+  assertEphemeralSpecialistTransition,
+  assertEphemeralSpecialistValid,
+};
+
 export const ROLE_GUARD_ERROR_ALLOWLIST = Object.freeze([
   'role',
   'subscriptionId',
@@ -222,6 +235,13 @@ export function checkPerRoleOverwrite({
   centerNodeId = '',
   centerHostId = '',
 } = {}) {
+  if (isEphemeralSpecialist(existingSub)) {
+    try {
+      assertEphemeralSpecialistBindForbidden(existingSub, { conversationId, windowMode });
+    } catch (error) {
+      return { blocked: true, error };
+    }
+  }
   if (!existingSub || existingMember || existingSub.routeMode !== 'per-role') {
     return { blocked: false, error: null };
   }
@@ -354,6 +374,7 @@ export function assertPerRoleSaveAllowed(
     allowEmptyConvIdAsPreserve = false,
   } = {}
 ) {
+  assertEphemeralSpecialistTransition(existingSub, incomingSub);
   if (!existingSub || existingSub.routeMode !== 'per-role') return;
   const existingConvId = normalizeConvId(existingSub.conversationId);
   if (!existingConvId) return;
