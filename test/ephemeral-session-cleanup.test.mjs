@@ -1318,3 +1318,209 @@ test('static hygiene gate: 3 prod deps, zero U+00B7 in changed files and dist/ap
     assert.equal(text.includes(middleDot), false, `${rel} must not contain U+00B7`);
   }
 });
+
+test('Slice 2: all 3 cleanup paths forbid delete for Challenger sessions (archive, keep, and deleted sub === null)', async () => {
+  const { registerSidecarActions } = await import('../src/server/actions/sidecar.mjs');
+  const { closeSharedDb } = await import('../src/shared/db.mjs');
+  const { opCleanupSessions } = await import('../src/shared/operations/session.mjs');
+  const { createStateRuntime } = await import('../src/server/state.mjs');
+
+  const env = makeTempEnv('gtd-s2-all3-');
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = env.dir;
+  closeSharedDb();
+
+  try {
+    const t0 = 1_700_700_000_000;
+    const scopeKey = 'github.com|default|acme/app';
+    const cfg = makeBaseCfg({
+      ephemeralSessionCleanup: 'delete',
+      ephemeralSessionCleanupUpdatedAt: t0 - 120_000,
+    });
+    cfg.subscriptions.push(
+      {
+        id: 'sub:acme__app:challenger-arch',
+        scopeKey,
+        repo: 'acme/app',
+        name: 'Challenger',
+        unit: 'Challenger',
+        role: 'custom',
+        enabled: true,
+        routeMode: 'ephemeral',
+        conversationId: '',
+        lifecycle: 'ephemeral',
+        specialist: { readOnly: true, triggerStage: 'stage:judge', cleanupPolicy: 'archive', maxRounds: 2, builtinTemplate: 'challenger' },
+      },
+      {
+        id: 'sub:acme__app:challenger-keep',
+        scopeKey,
+        repo: 'acme/app',
+        name: 'ChallengerKeep',
+        unit: 'ChallengerKeep',
+        role: 'custom',
+        enabled: true,
+        routeMode: 'ephemeral',
+        conversationId: '',
+        lifecycle: 'ephemeral',
+        specialist: { readOnly: true, triggerStage: 'stage:judge', cleanupPolicy: 'keep', maxRounds: 2, builtinTemplate: '' },
+      }
+    );
+    saveConfig(cfg, env.cfgPath);
+
+    // 1 normal ephemeral Worker finished after cutoff (should be deleted)
+    seedItem(env.db, { number: 701, state: 'closed', labels: [], stage: '', updatedAtMs: t0 - 10_000 });
+    seedDispatch(env.db, { eventKey: 'ev-701', number: 701, conversationId: 'conv-worker-del-ok', nowMs: t0 - 15_000 });
+
+    // 2 Challenger archive (must downgrade to archive, NEVER delete)
+    seedItem(env.db, { number: 702, state: 'closed', labels: [], stage: '', updatedAtMs: t0 - 10_000 });
+    seedDispatch(env.db, { eventKey: 'ev-702', subscriptionId: 'sub:acme__app:challenger-arch', unit: 'Challenger', number: 702, conversationId: 'conv-chal-arch', nowMs: t0 - 15_000 });
+
+    // 3 Challenger keep (must skip, NEVER archive or delete)
+    seedItem(env.db, { number: 703, state: 'closed', labels: [], stage: '', updatedAtMs: t0 - 10_000 });
+    seedDispatch(env.db, { eventKey: 'ev-703', subscriptionId: 'sub:acme__app:challenger-keep', unit: 'ChallengerKeep', number: 703, conversationId: 'conv-chal-keep', nowMs: t0 - 15_000 });
+
+    // 4 Deleted Challenger sub (sub === null) protected via ephemeral_specialist_sessions (must downgrade to archive, NEVER delete)
+    seedItem(env.db, { number: 704, state: 'closed', labels: [], stage: '', updatedAtMs: t0 - 10_000 });
+    seedDispatch(env.db, { eventKey: 'ev-704', subscriptionId: 'sub:acme__app:challenger-deleted', unit: 'Challenger', number: 704, conversationId: 'conv-chal-orphan', nowMs: t0 - 15_000 });
+    env.db.setKv(
+      'ephemeral_specialist_sessions',
+      {
+        'conv-chal-orphan': {
+          subscriptionId: 'sub:acme__app:challenger-deleted',
+          cleanupPolicy: 'archive',
+          scopeKey,
+          number: 704,
+        },
+      },
+      t0 - 15_000
+    );
+
+    // Path 1: global ephemeralSessionCleanup === 'delete'
+    const mockGlobal = makeMockAdapter();
+    await cleanupFinishedEphemeralSessions(env.db, cfg, { nowMs: t0, hostAdapter: mockGlobal.adapter });
+    const gDel = mockGlobal.calls.filter((c) => c.op === 'delete').map((c) => c.sessionId);
+    const gArch = mockGlobal.calls.filter((c) => c.op === 'archive').map((c) => c.sessionId);
+    assert.equal(gDel.includes('conv-worker-del-ok'), true);
+    assert.equal(gDel.includes('conv-chal-arch'), false);
+    assert.equal(gDel.includes('conv-chal-keep'), false);
+    assert.equal(gDel.includes('conv-chal-orphan'), false);
+    assert.equal(gArch.includes('conv-chal-arch'), true);
+    assert.equal(gArch.includes('conv-chal-orphan'), true);
+    assert.equal(gArch.includes('conv-chal-keep'), false);
+
+    // Path 2: CLI opCleanupSessions mode: 'delete'
+    const mockCli = makeMockAdapter();
+    await opCleanupSessions(env.db, cfg, { mode: 'delete', dryRun: false, hostAdapter: mockCli.adapter, nowMs: t0 + 1000 });
+    const cDel = mockCli.calls.filter((c) => c.op === 'delete').map((c) => c.sessionId);
+    assert.equal(cDel.includes('conv-chal-arch'), false);
+    assert.equal(cDel.includes('conv-chal-keep'), false);
+    assert.equal(cDel.includes('conv-chal-orphan'), false);
+
+    // Path 3: UI ui_cleanup_ephemeral_sessions mode: 'delete' (fresh DB log so entries are re-evaluated)
+    env.db.setKv('ephemeral_session_cleanups', {}, t0 + 2000);
+    const mockUi = makeMockAdapter();
+    const handlers = new Map();
+    const stateRuntime = createStateRuntime({
+      hostAdapter: mockUi.adapter,
+      sidecarWatch: { health: () => ({ running: true, status: 'ok', lastTickAt: t0, lastError: '', updatedAt: t0, stale: false }), close: () => {} },
+      slackOAuthManager: { getStatus: () => ({ active: false }) },
+      server: {},
+    });
+    registerSidecarActions((name, _def, handler) => handlers.set(name, handler), {
+      hostAdapter: mockUi.adapter,
+      sidecarWatch: { check: async () => {} },
+      startManagedSidecar: async () => {},
+      stateRuntime,
+    });
+    const uiRes = await handlers.get('ui_cleanup_ephemeral_sessions')({ repo: 'acme/app', mode: 'delete', dryRun: false }, {});
+    const uiDel = mockUi.calls.filter((c) => c.op === 'delete').map((c) => c.sessionId);
+    assert.equal(uiDel.includes('conv-chal-arch'), false);
+    assert.equal(uiDel.includes('conv-chal-keep'), false);
+    assert.equal(uiDel.includes('conv-chal-orphan'), false);
+    assert.ok(uiRes?.structuredContent, 'ui_cleanup_ephemeral_sessions must return structured summary');
+  } finally {
+    closeSharedDb();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    env.cleanup();
+  }
+});
+
+test('Slice 2: in-flight Challenger session without occupancy is protected from manual archive', async () => {
+  const { collectProtectedSessionIds, opCleanupSessions } = await import('../src/shared/operations/session.mjs');
+  const env = makeTempEnv('gtd-s2-inflight-');
+  try {
+    const t0 = 1_700_710_000_000;
+    const scopeKey = 'github.com|default|acme/app';
+    const cfg = makeBaseCfg();
+    const headSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    seedItem(env.db, { number: 710, state: 'open', labels: ['stage:judge'], stage: 'stage:judge', updatedAtMs: t0 - 5_000 });
+    seedDispatch(env.db, { eventKey: 'ev-710', subscriptionId: 'sub:acme__app:challenger', unit: 'Challenger', number: 710, conversationId: 'conv-chal-inflight-no-occ', nowMs: t0 - 5_000 });
+    env.db.setKv(
+      'ephemeral_specialist_rounds',
+      {
+        [`${scopeKey}|710|sub:acme__app:challenger|${headSha}`]: {
+          scopeKey,
+          issueNumber: 710,
+          subscriptionId: 'sub:acme__app:challenger',
+          headSha,
+          status: 'in_flight',
+          sessionId: 'conv-chal-inflight-no-occ',
+          round: 1,
+          deadlineMs: t0 + 120_000,
+        },
+      },
+      t0 - 5_000
+    );
+
+    const protectedIds = collectProtectedSessionIds(env.db, cfg, { nowMs: t0 });
+    assert.equal(protectedIds.has('conv-chal-inflight-no-occ'), true);
+
+    const mock = makeMockAdapter();
+    await opCleanupSessions(env.db, cfg, { mode: 'archive', dryRun: false, hostAdapter: mock.adapter, nowMs: t0 });
+    assert.equal(mock.calls.some((c) => c.sessionId === 'conv-chal-inflight-no-occ'), false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Slice 2: ephemeral-cleanup.mjs strictly iterates filteredSessions without scanning other repos', async () => {
+  const env = makeTempEnv('gtd-s2-filtered-');
+  try {
+    const t0 = 1_700_720_000_000;
+    const cfg = makeBaseCfg();
+    // Two scopes share slug acme/app so scopedScopeKey is empty and filteredSessions filters rawSessions by slug
+    cfg.repos = [
+      { id: 'repo:acct1:acme/app', scopeKey: 'github.com|acct1|acme/app', repo: 'acme/app', enabled: true },
+      { id: 'repo:acct2:acme/app', scopeKey: 'github.com|acct2|acme/app', repo: 'acme/app', enabled: true },
+      { id: 'repo:acct1:acme/other', scopeKey: 'github.com|acct1|acme/other', repo: 'acme/other', enabled: true },
+    ];
+    seedItem(env.db, { scopeKey: 'github.com|acct1|acme/app', repo: 'acme/app', number: 801, state: 'closed', updatedAtMs: t0 - 10_000 });
+    seedDispatch(env.db, { eventKey: 'ev-801', scopeKey: 'github.com|acct1|acme/app', repo: 'acme/app', number: 801, conversationId: 'conv-app-only', nowMs: t0 - 15_000 });
+    seedItem(env.db, { scopeKey: 'github.com|acct1|acme/other', repo: 'acme/other', number: 802, state: 'closed', updatedAtMs: t0 - 10_000 });
+    seedDispatch(env.db, { eventKey: 'ev-802', scopeKey: 'github.com|acct1|acme/other', repo: 'acme/other', subscriptionId: 'sub:acme__other:worker', number: 802, conversationId: 'conv-other-leak', nowMs: t0 - 15_000 });
+
+    const mock = makeMockAdapter();
+    const preview = await cleanupFinishedEphemeralSessions(env.db, cfg, {
+      nowMs: t0,
+      repo: 'acme/app',
+      mode: 'archive',
+      dryRun: true,
+      hostAdapter: mock.adapter,
+    });
+    assert.deepEqual(
+      preview.candidates.map((c) => c.conversationId),
+      ['conv-app-only']
+    );
+    await cleanupFinishedEphemeralSessions(env.db, cfg, {
+      nowMs: t0,
+      repo: 'acme/app',
+      mode: 'archive',
+      dryRun: false,
+      hostAdapter: mock.adapter,
+    });
+    assert.equal(mock.calls.some((c) => c.sessionId === 'conv-other-leak'), false);
+  } finally {
+    env.cleanup();
+  }
+});
