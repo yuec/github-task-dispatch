@@ -1445,7 +1445,7 @@ test('CLI status fails closed with fixed sanitized message on structured JSON an
 
     for (const tc of cases) {
       for (const args of [['status'], ['status', '--repo', 'acme/a']]) {
-        const res = spawnSync(process.execPath, ['--import', preloadUrl, BIN_PATH, ...args], {
+        const res = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', preloadUrl, BIN_PATH, ...args], {
           cwd: PROJECT_ROOT,
           env: buildCleanBinEnv(dataDir, {
             GTD_TEST_AUDIT_ERR_MSG: tc.errMsg,
