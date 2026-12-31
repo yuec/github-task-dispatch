@@ -1,6 +1,6 @@
 # 极简统一临时岗位（Ephemeral Role）与 Challenger UI/UX 终版设计规格
 
-> 状态：**终版设计稿（Issue #436，待人类 `stage:human-gate` 审阅确认后更新实现单 `#428`）**
+> 状态：**终版设计稿（Issue #436，Spec-Rev: r2，待人类 `stage:human-gate` 审阅确认后更新实现单 `#428`）**
 >
 > 定稿口径来源：Slack 线程 `1798702097.356999`（`yuec` 终版拍板指令）。
 >
@@ -12,16 +12,20 @@
 
 ## 1. 核心设计原则（极简统一口径）
 
-1. **所有员工 UI 风格 100% 一致**：代码实现直接复用现有固定岗位组件 `TeamOffice.tsx`、`TeamSheet.tsx`、`RoleDetailSheet.tsx`、`RoleSettingsForm.tsx`，仅通过 `lifecycle: 'resident' | 'ephemeral'` 属性区分，不分裂第二套视觉系统。
-2. **仅保留 2 项真实差异**：
-   - **轻量动画标记**：在席时以克制的微浮淡入淡出、铭牌呼吸微点与底座低饱和光环标识临时在岗态；
-   - **禁止绑定固定会话窗口**：每次任务自动新开干净窗口，用完默认自动归档（`archive`），隐去绑窗表单与按钮。
-3. **取消一切冗余装饰（Anti-Clutter）**：
-   - 严禁 `TeamSheet` 双 Tab（`常驻团队 | 临时专家`）；
-   - 严禁办公室下方虚线蓝大框与双区地毯分割；
-   - 严禁独立「临时专家」配置表单块、Wave 2 虚线占位块与第二个新增按钮；
-   - 严禁在 `Control` 等常驻待绑定红点中计入临时岗位。
-4. **像素小人形象硬性约束**：临时岗位（如 `Challenger`）在 `TeamOffice` 工位立绘与 `TeamSheet` / `RoleDetailSheet` 圆形头像中**必须使用与 6 位常驻角色完全同画风、同头身比、同暖色像素线条的「人类小人形象」**（配带放大镜、评审签板、笔筒等轻量道具），**严禁出现任何蓝色机器人、机械头像或 SVG 机器人图标**（须替换 `RoleAvatar.tsx` 对 `custom` 角色回退 `<Bot />` 的默认分支）。
+1. **所有员工 UI 风格 100% 保持一致**：代码实现直接复用现有固定岗位组件 `TeamOffice.tsx`、`TeamSheet.tsx`、`RoleDetailSheet.tsx`、`RoleSettingsForm.tsx`，仅通过 `lifecycle: 'resident' | 'ephemeral'` 属性区分，不分裂第二套视觉系统。
+2. **严禁任何工位区着色与装饰（Zero Backdrop / Halo）**：
+   - 严禁给工位区加蓝色或任何彩色背景色；
+   - 严禁脚底光环、严禁虚线蓝大框、严禁地毯分区；
+   - 严禁 `TeamSheet` 双 Tab（`常驻团队 | 临时专家`）、严禁 `Separator` 分区、严禁独立「临时专家」表单块、严禁 Wave 2 虚线占位块、严禁第二个新增按钮；
+   - 严禁在 `Control` 等常驻待绑定红点（`pendingTeamCount`）中计入临时岗位。
+3. **像素小人形象硬性约束（AC-1）**：
+   - 临时岗位（如 `Challenger`）在 `TeamOffice` 工位立绘与 `TeamSheet` / `RoleDetailSheet` 圆形头像中**必须使用与 6 位常驻角色完全同画风、同头身比、同色温像素线条的「人类小人形象」**（**严禁机器人/机械头像或 SVG 机器人图标**，须替换 `RoleAvatar.tsx` 对 `custom` 角色回退 `<Bot />` 的默认分支）；
+   - 角色辨识度仅通过**小人衣服与配饰**体现：浅蓝马甲、白衬衫、**胸前柔和配色访客挂绳/临时工牌**、手持放大镜与评审夹板，确保 `TeamOffice` 立绘与 `TeamSheet` / `RoleDetailSheet` 圆形头像一致。
+4. **仅保留 2 处极克制区分与 1 项行为差异**：
+   - **视觉与动效区分（2 处）**：
+     1. **小人服装/挂绳工牌 + 铭牌/列表行内轻量 `临时` 角标**（可配 2.4s 极轻呼吸微点，绝不给工位底色或铭牌整块染蓝）；
+     2. **进/退场微浮淡入淡出（240ms）**（均受 `prefers-reduced-motion: reduce` 控制，自动降级为静态）。
+   - **行为差异**：禁止绑定固定会话窗口（每次任务自动新开干净窗口，完成后默认执行 `archiveSession` 自动归档）。
 
 ---
 
@@ -30,10 +34,10 @@
 | 对比维度 | 固定岗位 (`lifecycle: 'resident'`) | 临时岗位 (`lifecycle: 'ephemeral'`) |
 | --- | --- | --- |
 | **典型角色** | `Control` / `Planner` / `Sensor` / `Worker-A` / `Worker-B` / `Judge` | 内置 `Challenger` 及用户新建的临时岗位 |
-| **像素形象** | 6 位常驻人类像素小人 | 同画风同比例人类像素小人（手持放大镜 + 评审签板，严禁机器人） |
-| **办公室占位** | 常驻 6 工位（`.gtd-office-room`） | **空闲时不留第 7 空桌**；在席时直接以完全同款木桌椅与铭牌进入 `.gtd-office-room` 排布 |
-| **动效标识** | 仅像素工位自身待机/工作动效 | 仅 3 处克制动效：240ms 进退场微浮淡入淡出 + 铭牌 2.4s 天青呼吸点/`临时` Badge + 底座 3s 低饱和天青光环 |
-| **团队管理列表** | 位于 `TeamSheet` 单列 `<ItemGroup>` | **平级放入同一 `<ItemGroup>`**，行内仅增加带呼吸点的轻量 `临时` Badge，窗口态固定显示 `新窗` |
+| **像素形象** | 6 位常驻人类像素小人 | 同画风同比例人类像素小人（浅色马甲 + **访客挂绳/临时工牌** + 放大镜与评审夹板，严禁机器人） |
+| **办公室占位** | 常驻 6 工位（`.gtd-office-room`） | **空闲时不留第 7 空桌**；在席时以完全相同的木桌椅、地板与铭牌底色进入 `.gtd-office-room` 排布 |
+| **视觉与动效区分** | 仅像素工位自身待机/工作动效 | 仅 2 处克制区分（零蓝底/零光环）：① 小人挂绳工牌 + 铭牌轻量 `临时` 角标（可配 2.4s 微点）；② 240ms 进退场微浮淡入淡出 |
+| **团队管理列表** | 位于 `TeamSheet` 单列 `<ItemGroup>` | **平级放入同一 `<ItemGroup>`**，行内仅增加带微点的轻量 `临时` Badge，窗口态固定显示 `新窗` |
 | **详情与设置** | 展示并可操作固定窗口绑定 / 解除 / `routeMode` | **隐藏固定绑窗入口**，仅提示 `临时岗位：每次任务自动新开干净窗口，用完自动归档`，增量展示回收策略、规则预览与异构轻提示 |
 | **新增入口** | 底部唯一 `+ 新增自定义角色` 按钮 | 复用同一按钮与表单，仅在顶部增加 `岗位类型：固定岗位 \| 临时岗位` 单选 |
 | **会话回收** | 长驻窗口或手动维护 | 完成后默认执行 `archiveSession` 自动归档（可选 `keep` 保留复核） |
@@ -50,7 +54,7 @@ flowchart TD
     Preflight -->|"就绪"| Spawn["自动新开干净窗口 (ephemeral)"]
     HeteroWarn --> Spawn
 
-    Spawn --> Active["3. TeamOffice 同风格入席 (240ms 微浮淡入)<br/>同款木桌椅 + 像素小人 + 气泡 + 3 处克制动效"]
+    Spawn --> Active["3. TeamOffice 同风格入席 (240ms 微浮淡入)<br/>同款木桌椅/地板 + 小人挂绳工牌 + 轻量「临时」角标"]
     Active -->|"评审回写完成"| Cleanup{"会话回收策略"}
     Cleanup -->|"archive (默认)"| Archive["archiveSession 自动归档<br/>240ms 微浮淡出恢复 6 工位"]
     Cleanup -->|"keep (可选)"| Keep["保留会话供复核<br/>工位 240ms 淡出恢复 6 工位"]
@@ -66,15 +70,15 @@ flowchart TD
 - `管理团队` 按钮待绑定红点（`pendingTeamCount`）忽略所有 `lifecycle: 'ephemeral'` 岗位。
 - 预览参考：[01-idle-desktop-and-360px.png](assets/01-idle-desktop-and-360px.png)
 
-### 4.2 临时岗位在席：`TeamOffice.tsx` 统一风格 + 3 处克制动效（AC-1 / AC-2）
+### 4.2 临时岗位在席：`TeamOffice.tsx` 零彩色背景 + 2 处克制区分（AC-1 / AC-2）
 
 - **布局与风格 100% 同源**：
   - `Challenger` 直接进入 `.gtd-office-room`（`data-seats="7"`）自适应网格：680px 下 4+3 居中排布，360px 窄屏下 3+3+1 居中延展木地板；
-  - 共享完全相同的像素木桌椅比例、`.gtd-office-nameplate` 卡片底色/圆角/字号、`.gtd-desk-bubble` 任务气泡（`#101 只读评审 1/2 | fix: 补齐边界空值校验`）与 `RoleWindowTag`（`新窗`）+ `RoleHostBadge`（`antigravity`）。
-- **仅 3 处克制动效区分**（统一受 `@media (prefers-reduced-motion: reduce)` 控制，降级为静态）：
-  1. **进/退场微浮淡入淡出（240ms）**：触发入席时 `opacity: 0 -> 1`、`translateY(6px -> 0)`；任务完成自动归档时 `240ms` 微浮淡出并恢复 6 工位（见图底 3 帧时序示意条 `① 浮现入场 -> ② 在席呼吸 -> ③ 归档淡出`）；
-  2. **铭牌内「2.4s 呼吸天青微点 + `临时` `Badge`」**：紧凑嵌于角色名旁，360px 下自动折行不溢出；
-  3. **工位底座 3s 低饱和天青呼吸光环**（`.gtd-office-ephemeral-glow`，复用 `.gtd-office-here-glow` 几何定位与模糊半径，不改变卡片尺寸与网格对齐，亮/暗色均协调）。
+  - 共享完全相同的像素木桌椅、原木地板背景、`.gtd-office-nameplate` 卡片底色/圆角/字号、`.gtd-desk-bubble` 任务气泡（`#101 只读评审 1/2 | fix: 补齐边界空值校验`）与 `RoleWindowTag`（`新窗`）+ `RoleHostBadge`（`antigravity`）；
+  - **零蓝色/彩色背景、零工位区着色、零脚底光环、零虚线蓝框、零地毯分区**。
+- **仅 2 处极克制区分**（统一受 `@media (prefers-reduced-motion: reduce)` 控制，降级为静态）：
+  1. **小人服装/挂绳工牌 + 铭牌内轻量 `临时` 角标**：像素小人身穿浅色马甲并佩带胸前访客挂绳工牌；铭牌内角色名旁紧凑嵌入轻量 `临时` Badge（可配 2.4s 极轻呼吸微点，不给工位底色或铭牌整块染蓝，360px 下自动折行不溢出）；
+  2. **进/退场微浮淡入淡出（240ms）**：触发入席时 `opacity: 0 -> 1`、`translateY(6px -> 0)`；任务完成自动归档时 `240ms` 微浮淡出并恢复纯净 6 工位（见图下方 3 帧动效示意条：`① 浮现入场 -> ② 在席工作 -> ③ 归档淡出`）。
 - **终版预览（680px Light + 360px Light/Dark + 3 帧动效示意条）**：
   详见 [02-guest-active-light-dark.png](assets/02-guest-active-light-dark.png)
 
@@ -82,8 +86,8 @@ flowchart TD
 
 - **单一 `<ItemGroup>` 平级列表**：
   - `Challenger` 与 `Control` / `Planner` / `Sensor` / `Worker` / `Judge` 同级排在同一个 `<ItemGroup>` 内；
-  - 零双 Tab、零 `Separator` 分区、零下方独立表单块、零 Wave 2 虚线占位；
-  - 临时岗位行仅增量 1 枚带 2.4s 呼吸天青点的轻量 `临时` `Badge`，窗口态固定显示 `新窗`（不显示 `本窗` / `他窗`），圆形头像使用人类像素小人头像；
+  - 零双 Tab、零 `Separator` 分区、零下方独立表单块、零 Wave 2 虚线占位、零整行染色；
+  - 行内头像使用与工位立绘一致的人类像素小人圆形头像，角色名旁仅增量 1 枚带微点的极轻量 `临时` Badge，窗口态固定显示 `新窗`（不显示 `本窗` / `他窗`）；
   - 底部保持唯一 **`+ 新增自定义角色`** 按钮。
 - **360px 窄屏 `Control` 行防裁切要求**：
   - 在实现单 `#428` 中，须为 `TeamSheet.tsx` 列表行描述容器补充 `flex-wrap`（移除单行 `truncate` 对 `#ctrl` 徽标的挤压），确保 `360px` 视口下即使右侧存在 `渠道` 按钮，`Control` 行的 `本窗`、`@antigravity`、`#ctrl` 仍完整换行可见、零裁切、零横向溢出（`scrollWidth <= clientWidth`）。
@@ -93,7 +97,7 @@ flowchart TD
 
 ### 4.4 详情与设置：`RoleDetailSheet.tsx` + 新增岗位类型单选（AC-4）
 
-点击 `TeamSheet` 中的 `Challenger` 行，打开完全复用的 `RoleDetailSheet.tsx`（含像素小人头部头像 + `临时` `Badge` + `概览 | 设置` 原有 Tab）：
+点击 `TeamSheet` 中的 `Challenger` 行，打开完全复用的 `RoleDetailSheet.tsx`（含像素小人头部头像 + 轻量 `临时` `Badge` + `概览 | 设置` 原有 Tab）：
 
 1. **禁止固定窗口绑定**：
    - 在 `概览` Tab 的「接收窗口」区块：隐藏 `绑定` / `更换` / `解除` 按钮，仅展示说明：`临时岗位：每次任务自动新开干净窗口，用完自动归档`；
@@ -115,10 +119,9 @@ flowchart TD
 
 | 语义用途 | CSS 变量 / Tailwind 类 | Light 亮色 | Dark 暗色 | 用途说明 |
 | --- | --- | --- | --- | --- |
-| 临时标识徽标 | `Badge variant="info"` (`sky-500`) | 框 `#0ea5e959` / 底 `#0ea5e91a` / 字 `#0369a1` | 框 `#0ea5e959` / 底 `#0ea5e926` / 字 `#7dd3fc` | 铭牌与列表行 `临时` `Badge`、2.4s 呼吸微点 |
-| 工位底座光环 | `.gtd-office-ephemeral-glow` | `sky-500` 低饱和径向光晕 | `sky-400` 低饱和径向光晕 | 3s 呼吸动画，降级模式下保持静态柔光 |
+| 临时标识徽标 | `Badge variant="info"` (`sky-500`) | 框 `#0ea5e959` / 底 `#0ea5e91a` / 字 `#0369a1` | 框 `#0ea5e959` / 底 `#0ea5e926` / 字 `#7dd3fc` | 铭牌与列表行轻量 `临时` `Badge`、2.4s 呼吸微点 |
 | 异构轻提示 | `Alert variant="warning"` (`amber-500`) | 框 `#f59e0b59` / 底 `#f59e0b1a` / 字 `#92400e` | 框 `#f59e0b59` / 底 `#f59e0b1a` / 字 `#fde68a` | `未形成异构` 黄色轻提示 |
-| 静态无障碍降级 | `@media (prefers-reduced-motion: reduce)` | 禁用进退场位移与呼吸动画 | 禁用进退场位移与呼吸动画 | 所有状态仅靠 `临时` `Badge` 与静态微点/柔光清晰辨识 |
+| 静态无障碍降级 | `@media (prefers-reduced-motion: reduce)` | 禁用进退场位移与呼吸微点动画 | 禁用进退场位移与呼吸微点动画 | 依靠小人挂绳工牌与静态 `临时` `Badge` 清晰辨识 |
 
 ---
 
@@ -126,13 +129,14 @@ flowchart TD
 
 ### 给 `#428` 的工程落地清单
 
-1. **像素资产与 `RoleAvatar.tsx`**：将 `Challenger` 人类像素立绘补入办公室精灵图（或独立资产），并在 `RoleAvatar.tsx` 中为临时专家渲染人类像素小人头像，彻底清除 `Bot` 机器人图标回退。
-2. **`TeamOffice.tsx` & `office.css`**：基于 `lifecycle === 'ephemeral'` 渲染同风格工位（空闲隐藏、在席 7 席自适应进入 `.gtd-office-room`）与 3 处克制动效（240ms 进退场、`2.4s` 铭牌微点 + `临时` `Badge`、`3s` 底座天青光环），并排除临时岗位对 `pendingTeamCount` 的计数。
-3. **`TeamSheet.tsx`**：保持单一 `<ItemGroup>` 与单一 `+ 新增自定义角色` 按钮，仅在临时岗位行补充 `临时` `Badge` + 固定 `新窗`，并为行描述加 `flex-wrap` 保证 `360px` 下 `Control` 行 `#ctrl` 完整不裁切。
+1. **像素资产与 `RoleAvatar.tsx`**：将 `Challenger` 人类像素立绘（浅色马甲 + 胸前访客挂绳工牌 + 放大镜/夹板）补入办公室精灵图（或独立资产），并在 `RoleAvatar.tsx` 中为临时专家渲染人类像素小人圆形头像，彻底清除 `Bot` 机器人图标回退。
+2. **`TeamOffice.tsx` & `office.css`**：基于 `lifecycle === 'ephemeral'` 渲染同风格工位（空闲隐藏、在席 7 席自适应进入 `.gtd-office-room`，零彩色背景与脚底光环），仅保留 2 处克制区分（小人配饰 + 铭牌内轻量 `临时` `Badge` 与 240ms 进退场淡入淡出），并排除临时岗位对 `pendingTeamCount` 的计数。
+3. **`TeamSheet.tsx`**：保持单一 `<ItemGroup>` 与单一 `+ 新增自定义角色` 按钮，仅在临时岗位行补充轻量 `临时` `Badge` + 固定 `新窗`，并为行描述加 `flex-wrap` 保证 `360px` 下 `Control` 行 `#ctrl` 完整不裁切。
 4. **`RoleDetailSheet.tsx` & `RoleSettingsForm.tsx`**：根据 `lifecycle === 'ephemeral'` 隐藏固定绑窗入口并展示说明文案，增量 `会话回收策略`、`触发规则预览`、`未形成异构` 轻提示与新建态 `岗位类型` 单选。
 
 ### Anti-Goals（严禁越界）
 
+- 严禁给工位区加蓝色或任何彩色背景色、地毯分区、虚线蓝大框或脚底蓝光环；
 - 严禁在 `TeamOffice`、`TeamSheet`、`RoleDetailSheet` 或 `TaskSheet` 中使用任何机器人 / 机械头像或图标；
-- 严禁画出虚线蓝大框、双工位区地毯、双 Tab、独立 `临时专家` 配置表单或 Wave 2 占位块；
+- 严禁画出双 Tab、独立 `临时专家` 配置表单或 Wave 2 占位块；
 - 本设计单（`#436`）严禁修改任何 `src/**`、`package.json`、`scripts/**` 或 `factory/**`。
