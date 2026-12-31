@@ -1766,3 +1766,124 @@ test('codexAdapter getSessionStatus, archiveSession, and deleteSession map threa
   assert.equal(errRes.status, 'error');
   assert.equal(errRes.error.includes('secret-canary'), false);
 });
+
+test('codexAdapter checkDeliveries paginates thread/turns/list with cycle and page caps without calling thread/queue/list (#420)', async (t) => {
+  const cli = mockCodex(t, { mode: 'busy' });
+  const threadId = cli.id;
+  const idPage1Sent = 'gtd-page1-completed';
+  const idPage3Sent = 'gtd-page3-completed';
+  const idPage3Failed = 'gtd-page3-failed';
+  const idInterrupted = 'gtd-interrupted-inprogress';
+
+  // 1. Multi-page hit across nextCursor/cursor, newest-page precedence, interrupted->started, and zero thread/queue/list calls
+  cli.configure({
+    turnsPages: [
+      {
+        data: [
+          { status: 'completed', items: [{ type: 'userMessage', clientId: idPage1Sent }] },
+          { status: 'interrupted', items: [{ type: 'userMessage', clientId: idInterrupted }] },
+        ],
+        nextCursor: 'p2',
+      },
+      {
+        cursor: 'p2',
+        data: [
+          { status: 'inProgress', items: [{ type: 'userMessage', clientId: idPage1Sent }] },
+        ],
+        nextCursor: 'p3',
+      },
+      {
+        cursor: 'p3',
+        data: [
+          { status: 'completed', items: [{ type: 'userMessage', clientId: idPage3Sent }] },
+          { status: 'failed', items: [{ type: 'userMessage', clientId: idPage3Failed }] },
+        ],
+        nextCursor: null,
+      },
+    ],
+  });
+
+  const receipts = await codexAdapter.checkDeliveries(
+    [
+      { conversationId: threadId, deliveryId: idPage1Sent },
+      { conversationId: threadId, deliveryId: idPage3Sent },
+      { conversationId: threadId, deliveryId: idPage3Failed },
+      { conversationId: threadId, deliveryId: idInterrupted },
+    ],
+    { env: cli.env }
+  );
+  assert.equal(receipts.get(idPage1Sent), 'sent', 'newest page status must take precedence');
+  assert.equal(receipts.get(idPage3Sent), 'sent', 'page 3 completed turn must be found');
+  assert.equal(receipts.get(idPage3Failed), 'failed', 'page 3 failed turn must be found');
+  assert.equal(receipts.get(idInterrupted), 'started', 'cross-process interrupted must remain mapped to started');
+  assert.equal(cli.requests('thread/queue/list').length, 0, 'checkDeliveries must not call thread/queue/list');
+  const turnReqs = cli.requests('thread/turns/list');
+  assert.equal(turnReqs.length, 3, 'expected 3 paginated thread/turns/list calls');
+  assert.equal(turnReqs[1].params.cursor, 'p2');
+  assert.equal(turnReqs[2].params.cursor, 'p3');
+
+  // lookupDelivery (via recovering sendMessage) shares readTurns pagination
+  const recovered = await codexAdapter.sendMessage({
+    conversationId: threadId,
+    prompt: 'recover',
+    eventKey: 'evt-recover-page3',
+    recovering: true,
+    env: cli.env,
+  });
+  // Seed a recovering lookup that matches page 3 directly via a fresh mock
+  const cliRecover = mockCodex(t, {
+    turnsPages: [
+      { data: [], nextCursor: 'r2' },
+      { cursor: 'r2', data: [], nextCursor: 'r3' },
+      { cursor: 'r3', data: [{ status: 'completed', items: [{ type: 'userMessage', clientId: recovered.deliveryId }] }], nextCursor: null },
+    ],
+  });
+  const matched = await codexAdapter.sendMessage({
+    conversationId: threadId,
+    prompt: 'recover',
+    eventKey: 'evt-recover-page3',
+    recovering: true,
+    env: cliRecover.env,
+  });
+  assert.equal(matched.status, 'sent', 'sendMessage(recovering) must reuse paginated readTurns');
+
+  // 2. Duplicate/cycle cursor guard stops immediately without spinning
+  const cliLoop = mockCodex(t, {
+    turnsPages: [
+      { data: [], nextCursor: 'loop-cursor' },
+      { cursor: 'loop-cursor', data: [], nextCursor: 'loop-cursor' },
+    ],
+  });
+  const loopRes = await codexAdapter.checkDeliveries(
+    [{ conversationId: threadId, deliveryId: 'gtd-missing-loop' }],
+    { env: cliLoop.env }
+  );
+  assert.equal(loopRes.size, 0);
+  assert.equal(cliLoop.requests('thread/turns/list').length, 2, 'repeating cursor must terminate immediately');
+
+  // 3. Bounded page cap (3-5 pages) on a 10-page chain
+  const cliCap = mockCodex(t, {
+    turnsPages: Array.from({ length: 10 }, (_, i) => ({
+      ...(i > 0 ? { cursor: `cap-${i}` } : {}),
+      data: [{ status: 'completed', items: [{ type: 'userMessage', clientId: `gtd-cap-${i}` }] }],
+      nextCursor: i < 9 ? `cap-${i + 1}` : null,
+    })),
+  });
+  const capRes = await codexAdapter.checkDeliveries(
+    [{ conversationId: threadId, deliveryId: 'gtd-cap-9' }],
+    { env: cliCap.env }
+  );
+  const capCount = cliCap.requests('thread/turns/list').length;
+  assert.equal(capRes.size, 0, 'page 10 must remain beyond bounded cap');
+  assert.ok(capCount >= 3 && capCount <= 5, `expected bounded page cap in [3, 5], got ${capCount}`);
+
+  // 4. Preserve catch-allowlist comment in codex-adapter.mjs
+  const adapterSrc = fs.readFileSync(
+    path.join(PROJECT_ROOT, 'src', 'shared', 'hosts', 'adapters', 'codex-adapter.mjs'),
+    'utf8'
+  );
+  assert.ok(
+    adapterSrc.includes('// A missing thread or a transient read failure is not a reason to resubmit.'),
+    'must preserve catch-allowlist comment in codex-adapter.mjs'
+  );
+});

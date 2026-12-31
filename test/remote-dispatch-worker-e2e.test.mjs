@@ -74,8 +74,8 @@ function pairNode(db, clusterId, center, node, displayName = 'Peer') {
 }
 
 async function waitFor(predicate, timeoutMs = 4000, intervalMs = 15) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     const val = await predicate();
     if (val) return val;
     await new Promise((r) => setTimeout(r, intervalMs));
@@ -1112,12 +1112,16 @@ test('AC-6: file line ratchets, zero U+00B7, zero hardcoded host IDs, zero SQLit
 
   assert.ok(lineCount('src/client/control-client.mjs') <= 800, `control-client.mjs=${lineCount('src/client/control-client.mjs')}`);
   assert.ok(lineCount('src/client/remote-dispatch-worker.mjs') <= 350, `remote-dispatch-worker.mjs=${lineCount('src/client/remote-dispatch-worker.mjs')}`);
+  assert.ok(fs.existsSync(path.join(WORKTREE_ROOT, 'src/client/remote-delivery-probe.mjs')), 'missing src/client/remote-delivery-probe.mjs');
+  const probeSrc = fs.readFileSync(path.join(WORKTREE_ROOT, 'src/client/remote-delivery-probe.mjs'), 'utf8');
+  assert.ok(lineCount('src/client/remote-delivery-probe.mjs') <= 800, `remote-delivery-probe.mjs=${lineCount('src/client/remote-delivery-probe.mjs')}`);
   assert.ok(lineCount('src/server/thin-client-runtime.mjs') <= 800);
   assert.ok(lineCount('src/server/client-state.mjs') <= 800);
   assert.ok(lineCount('src/shared/cluster/discovery-config.mjs') <= 800);
 
   for (const [name, src] of [
     ['remote-dispatch-worker.mjs', workerSrc],
+    ['remote-delivery-probe.mjs', probeSrc],
     ['control-client.mjs', clientSrc],
     ['thin-client-runtime.mjs', runtimeSrc],
     ['client-state.mjs', clientStateSrc],
@@ -1126,8 +1130,10 @@ test('AC-6: file line ratchets, zero U+00B7, zero hardcoded host IDs, zero SQLit
     assert.equal(src.includes(MIDDLE_DOT), false, `${name} contains U+00B7`);
   }
   assert.doesNotMatch(workerSrc, /node:sqlite|DatabaseSync|shared\/db\.mjs|getSharedDb/);
+  assert.doesNotMatch(probeSrc, /node:sqlite|DatabaseSync|shared\/db\.mjs|getSharedDb/);
   for (const adapter of listHostAdapters()) {
     assert.equal(new RegExp(`['"]${adapter.id}['"]`).test(workerSrc), false, `remote-dispatch-worker.mjs must not hardcode ${adapter.id}`);
+    assert.equal(new RegExp(`['"]${adapter.id}['"]`).test(probeSrc), false, `remote-delivery-probe.mjs must not hardcode ${adapter.id}`);
   }
   const pkg = JSON.parse(fs.readFileSync(path.join(WORKTREE_ROOT, 'package.json'), 'utf8'));
   assert.deepEqual(Object.keys(pkg.dependencies || {}).sort(), [
@@ -1135,4 +1141,502 @@ test('AC-6: file line ratchets, zero U+00B7, zero hardcoded host IDs, zero SQLit
     '@modelcontextprotocol/sdk',
     'zod',
   ]);
+});
+
+function createFakeScheduler(t) {
+  let virtualNow = Date.now();
+  const origDateNow = Date.now;
+  Date.now = () => virtualNow;
+  t.after(() => { Date.now = origDateNow; });
+  let nextId = 1;
+  const timers = [];
+  const scheduleFn = (fn, delayMs) => {
+    const entry = { id: nextId++, fn, delayMs: Number(delayMs) || 0, dueAt: virtualNow + Math.max(0, Number(delayMs) || 0), cleared: false, fired: false };
+    timers.push(entry);
+    return entry;
+  };
+  const clearScheduleFn = (handle) => {
+    if (handle) handle.cleared = true;
+  };
+  const activeTimers = () => timers.filter((item) => !item.cleared && !item.fired);
+  const fireDue = async (deltaMs = 0) => {
+    virtualNow += deltaMs;
+    const due = activeTimers().filter((item) => item.dueAt <= virtualNow).sort((a, b) => a.dueAt - b.dueAt);
+    for (const item of due) {
+      if (item.cleared || item.fired) continue;
+      item.fired = true;
+      item.fn();
+    }
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+  };
+  return {
+    get now() { return virtualNow; },
+    advance(ms) { virtualNow += ms; },
+    timers,
+    activeTimers,
+    scheduleFn,
+    clearScheduleFn,
+    fireDue,
+  };
+}
+
+function make409Error(msg = 'ACK_REJECTED') {
+  return Object.assign(new Error(msg), { status: 409, code: 'ACK_REJECTED' });
+}
+
+test('Issue #420 E2E: queued deliveries without completion converge via checkDeliveries (started dedupe, failed occupancy release, ephemeral sessionId)', async (t) => {
+  const { db, center, peerA, server } = await setupCluster(t);
+  const probeCalls = [];
+  const ackStatuses = [];
+  const probeState = new Map();
+
+  const probeAdapter = {
+    id: 'codex',
+    name: 'Mock Probe Codex',
+    capabilities: {
+      dispatchTransport: 'cli-session',
+      livenessProbe: 'api',
+      uiSurface: 'mcp-apps-sidebar',
+      lifecycleHooks: 'none',
+      sidecarHost: 'managed-child',
+      sidecarControl: 'panel-managed',
+      receiptProbe: 'api',
+      replyRelay: 'none',
+      sessionCleanup: 'archive-and-delete',
+    },
+    getRuntimeStatus: () => ({ id: 'codex', found: true, available: true, bin: '/mock/codex' }),
+    async checkDeliveries(items) {
+      probeCalls.push(items.map((item) => ({ conversationId: item.conversationId, deliveryId: item.deliveryId })));
+      const out = new Map();
+      for (const item of items) {
+        const status = probeState.get(item.deliveryId);
+        if (status) out.set(item.deliveryId, status);
+      }
+      return out;
+    },
+    async sendMessage(args) {
+      return { status: 'queued', deliveryId: `gtd-${args.eventKey}` };
+    },
+    async createSession(args) {
+      return { status: 'queued', sessionId: CONV_NEW, deliveryId: `gtd-${args.eventKey}` };
+    },
+  };
+
+  const client = createControlClient({
+    identity: peerA,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: server.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: server.url, expectedPubKeyFp: server.pubKeyFp },
+    hostAdapter: probeAdapter,
+    eventMode: 'sse',
+    heartbeatIntervalMs: 60_000,
+  });
+  const origAck = client.ackPendingDispatch.bind(client);
+  client.ackPendingDispatch = async (payload) => {
+    ackStatuses.push({ eventKey: payload.eventKey, deliveryId: payload.deliveryId, status: payload.status });
+    return origAck(payload);
+  };
+
+  const worker = createRemoteDispatchWorker({
+    client,
+    hostAdapter: probeAdapter,
+    identity: peerA,
+    fallbackScanIntervalMs: 40,
+    backoffStepsMs: [15, 30],
+  });
+  t.after(() => {
+    worker.stop();
+    client.stop();
+  });
+
+  seedPending(db, {
+    eventKey: 'evt:420-q-sent',
+    subscriptionId: 'sub:acme__app:worker',
+    targetNodeId: peerA.nodeId,
+    targetHostId: 'codex',
+    targetConversationId: CONV_A,
+    number: 4201,
+  });
+  seedPending(db, {
+    eventKey: 'evt:420-q-fail',
+    subscriptionId: 'sub:acme__app:worker',
+    targetNodeId: peerA.nodeId,
+    targetHostId: 'codex',
+    targetConversationId: CONV_A,
+    number: 4202,
+    preOccupy: true,
+  });
+  seedPending(db, {
+    eventKey: 'evt:420-q-eph',
+    subscriptionId: 'sub:acme__app:eph420',
+    routeMode: 'ephemeral',
+    targetNodeId: peerA.nodeId,
+    targetHostId: 'codex',
+    targetConversationId: '',
+    number: 4203,
+  });
+
+  worker.start();
+  await client.start();
+
+  await waitFor(() =>
+    db.getDispatchByEventKey('evt:420-q-sent')?.status === 'queued' &&
+    db.getDispatchByEventKey('evt:420-q-fail')?.status === 'queued' &&
+    db.getDispatchByEventKey('evt:420-q-eph')?.status === 'queued'
+  );
+  const centerIdSent = db.getDispatchByEventKey('evt:420-q-sent').delivery_id;
+  const centerIdFail = db.getDispatchByEventKey('evt:420-q-fail').delivery_id;
+  const centerIdEph = db.getDispatchByEventKey('evt:420-q-eph').delivery_id;
+  assert.notEqual(centerIdSent, 'gtd-evt:420-q-sent');
+
+  // Tick 1: queued -> started (deduped), queued -> failed (releases occupancy), ephemeral uses sessionId
+  probeState.set('gtd-evt:420-q-sent', 'started');
+  probeState.set('gtd-evt:420-q-fail', 'failed');
+  probeState.set('gtd-evt:420-q-eph', 'sent');
+  await waitFor(() =>
+    db.getDispatchByEventKey('evt:420-q-sent')?.status === 'started' &&
+    db.getDispatchByEventKey('evt:420-q-fail')?.status === 'failed' &&
+    db.getDispatchByEventKey('evt:420-q-eph')?.status === 'sent'
+  , 1500);
+  assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 4202 }).length, 0, 'queued->failed must release occupancy');
+  assert.ok(
+    probeCalls[0].some((item) => item.conversationId === CONV_NEW && item.deliveryId === 'gtd-evt:420-q-eph'),
+    'ephemeral probe must use sessionId as conversationId'
+  );
+  assert.ok(
+    ackStatuses.some((a) => a.eventKey === 'evt:420-q-sent' && a.deliveryId === centerIdSent && a.status === 'started'),
+    'ack must carry Center deliveryId (not adapterDeliveryId)'
+  );
+  assert.ok(
+    ackStatuses.some((a) => a.eventKey === 'evt:420-q-fail' && a.deliveryId === centerIdFail && a.status === 'failed')
+  );
+  assert.ok(
+    ackStatuses.some((a) => a.eventKey === 'evt:420-q-eph' && a.deliveryId === centerIdEph && a.status === 'sent')
+  );
+
+  // Wait for multiple ticks while still started -> MUST NOT emit duplicate started ack
+  const callsAfterStarted = probeCalls.length;
+  await waitFor(() => probeCalls.length >= callsAfterStarted + 2, 1500);
+  assert.equal(
+    ackStatuses.filter((a) => a.eventKey === 'evt:420-q-sent' && a.status === 'started').length,
+    1,
+    'repeated started observation must not send duplicate started ack'
+  );
+
+  // Transition started -> sent finishes convergence and stops probing
+  probeState.set('gtd-evt:420-q-sent', 'sent');
+  await waitFor(() => db.getDispatchByEventKey('evt:420-q-sent')?.status === 'sent', 1500);
+  const callsAfterSettled = probeCalls.length;
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(probeCalls.length, callsAfterSettled, 'settled probe entries must be removed');
+});
+
+test('Issue #420 unit: probe eligibility, TTL eviction, 409 drop, stop generation guard, offline/zero-interval, single-flight non-blocking', async (t) => {
+  const clock = createFakeScheduler(t);
+  let online = true;
+  let listener = null;
+  const acks = [];
+  const probeCalls = [];
+  let claimQueue = [];
+  let nextAckImpl = async () => ({ ok: true });
+  let nextProbeImpl = async () => new Map();
+
+  const fakeClient = {
+    getState: () => ({ connectionState: online ? 'online' : 'offline', localNodeId: 'node:p420', configuredScopeKeys: [SCOPE_A] }),
+    subscribeEvents: (fn) => { listener = fn; return () => { listener = null; }; },
+    async claimPendingDispatch() {
+      const next = claimQueue.shift() || null;
+      return { dispatch: next, dispatches: next ? [next] : [] };
+    },
+    async ackPendingDispatch(payload) {
+      acks.push(payload);
+      return nextAckImpl(payload);
+    },
+  };
+
+  const resultsByEvent = new Map();
+  const fakeAdapter = {
+    id: 'codex',
+    capabilities: { dispatchTransport: 'cli-session', receiptProbe: 'api' },
+    async checkDeliveries(items) {
+      probeCalls.push(items.map((item) => ({ ...item })));
+      return nextProbeImpl(items);
+    },
+    async sendMessage(args) {
+      return resultsByEvent.get(args.eventKey) || { status: 'sent' };
+    },
+    async createSession(args) {
+      return resultsByEvent.get(args.eventKey) || { status: 'sent', sessionId: CONV_NEW };
+    },
+  };
+
+  const worker = createRemoteDispatchWorker({
+    client: fakeClient,
+    hostAdapter: fakeAdapter,
+    identity: { nodeId: 'node:p420' },
+    fallbackScanIntervalMs: 30_000,
+    backoffStepsMs: [50, 100],
+    scheduleFn: clock.scheduleFn,
+    clearScheduleFn: clock.clearScheduleFn,
+  });
+  t.after(() => worker.stop());
+
+  // 1. Ineligible dispatches never enter pendingProbes
+  const neverSettle = new Promise(() => {});
+  resultsByEvent.set('e:started-comp', { status: 'started', deliveryId: 'gtd-started-comp', completion: neverSettle });
+  resultsByEvent.set('e:queued-comp', { status: 'queued', deliveryId: 'gtd-queued-comp', completion: neverSettle });
+  resultsByEvent.set('e:queued-no-id', { status: 'queued' });
+  resultsByEvent.set('e:eph-no-session', { status: 'queued', deliveryId: 'gtd-eph-no-sess', sessionId: '' });
+  resultsByEvent.set('e:init-409', { status: 'queued', deliveryId: 'gtd-init-409' });
+  resultsByEvent.set('e:ttl-missing', { status: 'queued', deliveryId: 'gtd-ttl-missing' });
+  resultsByEvent.set('e:probe-409', { status: 'queued', deliveryId: 'gtd-probe-409' });
+
+  nextAckImpl = async (payload) => {
+    if (payload.eventKey === 'e:init-409') throw make409Error();
+    return { ok: true };
+  };
+  claimQueue.push(
+    { eventKey: 'e:started-comp', deliveryId: 'd-1', scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' },
+    { eventKey: 'e:queued-comp', deliveryId: 'd-2', scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' },
+    { eventKey: 'e:queued-no-id', deliveryId: 'd-3', scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' },
+    { eventKey: 'e:eph-no-session', deliveryId: 'd-4', scopeKey: SCOPE_A, routeMode: 'ephemeral', targetConversationId: '', retryCount: 0, prompt: 'p', modelRequested: 'inherit' },
+    { eventKey: 'e:init-409', deliveryId: 'd-5', scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' },
+    { eventKey: 'e:ttl-missing', deliveryId: 'd-6', scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' },
+    { eventKey: 'e:probe-409', deliveryId: 'd-7', scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' }
+  );
+
+  worker.start();
+  await waitFor(() => acks.length === 7);
+
+  // Trigger probe 1: only e:ttl-missing and e:probe-409 should be probed; probe-409 gets 409 ACK_REJECTED and drops
+  nextAckImpl = async (payload) => {
+    if (payload.eventKey === 'e:probe-409' && payload.status === 'sent') throw make409Error();
+    return { ok: true };
+  };
+  nextProbeImpl = async () => new Map([['gtd-probe-409', 'sent']]);
+  await clock.fireDue(30_000);
+  await waitFor(() => probeCalls.length >= 1);
+  assert.deepEqual(
+    probeCalls[0].map((item) => item.deliveryId).sort(),
+    ['gtd-probe-409', 'gtd-ttl-missing'],
+    'only eligible queued deliveries without completion and without initial 409 may enter pendingProbes'
+  );
+  await waitFor(() => acks.some((a) => a.eventKey === 'e:probe-409' && a.status === 'sent'));
+
+  // Probe 2 at +9m: probe-409 is gone; ttl-missing is still alive (TTL >= 10m)
+  nextProbeImpl = async () => new Map();
+  await clock.fireDue(9 * 60_000);
+  await waitFor(() => probeCalls.length >= 2);
+  assert.deepEqual(probeCalls[1].map((item) => item.deliveryId), ['gtd-ttl-missing']);
+
+  // Probe 3 at +20m total: ttl-missing must be evicted by TTL (no leak / infinite polling)
+  const callsBeforeEvict = probeCalls.length;
+  await clock.fireDue(12 * 60_000);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(probeCalls.length, callsBeforeEvict, 'expired probe entry must be evicted without calling checkDeliveries');
+
+  // 2. Single-flight lock, non-blocking runDrain, and recovery after rejection
+  let resolveSlowProbe;
+  const slowProbePromise = new Promise((res) => { resolveSlowProbe = res; });
+  nextProbeImpl = async () => slowProbePromise;
+  resultsByEvent.set('e:slow-probe', { status: 'queued', deliveryId: 'gtd-slow-probe' });
+  resultsByEvent.set('e:fast-drain', { status: 'sent' });
+  claimQueue.push({ eventKey: 'e:slow-probe', deliveryId: 'd-slow', scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' });
+  listener({ type: 'dispatch_queued', data: { scopeKey: SCOPE_A, targetNodeId: 'node:p420', targetHostId: 'codex', routeMode: 'per-role' } });
+  await waitFor(() => acks.some((a) => a.eventKey === 'e:slow-probe' && a.status === 'queued'));
+
+  const callsBeforeSlow = probeCalls.length;
+  await clock.fireDue(30_000);
+  await waitFor(() => probeCalls.length === callsBeforeSlow + 1);
+  // While slow probe is still hanging: second tick + control_online must NOT overlap checkDeliveries, and runDrain must NOT block
+  await clock.fireDue(30_000);
+  listener({ type: 'control_online', data: {} });
+  claimQueue.push({ eventKey: 'e:fast-drain', deliveryId: 'd-fast', scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' });
+  listener({ type: 'dispatch_queued', data: { scopeKey: SCOPE_A, targetNodeId: 'node:p420', targetHostId: 'codex', routeMode: 'per-role' } });
+  await waitFor(() => acks.some((a) => a.eventKey === 'e:fast-drain' && a.status === 'sent'));
+  assert.equal(probeCalls.length, callsBeforeSlow + 1, 'probing must be single-flight');
+
+  // Settle slow probe with empty map, then reject next probe, then succeed on following probe
+  resolveSlowProbe(new Map());
+  await new Promise((r) => setTimeout(r, 20));
+  nextProbeImpl = async () => { throw new Error('transient cli failure'); };
+  await clock.fireDue(30_000);
+  await waitFor(() => probeCalls.length === callsBeforeSlow + 2);
+  nextProbeImpl = async () => new Map([['gtd-slow-probe', 'sent']]);
+  await clock.fireDue(30_000);
+  await waitFor(() => acks.some((a) => a.eventKey === 'e:slow-probe' && a.status === 'sent'));
+
+  // 3. control_offline preserves queue; stop() + restart drops old generation without resurrect or stale ack
+  let resolveInflightStop;
+  resultsByEvent.set('e:stop-gen', { status: 'queued', deliveryId: 'gtd-stop-gen' });
+  claimQueue.push({ eventKey: 'e:stop-gen', deliveryId: 'd-stop-gen', scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' });
+  listener({ type: 'dispatch_queued', data: { scopeKey: SCOPE_A, targetNodeId: 'node:p420', targetHostId: 'codex', routeMode: 'per-role' } });
+  await waitFor(() => acks.some((a) => a.eventKey === 'e:stop-gen' && a.status === 'queued'));
+
+  online = false;
+  listener({ type: 'control_offline', data: {} });
+  const callsAtOffline = probeCalls.length;
+  await clock.fireDue(30_000);
+  assert.equal(probeCalls.length, callsAtOffline, 'must not probe while control_offline');
+
+  nextProbeImpl = async () => new Promise((res) => { resolveInflightStop = res; });
+  online = true;
+  listener({ type: 'control_online', data: {} });
+  await waitFor(() => probeCalls.length === callsAtOffline + 1);
+
+  worker.stop();
+  resolveInflightStop(new Map([['gtd-stop-gen', 'sent']]));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(
+    acks.some((a) => a.eventKey === 'e:stop-gen' && a.status === 'sent'),
+    false,
+    'in-flight probe settling after stop() must not send ack'
+  );
+  // Restarting must not resurrect cleared entry or remain stuck behind old probing lock
+  nextProbeImpl = async () => new Map();
+  worker.start();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(probeCalls.length, callsAtOffline + 1, 'stop() must clear pendingProbes so restart does not resurrect');
+});
+
+test('Issue #420 unit: fallbackScanIntervalMs=0 creates zero periodic timers yet probes due items on control_online', async (t) => {
+  const clock = createFakeScheduler(t);
+  let online = true;
+  let listener = null;
+  const acks = [];
+  const probeCalls = [];
+  const claimQueue = [
+    { eventKey: 'e:zero-int', deliveryId: 'd-zero', scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' },
+  ];
+  const fakeClient = {
+    getState: () => ({ connectionState: online ? 'online' : 'offline', localNodeId: 'node:z420', configuredScopeKeys: [SCOPE_A] }),
+    subscribeEvents: (fn) => { listener = fn; return () => { listener = null; }; },
+    async claimPendingDispatch() {
+      const next = claimQueue.shift() || null;
+      return { dispatch: next, dispatches: next ? [next] : [] };
+    },
+    async ackPendingDispatch(payload) { acks.push(payload); return { ok: true }; },
+  };
+  const fakeAdapter = {
+    id: 'codex',
+    capabilities: { dispatchTransport: 'cli-session', receiptProbe: 'api' },
+    async checkDeliveries(items) {
+      probeCalls.push(items.map((item) => item.deliveryId));
+      return new Map([['gtd-zero-int', 'sent']]);
+    },
+    async sendMessage() { return { status: 'queued', deliveryId: 'gtd-zero-int' }; },
+  };
+  const worker = createRemoteDispatchWorker({
+    client: fakeClient,
+    hostAdapter: fakeAdapter,
+    identity: { nodeId: 'node:z420' },
+    fallbackScanIntervalMs: 0,
+    scheduleFn: clock.scheduleFn,
+    clearScheduleFn: clock.clearScheduleFn,
+  });
+  t.after(() => worker.stop());
+
+  worker.start();
+  await waitFor(() => acks.some((a) => a.eventKey === 'e:zero-int' && a.status === 'queued'));
+  assert.equal(clock.timers.length, 0, 'fallbackScanIntervalMs=0 must not create periodic timers');
+
+  online = false;
+  listener({ type: 'control_offline', data: {} });
+  clock.advance(60_000);
+  assert.equal(probeCalls.length, 0);
+
+  online = true;
+  listener({ type: 'control_online', data: {} });
+  await waitFor(() => acks.some((a) => a.eventKey === 'e:zero-int' && a.status === 'sent'));
+  assert.equal(probeCalls.length, 1);
+  assert.equal(clock.timers.length, 0, 'control_online with fallbackScanIntervalMs=0 must still create zero periodic timers');
+});
+
+test('Issue #420 unit: pendingAcks same-key overwrite race guards delete and backoff mutation in flushPendingAcks and sendOrEnqueueAck', async (t) => {
+  for (const staleOutcome of ['resolve', 'reject409', 'transient']) {
+    const clock = createFakeScheduler(t);
+    let listener = null;
+    let queuedCalls = 0;
+    let sentCalls = 0;
+    let settleStale;
+    let resolveComp;
+    const claimQueue = [
+      { eventKey: `e:race:${staleOutcome}`, deliveryId: `d:race:${staleOutcome}`, scopeKey: SCOPE_A, routeMode: 'per-role', targetConversationId: CONV_A, retryCount: 0, prompt: 'p', modelRequested: 'inherit' },
+    ];
+    const fakeClient = {
+      getState: () => ({ connectionState: 'online', localNodeId: 'node:race', configuredScopeKeys: [SCOPE_A] }),
+      subscribeEvents: (fn) => { listener = fn; return () => { listener = null; }; },
+      async claimPendingDispatch() {
+        const next = claimQueue.shift() || null;
+        return { dispatch: next, dispatches: next ? [next] : [] };
+      },
+      async ackPendingDispatch(payload) {
+        if (payload.status === 'queued') {
+          queuedCalls += 1;
+          if (queuedCalls === 1) {
+            throw new Error('initial transient queued error');
+          }
+          return new Promise((res, rej) => { settleStale = { res, rej }; });
+        }
+        if (payload.status === 'sent') {
+          sentCalls += 1;
+          if (sentCalls === 1) throw new Error('transient sent error');
+          return { ok: true };
+        }
+        return { ok: true };
+      },
+    };
+    const fakeAdapter = {
+      id: 'codex',
+      capabilities: { dispatchTransport: 'cli-session', receiptProbe: 'api' },
+      async sendMessage() {
+        return { status: 'queued', deliveryId: 'gtd-race', completion: new Promise((res) => { resolveComp = res; }) };
+      },
+    };
+    const worker = createRemoteDispatchWorker({
+      client: fakeClient,
+      hostAdapter: fakeAdapter,
+      identity: { nodeId: 'node:race' },
+      fallbackScanIntervalMs: 0,
+      backoffStepsMs: [200, 1000],
+      scheduleFn: clock.scheduleFn,
+      clearScheduleFn: clock.clearScheduleFn,
+    });
+    try {
+      worker.start();
+      await waitFor(() => queuedCalls === 1 && worker.getStatus().pendingAckCount === 1);
+      listener({ type: 'control_online', data: {} });
+      await waitFor(() => queuedCalls === 2 && Boolean(settleStale));
+
+      // Overwrite the pendingAcks key with a newer `sent` entry whose first attempt fails transiently (attempts=1, nextRetryAt=now+200)
+      resolveComp('sent');
+      await waitFor(() => sentCalls === 1);
+      assert.equal(worker.getStatus().pendingAckCount, 1, `${staleOutcome}: sent entry must remain queued`);
+
+      // Advance halfway through step 1 backoff (to now+100) before settling the stale queued promise
+      clock.advance(100);
+      if (staleOutcome === 'resolve') settleStale.res({ ok: true });
+      else if (staleOutcome === 'reject409') settleStale.rej(make409Error());
+      else settleStale.rej(new Error('stale queued transient error'));
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+
+      assert.equal(
+        worker.getStatus().pendingAckCount,
+        1,
+        `${staleOutcome}: stale queued settlement must not delete newer sent entry`
+      );
+      // Advance +150ms (total +250ms, past original nextRetryAt=+200ms, before mutated +300ms or step2 +1000ms)
+      await clock.fireDue(150);
+      await waitFor(() => sentCalls === 2, 500);
+      assert.equal(
+        worker.getStatus().pendingAckCount,
+        0,
+        `${staleOutcome}: newer sent entry must retry on its own backoff schedule`
+      );
+    } finally {
+      worker.stop();
+    }
+  }
 });
