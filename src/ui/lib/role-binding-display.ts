@@ -71,15 +71,21 @@ export function isHostPluginAlive(
 ): boolean {
   if (!r || typeof r !== 'object') return false;
   if (r.status === 'offline') return false;
-  if (r.online === true) return true;
-  if (r.status === 'online') {
+  const hasHeartbeatWindow =
+    r.lastHeartbeatAt !== undefined &&
+    r.lastHeartbeatAt !== null &&
+    r.ttlMs !== undefined &&
+    r.ttlMs !== null;
+  if (hasHeartbeatWindow) {
     const hb = Number(r.lastHeartbeatAt);
     const ttl = Number(r.ttlMs);
     if (Number.isFinite(hb) && Number.isFinite(ttl) && ttl > 0) {
-      return hb + ttl > nowMs;
+      if (hb + ttl <= nowMs) return false;
+      return r.status === 'online' || r.online === true;
     }
-    if (r.online === undefined) return true;
   }
+  if (r.online === true) return true;
+  if (r.status === 'online' && r.online === undefined) return true;
   return false;
 }
 
@@ -436,8 +442,8 @@ function describeHost({ source, label, offline, runtimeUnavailable }: RoleBindin
     : source === 'explicit' ? '指定端侧 ' + label
     : source === 'center-default' ? '默认 Center（' + label + '），未指定固定端侧'
     : '未指定端侧';
-  if (offline) return text + ' | 目标离线';
-  if (runtimeUnavailable) return text + ' | CLI 不可用';
+  if (offline) return text + (label ? ' | 目标离线: ' + label : ' | 目标离线');
+  if (runtimeUnavailable) return text + (label ? ' | CLI 不可用: ' + label : ' | CLI 不可用');
   return text;
 }
 

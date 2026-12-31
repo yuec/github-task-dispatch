@@ -164,7 +164,7 @@ export function RoleDetailSheet({
   };
   const isNewRole = Boolean(sub && !sub.id);
   const effectiveCenterNodeId = centerNodeId || controlNodeId || '';
-  const targetCtx = { centerNodeId: effectiveCenterNodeId, controlOnline };
+  const targetCtx = { centerNodeId: effectiveCenterNodeId, centerHostId, controlOnline };
   const readiness = sub ? getRoleReadiness(sub, bindingWait, hostRuntimes, targetCtx) : null;
   const bindingContext = {
     ...targetCtx, centerHostId, hostRuntimes, localNodeId, localHostId: hostInfo?.id,

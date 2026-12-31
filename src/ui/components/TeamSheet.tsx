@@ -128,7 +128,7 @@ export function TeamSheet({
   onOpenCreateCustom,
 }: TeamSheetProps) {
   const effectiveCenterNodeId = centerNodeId || controlNodeId || '';
-  const targetCtx = { centerNodeId: effectiveCenterNodeId, controlOnline };
+  const targetCtx = { centerNodeId: effectiveCenterNodeId, centerHostId, controlOnline };
   const repoMismatchList = listRepoIdentityMismatches(identityMismatches);
 
   const bindingContext = {

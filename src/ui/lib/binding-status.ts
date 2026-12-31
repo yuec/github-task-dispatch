@@ -29,6 +29,7 @@ export interface WindowBindingLike {
 
 export interface TargetHostCheckContext {
   centerNodeId?: string;
+  centerHostId?: string;
   controlOnline?: boolean;
   nowMs?: number;
 }
@@ -193,6 +194,7 @@ export function getRoleReadiness(
       const parentAvail = resolveRoleHostAvailability({
         sub,
         centerNodeId: targetCtx?.centerNodeId,
+        centerHostId: targetCtx?.centerHostId,
         hostRuntimes,
         controlOnline: targetCtx?.controlOnline,
         nowMs: targetCtx?.nowMs,
@@ -211,6 +213,7 @@ export function getRoleReadiness(
         sub,
         member: m,
         centerNodeId: targetCtx?.centerNodeId,
+        centerHostId: targetCtx?.centerHostId,
         hostRuntimes,
         controlOnline: targetCtx?.controlOnline,
         nowMs: targetCtx?.nowMs,
@@ -246,6 +249,7 @@ export function getRoleReadiness(
   const avail = resolveRoleHostAvailability({
     sub,
     centerNodeId: targetCtx?.centerNodeId,
+    centerHostId: targetCtx?.centerHostId,
     hostRuntimes,
     controlOnline: targetCtx?.controlOnline,
     nowMs: targetCtx?.nowMs,

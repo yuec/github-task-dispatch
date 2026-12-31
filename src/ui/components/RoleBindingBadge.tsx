@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { AlertTriangle, Pin, Plug, Sparkles, Target } from 'lucide-react';
+import { AlertTriangle, Pin, Plug, Sparkles, Target, WifiOff } from 'lucide-react';
 import type { RoleReadiness } from '@/lib/binding-status';
 import { formatHostStatusHint, type RoleBindingDisplay, type WindowBindingKind } from '@/lib/role-binding-display';
 import { cn } from '@/lib/utils';
@@ -47,11 +47,13 @@ export function RoleHostBadge({ host, className, children }: {
   const isWarning = Boolean(offline || runtimeUnavailable);
   const Icon = runtimeUnavailable
     ? AlertTriangle
-    : source === 'bound'
-      ? Pin
-      : source === 'explicit'
-        ? Target
-        : null;
+    : offline
+      ? WifiOff
+      : source === 'bound'
+        ? Pin
+        : source === 'explicit'
+          ? Target
+          : null;
   return (
     <Badge
       variant={isWarning ? 'warning' : 'outline'}

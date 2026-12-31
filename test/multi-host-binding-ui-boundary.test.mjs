@@ -598,9 +598,17 @@ test('Boundary: isTargetHostOffline, isBoundToLocalWindow, TeamOffice/TeamSheet/
   const recheckBtn = appB2.findAll((el) => el.tag === 'button' && appB2.textOf(el).includes('重新检查'))[0];
   assert.ok(recheckBtn, 'Expected 重新检查 button in health alert');
   appB2.clickElement(recheckBtn);
-  await waitB2Text((txt) => txt.includes('目标离线'));
+  await waitB2Text(
+    (txt) =>
+      txt.includes('离线') &&
+      appB2.findAll((el) => el.props?.['data-desk'] === 'sub:ctrl' && el.props?.['data-host-offline'] === 'true').length >= 1
+  );
   const ctrlOfflineDesk = appB2.findAll((el) => el.props?.['data-desk'] === 'sub:ctrl')[0];
   assert.ok(ctrlOfflineDesk, 'Expected Control desk when offline');
+  assert.equal(ctrlOfflineDesk.props['data-host-offline'], 'true');
+  assert.ok(appB2.textOf(ctrlOfflineDesk).includes('离线'));
+  assert.ok(appB2.textOf(ctrlOfflineDesk).includes('antigravity'));
+  assert.ok(String(ctrlOfflineDesk.props['aria-label'] || '').includes('目标离线: antigravity'));
   assert.ok(
     appB2.findAll((el) => el.props?.['data-target-offline'] === 'true', ctrlOfflineDesk).length >= 1,
     'Offline Center must mark Control desk data-target-offline="true"'

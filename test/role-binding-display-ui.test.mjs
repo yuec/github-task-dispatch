@@ -262,7 +262,7 @@ test('describeRoleBindingDisplay covers 5 window kinds, 4 host sources, pool agg
   assert.deepEqual(dUnboundOffline.windows, ['unbound']);
   assert.equal(dUnboundOffline.host.source, 'explicit');
   assert.equal(dUnboundOffline.host.offline, true);
-  assert.equal(dUnboundOffline.description, '待绑定窗口 | 指定端侧 offline-cli | 目标离线');
+  assert.equal(dUnboundOffline.description, '待绑定窗口 | 指定端侧 offline-cli | 目标离线: offline-cli');
 
   // 6. pool aggregation skips disabled members & aggregates distinct window kinds
   const subPool = makeSub({
@@ -930,10 +930,17 @@ test('Issue #403 3-state host availability UI: bound offline desk greyed with he
   assert.equal(judgeDesk.props['data-host-availability'], 'offline');
   assert.equal(Boolean(judgeDesk.props.disabled), false, 'Offline desk must remain clickable');
   assert.ok(officeMounted.textOf(judgeDesk).includes('离线'));
-  assert.ok(officeMounted.textOf(judgeDesk).includes('目标离线'));
+  assert.ok(officeMounted.textOf(judgeDesk).includes('codex'), 'Offline desk pill must preserve visible host label');
+  assert.equal(officeMounted.textOf(judgeDesk).includes('目标离线'), false, 'Offline desk pill must NOT collapse host label to bare 目标离线');
+  const judgeOfflineBadge = officeMounted.findAll((el) => el.props?.['data-target-offline'] === 'true', judgeDesk)[0];
+  assert.ok(judgeOfflineBadge && officeMounted.textOf(judgeOfflineBadge) === 'codex');
+  assert.ok(String(judgeDesk.props['aria-label']).includes('目标离线: codex'));
   assert.match(String(judgeDesk.props['aria-label']), /最近心跳 \d+[smhd]前 \| 请打开对应端侧插件/);
 
   assert.equal(workerOffDesk.props['data-host-offline'], 'true');
+  const workerOffBadge = officeMounted.findAll((el) => el.props?.['data-target-offline'] === 'true', workerOffDesk)[0];
+  assert.ok(workerOffBadge && officeMounted.textOf(workerOffBadge) === 'codex');
+  assert.ok(String(workerOffDesk.props['aria-label']).includes('目标离线: codex'));
   assert.equal(workerOnDesk.props['data-host-offline'], undefined);
   assertNoFullIdAnywhere(officeMounted, SECRET_CONV_REMOTE, 'TeamOffice-403');
   officeMounted.unmount();
@@ -1044,8 +1051,57 @@ test('Issue #403 3-state host availability UI: bound offline desk greyed with he
   t.after(() => aggOffice.unmount());
   const aggDesk = aggOffice.findAll((el) => el.tag === 'button' && el.props?.['data-desk'] === allOfflinePool.id)[0];
   assert.equal(aggDesk.props['data-host-offline'], 'true');
+  assert.ok(aggOffice.textOf(aggDesk).includes('离线'));
   assert.ok(aggOffice.textOf(aggDesk).includes('目标离线'));
+  assert.equal(aggOffice.textOf(aggDesk).includes('codex'), false, 'Heterogeneous offline pool must NOT fabricate single host label');
+  assert.equal(aggOffice.textOf(aggDesk).includes('other-cli'), false, 'Heterogeneous offline pool must NOT fabricate single host label');
   aggOffice.unmount();
+
+  // AC-4 + r2: homogeneous all-offline pool preserves common host label in amber pill and 目标离线: codex in Tooltip/aria-label
+  const sameHostOfflinePool = makeSub({
+    id: 'sub:pool-same-off-403',
+    name: 'SameOffPool',
+    unit: 'SameOffPool',
+    role: 'worker',
+    routeMode: 'pool',
+    poolMembers: [
+      { memberId: 'sm1', unit: 'SW1', windowMode: 'bound', windowBound: true, conversationId: SECRET_CONV_REMOTE, boundNodeId: NODE_PEER, boundHostId: 'codex', maxConcurrent: 1, enabled: true },
+      { memberId: 'sm2', unit: 'SW2', windowMode: 'bound', windowBound: true, conversationId: SECRET_CONV_OTHER, boundNodeId: 'node:peer-other-off', boundHostId: 'codex', maxConcurrent: 1, enabled: true },
+    ],
+  });
+  const sameAggAgent = { ...makeAgent(sameHostOfflinePool), memberStates: [] };
+  const sameAggOffice = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamOffice, p)),
+    {
+      agents: [sameAggAgent],
+      blocked: new Set(),
+      subscriptions: new Map([[sameHostOfflinePool.id, sameHostOfflinePool]]),
+      channelAccountAvatars: {},
+      hostRuntimes,
+      pendingRebinds: [],
+      thisWindow: { convId: SECRET_CONV_THIS, source: 'host', identifiedAt: 1 },
+      localNodeId: NODE_CENTER,
+      localHostId: 'antigravity',
+      centerNodeId: NODE_CENTER,
+      centerHostId: 'antigravity',
+      controlOnline: true,
+      isThinClient: false,
+      conversationTitles: {},
+      onInspect: () => {},
+      onQueue: () => {},
+      onOpenRoleDetail: () => {},
+      onOpenBindDialog: () => {},
+    }
+  );
+  t.after(() => sameAggOffice.unmount());
+  const sameAggDesk = sameAggOffice.findAll((el) => el.tag === 'button' && el.props?.['data-desk'] === sameHostOfflinePool.id)[0];
+  assert.equal(sameAggDesk.props['data-host-offline'], 'true');
+  assert.ok(sameAggOffice.textOf(sameAggDesk).includes('离线'));
+  assert.equal(sameAggOffice.textOf(sameAggDesk).includes('目标离线'), false, 'Homogeneous offline pool pill must display codex instead of 目标离线');
+  const sameAggBadge = sameAggOffice.findAll((el) => el.props?.['data-target-offline'] === 'true', sameAggDesk)[0];
+  assert.ok(sameAggBadge && sameAggOffice.textOf(sameAggBadge) === 'codex');
+  assert.ok(String(sameAggDesk.props['aria-label']).includes('目标离线: codex'));
+  sameAggOffice.unmount();
 });
 
 test('Issue #403 AC-2 real DB heartbeat projection: runtime_unavailable vs TTL boundary vs explicit offline & recovery across explicit/bound/Center/readiness', async (t) => {
@@ -1471,4 +1527,273 @@ test('Issue #403 AC-4 bidirectional pool aggregation & readiness: parent vs enab
   assert.ok(d2ExpRow && detail2.textOf(d2ExpRow).includes('目标离线: codex'));
   assert.ok(d2MissRow && detail2.textOf(d2MissRow).includes('目标离线: missing-cli'));
   detail2.unmount();
+});
+
+test('Issue #403 r2 cached snapshot TTL expiration: online=true snapshot expires at TTL without re-projection while keeping Center exemption & simplified fixture compat', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-cached-ttl-403-' });
+  const ui = await harness.loadBundle({
+    entryCode: `
+      export { resolveRoleHostAvailability, describeRoleBindingDisplay, isHostPluginAlive } from '@/lib/role-binding-display';
+      export { getRoleReadiness, isTargetHostOffline } from '@/lib/binding-status';
+    `,
+  });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-cached-ttl-db-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const db = new DispatchDb(path.join(tmpDir, 'state.sqlite'));
+  t.after(() => db.close());
+
+  const hbAt = 1_700_000_000_000;
+  const fetchNow = hbAt + 5_000;
+  const adapterOnline = (id) => ({
+    ...getHostAdapter(id),
+    getRuntimeStatus: () => ({ available: true }),
+  });
+
+  db.upsertHostRuntime(
+    {
+      ...buildClientHeartbeatPayload({ adapter: adapterOnline('antigravity'), identity: { nodeId: NODE_CENTER }, effectiveHeartbeatMs: 30_000 }),
+      lastHeartbeatAt: hbAt,
+    },
+    fetchNow
+  );
+  db.upsertHostRuntime(
+    {
+      ...buildClientHeartbeatPayload({ adapter: adapterOnline('codex'), identity: { nodeId: NODE_PEER }, effectiveHeartbeatMs: 30_000 }),
+      lastHeartbeatAt: hbAt,
+    },
+    fetchNow
+  );
+
+  // Single cached snapshot fetched while alive: both entries carry online: true
+  const cachedSnapshotRuntimes = db.listHostRuntimes({ nowMs: fetchNow });
+  assert.equal(cachedSnapshotRuntimes.find((r) => r.nodeId === NODE_PEER)?.online, true);
+
+  const remoteJudge = makeSub({
+    id: 'sub:judge-cached',
+    name: 'Judge',
+    unit: 'Judge',
+    role: 'judge',
+    routeMode: 'per-role',
+    windowBound: true,
+    conversationId: SECRET_CONV_REMOTE,
+    boundNodeId: NODE_PEER,
+    boundHostId: 'codex',
+  });
+  const centerCtrl = makeSub({
+    id: 'sub:ctrl-cached',
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    routeMode: 'per-role',
+    windowBound: true,
+    conversationId: SECRET_CONV_THIS,
+    boundNodeId: NODE_CENTER,
+    boundHostId: 'antigravity',
+  });
+
+  const beforeTtl = hbAt + 90_000 - 1;
+  const exactTtl = hbAt + 90_000;
+  const afterTtl = hbAt + 95_000;
+
+  // 1ms before TTL -> online
+  assert.equal(
+    ui.resolveRoleHostAvailability({ sub: remoteJudge, centerNodeId: NODE_CENTER, centerHostId: 'antigravity', hostRuntimes: cachedSnapshotRuntimes, controlOnline: true, nowMs: beforeTtl }).state,
+    'online'
+  );
+  assert.equal(
+    ui.getRoleReadiness(remoteJudge, null, cachedSnapshotRuntimes, { centerNodeId: NODE_CENTER, centerHostId: 'antigravity', controlOnline: true, nowMs: beforeTtl }).state,
+    'ready'
+  );
+
+  // Exact TTL boundary on SAME cached snapshot (despite online: true) -> offline
+  assert.equal(
+    ui.resolveRoleHostAvailability({ sub: remoteJudge, centerNodeId: NODE_CENTER, centerHostId: 'antigravity', hostRuntimes: cachedSnapshotRuntimes, controlOnline: true, nowMs: exactTtl }).state,
+    'offline'
+  );
+  assert.equal(
+    ui.getRoleReadiness(remoteJudge, null, cachedSnapshotRuntimes, { centerNodeId: NODE_CENTER, centerHostId: 'antigravity', controlOnline: true, nowMs: exactTtl }).state,
+    'offline'
+  );
+  assert.equal(
+    ui.isTargetHostOffline({ nodeId: NODE_PEER, hostId: 'codex' }, cachedSnapshotRuntimes, { centerNodeId: NODE_CENTER, controlOnline: true, nowMs: exactTtl }),
+    true
+  );
+
+  // 5s past TTL on SAME cached snapshot -> still offline, while online Center stays exempted
+  assert.equal(
+    ui.resolveRoleHostAvailability({ sub: remoteJudge, centerNodeId: NODE_CENTER, centerHostId: 'antigravity', hostRuntimes: cachedSnapshotRuntimes, controlOnline: true, nowMs: afterTtl }).state,
+    'offline'
+  );
+  assert.equal(
+    ui.describeRoleBindingDisplay({ sub: remoteJudge, centerNodeId: NODE_CENTER, centerHostId: 'antigravity', hostRuntimes: cachedSnapshotRuntimes, controlOnline: true, nowMs: afterTtl }).host.offline,
+    true
+  );
+  assert.equal(
+    ui.resolveRoleHostAvailability({ sub: centerCtrl, centerNodeId: NODE_CENTER, centerHostId: 'antigravity', hostRuntimes: cachedSnapshotRuntimes, controlOnline: true, nowMs: afterTtl }).offline,
+    false,
+    'Online Center exemption must still hold when cached Center heartbeat passes TTL'
+  );
+
+  // Simplified projection without lastHeartbeatAt/ttlMs remains compatible; explicit status='offline' overrides
+  assert.equal(ui.isHostPluginAlive({ nodeId: NODE_PEER, hostId: 'codex', online: true, status: 'online' }, afterTtl), true);
+  assert.equal(ui.isHostPluginAlive({ nodeId: NODE_PEER, hostId: 'codex', online: true, status: 'offline', lastHeartbeatAt: afterTtl, ttlMs: 90_000 }, afterTtl), false);
+
+  // Fresh heartbeat recovery
+  const recoverNow = afterTtl + 1_000;
+  db.upsertHostRuntime(
+    {
+      ...buildClientHeartbeatPayload({ adapter: adapterOnline('codex'), identity: { nodeId: NODE_PEER }, effectiveHeartbeatMs: 30_000 }),
+      lastHeartbeatAt: recoverNow,
+    },
+    recoverNow
+  );
+  const recoveredSnap = db.listHostRuntimes({ nowMs: recoverNow });
+  assert.equal(
+    ui.resolveRoleHostAvailability({ sub: remoteJudge, centerNodeId: NODE_CENTER, centerHostId: 'antigravity', hostRuntimes: recoveredSnap, controlOnline: true, nowMs: recoverNow }).state,
+    'online'
+  );
+});
+
+test('Issue #403 AC-2 multi-host Center readiness consistency: default centerHostId CLI unavailable vs healthy sibling host', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-center-host-readiness-' });
+  const ui = await harness.loadBundle({
+    entryCode: `
+      export { TooltipProvider } from '@/components/ui/tooltip';
+      export { TeamSheet } from '@/components/TeamSheet';
+      export { RoleDetailSheet } from '@/components/RoleDetailSheet';
+      export { getRoleReadiness } from '@/lib/binding-status';
+    `,
+  });
+
+  const nowMs = Date.now();
+  // Same Center node runs two hosts: default centerHostId='codex' has runtimeAvailable=false, sibling 'antigravity' is healthy
+  const hostRuntimes = [
+    { nodeId: NODE_CENTER, hostId: 'codex', online: false, status: 'online', runtimeAvailable: false, lastHeartbeatAt: nowMs - 3_000, ttlMs: 90_000 },
+    { nodeId: NODE_CENTER, hostId: 'antigravity', online: true, status: 'online', runtimeAvailable: true, lastHeartbeatAt: nowMs - 3_000, ttlMs: 90_000 },
+  ];
+
+  const ephemPlanner = makeSub({
+    id: 'sub:ephem-planner',
+    name: 'Planner',
+    unit: 'Planner',
+    role: 'planner',
+    routeMode: 'ephemeral',
+  });
+  const ephemPool = makeSub({
+    id: 'sub:ephem-pool',
+    name: 'EphemPool',
+    unit: 'EphemPool',
+    role: 'worker',
+    routeMode: 'pool',
+    poolMembers: [
+      { memberId: 'ep-1', unit: 'Worker-Ep1', windowMode: 'ephemeral', windowBound: false, maxConcurrent: 1, enabled: true },
+      { memberId: 'ep-2', unit: 'Worker-Ep2', windowMode: 'ephemeral', windowBound: false, maxConcurrent: 1, enabled: true },
+    ],
+  });
+  const mixedCenterPool = makeSub({
+    id: 'sub:mixed-center-pool',
+    name: 'MixedCenterPool',
+    unit: 'MixedCenterPool',
+    role: 'worker',
+    routeMode: 'pool',
+    poolMembers: [
+      { memberId: 'mc-1', unit: 'Worker-DefaultCodex', windowMode: 'ephemeral', windowBound: false, maxConcurrent: 1, enabled: true },
+      { memberId: 'mc-2', unit: 'Worker-SiblingAnti', windowMode: 'bound', windowBound: true, conversationId: SECRET_CONV_THIS, boundNodeId: NODE_CENTER, boundHostId: 'antigravity', maxConcurrent: 1, enabled: true },
+    ],
+  });
+
+  const targetCtx = { centerNodeId: NODE_CENTER, centerHostId: 'codex', controlOnline: true, nowMs };
+  const planReadiness = ui.getRoleReadiness(ephemPlanner, null, hostRuntimes, targetCtx);
+  assert.equal(planReadiness.state, 'other');
+  assert.equal(planReadiness.label, 'CLI 不可用');
+
+  const ephemPoolReadiness = ui.getRoleReadiness(ephemPool, null, hostRuntimes, targetCtx);
+  assert.equal(ephemPoolReadiness.state, 'other');
+  assert.equal(ephemPoolReadiness.label, 'CLI 不可用');
+
+  const mixedReadiness = ui.getRoleReadiness(mixedCenterPool, null, hostRuntimes, targetCtx);
+  assert.equal(mixedReadiness.state, 'ready');
+  assert.equal(mixedReadiness.label, '已就绪 1/2');
+
+  // TeamSheet: ephemeral role and all-ephemeral pool must show CLI 不可用: codex and NEVER co-show 已就绪
+  const teamMounted = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamSheet, p)),
+    {
+      open: true,
+      onOpenChange: () => {},
+      subscriptions: [ephemPlanner, ephemPool, mixedCenterPool],
+      bindingWait: null,
+      thisWindow: { convId: SECRET_CONV_THIS, source: 'host', identifiedAt: 1 },
+      thisWindowHasRole: true,
+      conversationTitles: {},
+      hostRuntimes,
+      pendingRebinds: [],
+      centerNodeId: NODE_CENTER,
+      centerHostId: 'codex',
+      localNodeId: NODE_CENTER,
+      localHostId: 'codex',
+      controlOnline: true,
+      isThinClient: false,
+      onBindThisWindow: () => {},
+      onOpenBindDialog: () => {},
+      onOpenRoleDetail: () => {},
+      onOpenCreateCustom: () => {},
+    }
+  );
+  const rows = teamMounted.findAll((el) => el.props?.role === 'button');
+  const planRow = rows.find((r) => teamMounted.textOf(r).includes('Planner'));
+  const ephemPoolRow = rows.find((r) => teamMounted.textOf(r).includes('EphemPool'));
+  const mixedRow = rows.find((r) => teamMounted.textOf(r).includes('MixedCenterPool'));
+  assert.ok(planRow && ephemPoolRow && mixedRow);
+  assert.ok(teamMounted.textOf(planRow).includes('CLI 不可用: codex'));
+  assert.equal(teamMounted.textOf(planRow).includes('已就绪'), false, 'Planner row must NOT co-render 已就绪 alongside CLI 不可用: codex');
+  assert.ok(teamMounted.textOf(ephemPoolRow).includes('CLI 不可用: codex'));
+  assert.equal(teamMounted.textOf(ephemPoolRow).includes('已就绪'), false, 'EphemPool row must NOT co-render 已就绪 alongside CLI 不可用: codex');
+  assert.ok(teamMounted.textOf(mixedRow).includes('已就绪 1/2'));
+  teamMounted.unmount();
+
+  // RoleDetailSheet: ephemeral role and all-ephemeral pool header must NOT co-render 已就绪 alongside CLI 不可用: codex
+  const mountDetail = (sub) =>
+    ui.__mount(
+      (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleDetailSheet, p)),
+      {
+        sub,
+        repos: ['acme/app'],
+        occupancies: [],
+        conversationTitles: {},
+        bindingWait: null,
+        hostInfo: { id: 'codex', name: 'Codex' },
+        centerNodeId: NODE_CENTER,
+        centerHostId: 'codex',
+        localNodeId: NODE_CENTER,
+        controlOnline: true,
+        isThinClient: false,
+        hostRuntimes,
+        pendingRebinds: [],
+        thisWindowConvId: SECRET_CONV_THIS,
+        activeTab: 'overview',
+        onTabChange: () => {},
+        onClose: () => {},
+        onOpenBindDialog: () => {},
+        onUnbind: () => {},
+        onOpenHumanChannel: () => {},
+        onSaveSub: async () => {},
+        onDeleteSub: async () => {},
+      }
+    );
+
+  const planDetail = mountDetail(ephemPlanner);
+  assert.ok(planDetail.textOf().includes('CLI 不可用: codex'));
+  assert.equal(planDetail.textOf().includes('已就绪'), false, 'RoleDetailSheet must NOT show 已就绪 on unavailable default Center');
+  planDetail.unmount();
+
+  const mixedDetail = mountDetail(mixedCenterPool);
+  assert.ok(mixedDetail.textOf().includes('已就绪 1/2'));
+  const mRows = mixedDetail.findAll((el) => typeof el.props?.className === 'string' && el.props.className.includes('flex-wrap gap-2'));
+  const mCodex = mRows.find((el) => mixedDetail.textOf(el).includes('Worker-DefaultCodex'));
+  const mAnti = mRows.find((el) => mixedDetail.textOf(el).includes('Worker-SiblingAnti'));
+  assert.ok(mCodex && mixedDetail.textOf(mCodex).includes('CLI 不可用: codex'));
+  assert.ok(mAnti && mixedDetail.textOf(mAnti).includes('antigravity') && !mixedDetail.textOf(mAnti).includes('CLI 不可用'));
+  mixedDetail.unmount();
 });

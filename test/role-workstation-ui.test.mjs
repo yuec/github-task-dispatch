@@ -4897,9 +4897,13 @@ test('RoleStationsView forwards hostRuntimes to TeamOffice and renders hostId / 
     );
     const text = mounted.textOf();
     assert.ok(text.includes('mac-mini-01'), 'Online target host desk must display hostId badge');
-    assert.ok(text.includes('目标离线'), 'Offline target host desk must display 目标离线 badge');
-    const offlineBadge = mounted.findAll((el) => el.props?.['data-target-offline'] === 'true')[0];
+    const offlineDesk = mounted.findAll((el) => el.tag === 'button' && el.props?.['data-host-offline'] === 'true')[0];
+    assert.ok(offlineDesk, 'Offline target host desk must expose data-host-offline="true"');
+    assert.ok(mounted.textOf(offlineDesk).includes('离线'), 'Offline target host desk must display 离线 status');
+    const offlineBadge = mounted.findAll((el) => el.props?.['data-target-offline'] === 'true', offlineDesk)[0];
     assert.ok(offlineBadge, 'Offline desk must expose data-target-offline="true"');
+    assert.equal(mounted.textOf(offlineBadge), 'remote-judge', 'Offline badge must preserve visible host label');
+    assert.ok(String(offlineDesk.props['aria-label'] || '').includes('目标离线: remote-judge'));
     const placeholders = mounted.findAll((el) => el.props?.['data-host-slot'] === 'placeholder');
     assert.equal(
       placeholders.length,

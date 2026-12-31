@@ -541,7 +541,7 @@ function MemberDesk({
                   display && (display.host.label || isHostOffline || isRuntimeUnavailable) ? (
                     <span className="gtd-office-host-slot mt-0.5 flex h-4 max-w-full min-w-0 items-center justify-center">
                       <RoleHostBadge host={display.host} className="h-4 px-1 py-0 text-[9px] @max-[84px]/plate:px-0.5 @max-[84px]/plate:text-[8px]">
-                        {display.host.offline ? '目标离线' : display.host.runtimeUnavailable ? 'CLI 不可用' : display.host.label}
+                        {display.host.offline ? (display.host.label || '目标离线') : display.host.runtimeUnavailable ? 'CLI 不可用' : display.host.label}
                       </RoleHostBadge>
                     </span>
                   ) : (
