@@ -197,7 +197,7 @@ export function assertEphemeralSpecialistValid(sub) {
   }
 
   const routeMode = cleanStr(sub.routeMode);
-  if (routeMode && routeMode !== 'ephemeral') {
+  if (sub.routeMode !== undefined && (typeof sub.routeMode !== 'string' || routeMode !== 'ephemeral')) {
     throw makeSpecialistError(
       400,
       'EPHEMERAL_ROUTE_MODE_FORBIDDEN',

@@ -16,6 +16,8 @@ import { signEnvelope } from '../src/shared/cluster/envelope.mjs';
 import { loadOrCreateNodeIdentity } from '../src/shared/cluster/identity.mjs';
 import {
   bindConversation,
+  createDefaultConfig,
+  loadConfig,
   normalizeConfig,
   normalizeSubscriptionConfig,
   saveConfig,
@@ -1195,4 +1197,132 @@ test('rework regressions: omitted-ID CLI/upsert guards, factory customRoles, pre
   assert.equal(mod.evaluateHeterogeneityWarning(alphaTplNoScopeKey, [crossRepoWorker]).sameHostModel, false);
   assert.equal(mod.evaluateHeterogeneityWarning(alphaTplNoScopeKey, [otherAcctWorker]).sameHostModel, false);
   assert.equal(mod.evaluateHeterogeneityWarning(alphaTplNoScopeKey, [crossRepoWorker, otherAcctWorker, sameScopeWorker]).sameHostModel, true);
+});
+
+test('rework regressions 2: omitted vs explicit blank/invalid routeMode on normalize, upsert, save/load roundtrip, and no-disk-mutation', async (t) => {
+  const mod = await loadSpecialistModule();
+  const dir = makeTmpDir(t, 'gtd-ephem-routemode-');
+  useIsolatedDataDir(t, dir);
+
+  // 1. Omitted routeMode defaults cleanly to 'ephemeral' across normalize, upsert, and save/load roundtrip
+  const { routeMode: _omittedRouteMode, ...omittedRouteTpl } = mod.getBuiltinChallengerTemplate({ repo: 'acme/alpha' });
+  assert.doesNotThrow(() => mod.assertEphemeralSpecialistValid(omittedRouteTpl));
+  const normOmitted = normalizeSubscriptionConfig(omittedRouteTpl);
+  assert.equal(normOmitted.lifecycle, 'ephemeral');
+  assert.equal(normOmitted.routeMode, 'ephemeral');
+
+  const cfg0 = createDefaultConfig();
+  const upsertedOmitted = upsertSubscription(cfg0, omittedRouteTpl);
+  assert.equal(upsertedOmitted.subscription.lifecycle, 'ephemeral');
+  assert.equal(upsertedOmitted.subscription.routeMode, 'ephemeral');
+
+  const roundtripPath = path.join(dir, 'roundtrip-config.json');
+  saveConfig(upsertedOmitted.config, roundtripPath);
+  const reloaded = loadConfig(roundtripPath);
+  const reloadedSub = reloaded.subscriptions.find((s) => s.id === omittedRouteTpl.id);
+  assert.equal(reloadedSub?.lifecycle, 'ephemeral');
+  assert.equal(reloadedSub?.routeMode, 'ephemeral');
+  assert.equal(reloadedSub?.conversationId, '');
+  assert.equal(reloadedSub?.specialist?.cleanupPolicy, 'archive');
+  const beforeRoundtripRaw = fs.readFileSync(roundtripPath, 'utf8');
+
+  // Updating an existing ephemeral subscription with omitted routeMode (mergeExisting: false) still succeeds
+  const { routeMode: _omitUpdate, ...patchWithoutRoute } = mod.getBuiltinChallengerTemplate({
+    repo: 'acme/alpha',
+    model: 'flash',
+    specialist: { cleanupPolicy: 'keep', maxRounds: 3 },
+  });
+  const updatedOmitted = upsertSubscription(reloaded, patchWithoutRoute, { mergeExisting: false });
+  assert.equal(updatedOmitted.subscription.lifecycle, 'ephemeral');
+  assert.equal(updatedOmitted.subscription.routeMode, 'ephemeral');
+  assert.equal(updatedOmitted.subscription.specialist.cleanupPolicy, 'keep');
+
+  // 2. Explicit blank / whitespace / empty-array / null / non-string routeMode must fail closed everywhere
+  const invalidRouteModes = ['   ', '\t', '', [], null, ['ephemeral'], 'per-role', 'pool'];
+  const freshSavePath = path.join(dir, 'never-created-config.json');
+  const tpl = mod.getBuiltinChallengerTemplate({ repo: 'acme/alpha' });
+
+  for (const badRouteMode of invalidRouteModes) {
+    const badSub = { ...tpl, routeMode: badRouteMode };
+    assertErrorCode(
+      () => mod.assertEphemeralSpecialistValid(badSub),
+      'EPHEMERAL_ROUTE_MODE_FORBIDDEN',
+      { status: 400 }
+    );
+    assertErrorCode(
+      () => normalizeSubscriptionConfig(badSub),
+      'EPHEMERAL_ROUTE_MODE_FORBIDDEN',
+      { status: 400 }
+    );
+    assertErrorCode(
+      () => upsertSubscription(createDefaultConfig(), badSub),
+      'EPHEMERAL_ROUTE_MODE_FORBIDDEN',
+      { status: 400 }
+    );
+    assertErrorCode(
+      () => upsertSubscription(reloaded, badSub, { mergeExisting: true }),
+      'EPHEMERAL_ROUTE_MODE_FORBIDDEN',
+      { status: 400 }
+    );
+    assertErrorCode(
+      () => upsertSubscription(reloaded, badSub, { mergeExisting: false }),
+      'EPHEMERAL_ROUTE_MODE_FORBIDDEN',
+      { status: 400 }
+    );
+    // saveConfig rejects before touching disk (neither creates fresh file nor mutates existing file)
+    assertErrorCode(
+      () => saveConfig({ ...createDefaultConfig(), subscriptions: [badSub] }, freshSavePath),
+      'EPHEMERAL_ROUTE_MODE_FORBIDDEN',
+      { status: 400 }
+    );
+    assert.equal(fs.existsSync(freshSavePath), false);
+    assertErrorCode(
+      () => saveConfig({ ...reloaded, subscriptions: [badSub] }, roundtripPath),
+      'EPHEMERAL_ROUTE_MODE_FORBIDDEN',
+      { status: 400 }
+    );
+    assert.equal(fs.readFileSync(roundtripPath, 'utf8'), beforeRoundtripRaw);
+    assert.doesNotThrow(() => loadConfig(roundtripPath));
+  }
+
+  // 3. UI & Control HTTP save paths also reject blank/array routeMode with zero disk mutation
+  const { cfgPath, db, center, nodeA, clusterId } = seedClusterFixture(t, { includeChallenger: true });
+  const beforeClusterRaw = fs.readFileSync(cfgPath, 'utf8');
+  const srv = await createControlServer({ db, identity: center, clusterId, port: 0, configPath: cfgPath });
+  t.after(() => srv.close());
+
+  for (const badRouteMode of ['   ', '\t', '', [], null]) {
+    const res = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
+      subscription: makeValidChallenger({ routeMode: badRouteMode }),
+    });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.ok, false);
+    assert.equal(res.body.code, 'EPHEMERAL_ROUTE_MODE_FORBIDDEN');
+    assert.equal(fs.readFileSync(cfgPath, 'utf8'), beforeClusterRaw);
+  }
+
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity' });
+  const handlers = new Map();
+  registerRoleActions((name, _def, handler) => handlers.set(name, handler), {
+    hostAdapter,
+    stateRuntime: makeFakeStateRuntime(hostAdapter),
+  });
+  saveConfig(reloaded, path.join(dir, 'config.json'));
+  const beforeUiRaw = fs.readFileSync(path.join(dir, 'config.json'), 'utf8');
+  for (const badRouteMode of ['   ', '\t', '', [], null]) {
+    const res = await handlers.get('ui_save_subscription')(
+      { subscription: makeValidChallenger({ routeMode: badRouteMode }), syncMissingLabels: false },
+      {}
+    );
+    assert.equal(res?.structuredContent?.ok, false);
+    assert.equal(res?.structuredContent?.code, 'EPHEMERAL_ROUTE_MODE_FORBIDDEN');
+    assert.equal(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'), beforeUiRaw);
+  }
+
+  // 4. Raw pre-sanitization conversationId check remains enforced alongside routeMode fix
+  assertErrorCode(
+    () => normalizeSubscriptionConfig({ ...omittedRouteTpl, conversationId: 'conv with spaces' }),
+    'EPHEMERAL_BIND_FORBIDDEN',
+    { secrets: ['conv with spaces'] }
+  );
 });
