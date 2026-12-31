@@ -581,6 +581,80 @@ test('AC-4: Control and Judge playbook templates forbid re-attaching stage:human
   }
 });
 
+test('Slice 1: Control triage hard threshold and Judge factory:judge verdict marker contract', () => {
+  const controlMd = renderControlPlaybook('acme/slice1-demo', 'node /opt/gtd/bin/dispatch.mjs');
+  const judgeMd = renderJudgePlaybook('acme/slice1-demo');
+  const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const rulesContent = fs.readFileSync(path.join(rootDir, 'rules', 'AGENTS.md'), 'utf8');
+  const channelSkill = fs.readFileSync(path.join(rootDir, 'skills', 'dispatch-channel', 'SKILL.md'), 'utf8');
+  const scaffoldSrc = fs.readFileSync(path.join(rootDir, 'src', 'shared', 'factory-scaffold.mjs'), 'utf8');
+
+  // Positive assertions: Control triage hard threshold + factory/ isolation
+  assert.match(
+    controlMd,
+    /2-3`?\s*次读文件.*2`?\s*个模块.*多文件、竞态或权限.*stage:plan.*Planner/s
+  );
+  assert.match(
+    controlMd,
+    /严禁.*业务 PR 混入未跟踪 `factory\/`.*dispatch\.mjs factory sync-playbooks --apply.*control\.md.*judge\.md/s
+  );
+  assert.match(
+    rulesContent,
+    /2-3`?\s*file reads.*> 2`?\s*modules.*multi-file.*race conditions.*permissions.*stage:plan.*Planner/s
+  );
+  assert.match(rulesContent, /Never modify or commit untracked `factory\/`/);
+  assert.match(channelSkill, /2-3`?\s*file reads.*> 2`?\s*modules.*stage:plan.*Planner/s);
+
+  // Positive assertions: Judge factory:judge verdict marker contract & backtick rule
+  assert.match(
+    judgeMd,
+    /<!-- factory:judge \{"verdict":"pass","issue":<N>,"commit":"<40-char-sha>","specRev":"rN","unit":"Judge"\} -->/
+  );
+  assert.match(
+    judgeMd,
+    /<!-- factory:judge \{"verdict":"rework","issue":<N>,"commit":"<40-char-sha>","specRev":"rN","unit":"Judge"\} -->/
+  );
+  assert.match(
+    judgeMd,
+    /<!-- factory:judge \{"verdict":"pass"\|"rework","issue":<N>,"commit":"<40-char-sha>","specRev":"rN","unit":"Judge"\} -->/
+  );
+  assert.match(
+    judgeMd,
+    /写入真实 PR Review 正文.*反引号或代码块内.*merge-queue.*仅认此结构化标记.*无猜测兼容旁路/s
+  );
+
+  // Negative assertions: unreleased `merge-queue run` must not appear yet, and zero U+00B7
+  for (const text of [controlMd, judgeMd, rulesContent, channelSkill]) {
+    assert.equal(text.includes('merge-queue run'), false, 'Slice 1 must not pre-announce unreleased merge-queue run');
+    assert.equal(text.includes('\u00b7'), false, 'Must not contain U+00B7');
+  }
+
+  // Order & line-budget boundary assertions
+  const thresholdIdx = controlMd.indexOf('## 准入与拆单阈值');
+  const rollingIdx = controlMd.indexOf('Rolling-Wave 按波次放行');
+  const triageIdx = controlMd.indexOf('分诊升级硬阈值与 `factory/` 隔离');
+  const depIdx = controlMd.indexOf('## 依赖与阻塞单一语义');
+  assert.ok(
+    thresholdIdx >= 0 && rollingIdx > thresholdIdx && triageIdx > rollingIdx && depIdx > triageIdx,
+    'Control triage threshold must be appended inside threshold section after Rolling-Wave'
+  );
+
+  const judgePassIdx = judgeMd.indexOf('- **全部通过**');
+  const judgeDefectIdx = judgeMd.indexOf('- **存在缺陷');
+  const judgeContractIdx = judgeMd.indexOf('- **结构化裁决标记契约（`factory:judge`）**');
+  const judgeReworkLimitIdx = judgeMd.indexOf('4. **`maxRework` 熔断提示**');
+  assert.ok(
+    judgePassIdx > 0 &&
+      judgeDefectIdx > judgePassIdx &&
+      judgeContractIdx > judgeDefectIdx &&
+      judgeReworkLimitIdx > judgeContractIdx,
+    'Judge factory:judge contract must stay inside step 3 after pass/defect clauses and before maxRework'
+  );
+
+  const scaffoldLines = scaffoldSrc.replace(/\r?\n$/, '').split(/\r?\n/).length;
+  assert.ok(scaffoldLines <= 800, `factory-scaffold.mjs (${scaffoldLines} lines) must stay <= 800 lines`);
+});
+
 const mockExecFn = async () => ({
   stdout: JSON.stringify({ conversationId: 'conv-ctrl' }),
   stderr: '',
