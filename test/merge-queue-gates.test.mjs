@@ -329,15 +329,50 @@ test('evaluateJudgeVerdict strictly parses factory:judge markers, verifies commi
     reviews: [makeReview(34), makeReview(35, { state: 'CHANGES_REQUESTED', submittedAt: '2026-12-31T03:05:00Z', author: { login: 'other-reviewer' }, body: 'Please fix.' })],
   }).ok, false);
 
-  // Boundary: earlier rework -> later pass -> later non-blocking COMMENTED
+  // Boundary: earlier rework on older commit -> later pass on current headRefOid -> later non-blocking COMMENTED
   assert.equal(evaluateJudgeVerdict({
     ...baseArgs,
     reviews: [
-      makeReview(36, { state: 'CHANGES_REQUESTED', submittedAt: '2026-12-31T02:00:00Z', body: reworkBody }),
+      makeReview(36, {
+        state: 'CHANGES_REQUESTED',
+        submittedAt: '2026-12-31T02:00:00Z',
+        commit: { oid: SHA_B },
+        body: makeJudgeComment(makePassPayload({ verdict: 'rework', commit: SHA_B })),
+      }),
       makeReview(37, { submittedAt: '2026-12-31T03:00:00Z' }),
       makeReview(38, { state: 'COMMENTED', submittedAt: '2026-12-31T03:10:00Z', author: { login: 'worker-bot' }, body: 'Thanks!' }),
     ],
   }).ok, true);
+
+  // collectExpectedJudgeLogins supports poolMembers and custom stage:judge subscriptions
+  const { collectExpectedJudgeLogins } = await loadGates();
+  const judgeCfg = {
+    githubAccounts: [
+      { id: 'ghacct:j1', login: 'Judge-One' },
+      { id: 'ghacct:j2', login: 'judge-two' },
+      { id: 'ghacct:w1', login: 'worker-bot' },
+    ],
+    repos: [{ repo: 'yuec/github-task-dispatch', githubAccountId: 'ghacct:w1' }],
+    subscriptions: [
+      {
+        enabled: true,
+        repo: 'yuec/github-task-dispatch',
+        role: 'judge',
+        githubAccountId: 'ghacct:j1',
+        poolMembers: [{ memberId: 'j2', githubAccountId: 'ghacct:j2' }],
+      },
+      {
+        enabled: true,
+        repo: 'yuec/github-task-dispatch',
+        role: 'custom',
+        rules: { anyLabels: ['stage:judge'] },
+        githubAccountId: 'ghacct:j2',
+      },
+    ],
+  };
+  const collected = collectExpectedJudgeLogins(judgeCfg, 'yuec/github-task-dispatch');
+  assert.deepEqual(collected.expectedJudgeLogins.sort(), ['judge-one', 'judge-two']);
+  assert.equal(collected.multiAccountRequired, true);
 
   // Author allowlist & multi-account self-review guard
   assert.equal(evaluateJudgeVerdict({ ...baseArgs, expectedJudgeLogins: [], reviews: [makeReview(39)] }).ok, false);
