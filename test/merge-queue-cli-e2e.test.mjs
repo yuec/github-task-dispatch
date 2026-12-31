@@ -961,7 +961,7 @@ test('E2E positive: full merge-queue run merges, re-reads mergedSha, labels done
 });
 
 test('E2E positive: --dry-run executes zero write ops, keeps DB KV unchanged, and --no-sync --no-notify skips sync and Slack', async (t) => {
-  const ctx = createIsolatedEnv(t, { configureRepoLocalPath: false });
+  const ctx = createIsolatedEnv(t, { configureRepoLocalPath: false, useFullTemplate: true });
   const readAllKv = () => {
     const db = new DispatchDb(ctx.dbPath);
     try {
@@ -1039,7 +1039,7 @@ test('E2E negative: post-merge label, sync, and notify failures return partial=t
   assert.equal(labelRes.data?.mergedSha, SQUASH_SHA);
   assert.equal(labelRes.data?.failedStep, 'label');
 
-  const ctxSync = createIsolatedEnv(t, { failBuild: true });
+  const ctxSync = createIsolatedEnv(t, { failBuild: true, useFullTemplate: true });
   const syncSha = ctxSync.advanceOrigin();
   const syncRes = await ctxSync.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-notify'],
@@ -1047,9 +1047,12 @@ test('E2E negative: post-merge label, sync, and notify failures return partial=t
   );
   assert.equal(syncRes.status, 1);
   assert.equal(syncRes.data?.ok, false);
+  assert.equal(syncRes.data?.code, 'SYNC_INSTALL_FAILED');
   assert.equal(syncRes.data?.partial, true);
   assert.equal(syncRes.data?.mergedSha, syncSha);
   assert.equal(syncRes.data?.failedStep, 'sync');
+  assert.equal(syncRes.npmLogs.some((e) => e.args[0] === 'run' && e.args[1] === 'build'), true);
+  assert.match(String(syncRes.data?.error || ''), /simulated build failure/);
 
   const ctxNotify = createIsolatedEnv(t, { useFullTemplate: true });
   const notifySha = ctxNotify.advanceOrigin();
@@ -1192,7 +1195,7 @@ test('E2E negative regression: >200 PR pagination ambiguity, non-main base branc
 
 test('E2E negative regression: sync stops before build/install when HEAD lacks mergedSha or tracked plugin.json is dirtied during merge', async (t) => {
   // 1) origin/main did not advance yet -> pull succeeds as up-to-date, HEAD lacks mergedSha
-  const ctxStale = createIsolatedEnv(t);
+  const ctxStale = createIsolatedEnv(t, { useFullTemplate: true });
   const staleRes = await ctxStale.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10'],
     makeGreenScenario({ mergedSha: SQUASH_SHA })
@@ -1208,7 +1211,7 @@ test('E2E negative regression: sync stops before build/install when HEAD lacks m
   assert.equal(fs.existsSync(path.join(ctxStale.agyDir, 'dist', 'app.html')), false);
 
   // 2) merge mutates tracked plugin.json -> pre-pull verification catches dirty working tree before build/install
-  const ctxDirtyMerge = createIsolatedEnv(t);
+  const ctxDirtyMerge = createIsolatedEnv(t, { useFullTemplate: true });
   const newOriginSha = ctxDirtyMerge.advanceOrigin();
   const dirtyPluginRes = await ctxDirtyMerge.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10'],
@@ -1395,7 +1398,7 @@ test('E2E negative regression: untracked files outside factory/ fail before merg
   assert.equal(fs.existsSync(path.join(ctxPre.agyDir, 'src', 'shared', 'extra-note.txt')), false);
 
   // 2) Untracked src/shared/extra-note.txt created mid-run during merge triggers partial sync failure with zero build/install/Slack
-  const ctxMid = createIsolatedEnv(t);
+  const ctxMid = createIsolatedEnv(t, { useFullTemplate: true });
   const newOriginSha = ctxMid.advanceOrigin();
   const extraMid = path.join(ctxMid.primaryRepo, 'src', 'shared', 'extra-note.txt');
   const midRes = await ctxMid.runMergeQueue(
@@ -1416,7 +1419,7 @@ test('E2E negative regression: untracked files outside factory/ fail before merg
 
 test('E2E origin host regression: mismatched gitHost fails dry-run and run, while same-host SSH/HTTPS succeed', async (t) => {
   // 1) Same owner/repo on different gitHost (ghe.example.com vs github.com) must fail closed in --dry-run and normal run
-  const ctxDiffHost = createIsolatedEnv(t);
+  const ctxDiffHost = createIsolatedEnv(t, { useFullTemplate: true });
   gitExec(ctxDiffHost.primaryRepo, ['remote', 'set-url', 'origin', `https://ghe.example.com/${REPO_SLUG}.git`], ctxDiffHost.gitEnv);
   const dryDiffRes = await ctxDiffHost.runMergeQueue(
     ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--local-path', ctxDiffHost.primaryRepo, '--dry-run'],
