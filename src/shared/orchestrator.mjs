@@ -84,6 +84,16 @@ import { selectDispatchTargets } from './pool-scheduler.mjs';
 import { classifyLeaseForSubscription, evaluateStaleCrossStageLeases } from './stale-lease-guard.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
 import {
+  DEFAULT_LEASE_MAX_RETRIES,
+  DEFAULT_MAX_TOTAL_WATCHDOG_RETRIES,
+  buildWatchdogDedupKey,
+  getWatchdogRetryCount,
+  recordWatchdogRetryEpochs,
+  resolveLeaseMaxRetries,
+  resolveLeaseNonce,
+  resolveMaxTotalWatchdogRetries,
+} from './rework-watchdog.mjs';
+import {
   detectMisplacedPrWorkSignals,
   evaluateEventTriggers,
   evaluateLabelTransition,
@@ -101,8 +111,12 @@ function buildOrchTakeoverOpts(item, repoSubs, nowMs) {
   return ctx ? { takeoverCtx: ctx } : null;
 }
 
-export { DEFAULT_LIVENESS_GRACE_MS, cleanupFinishedEphemeralSessions, syncEphemeralDeleteBaseline };
-export const DEFAULT_LEASE_MAX_RETRIES = 2;
+export {
+  DEFAULT_LEASE_MAX_RETRIES,
+  DEFAULT_LIVENESS_GRACE_MS,
+  cleanupFinishedEphemeralSessions,
+  syncEphemeralDeleteBaseline,
+};
 const LIVENESS_OBSERVATIONS_KV = 'lease_liveness_observations';
 const DAG_ALERT_DEDUP_KV = 'dag_alert_dedup';
 const PR_MISPLACED_WORK_ALERT_DEDUP_KV = 'pr_misplaced_work_alert_dedup';
@@ -168,50 +182,6 @@ function buildSlotEventKey(baseEventKey, slot, multiSlot = false) {
     return baseEventKey;
   }
   return `${baseEventKey}:${slot}`;
-}
-
-function resolveLeaseMaxRetries(cfg, repoConfig, explicitMaxRetries) {
-  for (const candidate of [
-    explicitMaxRetries,
-    cfg?.leases?.maxRetries,
-    cfg?.leaseMaxRetries,
-    repoConfig?.leases?.maxRetries,
-  ]) {
-    if (candidate !== undefined && candidate !== null && candidate !== '') {
-      const n = Number(candidate);
-      if (Number.isFinite(n)) return Math.max(0, Math.floor(n));
-    }
-  }
-  const localPath = String(repoConfig?.localPath || '').trim();
-  if (localPath) {
-    const factoryRel =
-      String(repoConfig?.factoryConfigPath || 'factory/config.json').trim() ||
-      'factory/config.json';
-    const localFile = path.join(path.resolve(localPath), factoryRel);
-    try {
-      if (fs.existsSync(localFile)) {
-        const parsed = JSON.parse(fs.readFileSync(localFile, 'utf8'));
-        const n = Number(parsed?.leases?.maxRetries);
-        if (Number.isFinite(n)) return Math.max(0, Math.floor(n));
-      }
-    } catch {
-      // ignore local factory/config.json parse errors
-    }
-  }
-  return DEFAULT_LEASE_MAX_RETRIES;
-}
-
-function buildWatchdogDedupKey({ scopeKey = '', repo = '', number, subscriptionId, unit, nonce }) {
-  const cleanUnit = String(unit || 'unknown').trim() || 'unknown';
-  const cleanNonce = String(nonce || 'no-nonce').trim() || 'no-nonce';
-  const keyScope = scopeKey || resolveOrchScope({ repo })?.scopeKey || repo;
-  return `watchdog:${keyScope}#${number}:${subscriptionId}:${cleanUnit}:${cleanNonce}`;
-}
-
-function resolveLeaseNonce(lease) {
-  return String(
-    lease?.nonce || lease?.commentId || lease?.expiresAt || lease?.acquiredAt || 'no-nonce'
-  ).trim();
 }
 
 function subscriptionOwnsUnit(sub, unitLower) {
@@ -448,6 +418,7 @@ async function handleWatchdogRecovery(
     conv = null,
     dispatchLog = null,
     maxRetries,
+    maxTotalWatchdogRetries = DEFAULT_MAX_TOTAL_WATCHDOG_RETRIES,
     nowMs,
     execFn,
     notifyFn,
@@ -484,8 +455,11 @@ async function handleWatchdogRecovery(
     subscriptionId: sub.id,
     slot,
   });
+  const totalWatchdogRetries = getWatchdogRetryCount(db, sub.id, itemScope, item.number);
+  const visitExhausted = priorRetries >= maxRetries;
+  const totalExhausted = totalWatchdogRetries >= maxTotalWatchdogRetries;
 
-  if (priorRetries < maxRetries) {
+  if (!visitExhausted && !totalExhausted) {
     if (cfg.dispatchEnabled !== true) {
       db.upsertSubscriptionItem(
         sub.id,
@@ -509,7 +483,8 @@ async function handleWatchdogRecovery(
     });
 
     const prevEpochRow = db.getLabelEpoch(sub.id, itemScope, item.number, 'stage_rule');
-    const nextEpoch = Math.max(1, Number(prevEpochRow?.epoch || 0)) + 1;
+    const prevEpoch = Number(prevEpochRow?.epoch || 0);
+    const nextEpoch = Math.max(1, prevEpoch) + 1;
     const baseEventKey = `rule:${sub.id}:${scopeKey}#${item.number}:e${nextEpoch}`;
     const isBestOf2 = Boolean(
       sub.rules?.bestOf2Enabled && signals?.isBestOf2 && !signals?.hasWinner
@@ -603,6 +578,7 @@ async function handleWatchdogRecovery(
       res.status === 'already_processed' ||
       (res.status === 'failed' && Number(res.nextRetryAt || 0) > 0);
 
+    let recordedTotalWatchdogRetries = totalWatchdogRetries;
     if (handled) {
       const leaseUnit = String(lease?.unit || '').trim();
       const dispatchedUnit = String(res?.unit || target.unit || '').trim();
@@ -670,22 +646,14 @@ async function handleWatchdogRecovery(
         }
       }
 
-      db.setLabelEpoch(
-        sub.id,
-        itemScope,
-        item.number,
-        'stage_rule',
-        { isActive: true, epoch: nextEpoch },
-        nowMs
-      );
-      db.setLabelEpoch(
-        sub.id,
-        itemScope,
-        item.number,
-        'stage_rule_enter',
-        { isActive: true, epoch: nextEpoch },
-        nowMs
-      );
+      recordedTotalWatchdogRetries = recordWatchdogRetryEpochs(db, {
+        subscriptionId: sub.id,
+        scope: itemScope,
+        number: item.number,
+        prevEpoch,
+        nextEpoch,
+        nowMs,
+      });
       db.recordLeaseWatchdog(
         {
           dedupKey,
@@ -717,6 +685,8 @@ async function handleWatchdogRecovery(
       watchdogAction: 'retry',
       retryAttempt: attempt,
       maxRetries,
+      totalWatchdogRetries: recordedTotalWatchdogRetries,
+      maxTotalWatchdogRetries,
       ...res,
     };
     dispatched.push(entry);
@@ -724,7 +694,7 @@ async function handleWatchdogRecovery(
     return;
   }
 
-  // Exceeded maxRetries -> circuit breaker: terminal dispatch_log + single escalation alert
+  // Exceeded maxRetries or maxTotalWatchdogRetries -> circuit breaker: terminal dispatch_log + single escalation alert
   const alreadyEscalated = db.hasActiveLeaseWatchdogEscalation({
     scopeKey,
     number: item.number,
@@ -733,6 +703,10 @@ async function handleWatchdogRecovery(
   });
 
   const reasonLabel = reason === 'session_dead' ? '会话疑似异常退出' : '租约过期未释放';
+  const limitParts = [];
+  if (visitExhausted) limitParts.push('单轮重派上限');
+  if (totalExhausted) limitParts.push('跨轮累计重派上限');
+  const limitDesc = limitParts.join('与') || '看门狗重派上限';
   const branchHint =
     sub.role === 'sensor'
       ? `sensor/issue-${item.number}`
@@ -743,7 +717,7 @@ async function handleWatchdogRecovery(
     `[租约看门狗熔断告警] ${kindLabel} ${repo} #${item.number}`,
     `标题: ${item.title || `#${item.number}`}`,
     `角色/槽位: ${unit} (slot=${slot}, nonce=${nonce})`,
-    `原因: ${reasonLabel}，已重派 ${priorRetries} 次仍未闭环（上限 ${maxRetries} 次），已停止自动重派。`,
+    `原因: ${reasonLabel}，触发${limitDesc}（visit=${priorRetries}/${maxRetries}, total=${totalWatchdogRetries}/${maxTotalWatchdogRetries}），已停止自动重派。`,
     `建议: 推荐先检查遗留 worktree / 分支（${branchHint}）后释放槽位重新派发；也可暂缓由人工接管排查或重置至 stage:plan 重新评估。`,
   ];
   if (item.html_url) {
@@ -805,7 +779,7 @@ async function handleWatchdogRecovery(
       exhaustedEventKey,
       'failed',
       {
-        detail: `租约看门狗熔断 (${reasonLabel}, retries=${priorRetries}/${maxRetries}, nonce=${nonce})`,
+        detail: `租约看门狗熔断 (${reasonLabel}, ${limitDesc}, visit=${priorRetries}/${maxRetries}, total=${totalWatchdogRetries}/${maxTotalWatchdogRetries}, nonce=${nonce})`,
         targetConversationId: dispatchLog?.target_conversation_id || '',
         retryCount: priorRetries,
         nextRetryAt: 0,
@@ -1009,6 +983,8 @@ async function handleWatchdogRecovery(
     nonce,
     retries: priorRetries,
     maxRetries,
+    totalWatchdogRetries,
+    maxTotalWatchdogRetries,
     terminalDispatchEventKey: exhaustedEventKey,
     status: slackStatus || controlDispatchStatus || 'recorded',
     ...(slackChannelId ? { channelId: slackChannelId } : {}),
@@ -1024,6 +1000,8 @@ async function handleWatchdogRecovery(
     watchdogAction: 'escalated',
     retries: priorRetries,
     maxRetries,
+    totalWatchdogRetries,
+    maxTotalWatchdogRetries,
     terminalDispatchEventKey: exhaustedEventKey,
     status: escEntry.status,
   });
@@ -1748,6 +1726,7 @@ export async function evaluateAndDispatchRepo(
     localConversations = [],
     livenessGraceMs = undefined,
     maxLeaseRetries = undefined,
+    maxTotalWatchdogRetries = undefined,
     instanceId = '',
     env = process.env,
     hostAdapter = null,
@@ -1782,6 +1761,11 @@ export async function evaluateAndDispatchRepo(
   db.reapExpiredOccupancy(nowMs);
 
   const maxRetries = resolveLeaseMaxRetries(cfg, repoConfig, maxLeaseRetries);
+  const effectiveMaxTotalWatchdogRetries = resolveMaxTotalWatchdogRetries(
+    cfg,
+    repoConfig,
+    maxTotalWatchdogRetries
+  );
   const resolvedInstanceId = resolveSidecarInstanceId(db, instanceId);
   const claimTtlMinutes = Math.max(5, Number(cfg?.defaultOccupancyTtlMin || 45));
   const effectiveGraceMs = resolveLivenessGraceMs(cfg, livenessGraceMs);
@@ -2433,6 +2417,7 @@ export async function evaluateAndDispatchRepo(
     await handleWatchdogRecovery(db, cfg, subs, {
       ...task,
       maxRetries,
+      maxTotalWatchdogRetries: effectiveMaxTotalWatchdogRetries,
       nowMs,
       execFn,
       notifyFn,

@@ -4,6 +4,11 @@ import {
   PRIORITY_ORDER,
 } from './factory-protocol.mjs';
 import { normalizeRepoSlug, resolveScopeComponents } from './scope-key.mjs';
+import {
+  WATCHDOG_RETRY_EPOCH_KEY,
+  computeEffectiveReworkCount,
+  getWatchdogRetryCount,
+} from './rework-watchdog.mjs';
 
 function resolveRuleScope(item, subscription = null) {
   return (
@@ -148,6 +153,15 @@ export function resetReworkCounter(
     { isActive: false, epoch: currentEpoch },
     nowMs
   );
+  db.setLabelEpoch(
+    subscriptionId,
+    scope,
+    number,
+    WATCHDOG_RETRY_EPOCH_KEY,
+    { isActive: false, epoch: 0 },
+    nowMs
+  );
+  db.supersedeLeaseWatchdog?.({ scopeKey: scope.scopeKey, number: Number(number), subscriptionId }, nowMs);
   return {
     subscriptionId,
     scopeKey: scope.scopeKey,
@@ -293,8 +307,12 @@ export function evaluateLabelTransition(
       'stage_rule_rework_base'
     );
     const baseEpoch = Number(baseRow?.epoch || 0);
-    const effectiveRunEpoch = Math.max(1, nextEpoch - baseEpoch);
-    const reworkCount = Math.max(0, effectiveRunEpoch - 1);
+    const watchdogRetries = getWatchdogRetryCount(db, subscription.id, scope, item.number);
+    const { reworkCount } = computeEffectiveReworkCount({
+      nextEpoch,
+      baseEpoch,
+      watchdogRetries,
+    });
     const maxRework = resolveSubscriptionMaxRework(subscription);
     const eventKey = `rule:${subscription.id}:${scopeKey}#${item.number}:e${nextEpoch}`;
 
