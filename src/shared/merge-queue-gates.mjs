@@ -50,6 +50,9 @@ const HIGH_RISK_EXACT_PATHS = new Set([
   'src/shared/factory-scaffold.mjs',
   'src/shared/merge-queue-gates.mjs',
   'src/cli/merge-queue.mjs',
+  'src/shared/auto-merge-queue.mjs',
+  'src/shared/config.mjs',
+  'src/sidecar/daemon.mjs',
 ]);
 
 const DB_MIGRATION_FILE_RE = /^src\/shared\/db\/migration-[^/]+\.mjs$/;
@@ -152,15 +155,15 @@ export function findUniqueOpenPrForIssue(openPrs, issueNumber) {
  * Verify PR is OPEN, non-draft, MERGEABLE, and CLEAN.
  */
 export function evaluatePrReadiness(pr) {
-  if (!pr || typeof pr !== 'object') return fail('PR_NOT_READY', 'Missing pull request payload');
-  if (pr.state !== 'OPEN') return fail('PR_NOT_READY', `PR state is ${String(pr.state || 'unknown')}, expected OPEN`);
-  if (pr.isDraft !== false) return fail('PR_NOT_READY', 'PR is draft or missing isDraft=false');
-  if (pr.mergeable !== 'MERGEABLE') {
-    return fail('PR_NOT_READY', `PR mergeable is ${String(pr.mergeable || 'unknown')}, expected MERGEABLE`);
-  }
-  if (pr.mergeStateStatus !== 'CLEAN') {
-    return fail('PR_NOT_READY', `PR mergeStateStatus is ${String(pr.mergeStateStatus || 'unknown')}, expected CLEAN`);
-  }
+  if (!pr || typeof pr !== 'object') return fail('PR_NOT_READY', 'Missing pull request payload', { readinessReason: 'MISSING_PR' });
+  if (pr.state !== 'OPEN') return fail('PR_NOT_READY', `PR state is ${String(pr.state || 'unknown')}, expected OPEN`, { readinessReason: 'STATE_NOT_OPEN' });
+  if (pr.isDraft !== false) return fail('PR_NOT_READY', 'PR is draft or missing isDraft=false', { readinessReason: 'DRAFT' });
+  const mergeable = String(pr.mergeable || '').trim().toUpperCase();
+  const status = String(pr.mergeStateStatus || '').trim().toUpperCase();
+  if (mergeable === 'CONFLICTING') return fail('PR_NOT_READY', `PR mergeable is ${mergeable}, expected MERGEABLE`, { readinessReason: 'CONFLICTING' });
+  if (status && status !== 'CLEAN' && status !== 'UNKNOWN') return fail('PR_NOT_READY', `PR mergeStateStatus is ${status}, expected CLEAN`, { readinessReason: status });
+  if (mergeable !== 'MERGEABLE') return fail('PR_NOT_READY', `PR mergeable is ${mergeable || 'unknown'}, expected MERGEABLE`, { readinessReason: mergeable || 'MISSING_MERGEABLE' });
+  if (status !== 'CLEAN') return fail('PR_NOT_READY', `PR mergeStateStatus is ${status || 'unknown'}, expected CLEAN`, { readinessReason: status || 'MISSING_STATUS' });
   return { ok: true };
 }
 
@@ -261,7 +264,8 @@ export function evaluateCiChecks(rollupOrChecks) {
         successCount += 1;
         continue;
       }
-      return fail('CI_CHECKS_FAILED', `StatusContext "${name}" is ${state || 'UNKNOWN'}, expected SUCCESS`);
+      const code = state === 'PENDING' || state === 'EXPECTED' ? 'CI_CHECKS_PENDING' : 'CI_CHECKS_FAILED';
+      return fail(code, `StatusContext "${name}" is ${state || 'UNKNOWN'}, expected SUCCESS`);
     }
     const status = String(node.status || '').toUpperCase();
     const conclusion = String(node.conclusion || '').toUpperCase();

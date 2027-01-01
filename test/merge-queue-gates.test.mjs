@@ -243,6 +243,11 @@ test('evaluatePrReadiness requires OPEN, non-draft, MERGEABLE, and CLEAN', async
   for (const pr of rejected) {
     assert.equal(evaluatePrReadiness(pr).ok, false, `Expected readiness rejection for ${JSON.stringify(pr)}`);
   }
+  assert.equal(evaluatePrReadiness({ state: 'OPEN', isDraft: false, mergeable: 'UNKNOWN', mergeStateStatus: 'BLOCKED' }).readinessReason, 'BLOCKED');
+  assert.equal(evaluatePrReadiness({ state: 'OPEN', isDraft: false, mergeable: 'UNKNOWN', mergeStateStatus: 'BEHIND' }).readinessReason, 'BEHIND');
+  assert.equal(evaluatePrReadiness({ state: 'OPEN', isDraft: false, mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' }).readinessReason, 'UNKNOWN');
+  assert.equal(evaluatePrReadiness({ state: 'OPEN', isDraft: false, mergeable: 'UNKNOWN', mergeStateStatus: 'CLEAN' }).readinessReason, 'UNKNOWN');
+  assert.equal(evaluatePrReadiness({ state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'UNKNOWN' }).readinessReason, 'UNKNOWN');
 });
 
 test('evaluateCiChecks fails closed on empty/truncated/failing/in-progress/all-skipped and takes latest run per check name', async () => {
@@ -297,11 +302,18 @@ test('evaluateCiChecks fails closed on empty/truncated/failing/in-progress/all-s
   for (const status of ['PENDING', 'QUEUED', 'IN_PROGRESS', 'WAITING']) {
     assert.equal(evaluateCiChecks(makeRollup([makeCheckRun('ok'), makeCheckRun('run', { status, conclusion: null })])).ok, false, `status=${status}`);
   }
-  for (const state of ['PENDING', 'ERROR']) {
-    assert.equal(evaluateCiChecks(makeRollup([
+  for (const [state, code] of [
+    ['PENDING', 'CI_CHECKS_PENDING'],
+    ['EXPECTED', 'CI_CHECKS_PENDING'],
+    ['ERROR', 'CI_CHECKS_FAILED'],
+    ['FAILURE', 'CI_CHECKS_FAILED'],
+  ]) {
+    const res = evaluateCiChecks(makeRollup([
       makeCheckRun('ci-test'),
       { __typename: 'StatusContext', context: 'ext-gate', state, startedAt: '2026-12-31T02:00:00Z' },
-    ])).ok, false, `StatusContext=${state}`);
+    ]));
+    assert.equal(res.ok, false, `StatusContext=${state}`);
+    assert.equal(res.code, code, `StatusContext=${state} code`);
   }
 });
 
@@ -547,6 +559,11 @@ test('evaluateHighRiskFiles intercepts all controlled paths, case/dot/dotdot tri
     'scripts/static-hygiene.mjs', 'scripts/file-size-baseline.json', 'bin/dispatch.mjs',
     'src/shared/factory-scaffold.mjs', 'src/shared/merge-queue-gates.mjs', 'src/cli/merge-queue.mjs',
   ];
+  for (const p of ['src/shared/auto-merge-queue.mjs', 'src/shared/config.mjs', 'src/sidecar/daemon.mjs']) {
+    assert.equal(evaluateHighRiskFiles({ files: [{ filename: p }], truncated: false }).code, 'HIGH_RISK_FILES_DETECTED', p);
+    assert.equal(evaluateHighRiskFiles({ files: [{ filename: p.toUpperCase() }], truncated: false }).code, 'HIGH_RISK_FILES_DETECTED', `case:${p}`);
+    assert.equal(evaluateHighRiskFiles({ files: [{ filename: 'docs/x.md', previous_filename: p }], truncated: false }).code, 'HIGH_RISK_FILES_DETECTED', `rename:${p}`);
+  }
   for (const filename of highRiskPaths) {
     assert.equal(evaluateHighRiskFiles({ files: [{ filename }], truncated: false }).ok, false, `Must intercept: ${filename}`);
   }

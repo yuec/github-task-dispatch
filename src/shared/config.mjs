@@ -286,6 +286,8 @@ export function normalizeRepoConfig(raw = {}) {
     ...(typeof raw.strictPriorityBarrier === 'boolean'
       ? { strictPriorityBarrier: raw.strictPriorityBarrier }
       : {}),
+    ...(raw.autoMergeQueue === true ? { autoMergeQueue: true } : {}),
+    ...(raw.autoMergeAllowSingleAccount === true ? { autoMergeAllowSingleAccount: true } : {}),
     githubAccountId: scope.githubAccountId,
     hostProjectId: String(raw.hostProjectId || '').trim(),
     githubProject: normalizeRepoGithubProject(raw.githubProject),

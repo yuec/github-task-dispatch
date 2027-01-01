@@ -41,6 +41,11 @@ export const DECISION_OPTIONS_MATRIX = Object.freeze({
     '暂缓派发，由人工接管排查超时原因',
     '重置任务至 stage:plan 重新评估拆分粒度',
   ]),
+  auto_merge_queue_blocked: Object.freeze([
+    '[推荐] 由 Control 诊断阻断门禁并人工确认后合入',
+    '打回修改或补齐门禁后重新进入 merge-queue',
+    '暂缓合入，等待人工复核高危改动或权限',
+  ]),
   'stage:human-gate': Object.freeze([
     '[推荐] 同意按当前方案推进并解除 stage:human-gate',
     '打回修改：请补充具体整改意见',
@@ -171,6 +176,21 @@ export function getDefaultDecisionOptions(kindOrStage, context = {}) {
     ]);
   }
 
+  if (canonicalKey === 'auto_merge_queue_blocked') {
+    const isPartial = Boolean(context?.partial || extra?.partial);
+    if (isPartial) {
+      return normalizeQuickReplies([
+        '[推荐] PR 已合入，人工补齐 stage:done 标签后关闭跟进',
+        '由 Control 核查合入后收尾状态并确认本机同步',
+      ]);
+    }
+    const baseList = DECISION_OPTIONS_MATRIX.auto_merge_queue_blocked;
+    const first = tag
+      ? `[推荐] 由 Control 诊断 ${tag} 阻断门禁并确认合入方案`
+      : baseList[0];
+    return normalizeQuickReplies([first, baseList[1], baseList[2]]);
+  }
+
   const baseList = DECISION_OPTIONS_MATRIX[canonicalKey] || DECISION_OPTIONS_MATRIX.unknown;
   return normalizeQuickReplies(baseList);
 }
@@ -201,6 +221,8 @@ export function resolveDecisionSplitLabel(stage = '', splitSummary = '') {
       return '租约看门狗熔断告警';
     case 'pr_misplaced_work':
       return 'PR 错贴工作流标记';
+    case 'auto_merge_queue_blocked':
+      return '自动合单已阻断';
     default:
       return String(stage || '需要人工决策').replace(/[\r\n\u00b7]+/g, ' ').trim();
   }
