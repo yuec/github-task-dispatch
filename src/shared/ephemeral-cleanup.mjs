@@ -8,6 +8,7 @@ import {
 import { normalizeLabels } from './factory-protocol.mjs';
 import { resolveActiveHostAdapter } from './hosts/index.mjs';
 import { collectProtectedSessionIds } from './operations/session.mjs';
+import { isDeleteForbiddenForSession, resolveSpecialistCleanupPolicy } from './ephemeral-specialist-state.mjs';
 import { parseScopeKey, resolveTargetScopeFilter } from './scope-key.mjs';
 import { matchesLabelCompoundRule } from './rule-engine.mjs';
 
@@ -219,6 +220,8 @@ export async function cleanupFinishedEphemeralSessions(
     activeTaskCount: 0,
     baselineProtectedCount: 0,
     alreadyCleanedCount: 0,
+    downgradedCount: 0,
+    skippedSpecialistCount: 0,
     candidates: [],
     processed: 0,
     cleanedCount: 0,
@@ -339,8 +342,10 @@ export async function cleanupFinishedEphemeralSessions(
   let activeTaskCount = 0;
   let baselineProtectedCount = 0;
   let alreadyCleanedCount = 0;
+  let downgradedCount = 0;
+  let skippedSpecialistCount = 0;
 
-  for (const entry of rawSessions) {
+  for (const entry of filteredSessions) {
     const sessionId = normalizeConversationId(entry?.conversationId || '');
     if (!sessionId) continue;
 
@@ -361,6 +366,20 @@ export async function cleanupFinishedEphemeralSessions(
       continue;
     }
 
+    const deleteForbidden = isDeleteForbiddenForSession(db, cfg, entry);
+    const specialistPolicy = deleteForbidden ? resolveSpecialistCleanupPolicy(db, cfg, entry) : '';
+    if (specialistPolicy === 'keep') {
+      excludedCount += 1;
+      protectedCount += 1;
+      skippedSpecialistCount += 1;
+      continue;
+    }
+    const effectiveMode = mode === 'delete' && deleteForbidden ? 'archive' : mode;
+    const downgradedFromDelete = mode === 'delete' && deleteForbidden;
+    if (downgradedFromDelete) {
+      downgradedCount += 1;
+    }
+
     const entryScope = entry.scopeKey || entry.repo;
     const item = entryScope && entry.number > 0 ? db.getRepoItem(entryScope, entry.number) : null;
     const sub = entry.subscriptionId ? subById.get(entry.subscriptionId) || null : null;
@@ -370,7 +389,7 @@ export async function cleanupFinishedEphemeralSessions(
       continue;
     }
 
-    if (mode === 'delete') {
+    if (effectiveMode === 'delete') {
       if (baselineSet.has(sessionId)) {
         excludedCount += 1;
         baselineProtectedCount += 1;
@@ -397,6 +416,8 @@ export async function cleanupFinishedEphemeralSessions(
       slot: String(entry.slot || 'default'),
       number: Number(entry.number || 0),
       updatedAt: Number(entry.updatedAt || 0),
+      effectiveMode,
+      ...(downgradedFromDelete ? { downgradedFromDelete: true } : {}),
     });
   }
 
@@ -413,6 +434,8 @@ export async function cleanupFinishedEphemeralSessions(
       activeTaskCount,
       baselineProtectedCount,
       alreadyCleanedCount,
+      downgradedCount,
+      skippedSpecialistCount,
       candidates,
     };
   }
@@ -435,6 +458,8 @@ export async function cleanupFinishedEphemeralSessions(
       activeTaskCount,
       baselineProtectedCount,
       alreadyCleanedCount,
+      downgradedCount,
+      skippedSpecialistCount,
     };
   }
 
@@ -450,6 +475,10 @@ export async function cleanupFinishedEphemeralSessions(
 
   for (const entry of batch) {
     const sessionId = entry.conversationId;
+    const itemMode =
+      entry.effectiveMode === 'delete' && !isDeleteForbiddenForSession(db, cfg, entry)
+        ? 'delete'
+        : 'archive';
     processed += 1;
 
     const snapConv = convById.get(sessionId);
@@ -483,26 +512,26 @@ export async function cleanupFinishedEphemeralSessions(
       notFoundCount += 1;
       cleanupStore[sessionId] = {
         status: 'not_found',
-        mode,
+        mode: itemMode,
         repo: entry.repo,
         number: entry.number,
         cleanedAt: nowMs,
       };
       storeChanged = true;
-      results.push({ conversationId: sessionId, status: 'not_found', ok: true, phase: 'status' });
+      results.push({ conversationId: sessionId, status: 'not_found', ok: true, phase: 'status', mode: itemMode });
       continue;
     }
-    if (probeStatus === 'archived' && mode === 'archive') {
+    if (probeStatus === 'archived' && itemMode === 'archive') {
       cleanedCount += 1;
       cleanupStore[sessionId] = {
         status: 'archived',
-        mode,
+        mode: itemMode,
         repo: entry.repo,
         number: entry.number,
         cleanedAt: nowMs,
       };
       storeChanged = true;
-      results.push({ conversationId: sessionId, status: 'archived', ok: true, phase: 'status' });
+      results.push({ conversationId: sessionId, status: 'archived', ok: true, phase: 'status', mode: itemMode });
       continue;
     }
     if (probeStatus === 'unsupported') {
@@ -535,7 +564,7 @@ export async function cleanupFinishedEphemeralSessions(
     }
 
     const actionRes =
-      mode === 'delete'
+      itemMode === 'delete'
         ? await adapter.deleteSession({
             sessionId,
             env,
@@ -543,65 +572,76 @@ export async function cleanupFinishedEphemeralSessions(
             ...(execFn ? { execFn } : {}),
             timeoutMs,
           })
-        : await adapter.archiveSession({
-            sessionId,
-            env,
-            ...(fetchFn ? { fetchFn } : {}),
-            ...(execFn ? { execFn } : {}),
-            timeoutMs,
-          });
+        : typeof adapter.archiveSession === 'function'
+          ? await adapter.archiveSession({
+              sessionId,
+              env,
+              ...(fetchFn ? { fetchFn } : {}),
+              ...(execFn ? { execFn } : {}),
+              timeoutMs,
+            })
+          : { ok: false, status: 'unsupported', error: 'archiveSession unsupported' };
 
     const actionStatus = String(
-      actionRes?.status || (actionRes?.ok ? (mode === 'delete' ? 'deleted' : 'archived') : 'error')
+      actionRes?.status || (actionRes?.ok ? (itemMode === 'delete' ? 'deleted' : 'archived') : 'error')
     );
     if (actionStatus === 'archived' || actionStatus === 'deleted') {
       cleanedCount += 1;
       cleanupStore[sessionId] = {
         status: actionStatus,
-        mode,
+        mode: itemMode,
         repo: entry.repo,
         number: entry.number,
         cleanedAt: nowMs,
       };
       storeChanged = true;
-      results.push({ conversationId: sessionId, status: actionStatus, ok: true, phase: mode });
+      results.push({
+        conversationId: sessionId,
+        status: actionStatus,
+        ok: true,
+        phase: itemMode,
+        mode: itemMode,
+        ...(entry.downgradedFromDelete ? { downgradedFrom: 'delete' } : {}),
+      });
     } else if (actionStatus === 'not_found') {
       notFoundCount += 1;
       cleanupStore[sessionId] = {
         status: 'not_found',
-        mode,
+        mode: itemMode,
         repo: entry.repo,
         number: entry.number,
         cleanedAt: nowMs,
       };
       storeChanged = true;
-      results.push({ conversationId: sessionId, status: 'not_found', ok: true, phase: mode });
+      results.push({ conversationId: sessionId, status: 'not_found', ok: true, phase: itemMode, mode: itemMode });
     } else if (actionStatus === 'busy') {
       busyCount += 1;
-      results.push({ conversationId: sessionId, status: 'busy', ok: false, phase: mode });
+      results.push({ conversationId: sessionId, status: 'busy', ok: false, phase: itemMode, mode: itemMode });
     } else if (actionStatus === 'unsupported') {
       unsupportedCount += 1;
       console.warn(
-        `[session-cleanup] host "${adapter.id}" ${mode} unsupported for ${sessionId}: ${actionRes?.error || 'unsupported'}`
+        `[session-cleanup] host "${adapter.id}" ${itemMode} unsupported for ${sessionId}: ${actionRes?.error || 'unsupported'}`
       );
       results.push({
         conversationId: sessionId,
         status: 'unsupported',
         ok: false,
-        phase: mode,
+        phase: itemMode,
+        mode: itemMode,
         error: actionRes?.error || '',
       });
       break;
     } else {
       errorCount += 1;
       console.warn(
-        `[session-cleanup] ${mode} failed for ${sessionId} (${adapter.id}): ${actionRes?.error || actionStatus}`
+        `[session-cleanup] ${itemMode} failed for ${sessionId} (${adapter.id}): ${actionRes?.error || actionStatus}`
       );
       results.push({
         conversationId: sessionId,
         status: 'error',
         ok: false,
-        phase: mode,
+        phase: itemMode,
+        mode: itemMode,
         error: actionRes?.error || '',
       });
     }
@@ -630,6 +670,8 @@ export async function cleanupFinishedEphemeralSessions(
     activeTaskCount,
     baselineProtectedCount,
     alreadyCleanedCount,
+    downgradedCount,
+    skippedSpecialistCount,
     candidates: batch,
     processed,
     cleanedCount,

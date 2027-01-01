@@ -17,6 +17,12 @@ import {
   sendControlChannelMessage,
   sendControlDecisionNotification,
 } from './channels/index.mjs';
+import { isEphemeralSpecialist, projectSpecialistConfig } from './ephemeral-specialist.mjs';
+import {
+  evaluateEphemeralSpecialistsForRepo,
+  shouldDeferCandidateBySpecialist,
+} from './ephemeral-specialist-runner.mjs';
+import { parseSpecRevOrder } from './ephemeral-specialist-state.mjs';
 import { executeDispatchTarget, sendDesktopNotification } from './dispatcher.mjs';
 import {
   computeStrictPriorityBarrierRank,
@@ -1847,14 +1853,17 @@ export async function evaluateAndDispatchRepo(
   }
   const activeOccupancyNumbers = new Set(activeOccupancyByNumber.keys());
 
-  const subsForEval = subs.map((sub) => ({
-    ...sub,
-    rules: {
-      ...sub.rules,
-      allowSelfWakeMarkers:
-        repoConfig.allowSelfWakeMarkers !== false && sub.rules?.allowSelfWakeMarkers !== false,
-    },
-  }));
+  const specialistSubs = subs.filter((s) => isEphemeralSpecialist(s));
+  const subsForEval = subs
+    .filter((s) => !isEphemeralSpecialist(s))
+    .map((sub) => ({
+      ...sub,
+      rules: {
+        ...sub.rules,
+        allowSelfWakeMarkers:
+          repoConfig.allowSelfWakeMarkers !== false && sub.rules?.allowSelfWakeMarkers !== false,
+      },
+    }));
   const matchingLeaseSubsByNumber = new Map();
   for (const item of allRepoItems) {
     if (item.state !== 'open') continue;
@@ -1865,6 +1874,24 @@ export async function evaluateAndDispatchRepo(
       matchingLeaseSubsByNumber.set(item.number, matched);
     }
   }
+
+  const specialistGateResult = await evaluateEphemeralSpecialistsForRepo(db, cfg, repoConfig, {
+    specialistSubs,
+    residentSubs: subsForEval,
+    allRepoItems,
+    itemsByNumber,
+    eventsByNumber,
+    signalsByNumber,
+    blockedIdentityNumbers,
+    nowMs,
+    execFn,
+    fetchFn,
+    secretsPath,
+    env,
+    hostAdapter,
+    hostRegistry,
+    dispatchEnabled: cfg.dispatchEnabled === true,
+  });
 
   const dispatched = [];
   const candidates = [];
@@ -1885,6 +1912,18 @@ export async function evaluateAndDispatchRepo(
     }
 
     for (const item of allRepoItems) {
+      const authItem = db.getRepoItem(scopeKey, item.number);
+      if (
+        authItem &&
+        (String(authItem.stage || '') !== String(item.stage || '') ||
+          String(authItem.state || '') !== String(item.state || '') ||
+          String(authItem.body || '') !== String(item.body || '') ||
+          Number(authItem.updated_at_ms || 0) !== Number(item.updated_at_ms || 0) ||
+          JSON.stringify(normalizeLabels(authItem.labels ?? authItem.labels_json)) !==
+            JSON.stringify(normalizeLabels(item.labels ?? item.labels_json)))
+      ) {
+        continue;
+      }
       const events = eventsByNumber.get(item.number) || [];
       const signals = signalsByNumber.get(item.number) || {};
       const itemLabels = new Set(normalizeLabels(item.labels ?? item.labels_json));
@@ -2084,6 +2123,9 @@ export async function evaluateAndDispatchRepo(
   const readyCandidates = [];
 
   for (const cand of candidates) {
+    if (shouldDeferCandidateBySpecialist(cand, specialistGateResult, { db, specialistSubs, nowMs })) {
+      continue;
+    }
     const candRole = String(cand.subscription?.role || '').trim().toLowerCase();
     if (candRole !== 'control' && blockedIdentityNumbers.has(Number(cand.item.number))) {
       continue;
@@ -2151,9 +2193,52 @@ export async function evaluateAndDispatchRepo(
       continue;
     }
 
+    if (shouldDeferCandidateBySpecialist(cand, specialistGateResult, { db, specialistSubs, nowMs })) {
+      continue;
+    }
     const freshItem = db.getRepoItem(scopeKey, cand.item.number) || cand.item;
-    const freshSignals = signalsByNumber.get(cand.item.number) || cand.signals;
-    if (!matchesAssigneeRule(freshItem, cand.subscription.rules)) {
+    const itemChanged =
+      freshItem !== cand.item &&
+      (Number(freshItem.synced_at || 0) !== Number(cand.item.synced_at || 0) ||
+        Number(freshItem.updated_at_ms || 0) !== Number(cand.item.updated_at_ms || 0) ||
+        String(freshItem.stage || '') !== String(cand.item.stage || '') ||
+        String(freshItem.state || '') !== String(cand.item.state || '') ||
+        String(freshItem.body || '') !== String(cand.item.body || '') ||
+        JSON.stringify(normalizeLabels(freshItem.labels ?? freshItem.labels_json)) !==
+          JSON.stringify(normalizeLabels(cand.item.labels ?? cand.item.labels_json)));
+    const freshSignals = itemChanged
+      ? extractItemSignals(freshItem, db.listRepoEvents(scopeKey, cand.item.number), nowMs)
+      : signalsByNumber.get(cand.item.number) || cand.signals;
+    if (itemChanged) {
+      signalsByNumber.set(cand.item.number, freshSignals);
+    }
+    const isEventTrigger =
+      String(cand.triggerReason || '').startsWith('wake:') ||
+      String(cand.triggerReason || '').startsWith('mention:');
+    if (isEventTrigger) {
+      if (freshItem.state !== 'open' || !matchesAssigneeRule(freshItem, cand.subscription.rules)) {
+        continue;
+      }
+      const freshLabels = new Set(normalizeLabels(freshItem.labels ?? freshItem.labels_json));
+      if ((cand.subscription.rules?.excludeLabels || []).some((ex) => freshLabels.has(ex))) {
+        continue;
+      }
+    } else if (!matchesLabelCompoundRule(freshItem, cand.subscription.rules)) {
+      continue;
+    }
+    if (
+      itemChanged &&
+      cand.item.kind !== 'pr' &&
+      String(cand.subscription.role || '').toLowerCase() === 'judge' &&
+      specialistSubs.some((sp) => {
+        if (!sp || sp.enabled === false) return false;
+        const trig = projectSpecialistConfig(sp.specialist).triggerStage || 'stage:judge';
+        const freshLabels = new Set(normalizeLabels(freshItem.labels ?? freshItem.labels_json));
+        return freshItem.stage === trig || freshLabels.has(trig);
+      }) &&
+      (String(freshItem.stage || '') !== String(cand.item.stage || '') ||
+        parseSpecRevOrder(freshItem.body || '') !== parseSpecRevOrder(cand.item.body || ''))
+    ) {
       continue;
     }
 

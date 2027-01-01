@@ -1,0 +1,724 @@
+import { normalizeConversationId } from './config.mjs';
+import {
+  DEFAULT_SPECIALIST_MAX_ROUNDS,
+  evaluateHeterogeneityWarning,
+  isEphemeralSpecialist,
+  projectSpecialistConfig,
+} from './ephemeral-specialist.mjs';
+import {
+  buildChallengerPrompt,
+  classifyCreateSessionError,
+  cleanupFinishedSpecialistSession,
+  emitCleanupFailureReceipts,
+  emitSpecialistReceipt,
+  expireAndEmitTimedOut,
+  fetchOpenPrsCached,
+  handleChallengerCircuitBreak,
+  handlePrGateSkip,
+  reconcileStaleInFlightRounds,
+  resolveScopedGhOpts,
+  resolveSpecialistAdapter,
+} from './ephemeral-specialist-actions.mjs';
+
+export { buildChallengerPrompt };
+import {
+  beginPrSnapshotQuery,
+  buildSpecialistRoundKey,
+  canAdmitSpecialistSessionOwnership,
+  claimSpecialistRoundSlot,
+  collectKnownSpecialistSessionIds,
+  commitPrSnapshotIfCurrent,
+  hasActiveBlockingRound,
+  isPrSnapshotCurrent,
+  isSnapshotStaleAgainstRecord,
+  listRoundsForIssueSub,
+  parseSpecRevOrder,
+  recordSpecialistSessionOwnership,
+  sanitizeSpecialistText,
+  syncSpecialistIssueReset,
+  transitionSpecialistRoundEntry,
+} from './ephemeral-specialist-state.mjs';
+import { normalizeLabels } from './factory-protocol.mjs';
+import { extractSessionIdFromOutput } from './hosts/index.mjs';
+import { findUniqueOpenPrForIssue, stripMarkdownForMarkers } from './merge-queue-gates.mjs';
+import { parseSpecRev } from './spec-rev.mjs';
+
+export const DEFAULT_SPECIALIST_TIMEOUT_MS = 10 * 60_000;
+const CHALLENGER_MARKER_RE = /<!--\s*factory:challenger\b([\s\S]*?)-->/g;
+const SHA_40_RE = /^[0-9a-f]{40}$/;
+
+function cleanStr(value) {
+  return typeof value === 'string'
+    ? value.trim()
+    : value === undefined || value === null
+      ? ''
+      : String(value).trim();
+}
+
+export function parseChallengerMarkerFromEvents(
+  events = [],
+  {
+    issueNumber,
+    headSha,
+    round,
+    minCreatedAtMs = 0,
+    maxCreatedAtMs = 0,
+    excludedEventUids = [],
+    knownSecretValues = [],
+  } = {}
+) {
+  const targetIssue = Number(issueNumber);
+  const targetSha = cleanStr(headSha).toLowerCase();
+  const targetRound = Number(round);
+  if (!Number.isSafeInteger(targetIssue) || targetIssue <= 0 || !SHA_40_RE.test(targetSha)) {
+    return null;
+  }
+
+  const excludedSet = new Set((Array.isArray(excludedEventUids) ? excludedEventUids : []).map(cleanStr).filter(Boolean));
+  const minMs = Number(minCreatedAtMs || 0);
+  const maxMs = Number(maxCreatedAtMs || 0);
+  const ordered = [...(Array.isArray(events) ? events : [])].sort(
+    (a, b) => Number(a?.created_at_ms || 0) - Number(b?.created_at_ms || 0)
+  );
+  let matched = null;
+
+  for (const ev of ordered) {
+    const uid = cleanStr(ev?.event_uid);
+    if (uid && excludedSet.has(uid)) continue;
+    const createdMs = Number(ev?.created_at_ms || 0);
+    if (minMs > 0 && createdMs < minMs) continue;
+    if (maxMs > 0 && (!(createdMs > 0) || createdMs >= maxMs)) continue;
+    const rawBody = String(ev?.body || '');
+    if (!rawBody.includes('factory:challenger')) continue;
+    const cleaned = stripMarkdownForMarkers(rawBody);
+    CHALLENGER_MARKER_RE.lastIndex = 0;
+    let m;
+    while ((m = CHALLENGER_MARKER_RE.exec(cleaned)) !== null) {
+      const jsonText = String(m[1] || '').trim();
+      if (!jsonText) continue;
+      let payload;
+      try {
+        payload = JSON.parse(jsonText);
+      } catch {
+        continue;
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) continue;
+      const verdict = cleanStr(payload.verdict).toLowerCase();
+      if (verdict !== 'pass' && verdict !== 'challenge') continue;
+      if (Number(payload.issue) !== targetIssue) continue;
+      const commit = cleanStr(payload.commit).toLowerCase();
+      if (!SHA_40_RE.test(commit) || commit !== targetSha) continue;
+      if (Number(payload.round) !== targetRound) continue;
+      matched = {
+        verdict,
+        issue: targetIssue,
+        commit,
+        round: targetRound,
+        maxRounds: Number(payload.maxRounds || DEFAULT_SPECIALIST_MAX_ROUNDS),
+        summary: sanitizeSpecialistText(payload.summary || '', { knownSecretValues }),
+        eventUid: uid,
+      };
+    }
+  }
+  return matched;
+}
+
+export function shouldDeferCandidateBySpecialist(
+  cand,
+  specialistGateResult,
+  { db = null, specialistSubs = null, nowMs = Date.now() } = {}
+) {
+  if (!cand) return false;
+  if (cand.item?.kind === 'pr') return false;
+  const sub = cand.subscription;
+  if (!sub || cleanStr(sub.role).toLowerCase() === 'control') return false;
+  const issueNum = Number(cand.item?.number);
+  const role = cleanStr(sub.role).toLowerCase();
+  const allLabels = Array.isArray(sub.rules?.allLabels) ? sub.rules.allLabels : [];
+  const anyLabels = Array.isArray(sub.rules?.anyLabels) ? sub.rules.anyLabels : [];
+  const subLabels = [...allLabels, ...anyLabels];
+  const deferredStages = specialistGateResult?.deferredIssues?.get(issueNum);
+  if (deferredStages && deferredStages.size > 0) {
+    if (role === 'judge') return true;
+    if (subLabels.some((lbl) => deferredStages.has(lbl))) return true;
+  }
+  if (db && Array.isArray(specialistSubs) && specialistSubs.length > 0) {
+    const scopeKey = cleanStr(cand.item?.scope_key || cand.item?.scopeKey || sub.scopeKey);
+    for (const sp of specialistSubs) {
+      if (!sp || sp.enabled === false || !isEphemeralSpecialist(sp)) continue;
+      const triggerStage = projectSpecialistConfig(sp.specialist).triggerStage || 'stage:judge';
+      if (role !== 'judge' && !subLabels.includes(triggerStage)) continue;
+      if (hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sp.id, nowMs })) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export async function evaluateEphemeralSpecialistsForRepo(
+  db,
+  cfg,
+  repoConfig,
+  {
+    specialistSubs = [],
+    residentSubs = [],
+    allRepoItems = [],
+    itemsByNumber = null,
+    eventsByNumber = new Map(),
+    signalsByNumber = new Map(),
+    blockedIdentityNumbers = new Set(),
+    nowMs = Date.now(),
+    execFn = null,
+    fetchFn,
+    secretsPath = '',
+    env = process.env,
+    hostAdapter = null,
+    hostRegistry = undefined,
+    dispatchEnabled = true,
+  } = {}
+) {
+  const deferredIssues = new Map();
+  const results = [];
+  if (!Array.isArray(specialistSubs) || specialistSubs.length === 0) {
+    return { deferredIssues, results };
+  }
+
+  const scopeKey = cleanStr(repoConfig?.scopeKey || specialistSubs[0]?.scopeKey);
+  const repo = cleanStr(repoConfig?.repo || specialistSubs[0]?.repo);
+  const centerNodeId = cleanStr(db?.getClusterState?.()?.centerNodeId);
+  const centerHostId = cleanStr(hostAdapter?.id);
+
+  const addDeferred = (issueNumber, triggerStage) => {
+    const num = Number(issueNumber);
+    let set = deferredIssues.get(num);
+    if (!set) {
+      set = new Set();
+      deferredIssues.set(num, set);
+    }
+    set.add(triggerStage);
+  };
+  const pushOutcome = (issueNum, subId, triggerStage, status, extra = {}) => {
+    const defer =
+      extra.deferredJudge !== undefined
+        ? Boolean(extra.deferredJudge)
+        : hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: subId, nowMs });
+    if (defer) addDeferred(issueNum, triggerStage);
+    results.push({ issueNumber: issueNum, ...extra, status, deferredJudge: defer });
+  };
+
+  let cachedOpenPrsRes = null;
+  let openPrsError = '';
+  let prSnapshotSeq = 0;
+  let prSnapshotValid = true;
+
+  for (const sub of specialistSubs) {
+    if (!sub || sub.enabled === false || !isEphemeralSpecialist(sub)) continue;
+    const specCfg = projectSpecialistConfig(sub.specialist);
+    const triggerStage = specCfg.triggerStage || 'stage:judge';
+    const maxRounds = specCfg.maxRounds || DEFAULT_SPECIALIST_MAX_ROUNDS;
+    const cleanupPolicy = specCfg.cleanupPolicy || 'archive';
+    const specTimeoutMs = Math.max(
+      1000,
+      Number(sub.specialist?.timeoutMs || cfg?.ephemeralSpecialistTimeoutMs || DEFAULT_SPECIALIST_TIMEOUT_MS)
+    );
+    const heterogeneityWarning = evaluateHeterogeneityWarning(sub, residentSubs, { centerHostId });
+    const scopedGh = resolveScopedGhOpts(cfg, repoConfig, sub, { secretsPath, execFn });
+    const ghOpts = scopedGh.ghOpts;
+    const adapter = resolveSpecialistAdapter(sub, { hostAdapter, hostRegistry, env });
+
+    for (const item of allRepoItems) {
+      if (!item || item.kind === 'pr') continue;
+      const issueNum = Number(item.number);
+      const ctx = { scopeKey, repo, issueNumber: issueNum, sub, maxRounds, heterogeneityWarning };
+      const itemLabels = new Set(normalizeLabels(item.labels ?? item.labels_json));
+      const isHumanGate = item.stage === 'stage:human-gate' || itemLabels.has('stage:human-gate');
+      const specRev = parseSpecRev(item.body).currentRev || '';
+      const events = eventsByNumber.get(issueNum) || db.listRepoEvents(scopeKey, issueNum);
+
+      const itemUpdatedAtMs = Number(item.updated_at_ms || 0);
+      const itemSyncedAtMs = Number(item.synced_at || item.syncedAtMs || 0);
+      const itemStage = cleanStr(item.stage);
+      const itemState = cleanStr(item.state);
+      const hasTriggerLabel = itemStage === triggerStage || itemLabels.has(triggerStage);
+      const authSnapFields = {
+        specRev, itemUpdatedAtMs, itemSyncedAtMs, isHumanGate, hasTriggerLabel,
+        triggerStage, state: itemState, itemStage, checkAuthState: true,
+      };
+      const resetRes = syncSpecialistIssueReset(db, {
+        scopeKey, issueNumber: issueNum, subscriptionId: sub.id,
+        ...authSnapFields, existingEvents: events, nowMs,
+      });
+      if (resetRes.stale) {
+        pushOutcome(issueNum, sub.id, triggerStage, 'stale_snapshot', { deferredJudge: true });
+        continue;
+      }
+      const resetCleanups = [];
+      for (const cleared of resetRes.clearedEntries || []) {
+        const res = await cleanupFinishedSpecialistSession(adapter, { sessionId: cleared.sessionId, cleanupPolicy, env, execFn, fetchFn });
+        resetCleanups.push({ sessionId: cleared.sessionId, round: cleared.round, headSha: cleared.headSha, cleanupStatus: res.cleanupStatus, error: res.error || '' });
+      }
+      emitCleanupFailureReceipts(db, ctx, resetCleanups, nowMs);
+
+      const isBlocked =
+        item.stage === 'stage:blocked' ||
+        itemLabels.has('stage:blocked') ||
+        itemLabels.has('叫停') ||
+        blockedIdentityNumbers.has(issueNum);
+
+      const preRounds = listRoundsForIssueSub(db, scopeKey, issueNum, sub.id);
+      const pendingCb = preRounds.find((r) => r.status === 'circuit_break_pending') || null;
+      if (pendingCb && item.state === 'open' && !isBlocked) {
+        let defer = true;
+        if (dispatchEnabled && scopedGh.ok) {
+          const cbRes = await handleChallengerCircuitBreak({
+            db, repoConfig, sub, item, signals: signalsByNumber.get(issueNum) || {},
+            roundKey: pendingCb.key, entry: pendingCb, marker: null, maxRounds, cleanupPolicy,
+            heterogeneityWarning, adapter, ghOpts, env, execFn, fetchFn,
+            allRepoItems, itemsByNumber, signalsByNumber, nowMs, isRetry: true,
+          });
+          defer = cbRes.stale ? true : cbRes.deferredJudge !== false;
+          results.push({ issueNumber: issueNum, ...cbRes, deferredJudge: defer });
+        }
+        if (defer) addDeferred(issueNum, triggerStage);
+        continue;
+      }
+
+      if (item.state !== 'open' || !hasTriggerLabel || isHumanGate || isBlocked) {
+        const staleCleanups = await reconcileStaleInFlightRounds(db, adapter, {
+          scopeKey, issueNumber: issueNum, subscriptionId: sub.id, keepRoundKey: '',
+          ...authSnapFields, cleanupPolicy, env, execFn, fetchFn, nowMs,
+        });
+        emitCleanupFailureReceipts(db, ctx, staleCleanups, nowMs);
+        if (staleCleanups.stale) {
+          pushOutcome(issueNum, sub.id, triggerStage, 'stale_snapshot', { deferredJudge: true });
+        }
+        continue;
+      }
+      if (!dispatchEnabled) {
+        if (hasActiveBlockingRound(db, { scopeKey, issueNumber: issueNum, subscriptionId: sub.id, nowMs })) {
+          addDeferred(issueNum, triggerStage);
+        }
+        continue;
+      }
+
+      if (preRounds.some((r) => Boolean(r.circuitBroken))) {
+        addDeferred(issueNum, triggerStage);
+        continue;
+      }
+
+      if (!scopedGh.ok) {
+        expireAndEmitTimedOut(db, ctx, nowMs);
+        emitSpecialistReceipt(
+          db,
+          ctx,
+          { round: 0, status: 'github_account_auth_failed', errorCode: 'github_account_auth_failed', summary: scopedGh.authError },
+          { nowMs, dedupeConsecutiveSkip: true }
+        );
+        pushOutcome(issueNum, sub.id, triggerStage, 'github_account_auth_failed');
+        continue;
+      }
+
+      if (cachedOpenPrsRes === null && !openPrsError) {
+        prSnapshotSeq = beginPrSnapshotQuery(db, scopeKey, nowMs);
+        try {
+          cachedOpenPrsRes = await fetchOpenPrsCached(repo, ghOpts);
+          prSnapshotValid = commitPrSnapshotIfCurrent(db, scopeKey, prSnapshotSeq, nowMs);
+        } catch (err) {
+          openPrsError = cleanStr(err?.message || err || 'pr list failed');
+          prSnapshotValid = isPrSnapshotCurrent(db, scopeKey, prSnapshotSeq);
+          console.warn(`[ephemeral-specialist] failed to list open PRs for ${repo}:`, openPrsError);
+        }
+      } else {
+        prSnapshotValid = isPrSnapshotCurrent(db, scopeKey, prSnapshotSeq);
+      }
+
+      if (!prSnapshotValid || !isPrSnapshotCurrent(db, scopeKey, prSnapshotSeq)) {
+        pushOutcome(issueNum, sub.id, triggerStage, 'stale_pr_snapshot', { deferredJudge: true });
+        continue;
+      }
+
+      if (openPrsError || cachedOpenPrsRes?.truncated) {
+        expireAndEmitTimedOut(db, ctx, nowMs);
+        const code = openPrsError ? 'pr_list_failed' : 'pr_list_truncated';
+        const msg = openPrsError || `Open PR list for ${repo} exceeded pagination ceiling`;
+        emitSpecialistReceipt(db, ctx, { round: 0, status: code, errorCode: code, summary: msg }, { nowMs, dedupeConsecutiveSkip: true });
+        pushOutcome(issueNum, sub.id, triggerStage, code);
+        continue;
+      }
+
+      const prMatch = findUniqueOpenPrForIssue(cachedOpenPrsRes.items, issueNum);
+      if (!prMatch.ok) {
+        const statusCode =
+          prMatch.code === 'PR_AMBIGUOUS' || prMatch.code === 'PR_MULTI_ISSUE_LINKED'
+            ? 'ambiguous_linked_prs'
+            : 'no_linked_pr';
+        const skipRes = await handlePrGateSkip(db, adapter, ctx, {
+          expectedPrSnapshotSeq: prSnapshotSeq, expectedNowMs: nowMs, ...authSnapFields,
+          cleanupPolicy, env, execFn, fetchFn, nowMs, statusCode, summary: prMatch.error || statusCode,
+        });
+        if (skipRes.deferredJudge) addDeferred(issueNum, triggerStage);
+        results.push(skipRes);
+        continue;
+      }
+
+      const pr = prMatch.pr;
+      const headSha = cleanStr(pr.headRefOid || pr.head?.sha).toLowerCase();
+      if (!SHA_40_RE.test(headSha)) {
+        const skipRes = await handlePrGateSkip(db, adapter, ctx, {
+          expectedPrSnapshotSeq: prSnapshotSeq, expectedNowMs: nowMs, ...authSnapFields,
+          cleanupPolicy, env, execFn, fetchFn, nowMs,
+          statusCode: 'missing_head_sha', summary: `PR #${pr.number} missing valid 40-char headRefOid`,
+        });
+        if (skipRes.deferredJudge) addDeferred(issueNum, triggerStage);
+        results.push(skipRes);
+        continue;
+      }
+
+      const roundKey = buildSpecialistRoundKey(scopeKey, issueNum, sub.id, headSha);
+      const staleCleanups = await reconcileStaleInFlightRounds(db, adapter, {
+        scopeKey, issueNumber: issueNum, subscriptionId: sub.id, keepRoundKey: roundKey,
+        expectedPrSnapshotSeq: prSnapshotSeq, expectedNowMs: nowMs, ...authSnapFields,
+        cleanupPolicy, env, execFn, fetchFn, nowMs,
+      });
+      emitCleanupFailureReceipts(db, ctx, staleCleanups, nowMs);
+
+      if (!isPrSnapshotCurrent(db, scopeKey, prSnapshotSeq) || staleCleanups.stale) {
+        pushOutcome(issueNum, sub.id, triggerStage, staleCleanups.stale ? 'stale_snapshot' : 'stale_pr_snapshot', { deferredJudge: true });
+        continue;
+      }
+
+      const currentEntry = listRoundsForIssueSub(db, scopeKey, issueNum, sub.id).find((r) => r.key === roundKey) || null;
+      if (
+        currentEntry &&
+        isSnapshotStaleAgainstRecord(currentEntry, {
+          incomingRevNum: parseSpecRevOrder(specRev),
+          incomingUpdatedAt: itemUpdatedAtMs,
+          incomingSyncedAt: itemSyncedAtMs,
+        })
+      ) {
+        pushOutcome(issueNum, sub.id, triggerStage, 'stale_snapshot', { deferredJudge: true });
+        continue;
+      }
+      if (currentEntry) {
+        if (currentEntry.status === 'circuit_break_pending') {
+          addDeferred(issueNum, triggerStage);
+          results.push({ issueNumber: issueNum, status: 'circuit_break_pending', deferredJudge: true });
+          continue;
+        }
+        if (currentEntry.status === 'in_flight') {
+          const freshEvents = eventsByNumber.get(issueNum) || db.listRepoEvents(scopeKey, issueNum);
+          const knownSecrets = Array.from(
+            new Set([currentEntry.sessionId, ...collectKnownSpecialistSessionIds(db)].filter(Boolean))
+          );
+          const marker = parseChallengerMarkerFromEvents(freshEvents, {
+            issueNumber: issueNum,
+            headSha,
+            round: currentEntry.round,
+            minCreatedAtMs: currentEntry.minCreatedAtMs,
+            maxCreatedAtMs: Number(currentEntry.deadlineMs || 0),
+            excludedEventUids: currentEntry.excludedEventUids,
+            knownSecretValues: knownSecrets,
+          });
+          if (marker) {
+            if (marker.verdict === 'challenge' && Number(currentEntry.round) >= maxRounds) {
+              const cbRes = await handleChallengerCircuitBreak({
+                db, repoConfig, sub, item, signals: signalsByNumber.get(issueNum) || {},
+                roundKey, entry: currentEntry, marker, maxRounds, cleanupPolicy,
+                heterogeneityWarning, adapter, ghOpts, env, execFn, fetchFn,
+                allRepoItems, itemsByNumber, signalsByNumber, nowMs, isRetry: false,
+              });
+              const defer = cbRes.stale ? true : cbRes.deferredJudge !== false;
+              if (defer) addDeferred(issueNum, triggerStage);
+              results.push({ issueNumber: issueNum, ...cbRes, deferredJudge: defer });
+              continue;
+            }
+
+            const compTr = transitionSpecialistRoundEntry(
+              db,
+              roundKey,
+              {
+                expectedClaimId: currentEntry.claimId,
+                expectedRound: currentEntry.round,
+                expectedStatus: 'in_flight',
+                patchOrFn: { status: 'completed', verdict: marker.verdict, summary: marker.summary },
+              },
+              nowMs
+            );
+            if (compTr.transitioned) {
+              const cleanup = await cleanupFinishedSpecialistSession(adapter, {
+                sessionId: currentEntry.sessionId,
+                cleanupPolicy,
+                env,
+                execFn,
+                fetchFn,
+              });
+              emitSpecialistReceipt(
+                db,
+                ctx,
+                {
+                  verdict: marker.verdict,
+                  round: currentEntry.round,
+                  headSha,
+                  cleanupStatus: cleanup.cleanupStatus,
+                  status: 'completed',
+                  errorCode: cleanup.cleanupStatus === 'archive_failed' ? 'archive_failed' : '',
+                  summary: marker.summary || `Challenger ${marker.verdict}`,
+                },
+                { nowMs, knownSecretValues: knownSecrets }
+              );
+            }
+            pushOutcome(
+              issueNum,
+              sub.id,
+              triggerStage,
+              compTr.transitioned ? 'completed' : 'stale_superseded',
+              compTr.transitioned ? {} : { deferredJudge: true }
+            );
+            continue;
+          }
+
+          if (nowMs >= Number(currentEntry.deadlineMs || 0)) {
+            const toTr = transitionSpecialistRoundEntry(
+              db,
+              roundKey,
+              { expectedClaimId: currentEntry.claimId, expectedRound: currentEntry.round, expectedStatus: 'in_flight', patchOrFn: { status: 'timed_out' } },
+              nowMs
+            );
+            if (toTr.transitioned) {
+              emitSpecialistReceipt(
+                db,
+                ctx,
+                { round: currentEntry.round, headSha, status: 'timed_out', errorCode: 'timed_out', summary: 'Challenger review timed out; failing open to Judge.' },
+                { nowMs, knownSecretValues: knownSecrets }
+              );
+            }
+            pushOutcome(
+              issueNum,
+              sub.id,
+              triggerStage,
+              toTr.transitioned ? 'timed_out' : 'stale_superseded',
+              toTr.transitioned ? {} : { deferredJudge: true }
+            );
+            continue;
+          }
+
+          pushOutcome(issueNum, sub.id, triggerStage, 'in_flight', { deferredJudge: true });
+          continue;
+        }
+
+        pushOutcome(issueNum, sub.id, triggerStage, currentEntry.status);
+        continue;
+      }
+
+      const claim = claimSpecialistRoundSlot(db, {
+        scopeKey, issueNumber: issueNum, subscriptionId: sub.id, headSha, maxRounds,
+        ...authSnapFields, expectedPrSnapshotSeq: prSnapshotSeq, existingEvents: events,
+        deadlineMs: nowMs + specTimeoutMs, nowMs,
+      });
+      if (!claim.claimed) {
+        if (claim.stale) {
+          pushOutcome(issueNum, sub.id, triggerStage, 'stale_pr_snapshot', { deferredJudge: true });
+          continue;
+        }
+        if (claim.capacityExhausted) {
+          emitSpecialistReceipt(
+            db,
+            ctx,
+            {
+              round: 0,
+              headSha,
+              status: 'failed',
+              errorCode: 'round_capacity_exhausted',
+              summary: 'Challenger round state capacity exhausted; failing open to Judge.',
+            },
+            { nowMs, dedupeConsecutiveSkip: true }
+          );
+          pushOutcome(issueNum, sub.id, triggerStage, 'failed');
+          continue;
+        }
+        if (claim.entry?.status === 'in_flight' || claim.entry?.status === 'circuit_break_pending') {
+          addDeferred(issueNum, triggerStage);
+        }
+        continue;
+      }
+
+      const roundNum = claim.entry.round;
+      const claimId = claim.entry.claimId;
+      const canAdmitSession = canAdmitSpecialistSessionOwnership(db, {
+        excludeRoundKey: roundKey,
+        claimCreatedAtMs: claim.entry.createdAtMs,
+        claimId,
+      });
+      if (!canAdmitSession) {
+        transitionSpecialistRoundEntry(
+          db,
+          roundKey,
+          { expectedClaimId: claimId, expectedRound: roundNum, expectedStatus: 'in_flight', patchOrFn: { status: 'failed', errorCode: 'session_capacity_exhausted' } },
+          nowMs
+        );
+        emitSpecialistReceipt(
+          db,
+          ctx,
+          {
+            round: roundNum,
+            headSha,
+            status: 'failed',
+            errorCode: 'session_capacity_exhausted',
+            summary: 'Challenger session ownership capacity exhausted; failing open to Judge.',
+          },
+          { nowMs, dedupeConsecutiveSkip: true }
+        );
+        pushOutcome(issueNum, sub.id, triggerStage, 'failed');
+        continue;
+      }
+
+      const targetNodeId = cleanStr(sub?.nodeId);
+      const remoteErr = targetNodeId && centerNodeId && targetNodeId !== centerNodeId ? 'offline' : '';
+      if (remoteErr || !adapter || typeof adapter.createSession !== 'function') {
+        const errCode = remoteErr || 'offline';
+        const failTr = transitionSpecialistRoundEntry(
+          db,
+          roundKey,
+          { expectedClaimId: claimId, expectedRound: roundNum, expectedStatus: 'in_flight', patchOrFn: { status: 'failed', errorCode: errCode } },
+          nowMs
+        );
+        if (failTr.transitioned) {
+          emitSpecialistReceipt(
+            db,
+            ctx,
+            { round: roundNum, headSha, status: 'failed', errorCode: errCode, summary: `Target host unavailable (${errCode}); failing open to Judge.` },
+            { nowMs }
+          );
+        }
+        pushOutcome(issueNum, sub.id, triggerStage, 'failed');
+        continue;
+      }
+
+      const prompt = buildChallengerPrompt({
+        repo,
+        issueNumber: issueNum,
+        issueTitle: item.title || '',
+        prNumber: pr.number,
+        headSha,
+        round: roundNum,
+        maxRounds,
+        specRev,
+      });
+
+      let sessionId = '';
+      let returnedSecrets = [];
+      try {
+        const res = await adapter.createSession({
+          prompt,
+          model: cleanStr(sub.model) || 'pro',
+          env,
+          execFn,
+          title: `[${sub.unit || 'Challenger'}] ${repo}#${issueNum}`,
+          repoPath: cleanStr(repoConfig?.localPath),
+          projectId: cleanStr(repoConfig?.hostProjectId),
+          eventKey: `challenger:${scopeKey}#${issueNum}:${headSha}:r${roundNum}`,
+        });
+        sessionId = normalizeConversationId(res?.sessionId || extractSessionIdFromOutput(String(res?.stdout || '')));
+        returnedSecrets = [sessionId, res?.sessionId, res?.conversationId].map(cleanStr).filter(Boolean);
+        if (!sessionId || res?.ok === false) {
+          throw Object.assign(new Error(cleanStr(res?.error || 'createSession returned empty sessionId')), {
+            code: cleanStr(res?.code) || 'create_session_failed',
+            returnedSecrets,
+          });
+        }
+      } catch (err) {
+        const errCode = classifyCreateSessionError(err);
+        const secretList = Array.from(
+          new Set([
+            ...returnedSecrets,
+            ...(Array.isArray(err?.returnedSecrets) ? err.returnedSecrets : []),
+            cleanStr(err?.sessionId),
+            cleanStr(err?.conversationId),
+            ...collectKnownSpecialistSessionIds(db),
+          ].filter(Boolean))
+        );
+        const failTr = transitionSpecialistRoundEntry(
+          db,
+          roundKey,
+          { expectedClaimId: claimId, expectedRound: roundNum, expectedStatus: 'in_flight', patchOrFn: { status: 'failed', errorCode: errCode } },
+          nowMs
+        );
+        if (failTr.transitioned) {
+          emitSpecialistReceipt(
+            db,
+            ctx,
+            {
+              round: roundNum,
+              headSha,
+              status: 'failed',
+              errorCode: errCode,
+              summary: sanitizeSpecialistText(err?.message || errCode, { knownSecretValues: secretList }),
+            },
+            { nowMs, knownSecretValues: secretList }
+          );
+        }
+        pushOutcome(issueNum, sub.id, triggerStage, 'failed');
+        continue;
+      }
+
+      const ownership = recordSpecialistSessionOwnership(
+        db,
+        { sessionId, subscriptionId: sub.id, cleanupPolicy, scopeKey, number: issueNum },
+        nowMs
+      );
+      if (!ownership) {
+        transitionSpecialistRoundEntry(
+          db,
+          roundKey,
+          { expectedClaimId: claimId, expectedRound: roundNum, expectedStatus: 'in_flight', patchOrFn: { status: 'failed', errorCode: 'session_capacity_exhausted' } },
+          nowMs
+        );
+        const cleanup = await cleanupFinishedSpecialistSession(adapter, { sessionId, cleanupPolicy, env, execFn, fetchFn });
+        emitSpecialistReceipt(
+          db,
+          ctx,
+          {
+            round: roundNum,
+            headSha,
+            cleanupStatus: cleanup.cleanupStatus,
+            status: 'failed',
+            errorCode: 'session_capacity_exhausted',
+            summary: 'Challenger session ownership capacity exhausted after create; retired session and failing open to Judge.',
+          },
+          { nowMs, knownSecretValues: [sessionId] }
+        );
+        pushOutcome(issueNum, sub.id, triggerStage, 'failed');
+        continue;
+      }
+      const attachTr = transitionSpecialistRoundEntry(
+        db,
+        roundKey,
+        { expectedClaimId: claimId, expectedRound: roundNum, expectedStatus: 'in_flight', patchOrFn: { sessionId } },
+        nowMs
+      );
+      if (!attachTr.transitioned) {
+        const cleanup = await cleanupFinishedSpecialistSession(adapter, { sessionId, cleanupPolicy, env, execFn, fetchFn });
+        emitSpecialistReceipt(
+          db,
+          ctx,
+          {
+            round: roundNum,
+            headSha,
+            cleanupStatus: cleanup.cleanupStatus,
+            status: 'stale_superseded',
+            errorCode: 'stale_claim',
+            summary: 'Late Challenger session superseded by newer round or reset; safely retired.',
+          },
+          { nowMs, knownSecretValues: [sessionId] }
+        );
+        pushOutcome(issueNum, sub.id, triggerStage, 'stale_superseded', { deferredJudge: true });
+        continue;
+      }
+
+      pushOutcome(issueNum, sub.id, triggerStage, 'in_flight', { deferredJudge: true });
+    }
+  }
+
+  return { deferredIssues, results };
+}
