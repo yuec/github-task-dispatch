@@ -5,7 +5,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { loadConfig, normalizeRepoSlug } from './config.mjs';
 import { DEFAULT_SCOPE_ACCOUNT_ID, parseScopeKey, resolveScopeComponents } from './scope-key.mjs';
-import { computeFactoryConfigHash, extractItemSignals } from './factory-protocol.mjs';
+import { computeFactoryConfigHash, extractItemSignals, STAGE_LABELS } from './factory-protocol.mjs';
+import { buildLeaseTakeoverContext } from './lease-takeover.mjs';
+import { matchesLabelCompoundRule } from './rule-engine.mjs';
+import { classifyLeaseForSubscription } from './stale-lease-guard.mjs';
 import {
   buildIsolatedGhEnv,
   createSanitizedGithubError,
@@ -50,9 +53,18 @@ function pickGhAuthOpts(opts = {}) {
     ...(opts.accountId ? { accountId: opts.accountId } : {}),
     ...(opts.resolvedEnv ? { resolvedEnv: opts.resolvedEnv } : {}),
     ...(opts.cfg ? { cfg: opts.cfg } : {}),
+    ...(Array.isArray(opts.repoSubs) ? { repoSubs: opts.repoSubs } : {}),
     ...(opts.configPath ? { configPath: opts.configPath } : {}),
     ...(opts.secretsPath ? { secretsPath: opts.secretsPath } : {}),
   };
+}
+
+function buildSyncTakeoverOpts(item, scope, opts, nowMs) {
+  const repoSubs = Array.isArray(opts?.repoSubs) ? opts.repoSubs : opts?.cfg?.subscriptions;
+  if (!Array.isArray(repoSubs) || repoSubs.length === 0) return null;
+  const scopedItem = { ...item, repo: item?.repo || scope.repo, scopeKey: item?.scope_key || item?.scopeKey || scope.scopeKey };
+  const takeoverCtx = buildLeaseTakeoverContext({ item: scopedItem, repoSubs, matchRuleFn: matchesLabelCompoundRule, classifyLeaseFn: classifyLeaseForSubscription, stageLabels: STAGE_LABELS, nowMs });
+  return takeoverCtx ? { takeoverCtx } : null;
 }
 
 function resolveAuthOptsFromScope(ghOpts = {}, { repo = null, subscription = null, member = null } = {}) {
@@ -497,7 +509,7 @@ export async function syncItemDetails(
 
   db.upsertRepoEvents(scope, number, events);
   const allEvents = db.listRepoEvents(scope, number);
-  const signals = extractItemSignals(rawItem, allEvents, nowMs);
+  const signals = extractItemSignals(rawItem, allEvents, nowMs, buildSyncTakeoverOpts(rawItem, scope, ghOpts, nowMs));
 
   const saved = db.upsertRepoItem(
     {
@@ -570,7 +582,7 @@ export async function syncRepo(
       const openItems = db.listRepoItems({ scopeKey, state: 'open', limit: 200 });
       for (const item of openItems) {
         const events = db.listRepoEvents(scopeKey, item.number);
-        const signals = extractItemSignals(item, events, nowMs);
+        const signals = extractItemSignals(item, events, nowMs, buildSyncTakeoverOpts(item, scope, ghOpts, nowMs));
         if (JSON.stringify(signals.activeLeases) !== JSON.stringify(item.active_leases)) {
           db.upsertRepoItem(
             {
@@ -627,7 +639,7 @@ export async function syncRepo(
         detailQueue.push(raw);
       } else {
         const events = db.listRepoEvents(scopeKey, number);
-        const signals = extractItemSignals(raw, events, nowMs);
+        const signals = extractItemSignals(raw, events, nowMs, buildSyncTakeoverOpts(raw, scope, ghOpts, nowMs));
         db.upsertRepoItem(
           {
             ...(prev || {}),

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { normalizeHandleArray, normalizeRepoSlug, ROLES } from './config.mjs';
 import { stripMarkdownCodeRegions } from './factory-protocol-markdown.mjs';
+import { canCrossStageTakeOver } from './lease-takeover.mjs';
 import { buildScopeId, parseScopeKey, resolveSubscriptionScopeKey } from './scope-key.mjs';
 import {
   assertEphemeralSpecialistTransition,
@@ -285,8 +286,10 @@ export function parseLeaseRecords(events = []) {
  * - Renewal with same nonce + unit refreshes expiration;
  * - Explicit release/expired record clears the slot only on strict nonce match (or when slot is empty).
  */
-export function getActiveLeasesBySlot(events = [], nowMs = Date.now()) {
+export function getActiveLeasesBySlot(events = [], nowMs = Date.now(), opts = null) {
   const bySlot = {};
+  const supersededNonces = new Set();
+  const takeoverCtx = opts?.takeoverCtx || null;
   const records = parseLeaseRecords(events);
 
   for (const r of records) {
@@ -295,24 +298,28 @@ export function getActiveLeasesBySlot(events = [], nowMs = Date.now()) {
 
     if (r.status === 'released' || r.status === 'expired') {
       const nonceMatches = Boolean(current?.nonce && r.nonce && r.nonce === current.nonce);
-      if (!current || nonceMatches) {
-        delete bySlot[slot];
-      }
+      if (!current || nonceMatches) delete bySlot[slot];
       continue;
     }
 
     if (r.status === 'active') {
+      if (r.nonce && supersededNonces.has(r.nonce)) continue;
       const expMs = Date.parse(r.expiresAt || '');
       const expired = !Number.isFinite(expMs) || expMs <= nowMs;
       if (expired) {
-        if (current?.nonce && r.nonce && current.nonce === r.nonce) {
+        const acqMs = Date.parse(r.acquiredAt || r.createdAt || '');
+        const evalMs = Number.isFinite(acqMs) ? acqMs : expMs - 1;
+        if (current?.nonce && r.nonce && current.nonce === r.nonce) delete bySlot[slot];
+        else if (takeoverCtx && current && Number.isFinite(expMs) && evalMs < expMs && canCrossStageTakeOver(current, r, takeoverCtx, evalMs)) {
+          if (current.nonce) supersededNonces.add(current.nonce);
           delete bySlot[slot];
         }
         continue;
       }
-      if (!current) {
+      if (!current || (current.nonce && r.nonce && current.nonce === r.nonce && current.unit === r.unit)) {
         bySlot[slot] = r;
-      } else if (current.nonce && r.nonce && current.nonce === r.nonce && current.unit === r.unit) {
+      } else if (canCrossStageTakeOver(current, r, takeoverCtx, nowMs)) {
+        if (current.nonce) supersededNonces.add(current.nonce);
         bySlot[slot] = r;
       }
     }
@@ -434,7 +441,7 @@ export function extractHumanOverrides(events = []) {
   return out;
 }
 
-export function extractItemSignals(item, events = [], nowMs = Date.now()) {
+export function extractItemSignals(item, events = [], nowMs = Date.now(), opts = null) {
   const labels = normalizeLabels(item?.labels ?? item?.labels_json);
   const stage = labels.find((l) => STAGE_LABELS.includes(l)) || labels.find((l) => l.startsWith('stage:')) || '';
   const priority =
@@ -446,7 +453,7 @@ export function extractItemSignals(item, events = [], nowMs = Date.now()) {
   const isHighRisk = labels.includes('risk:high');
   const requiredCaps = labels.filter((l) => l.startsWith('cap:'));
   const rcLabels = labels.filter((l) => l.startsWith('rc:'));
-  const activeLeases = getActiveLeasesBySlot(events, nowMs);
+  const activeLeases = getActiveLeasesBySlot(events, nowMs, opts);
   const expiredLeases = getExpiredLeases(events, nowMs);
   const humanOverrides = extractHumanOverrides(events);
 

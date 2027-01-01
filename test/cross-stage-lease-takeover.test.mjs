@@ -820,20 +820,41 @@ test('lease-claim: readback takeover, Path 1 missing local A1, release, bounce, 
   assert.equal(claim21.claimPayload.stage, 'stage:judge');
   assert.equal(db.getRepoItem(SCOPE_KEY, 21)?.active_leases?.default?.nonce, claim21.claimNonce);
 
-  // 4. Bounce back to stage:work after [A1-21, J1] -> W2 pre-check sees J1, writes takeoverNonce: J1, wins
-  const item21Work = makeItem({ number: 21, labels: ['stage:work', 'P2'], updatedAtMs: T0 + 10_000 });
-  db.upsertRepoItem(item21Work, T0 + 10_000);
-  const raw21Work = { ...raw21, labels: [{ name: 'stage:work' }, { name: 'P2' }] };
+  // 4. Bounce back to stage:work after [A1-24, J1-24(takeoverNonce='A1-24')] -> W2 pre-check sees J1-24, writes takeoverNonce: J1-24, wins
+  const item24Work = makeItem({ number: 24, labels: ['stage:work', 'P2'], updatedAtMs: T0 + 10_000 });
+  const evA1_24 = makeLeaseEvent(
+    makeLeasePayload({ issue: 24, unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'A1-24', expiresAtMs: T0 + 45 * 60_000 }),
+    { id: 241, login: 'worker-bot', createdAtMs: T0 - 60_000 }
+  );
+  const evJ1_24 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 24,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j1',
+      nonce: 'J1-24',
+      stage: 'stage:judge',
+      takeoverNonce: 'A1-24',
+      expiresAtMs: T0 + 45 * 60_000,
+    }),
+    { id: 242, login: 'judge-bot', createdAtMs: T0 - 10_000 }
+  );
+  db.upsertRepoItem(item24Work, T0 + 10_000);
+  db.upsertRepoEvents(SCOPE_KEY, 24, [evA1_24, evJ1_24]);
+  const raw24Work = { ...raw21, number: 24, labels: [{ name: 'stage:work' }, { name: 'P2' }] };
   const ghBounce = makeMockGhCommentTracker({
-    rawIssue: raw21Work,
-    initialComments: gh2.comments,
+    rawIssue: raw24Work,
+    initialComments: [
+      { id: 241, body: evA1_24.body, user: { login: 'worker-bot' }, created_at: evA1_24.created_at_iso },
+      { id: 242, body: evJ1_24.body, user: { login: 'judge-bot' }, created_at: evJ1_24.created_at_iso },
+    ],
     login: 'worker-bot',
     nowMs: T0 + 10_000,
   });
   const claimW2 = await claimAndVerifyLeaseWithReadback(db, {
     subscription: workerSub,
     target: { status: 'ready', slot: 'default', unit: 'Worker-B', model: 'claude-sonnet' },
-    item: item21Work,
+    item: item24Work,
     cfg,
     instanceId: 'inst-w2',
     nowMs: T0 + 10_000,
@@ -841,8 +862,8 @@ test('lease-claim: readback takeover, Path 1 missing local A1, release, bounce, 
   });
   assert.equal(claimW2.ok, true, claimW2.reason);
   assert.equal(claimW2.claimPayload.stage, 'stage:work');
-  assert.equal(claimW2.claimPayload.takeoverNonce, claim21.claimNonce);
-  assert.equal(db.getRepoItem(SCOPE_KEY, 21)?.active_leases?.default?.nonce, claimW2.claimNonce);
+  assert.equal(claimW2.claimPayload.takeoverNonce, 'J1-24');
+  assert.equal(db.getRepoItem(SCOPE_KEY, 24)?.active_leases?.default?.nonce, claimW2.claimNonce);
 
   // 5. Concurrent [A1, J1, J2]: J2 loses with lease_readback_conflict, releases only J2, SQLite stays J1 (NOT A1!)
   const item22 = makeItem({ number: 22, labels: ['stage:judge', 'P2'] });
@@ -1157,7 +1178,8 @@ test('operations/tasks & orchestrator: all active recomputation call sites prese
     hostAdapter: hostOk,
     fetchFn: async () => ({ ok: true, json: async () => ({ ok: true, ts: '1.1' }) }),
   });
-  assert.equal(tick1.dispatched.filter((d) => d.number === 40).length, 0);
+  assert.equal(tick1.dispatched.filter((d) => d.number === 40 && d.dispatched !== false).length, 0);
+  assert.equal(tick1.dispatched.find((d) => d.number === 40)?.reason, 'leased_on_github:Judge');
   const alertStore = db.getKv(ALERT_KV_KEY, {});
   assert.equal(
     Object.keys(alertStore).some((k) => k.includes('#40:')),
@@ -1171,7 +1193,8 @@ test('operations/tasks & orchestrator: all active recomputation call sites prese
     secretsPath,
     hostAdapter: hostOk,
   });
-  assert.equal(tickDisabled.dispatched.filter((d) => d.number === 41).length, 0);
+  assert.equal(tickDisabled.dispatched.filter((d) => d.number === 41 && d.dispatched !== false).length, 0);
+  assert.equal(tickDisabled.dispatched.find((d) => d.number === 41)?.reason, 'leased_on_github:Worker-A');
 
   // 4. orchestrator.mjs:2241 — mid-tick itemChanged still preserves J1 on #42
   db.upsertRepoItem(makeItem({ number: 39, labels: ['stage:judge', 'P0'] }), T0);
@@ -1211,7 +1234,8 @@ test('operations/tasks & orchestrator: all active recomputation call sites prese
     secretsPath,
     hostAdapter: hostMutates42,
   });
-  assert.equal(tickMidChange.dispatched.filter((d) => d.number === 42).length, 0);
+  assert.equal(tickMidChange.dispatched.filter((d) => d.number === 42 && d.dispatched !== false).length, 0);
+  assert.equal(tickMidChange.dispatched.find((d) => d.number === 42)?.reason, 'leased_on_github:Judge');
 
   // 5. orchestrator.mjs:2339 — claimReadback Judge taking over A1 then aborting clears slot to {} (NOT A1)
   const item43 = makeItem({ number: 43, labels: ['stage:judge', 'P1'] });
@@ -1371,7 +1395,7 @@ test('operations/tasks & orchestrator: all active recomputation call sites prese
     number: 50,
     unit: 'Judge-1',
     slot: 'default',
-    routeMode: 'pool',
+    routeMode: 'ephemeral',
     ruleReason: 'stage_enter',
     promptPreview: 'watchdog #50',
     nowMs: T0 - 200_000,
@@ -1382,6 +1406,7 @@ test('operations/tasks & orchestrator: all active recomputation call sites prese
     { targetConversationId: 'conv-j1-dead', detail: 'sent' },
     T0 - 200_000
   );
+  wdDb.setLabelEpoch(judgePoolSub.id, SCOPE_KEY, 50, 'stage_rule', { isActive: true, epoch: 1 }, T0 - 200_000);
   const ghWd = makeMockGhCommentTracker({
     rawIssue: {
       number: 50,
@@ -1399,11 +1424,17 @@ test('operations/tasks & orchestrator: all active recomputation call sites prese
     login: 'judge-bot',
     nowMs: T0 + 310_000,
   });
-  const hostWd = createMockHostAdapter({
-    execFn: async () => ({
-      stdout: JSON.stringify({ conversationId: 'conv-j2-new' }),
-      stderr: '',
-    }),
+  const baseHostWd = createMockHostAdapter();
+  const hostWd = Object.freeze({
+    ...baseHostWd,
+    createSession: (opts = {}) =>
+      baseHostWd.createSession({
+        ...opts,
+        execFn: async () => ({
+          stdout: JSON.stringify({ conversationId: 'conv-j2-new' }),
+          stderr: '',
+        }),
+      }),
   });
   const tickWd = await evaluateAndDispatchRepo(wdDb, wdCfg, repoCfg, {
     nowMs: T0 + 310_000,
@@ -1435,10 +1466,11 @@ test('boundary: pure leaf acyclic imports and file line-count budgets hold', asy
 
   await import('../src/shared/factory-protocol.mjs').then(() => import('../src/shared/rule-engine.mjs'));
 
-  assert.ok(countFileLines(takeoverPath) <= 800, 'lease-takeover.mjs must be <= 800 lines');
-  assert.ok(countFileLines(path.join(PROJECT_ROOT, 'src/shared/factory-protocol.mjs')) <= 1000, 'factory-protocol.mjs must be <= 1000 lines');
-  assert.ok(countFileLines(path.join(PROJECT_ROOT, 'src/shared/lease-claim.mjs')) <= 800, 'lease-claim.mjs must be <= 800 lines');
-  assert.ok(countFileLines(path.join(PROJECT_ROOT, 'src/shared/github-sync.mjs')) <= 1175, 'github-sync.mjs must be <= 1175 lines');
-  assert.ok(countFileLines(path.join(PROJECT_ROOT, 'src/shared/operations/tasks.mjs')) <= 800, 'operations/tasks.mjs must be <= 800 lines');
-  assert.ok(countFileLines(path.join(PROJECT_ROOT, 'src/shared/orchestrator.mjs')) <= 3534, 'orchestrator.mjs must be <= 3534 lines');
+  const readLines = (rel) => countFileLines(fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf8'));
+  assert.ok(readLines('src/shared/lease-takeover.mjs') <= 800, 'lease-takeover.mjs must be <= 800 lines');
+  assert.ok(readLines('src/shared/factory-protocol.mjs') <= 1000, 'factory-protocol.mjs must be <= 1000 lines');
+  assert.ok(readLines('src/shared/lease-claim.mjs') <= 800, 'lease-claim.mjs must be <= 800 lines');
+  assert.ok(readLines('src/shared/github-sync.mjs') <= 1175, 'github-sync.mjs must be <= 1175 lines');
+  assert.ok(readLines('src/shared/operations/tasks.mjs') <= 800, 'operations/tasks.mjs must be <= 800 lines');
+  assert.ok(readLines('src/shared/orchestrator.mjs') <= 3534, 'orchestrator.mjs must be <= 3534 lines');
 });
