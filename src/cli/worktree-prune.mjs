@@ -4,7 +4,6 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { loadConfig, normalizeGithubAccountId } from '../shared/config.mjs';
 import { listActiveOccupancy } from '../shared/db/layer2-subscriptions.mjs';
-import { extractItemSignals } from '../shared/factory-protocol.mjs';
 import {
   buildIsolatedGitEnv,
   extractGithubEnvCredentials,
@@ -20,16 +19,18 @@ import { parseGitRemoteUrl } from '../shared/scope-key.mjs';
 import {
   SHA_40_RE,
   buildWorktreePruneResult,
+  checkWorktreeStructuralGuards,
+  computePlannedBranchDeletes,
   doesOpenPrBlockIssue,
   evaluateThreeTierMergeProofs,
   evaluateWorktreeDirtiness,
   finalizeSkippedItem,
+  hasActiveOrInvalidCommentLeases,
   hasActiveOrInvalidLease,
-  isPathAncestorOrSame,
   isWorktreeLocked,
   isWorktreePathSymlink,
-  listInProgressOpsInGitDir,
   loadCachedRepoItems,
+  lookupPrunableGitDir,
   openReadOnlyDispatchDb,
   parseWorktreeBranchIssue,
   parseWorktreeListPorcelainZ,
@@ -158,9 +159,9 @@ async function execGitOk(runner, gitBin, cwd, args, gitEnv) {
 
 function buildIsolatedPruneGitEnv({ creds, env, ghBin }) {
   if (creds) {
-    return buildIsolatedGitEnv({ token: creds.token, host: creds.host, ghBin, baseEnv: env });
+    return { ...buildIsolatedGitEnv({ token: creds.token, host: creds.host, ghBin, baseEnv: env }), GIT_OPTIONAL_LOCKS: '0' };
   }
-  return { ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+  return { ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_OPTIONAL_LOCKS: '0' };
 }
 
 async function verifyPrimaryOrigin({ primaryRealPath, expectedGitHost, canonicalSlug, runner, gitBin, gitEnv }) {
@@ -189,24 +190,6 @@ async function verifyPrimaryOrigin({ primaryRealPath, expectedGitHost, canonical
       `Git origin mismatch: expected ${expectedGitHost}/${canonicalSlug}, got ${parsed.gitHost}/${parsed.repo}`
     );
   }
-}
-
-function lookupPrunableGitDir(wtPath, primaryGitCommonDir) {
-  const worktreesDir = path.join(primaryGitCommonDir, 'worktrees');
-  if (!fs.existsSync(worktreesDir)) return '';
-  const targetReal = realIfExists(wtPath);
-  for (const name of fs.readdirSync(worktreesDir)) {
-    const candidateDir = path.join(worktreesDir, name);
-    const gitdirFile = path.join(candidateDir, 'gitdir');
-    if (!fs.existsSync(gitdirFile)) continue;
-    const rawGitdir = fs.readFileSync(gitdirFile, 'utf8').trim();
-    if (!rawGitdir) continue;
-    const parentOfDotGit = path.dirname(rawGitdir);
-    if (parentOfDotGit === wtPath || realIfExists(parentOfDotGit) === targetReal) {
-      return realIfExists(candidateDir);
-    }
-  }
-  return '';
 }
 
 async function resolveEntryGitDirs(entry, primaryGitCommonDir, runner, gitBin, gitEnv) {
@@ -259,87 +242,211 @@ async function buildWorktreeItems({
     );
 
     items.push({
-      path: wtReal,
-      rawPath: entry.path,
-      wtPath: wtReal,
-      branch: entry.branch,
-      headOid: entry.headOid,
-      detached: entry.detached,
-      bare: entry.bare,
-      locked: isWorktreeLocked(entry, gitDirReal),
-      prunable: entry.prunable,
-      isPrimaryMain,
-      isSymlink,
-      gitDirReal,
-      gitCommonDirReal,
-      role: parsedBranch?.role || null,
-      issueNumber: parsedBranch?.issueNumber || null,
-      disposableNodeModulesSymlink: false,
-      nmSymlinkOrigTarget: '',
-      reason: '',
-      reasonDetail: '',
-      eligible: false,
-      action: 'pending',
-      mergeProofTier: null,
-      parentDirKept: null,
-      parentDirRemoved: null,
-      branchDeleted: false,
+      path: wtReal, rawPath: entry.path, wtPath: wtReal, branch: entry.branch, headOid: entry.headOid,
+      detached: entry.detached, bare: entry.bare, locked: isWorktreeLocked(entry, gitDirReal),
+      prunable: entry.prunable, isPrimaryMain, isSymlink, gitDirReal, gitCommonDirReal,
+      role: parsedBranch?.role || null, issueNumber: parsedBranch?.issueNumber || null,
+      disposableNodeModulesSymlink: false, nmSymlinkOrigTarget: '',
+      reason: '', reasonDetail: '', eligible: false, action: 'pending', mergeProofTier: null,
+      parentDirKept: null, parentDirRemoved: null, branchDeleted: false,
     });
   }
   return items;
 }
 
-async function executeApplyForItem({
-  item,
-  conn,
-  scopeKey,
-  primaryRealPath,
-  primaryBranch,
-  deleteBranches,
-  runner,
-  gitBin,
-  gitEnv,
-  knownSecrets,
-  removed,
-  failed,
-  deletedBranches,
-  removedParentDirs,
+async function listWorktreeEntries(primaryRealPath, runner, gitBin, gitEnv) {
+  const raw = await execGit(runner, gitBin, primaryRealPath, ['worktree', 'list', '--porcelain', '-z'], gitEnv, { trim: false });
+  return parseWorktreeListPorcelainZ(raw);
+}
+
+async function trySafeDeleteBranch({ item, primaryRealPath, runner, gitBin, gitEnv, knownSecrets, deletedBranches }) {
+  if (!item.branch || item.branch === 'main' || !SHA_40_RE.test(item.headOid)) return;
+  let allEntries = [];
+  let primaryHead = '';
+  try {
+    allEntries = await listWorktreeEntries(primaryRealPath, runner, gitBin, gitEnv);
+    try {
+      primaryHead = await execGit(runner, gitBin, primaryRealPath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], gitEnv);
+    } catch (headErr) {
+      if (headErr?.code !== 1 && headErr?.code !== 128) throw headErr;
+    }
+  } catch (err) {
+    item.branchDeleteSkipped = redactGithubSecrets(err?.message || 'worktree_list_failed', { knownSecrets });
+    return;
+  }
+  if (primaryHead === item.branch || allEntries.some((e) => !e.detached && e.branch === item.branch)) {
+    item.branchDeleteSkipped = 'checked_out_in_worktree';
+    return;
+  }
+  const branchRef = `refs/heads/${item.branch}`;
+  try {
+    await execGit(runner, gitBin, primaryRealPath, ['update-ref', '-d', branchRef, item.headOid], gitEnv);
+    item.branchDeleted = true;
+    deletedBranches.push({ branch: item.branch, ref: branchRef, headOid: item.headOid });
+  } catch (err) {
+    item.branchDeleteSkipped = redactGithubSecrets(err?.message || 'cas_delete_rejected', { knownSecrets });
+  }
+}
+
+async function verifyItemBeforeApply({
+  item, dbPath, scopeKey, primaryRealPath, primaryGitCommonDir, cwdReal,
+  checkIssueClosed, checkLiveCommentsLease, runner, gitBin, gitEnv,
 }) {
-  const occNow = listActiveOccupancy(conn, { scopeKey, number: item.issueNumber, nowMs: Date.now() });
-  if (occNow.length > 0) {
-    finalizeSkippedItem(item, 'skip-occupancy-active', 'toctou_occupancy');
-    return;
+  const liveIssue = await checkIssueClosed(item.issueNumber, { bypassCache: true });
+  if (!liveIssue.ok) {
+    finalizeSkippedItem(item, liveIssue.reason, liveIssue.detail);
+    return { ok: false };
   }
-  if (isWorktreeLocked({ locked: false }, item.gitDirReal)) {
-    finalizeSkippedItem(item, 'skip-locked', 'toctou_locked');
-    return;
+  const liveLease = await checkLiveCommentsLease(item.issueNumber, { bypassCache: true });
+  if (!liveLease.ok) {
+    finalizeSkippedItem(item, liveLease.reason, liveLease.detail);
+    return { ok: false };
   }
-  if (!fs.existsSync(item.rawPath)) {
+
+  const freshDb = openReadOnlyDispatchDb(dbPath);
+  try {
+    const occNow = listActiveOccupancy(freshDb.conn, { scopeKey, number: item.issueNumber, nowMs: Date.now() });
+    if (occNow.length > 0) {
+      finalizeSkippedItem(item, 'skip-occupancy-active', 'toctou_occupancy');
+      return { ok: false };
+    }
+    const cachedItem = loadCachedRepoItems(freshDb.conn, scopeKey).get(item.issueNumber);
+    if (cachedItem && (cachedItem.parseError || hasActiveOrInvalidLease(cachedItem.activeLeases, Date.now()))) {
+      finalizeSkippedItem(item, 'skip-active-lease', 'toctou_cached_lease');
+      return { ok: false };
+    }
+  } finally {
+    freshDb.close();
+  }
+
+  if (isWorktreePathSymlink(item.rawPath)) {
+    finalizeSkippedItem(item, 'skip-primary', 'toctou_symlink');
+    return { ok: false };
+  }
+
+  let freshEntries;
+  try {
+    freshEntries = await listWorktreeEntries(primaryRealPath, runner, gitBin, gitEnv);
+  } catch (err) {
+    finalizeSkippedItem(item, 'skip-verify-failed', `toctou_worktree_list_failed:${err?.message || 'err'}`);
+    return { ok: false };
+  }
+  const entryIdx = freshEntries.findIndex((e) => realIfExists(e.path) === item.wtPath || e.path === item.rawPath);
+  if (entryIdx < 0) {
+    finalizeSkippedItem(item, 'skip-verify-failed', 'toctou_worktree_missing');
+    return { ok: false };
+  }
+  const entry = freshEntries[entryIdx];
+  const { gitDirReal, gitCommonDirReal } = await resolveEntryGitDirs(entry, primaryGitCommonDir, runner, gitBin, gitEnv);
+  const effectiveGitDir = gitDirReal || item.gitDirReal;
+  const guardHit = checkWorktreeStructuralGuards({
+    isPrimaryMain: entryIdx === 0 || realIfExists(entry.path) === primaryRealPath,
+    wtPath: realIfExists(entry.path),
+    rawPath: item.rawPath,
+    primaryRealPath,
+    gitDirReal: effectiveGitDir,
+    gitCommonDirReal,
+    branch: entry.branch,
+    isSymlink: false,
+    cwdReal,
+    locked: isWorktreeLocked(entry, effectiveGitDir),
+    detached: entry.detached,
+  });
+  if (guardHit) {
+    finalizeSkippedItem(item, guardHit.reason, `toctou_${guardHit.reason.replace('skip-', '')}`);
+    return { ok: false };
+  }
+  if (item.gitDirReal && gitDirReal && gitDirReal !== item.gitDirReal) {
+    finalizeSkippedItem(item, 'skip-verify-failed', 'toctou_gitdir_changed');
+    return { ok: false };
+  }
+  if (entry.branch !== item.branch) {
+    finalizeSkippedItem(item, 'skip-unmerged', 'toctou_branch_changed');
+    return { ok: false };
+  }
+  if (entry.headOid !== item.headOid) {
+    finalizeSkippedItem(item, 'skip-unmerged', 'toctou_head_changed');
+    return { ok: false };
+  }
+
+  if (item.prunable) {
+    if (!entry.prunable || fs.existsSync(item.rawPath)) {
+      finalizeSkippedItem(item, 'skip-verify-failed', 'toctou_prunable_changed');
+      return { ok: false };
+    }
+    return { ok: true, deferredPrunable: true };
+  }
+
+  if (entry.prunable || !fs.existsSync(item.rawPath)) {
     finalizeSkippedItem(item, 'skip-verify-failed', 'missing_worktree_dir');
-    return;
+    return { ok: false };
+  }
+  if (realIfExists(item.rawPath) !== item.wtPath) {
+    finalizeSkippedItem(item, 'skip-verify-failed', 'toctou_path_changed');
+    return { ok: false };
+  }
+  try {
+    const headNow = await execGit(runner, gitBin, item.wtPath, ['rev-parse', 'HEAD'], gitEnv);
+    if (headNow !== item.headOid) {
+      finalizeSkippedItem(item, 'skip-unmerged', 'toctou_head_changed');
+      return { ok: false };
+    }
+  } catch (err) {
+    finalizeSkippedItem(item, 'skip-verify-failed', `toctou_rev_parse_failed:${err?.message || 'err'}`);
+    return { ok: false };
   }
 
   let toctouStatus = '';
   try {
     toctouStatus = await execGit(
-      runner,
-      gitBin,
-      item.wtPath,
-      ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
-      gitEnv,
-      { trim: false }
+      runner, gitBin, item.wtPath, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all'], gitEnv, { trim: false }
     );
   } catch (err) {
     finalizeSkippedItem(item, 'skip-verify-failed', `toctou_status_failed:${err?.message || 'err'}`);
-    return;
+    return { ok: false };
   }
-
   const toctouDirty = evaluateWorktreeDirtiness(toctouStatus, item.wtPath, primaryRealPath);
   if (toctouDirty.dirty) {
     finalizeSkippedItem(item, 'skip-dirty', `toctou_${toctouDirty.detail}`);
+    return { ok: false };
+  }
+  return { ok: true, deferredPrunable: false, toctouDirty };
+}
+
+function recordRemovedWorktree({
+  item, unlinkedNodeModulesSymlink, primaryRealPath, removed, removedParentDirs,
+}) {
+  item.reason = 'removed';
+  item.action = 'removed';
+  removed.push({
+    path: item.wtPath, wtPath: item.wtPath, branch: item.branch, issueNumber: item.issueNumber,
+    mergeProofTier: item.mergeProofTier, unlinkedNodeModulesSymlink,
+  });
+  const parentRes = tryRemoveEmptyWorktreeParentDir(path.dirname(item.wtPath), primaryRealPath);
+  if (parentRes.removed) {
+    item.parentDirRemoved = parentRes.path;
+    removedParentDirs.push(parentRes.path);
+  } else if (parentRes.keptReason) {
+    item.parentDirKept = parentRes.keptReason;
+  }
+}
+
+async function executeApplyForItem({
+  item, dbPath, scopeKey, primaryRealPath, primaryGitCommonDir, cwdReal, deleteBranches,
+  checkIssueClosed, checkLiveCommentsLease, runner, gitBin, gitEnv, knownSecrets,
+  removed, failed, deletedBranches, removedParentDirs, prunableEligibleItems,
+}) {
+  const precheck = await verifyItemBeforeApply({
+    item, dbPath, scopeKey, primaryRealPath, primaryGitCommonDir, cwdReal,
+    checkIssueClosed, checkLiveCommentsLease, runner, gitBin, gitEnv,
+  });
+  if (!precheck.ok) return;
+  if (precheck.deferredPrunable) {
+    prunableEligibleItems.push(item);
     return;
   }
 
+  const { toctouDirty } = precheck;
   let unlinkedNodeModulesSymlink = false;
   let origTarget = toctouDirty.origTarget || item.nmSymlinkOrigTarget || '';
   const nmPath = toctouDirty.nmPath || path.join(item.wtPath, 'node_modules');
@@ -367,51 +474,16 @@ async function executeApplyForItem({
     item.reasonDetail = safeErr;
     item.action = 'failed';
     failed.push({
-      path: item.wtPath,
-      wtPath: item.wtPath,
-      branch: item.branch,
-      issueNumber: item.issueNumber,
-      error: safeErr,
-      unlinkedNodeModulesSymlink,
-      symlinkRestored,
+      path: item.wtPath, wtPath: item.wtPath, branch: item.branch, issueNumber: item.issueNumber,
+      error: safeErr, unlinkedNodeModulesSymlink, symlinkRestored,
     });
     return;
   }
 
-  item.reason = 'removed';
-  item.action = 'removed';
-  removed.push({
-    path: item.wtPath,
-    wtPath: item.wtPath,
-    branch: item.branch,
-    issueNumber: item.issueNumber,
-    mergeProofTier: item.mergeProofTier,
-    unlinkedNodeModulesSymlink,
-  });
+  recordRemovedWorktree({ item, unlinkedNodeModulesSymlink, primaryRealPath, removed, removedParentDirs });
 
-  const parentRes = tryRemoveEmptyWorktreeParentDir(path.dirname(item.wtPath), primaryRealPath);
-  if (parentRes.removed) {
-    item.parentDirRemoved = parentRes.path;
-    removedParentDirs.push(parentRes.path);
-  } else if (parentRes.keptReason) {
-    item.parentDirKept = parentRes.keptReason;
-  }
-
-  if (
-    deleteBranches &&
-    item.branch &&
-    item.branch !== 'main' &&
-    item.branch !== primaryBranch &&
-    SHA_40_RE.test(item.headOid)
-  ) {
-    const branchRef = `refs/heads/${item.branch}`;
-    try {
-      await execGit(runner, gitBin, primaryRealPath, ['update-ref', '-d', branchRef, item.headOid], gitEnv);
-      item.branchDeleted = true;
-      deletedBranches.push({ branch: item.branch, ref: branchRef, headOid: item.headOid });
-    } catch (err) {
-      item.branchDeleteSkipped = redactGithubSecrets(err?.message || 'cas_delete_rejected', { knownSecrets });
-    }
+  if (deleteBranches) {
+    await trySafeDeleteBranch({ item, primaryRealPath, runner, gitBin, gitEnv, knownSecrets, deletedBranches });
   }
 }
 
@@ -461,15 +533,12 @@ export async function runWorktreePruneCommand({
   const expectedGitHost = resolvedScope.scope?.gitHost || 'github.com';
 
   const dbPath = resolveDbFilePath({ env, configPath });
-  const { conn, roDb } = openReadOnlyDispatchDb(dbPath);
+  const { conn, roDb, close: closeReadOnlyDb } = openReadOnlyDispatchDb(dbPath);
   let knownSecrets = [];
 
   try {
     const { localPath } = await resolveLocalPathForRepo(roDb, cfg, canonicalSlug, {
-      scopeKey,
-      explicitLocalPath,
-      hostPaths: [cwd],
-      readOnly: true,
+      scopeKey, explicitLocalPath, hostPaths: [cwd], readOnly: true,
     });
     const trimmedPath = String(localPath || '').trim();
     if (!trimmedPath || !fs.existsSync(trimmedPath) || !fs.statSync(trimmedPath).isDirectory()) {
@@ -478,12 +547,7 @@ export async function runWorktreePruneCommand({
     const primaryRealPath = fs.realpathSync(path.resolve(trimmedPath));
 
     const auth = await resolveScopedGithubAuth(cfg, {
-      slug: canonicalSlug,
-      resolvedScope,
-      explicitSub,
-      explicitAccountId,
-      secretsPath,
-      runner,
+      slug: canonicalSlug, resolvedScope, explicitSub, explicitAccountId, secretsPath, runner,
     });
     knownSecrets = auth.knownSecrets;
     const gitEnv = buildIsolatedPruneGitEnv({ creds: auth.creds, env, ghBin });
@@ -494,7 +558,6 @@ export async function runWorktreePruneCommand({
     }
     const primaryGitCommonRaw = await execGit(runner, gitBin, primaryRealPath, ['rev-parse', '--git-common-dir'], gitEnv);
     const primaryGitCommonDir = realIfExists(path.resolve(primaryRealPath, primaryGitCommonRaw));
-    const primaryBranch = await execGit(runner, gitBin, primaryRealPath, ['rev-parse', '--abbrev-ref', 'HEAD'], gitEnv);
 
     await verifyPrimaryOrigin({ primaryRealPath, expectedGitHost, canonicalSlug, runner, gitBin, gitEnv });
 
@@ -507,22 +570,9 @@ export async function runWorktreePruneCommand({
     );
 
     const ghSnapshot = await fetchGithubPruneSnapshot(canonicalSlug, auth.ghOpts);
-    const rawPorcelain = await execGit(
-      runner,
-      gitBin,
-      primaryRealPath,
-      ['worktree', 'list', '--porcelain', '-z'],
-      gitEnv,
-      { trim: false }
-    );
+    const allEntries = await listWorktreeEntries(primaryRealPath, runner, gitBin, gitEnv);
     const items = await buildWorktreeItems({
-      allEntries: parseWorktreeListPorcelainZ(rawPorcelain),
-      filterIssue,
-      primaryRealPath,
-      primaryGitCommonDir,
-      runner,
-      gitBin,
-      gitEnv,
+      allEntries, filterIssue, primaryRealPath, primaryGitCommonDir, runner, gitBin, gitEnv,
     });
 
     const issueStateCache = new Map();
@@ -547,8 +597,8 @@ export async function runWorktreePruneCommand({
       return ok;
     };
 
-    const checkIssueClosed = async (issueNum) => {
-      if (issueStateCache.has(issueNum)) return issueStateCache.get(issueNum);
+    const checkIssueClosed = async (issueNum, { bypassCache = false } = {}) => {
+      if (!bypassCache && issueStateCache.has(issueNum)) return issueStateCache.get(issueNum);
       let verdict;
       try {
         const res = await ghApiJson(`/repos/${canonicalSlug}/issues/${issueNum}`, auth.ghOpts);
@@ -563,8 +613,7 @@ export async function runWorktreePruneCommand({
         }
       } catch (err) {
         verdict = {
-          ok: false,
-          reason: 'skip-verify-failed',
+          ok: false, reason: 'skip-verify-failed',
           detail: redactGithubSecrets(err?.message || 'issue_fetch_failed', { knownSecrets }),
         };
       }
@@ -572,28 +621,24 @@ export async function runWorktreePruneCommand({
       return verdict;
     };
 
-    const checkLiveCommentsLease = async (issueNum) => {
-      if (commentsLeaseCache.has(issueNum)) return commentsLeaseCache.get(issueNum);
+    const checkLiveCommentsLease = async (issueNum, { bypassCache = false } = {}) => {
+      if (!bypassCache && commentsLeaseCache.has(issueNum)) return commentsLeaseCache.get(issueNum);
       let verdict;
       try {
         const commentsRes = await fetchPaginatedApi(
           (p) => `/repos/${canonicalSlug}/issues/${issueNum}/comments?per_page=100&page=${p}`,
-          20,
-          `Failed to fetch comments for #${issueNum}`,
-          auth.ghOpts
+          20, `Failed to fetch comments for #${issueNum}`, auth.ghOpts
         );
         if (commentsRes.truncated) {
           verdict = { ok: false, reason: 'skip-verify-failed', detail: 'comments_truncated' };
         } else {
-          const signals = extractItemSignals({ labels: [] }, commentsRes.items, nowMs);
-          verdict = hasActiveOrInvalidLease(signals.activeLeases, nowMs)
+          verdict = hasActiveOrInvalidCommentLeases(commentsRes.items, Date.now())
             ? { ok: false, reason: 'skip-active-lease', detail: 'live_comment_lease' }
             : { ok: true, reason: '', detail: 'clear' };
         }
       } catch (err) {
         verdict = {
-          ok: false,
-          reason: 'skip-verify-failed',
+          ok: false, reason: 'skip-verify-failed',
           detail: redactGithubSecrets(err?.message || 'comments_fetch_failed', { knownSecrets }),
         };
       }
@@ -603,31 +648,9 @@ export async function runWorktreePruneCommand({
 
     const step11Candidates = [];
     for (const item of items) {
-      if (
-        item.isPrimaryMain ||
-        item.wtPath === primaryRealPath ||
-        (item.gitDirReal && item.gitCommonDirReal && item.gitDirReal === item.gitCommonDirReal) ||
-        item.branch === 'main' ||
-        item.isSymlink ||
-        isPathAncestorOrSame(item.rawPath, cwdReal)
-      ) {
-        finalizeSkippedItem(item, 'skip-primary');
-        continue;
-      }
-      if (item.locked) {
-        finalizeSkippedItem(item, 'skip-locked');
-        continue;
-      }
-      if (listInProgressOpsInGitDir(item.gitDirReal).length > 0) {
-        finalizeSkippedItem(item, 'skip-in-progress-op');
-        continue;
-      }
-      if (item.detached || !item.branch) {
-        finalizeSkippedItem(item, 'skip-detached');
-        continue;
-      }
-      if (!item.issueNumber) {
-        finalizeSkippedItem(item, 'skip-unparseable-issue');
+      const guardHit = checkWorktreeStructuralGuards({ ...item, cwdReal });
+      if (guardHit) {
+        finalizeSkippedItem(item, guardHit.reason);
         continue;
       }
       if (activeOccupancySet.has(item.issueNumber)) {
@@ -643,26 +666,21 @@ export async function runWorktreePruneCommand({
         finalizeSkippedItem(item, 'skip-issue-open');
         continue;
       }
-      const openPrBlock = doesOpenPrBlockIssue(ghSnapshot.openPrs, item.branch, item.issueNumber);
-      if (openPrBlock.blocked) {
-        finalizeSkippedItem(item, 'skip-open-pr', openPrBlock.via);
-        continue;
-      }
       const liveIssueVerdict = await checkIssueClosed(item.issueNumber);
       if (!liveIssueVerdict.ok && liveIssueVerdict.reason === 'skip-issue-open') {
         finalizeSkippedItem(item, 'skip-issue-open', liveIssueVerdict.detail);
+        continue;
+      }
+      const openPrBlock = doesOpenPrBlockIssue(ghSnapshot.openPrs, item.branch, item.issueNumber, canonicalSlug);
+      if (openPrBlock.blocked) {
+        finalizeSkippedItem(item, 'skip-open-pr', openPrBlock.via);
         continue;
       }
       if (!item.prunable && fs.existsSync(item.rawPath)) {
         let rawStatus = '';
         try {
           rawStatus = await execGit(
-            runner,
-            gitBin,
-            item.wtPath,
-            ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
-            gitEnv,
-            { trim: false }
+            runner, gitBin, item.wtPath, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all'], gitEnv, { trim: false }
           );
         } catch (err) {
           finalizeSkippedItem(item, 'skip-verify-failed', `git_status_failed:${err?.message || 'err'}`);
@@ -684,28 +702,22 @@ export async function runWorktreePruneCommand({
     }
 
     const hasOriginMain = await execGitOk(
-      runner,
-      gitBin,
-      primaryRealPath,
-      ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main^{commit}'],
-      gitEnv
+      runner, gitBin, primaryRealPath, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main^{commit}'], gitEnv
     );
     await evaluateThreeTierMergeProofs({
-      candidates: step11Candidates,
-      hasOriginMain,
-      mergedMainPrs: ghSnapshot.mergedMainPrs,
-      closedPrsTruncated: ghSnapshot.closedPrsTruncated,
-      commitExists,
-      isAncestor,
+      candidates: step11Candidates, hasOriginMain, mergedMainPrs: ghSnapshot.mergedMainPrs,
+      closedPrsTruncated: ghSnapshot.closedPrsTruncated, canonicalSlug, commitExists, isAncestor,
     });
 
     const eligibleItems = [];
     for (const item of step11Candidates) {
       if (!item.mergeProofTier) continue;
-      const commentVerdict = await checkLiveCommentsLease(item.issueNumber);
-      if (!commentVerdict.ok) {
-        finalizeSkippedItem(item, commentVerdict.reason, commentVerdict.detail);
-        continue;
+      if (dryRun) {
+        const commentVerdict = await checkLiveCommentsLease(item.issueNumber);
+        if (!commentVerdict.ok) {
+          finalizeSkippedItem(item, commentVerdict.reason, commentVerdict.detail);
+          continue;
+        }
       }
       item.eligible = true;
       item.reason = dryRun ? 'prune-ready' : 'eligible';
@@ -716,30 +728,16 @@ export async function runWorktreePruneCommand({
     const removed = [];
     const failed = [];
     const deletedBranches = [];
-    const plannedBranchDeletes = deleteBranches
-      ? eligibleItems
-          .filter((it) => it.branch && it.branch !== 'main' && it.branch !== primaryBranch && SHA_40_RE.test(it.headOid))
-          .map((it) => ({ branch: it.branch, ref: `refs/heads/${it.branch}`, headOid: it.headOid }))
-      : [];
     const removedParentDirs = [];
+    const prunableEligibleItems = [];
+    const plannedBranchDeletes = computePlannedBranchDeletes({ eligibleItems, allEntries, deleteBranches, filterIssue });
 
     if (!dryRun) {
       for (const item of eligibleItems) {
         await executeApplyForItem({
-          item,
-          conn,
-          scopeKey,
-          primaryRealPath,
-          primaryBranch,
-          deleteBranches,
-          runner,
-          gitBin,
-          gitEnv,
-          knownSecrets,
-          removed,
-          failed,
-          deletedBranches,
-          removedParentDirs,
+          item, dbPath, scopeKey, primaryRealPath, primaryGitCommonDir, cwdReal, deleteBranches,
+          checkIssueClosed, checkLiveCommentsLease, runner, gitBin, gitEnv, knownSecrets,
+          removed, failed, deletedBranches, removedParentDirs, prunableEligibleItems,
         });
       }
     }
@@ -759,23 +757,40 @@ export async function runWorktreePruneCommand({
       stalePruned = true;
     }
 
+    if (!dryRun && prunableEligibleItems.length > 0) {
+      if (!stalePruned) {
+        for (const item of prunableEligibleItems) {
+          finalizeSkippedItem(item, 'skip-verify-failed', stalePruneSkippedReason || 'stale_prune_skipped');
+        }
+      } else {
+        const afterPruneEntries = await listWorktreeEntries(primaryRealPath, runner, gitBin, gitEnv);
+        const remainingPaths = new Set(afterPruneEntries.map((e) => realIfExists(e.path)));
+        for (const item of prunableEligibleItems) {
+          if (remainingPaths.has(item.wtPath)) {
+            item.eligible = false;
+            item.reason = 'failed';
+            item.reasonDetail = 'prunable_still_registered';
+            item.action = 'failed';
+            failed.push({
+              path: item.wtPath, wtPath: item.wtPath, branch: item.branch, issueNumber: item.issueNumber,
+              error: 'prunable worktree still present after git worktree prune',
+              unlinkedNodeModulesSymlink: false, symlinkRestored: false,
+            });
+            continue;
+          }
+          recordRemovedWorktree({ item, unlinkedNodeModulesSymlink: false, primaryRealPath, removed, removedParentDirs });
+          if (deleteBranches) {
+            await trySafeDeleteBranch({ item, primaryRealPath, runner, gitBin, gitEnv, knownSecrets, deletedBranches });
+          }
+        }
+      }
+    }
+
     return buildWorktreePruneResult({
-      dryRun,
-      canonicalSlug,
-      scopeKey,
-      primaryRealPath,
-      filterIssue,
-      items,
-      eligibleItems,
-      removed,
-      failed,
-      stalePruned,
-      stalePruneSkippedReason,
-      deletedBranches,
-      plannedBranchDeletes,
-      removedParentDirs,
+      dryRun, canonicalSlug, scopeKey, primaryRealPath, filterIssue, items, eligibleItems,
+      removed, failed, stalePruned, stalePruneSkippedReason, deletedBranches, plannedBranchDeletes, removedParentDirs,
     });
   } finally {
-    conn.close();
+    closeReadOnlyDb();
   }
 }

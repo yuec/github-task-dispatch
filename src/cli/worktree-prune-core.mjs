@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { hasActiveLease } from '../shared/agent-state-leases.mjs';
+import { pathToFileURL } from 'node:url';
+import { hasActiveLease, parseStrictLeaseExpiryMs } from '../shared/agent-state-leases.mjs';
+import { extractItemSignals, parseLeaseRecords } from '../shared/factory-protocol.mjs';
 import { getDataDir } from '../shared/paths.mjs';
 import { stripMarkdownForMarkers } from '../shared/spec-rev.mjs';
 import { getStrFlag } from './commands.mjs';
@@ -11,28 +13,12 @@ export const WORKTREE_BRANCH_RE = /^(?:work|sensor)\/issue-(\d+)(?:-[A-Za-z0-9._
 export const SHA_40_RE = /^[0-9a-f]{40}$/;
 
 export const ALLOWED_WORKTREE_PRUNE_FLAGS = new Set([
-  'repo',
-  'scope-key',
-  'local-path',
-  'issue',
-  'dry-run',
-  'apply',
-  'delete-branches',
-  'account',
-  'gh-account',
-  'sub',
-  'subscription',
-  'help',
+  'repo', 'scope-key', 'local-path', 'issue', 'dry-run', 'apply',
+  'delete-branches', 'account', 'gh-account', 'sub', 'subscription', 'help',
 ]);
 
 export const IN_PROGRESS_GIT_OP_FILES = Object.freeze([
-  'MERGE_HEAD',
-  'REBASE_HEAD',
-  'CHERRY_PICK_HEAD',
-  'REVERT_HEAD',
-  'BISECT_LOG',
-  'rebase-merge',
-  'rebase-apply',
+  'MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply',
 ]);
 
 /**
@@ -106,14 +92,65 @@ export function resolveDbFilePath({ env = process.env, configPath = '' } = {}) {
   return path.join(getDataDir({ env }), 'dispatch.db');
 }
 
+function isSqliteWalHeader(dbPath) {
+  const fd = fs.openSync(dbPath, 'r');
+  try {
+    const buf = Buffer.alloc(20);
+    const bytesRead = fs.readSync(fd, buf, 0, 20, 0);
+    if (bytesRead < 20) return false;
+    return buf[18] === 2 || buf[19] === 2;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
- * Open `dispatch.db` in strict read-only mode and fail closed if missing, locked, or incomplete.
+ * Open `dispatch.db` in strict read-only mode without creating `-wal`/`-shm` or missing WAL frames.
  */
 export function openReadOnlyDispatchDb(dbPath) {
   if (!fs.existsSync(dbPath)) {
     throw new Error(`Dispatch database not found: ${dbPath}`);
   }
-  const conn = new DatabaseSync(dbPath, { readOnly: true });
+  const absPath = path.resolve(dbPath);
+  const walPath = `${absPath}-wal`;
+  const shmPath = `${absPath}-shm`;
+  const walExists = fs.existsSync(walPath);
+  const shmExists = fs.existsSync(shmPath);
+  const isWal = isSqliteWalHeader(absPath);
+
+  let tempSnapshotDir = '';
+  let conn;
+  try {
+    if (walExists && !shmExists) {
+      tempSnapshotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-rodb-'));
+      fs.chmodSync(tempSnapshotDir, 0o700);
+      const snapDb = path.join(tempSnapshotDir, 'dispatch.db');
+      fs.copyFileSync(absPath, snapDb);
+      fs.copyFileSync(walPath, `${snapDb}-wal`);
+      conn = new DatabaseSync(snapDb, { readOnly: true });
+    } else if (!walExists && (isWal || shmExists)) {
+      conn = new DatabaseSync(`${pathToFileURL(absPath).href}?immutable=1`, { readOnly: true });
+    } else {
+      conn = new DatabaseSync(absPath, { readOnly: true });
+    }
+  } catch (err) {
+    if (tempSnapshotDir) {
+      fs.rmSync(tempSnapshotDir, { recursive: true, force: true });
+    }
+    throw err;
+  }
+
+  const close = () => {
+    try {
+      conn.close();
+    } finally {
+      if (tempSnapshotDir) {
+        fs.rmSync(tempSnapshotDir, { recursive: true, force: true });
+        tempSnapshotDir = '';
+      }
+    }
+  };
+
   try {
     const tables = new Set(
       conn
@@ -141,9 +178,9 @@ export function openReadOnlyDispatchDb(dbPath) {
         }
       },
     };
-    return { conn, roDb };
+    return { conn, roDb, close };
   } catch (err) {
-    conn.close();
+    close();
     throw err;
   }
 }
@@ -232,32 +269,17 @@ export function parseWorktreeListPorcelainZ(rawOutput = '') {
       continue;
     }
     if (!current) {
-      current = {
-        path: '',
-        headOid: '',
-        branch: '',
-        detached: false,
-        bare: false,
-        locked: false,
-        prunable: false,
-      };
+      current = { path: '', headOid: '', branch: '', detached: false, bare: false, locked: false, prunable: false };
     }
-    if (tok.startsWith('worktree ')) {
-      current.path = tok.slice('worktree '.length);
-    } else if (tok.startsWith('HEAD ')) {
-      current.headOid = tok.slice('HEAD '.length).trim();
-    } else if (tok.startsWith('branch ')) {
+    if (tok.startsWith('worktree ')) current.path = tok.slice('worktree '.length);
+    else if (tok.startsWith('HEAD ')) current.headOid = tok.slice('HEAD '.length).trim();
+    else if (tok.startsWith('branch ')) {
       const ref = tok.slice('branch '.length).trim();
       current.branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
-    } else if (tok === 'detached') {
-      current.detached = true;
-    } else if (tok === 'bare') {
-      current.bare = true;
-    } else if (tok === 'locked' || tok.startsWith('locked ')) {
-      current.locked = true;
-    } else if (tok === 'prunable' || tok.startsWith('prunable ')) {
-      current.prunable = true;
-    }
+    } else if (tok === 'detached') current.detached = true;
+    else if (tok === 'bare') current.bare = true;
+    else if (tok === 'locked' || tok.startsWith('locked ')) current.locked = true;
+    else if (tok === 'prunable' || tok.startsWith('prunable ')) current.prunable = true;
   }
   flush();
   return entries;
@@ -299,12 +321,13 @@ export function parseStatusPorcelainZ(rawOutput = '') {
  * Check whether a worktree status is clean or holds only a disposable `node_modules` symlink to primary.
  */
 export function evaluateWorktreeDirtiness(rawPorcelainZ, wtPath, primaryRealPath) {
+  const dirtyResult = (detail) => ({ dirty: true, disposableNodeModulesSymlink: false, detail });
   const entries = parseStatusPorcelainZ(rawPorcelainZ);
   if (entries.length === 0) {
     return { dirty: false, disposableNodeModulesSymlink: false, detail: 'clean' };
   }
   if (entries.length !== 1 || entries[0].xy !== '??' || entries[0].filePath !== 'node_modules') {
-    return { dirty: true, disposableNodeModulesSymlink: false, detail: 'dirty_entries' };
+    return dirtyResult('dirty_entries');
   }
 
   const nmPath = path.join(wtPath, 'node_modules');
@@ -313,71 +336,54 @@ export function evaluateWorktreeDirtiness(rawPorcelainZ, wtPath, primaryRealPath
   try {
     linkStat = fs.lstatSync(nmPath);
   } catch (err) {
-    return {
-      dirty: true,
-      disposableNodeModulesSymlink: false,
-      detail: err?.code === 'ENOENT' ? 'missing_symlink' : 'lstat_failed',
-    };
+    return dirtyResult(err?.code === 'ENOENT' ? 'missing_symlink' : 'lstat_failed');
   }
-  if (!linkStat.isSymbolicLink()) {
-    return { dirty: true, disposableNodeModulesSymlink: false, detail: 'not_symlink' };
-  }
+  if (!linkStat.isSymbolicLink()) return dirtyResult('not_symlink');
 
   let origTarget = '';
   try {
     origTarget = fs.readlinkSync(nmPath);
   } catch (err) {
-    return {
-      dirty: true,
-      disposableNodeModulesSymlink: false,
-      detail: `readlink_failed:${err?.code || 'unknown'}`,
-    };
+    return dirtyResult(`readlink_failed:${err?.code || 'unknown'}`);
   }
 
   let targetReal = '';
   try {
     targetReal = fs.realpathSync(nmPath);
   } catch (err) {
-    return {
-      dirty: true,
-      disposableNodeModulesSymlink: false,
-      detail: `broken_symlink:${err?.code || 'unknown'}`,
-    };
+    return dirtyResult(`broken_symlink:${err?.code || 'unknown'}`);
   }
 
   let primaryNmReal = '';
   try {
     primaryNmReal = fs.realpathSync(primaryNmPath);
   } catch (err) {
-    return {
-      dirty: true,
-      disposableNodeModulesSymlink: false,
-      detail: `missing_primary_node_modules:${err?.code || 'unknown'}`,
-    };
+    return dirtyResult(`missing_primary_node_modules:${err?.code || 'unknown'}`);
   }
 
-  if (targetReal !== primaryNmReal) {
-    return { dirty: true, disposableNodeModulesSymlink: false, detail: 'external_symlink' };
-  }
+  if (targetReal !== primaryNmReal) return dirtyResult('external_symlink');
 
   return {
-    dirty: false,
-    disposableNodeModulesSymlink: true,
-    nmPath,
-    origTarget,
-    detail: 'disposable_node_modules_symlink',
+    dirty: false, disposableNodeModulesSymlink: true, nmPath, origTarget, detail: 'disposable_node_modules_symlink',
   };
 }
 
 /**
- * Extract unique positive issue numbers from Markdown text after stripping code/blockquotes.
+ * Extract unique positive issue numbers for `repoSlug` from Markdown text after stripping code/blockquotes.
+ * Supports bare `#N` and same-repo `owner/repo#N`, while ignoring foreign `other/repo#N` references.
  */
-export function extractIssueRefsFromText(text = '', excludeNumber = 0) {
+export function extractIssueRefsFromText(text = '', excludeNumber = 0, repoSlug = '') {
   const cleaned = stripMarkdownForMarkers(String(text || ''));
   if (!cleaned) return [];
+  const normalizedSlug = String(repoSlug || '').trim().toLowerCase();
   const seen = new Set();
-  for (const match of cleaned.matchAll(/(?<![A-Za-z0-9_/#])#(\d+)\b/g)) {
-    const num = Number(match[1]);
+  const refRe = /(?:(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)|(?<![A-Za-z0-9_/#-]))#(\d+)\b/g;
+  for (const match of cleaned.matchAll(refRe)) {
+    const matchedSlug = String(match[1] || '').trim().toLowerCase();
+    if (matchedSlug && (!normalizedSlug || matchedSlug !== normalizedSlug)) {
+      continue;
+    }
+    const num = Number(match[2]);
     if (Number.isSafeInteger(num) && num > 0 && num !== excludeNumber) {
       seen.add(num);
     }
@@ -388,12 +394,12 @@ export function extractIssueRefsFromText(text = '', excludeNumber = 0) {
 /**
  * Extract all linked issue numbers across a PR's body and title for strict single-issue checking.
  */
-export function extractStrictPrIssueRefs(pr) {
+export function extractStrictPrIssueRefs(pr, repoSlug = '') {
   if (!pr || typeof pr !== 'object') return [];
   const selfNum = Number(pr.number || 0);
   const combined = new Set([
-    ...extractIssueRefsFromText(pr.body || '', selfNum),
-    ...extractIssueRefsFromText(pr.title || '', selfNum),
+    ...extractIssueRefsFromText(pr.body || '', selfNum, repoSlug),
+    ...extractIssueRefsFromText(pr.title || '', selfNum, repoSlug),
   ]);
   return [...combined];
 }
@@ -401,7 +407,7 @@ export function extractStrictPrIssueRefs(pr) {
 /**
  * Check whether an open PR blocks cleanup for `(branch, issueNumber)`.
  */
-export function doesOpenPrBlockIssue(openPrs = [], branch = '', issueNumber = 0) {
+export function doesOpenPrBlockIssue(openPrs = [], branch = '', issueNumber = 0, repoSlug = '') {
   for (const pr of openPrs) {
     if (!pr || typeof pr !== 'object') continue;
     const headRef = String(pr.head?.ref || pr.headRefName || '').trim();
@@ -409,7 +415,7 @@ export function doesOpenPrBlockIssue(openPrs = [], branch = '', issueNumber = 0)
       return { blocked: true, prNumber: pr.number || null, via: 'head_ref' };
     }
     if (issueNumber > 0) {
-      const refs = extractIssueRefsFromText(pr.body || '', Number(pr.number || 0));
+      const refs = extractIssueRefsFromText(pr.body || '', Number(pr.number || 0), repoSlug);
       if (refs.includes(issueNumber)) {
         return { blocked: true, prNumber: pr.number || null, via: 'body_ref' };
       }
@@ -429,10 +435,51 @@ export function hasActiveOrInvalidLease(activeLeases, nowMs = Date.now()) {
   for (const rec of Object.values(activeLeases)) {
     if (!rec || typeof rec !== 'object' || Array.isArray(rec)) continue;
     if (rec.status === 'active') {
-      const rawExp = rec.expiresAt;
-      const expMs = rawExp ? Date.parse(String(rawExp)) : NaN;
-      if (!Number.isFinite(expMs)) return true;
+      if (parseStrictLeaseExpiryMs(rec.expiresAt) <= 0) return true;
     }
+  }
+  return false;
+}
+
+/**
+ * Conservatively check live issue comments for any active or indeterminate-expiry `factory:lease` record,
+ * tracking release order per `(slot, nonce)` so malformed/missing `expiresAt` is never silently dropped.
+ */
+export function hasActiveOrInvalidCommentLeases(comments = [], nowMs = Date.now()) {
+  const records = parseLeaseRecords(comments);
+  const activeBySlot = new Map();
+  for (const rec of records) {
+    const slot = String(rec.slot || 'default');
+    if (!activeBySlot.has(slot)) activeBySlot.set(slot, new Map());
+    const slotMap = activeBySlot.get(slot);
+    const nonceKey = rec.nonce ? `n:${rec.nonce}` : '__no_nonce__';
+
+    if (rec.status === 'released' || rec.status === 'expired') {
+      if (rec.nonce) {
+        slotMap.delete(nonceKey);
+      } else {
+        slotMap.delete('__no_nonce__');
+      }
+      continue;
+    }
+
+    if (rec.status === 'active') {
+      const expMs = parseStrictLeaseExpiryMs(rec.expiresAt);
+      const isInvalid = expMs <= 0;
+      const isExpired = !isInvalid && expMs <= nowMs;
+      if (isExpired) {
+        if (rec.nonce) slotMap.delete(nonceKey);
+      } else {
+        slotMap.set(nonceKey, { isInvalid, expMs });
+      }
+    }
+  }
+
+  if (hasActiveOrInvalidLease(extractItemSignals({ labels: [] }, comments, nowMs).activeLeases, nowMs)) {
+    return true;
+  }
+  for (const slotMap of activeBySlot.values()) {
+    if (slotMap.size > 0) return true;
   }
   return false;
 }
@@ -467,6 +514,27 @@ export function isWorktreePathSymlink(wtPath = '') {
 }
 
 /**
+ * Look up `.git/worktrees/<name>` directory for a prunable or unresolvable worktree path.
+ */
+export function lookupPrunableGitDir(wtPath, primaryGitCommonDir) {
+  const worktreesDir = path.join(primaryGitCommonDir, 'worktrees');
+  if (!fs.existsSync(worktreesDir)) return '';
+  const targetReal = realIfExists(wtPath);
+  for (const name of fs.readdirSync(worktreesDir)) {
+    const candidateDir = path.join(worktreesDir, name);
+    const gitdirFile = path.join(candidateDir, 'gitdir');
+    if (!fs.existsSync(gitdirFile)) continue;
+    const rawGitdir = fs.readFileSync(gitdirFile, 'utf8').trim();
+    if (!rawGitdir) continue;
+    const parentOfDotGit = path.dirname(rawGitdir);
+    if (parentOfDotGit === wtPath || realIfExists(parentOfDotGit) === targetReal) {
+      return realIfExists(candidateDir);
+    }
+  }
+  return '';
+}
+
+/**
  * Attempt non-recursive removal of `parentDir` only when strictly inside `<repo>-worktrees` and not a symlink.
  */
 export function tryRemoveEmptyWorktreeParentDir(parentDir, primaryRealPath) {
@@ -485,14 +553,8 @@ export function tryRemoveEmptyWorktreeParentDir(parentDir, primaryRealPath) {
 
   const parentReal = realIfExists(parentDir);
   const forbiddenRoots = new Set([
-    '/',
-    '/tmp',
-    '/private/tmp',
-    realIfExists(os.tmpdir()),
-    realIfExists(os.homedir()),
-    primaryRealPath,
-    realIfExists(path.dirname(primaryRealPath)),
-    worktreesRootReal,
+    '/', '/tmp', '/private/tmp', realIfExists(os.tmpdir()), realIfExists(os.homedir()),
+    primaryRealPath, realIfExists(path.dirname(primaryRealPath)), worktreesRootReal,
   ]);
   if (forbiddenRoots.has(parentReal) || !isStrictlyInsideDir(worktreesRootReal, parentReal)) {
     return { removed: false, keptReason: 'outside_worktrees_root' };
@@ -513,6 +575,48 @@ export function tryRemoveEmptyWorktreeParentDir(parentDir, primaryRealPath) {
 }
 
 /**
+ * Compute planned branch deletions in `--dry-run`, excluding branches checked out in non-eligible worktrees.
+ */
+export function computePlannedBranchDeletes({ eligibleItems, allEntries, deleteBranches, filterIssue }) {
+  if (!deleteBranches) return [];
+  const eligiblePathSet = new Set(eligibleItems.map((it) => it.wtPath));
+  const protectedBranches = new Set(
+    allEntries.filter((e) => !e.detached && e.branch && !eligiblePathSet.has(realIfExists(e.path))).map((e) => e.branch)
+  );
+  const seen = new Set();
+  return eligibleItems
+    .filter((it) => {
+      if (!it.branch || it.branch === 'main' || protectedBranches.has(it.branch)) return false;
+      if (!SHA_40_RE.test(it.headOid) || seen.has(it.branch)) return false;
+      if (it.prunable && filterIssue !== null) return false;
+      seen.add(it.branch);
+      return true;
+    })
+    .map((it) => ({ branch: it.branch, ref: `refs/heads/${it.branch}`, headOid: it.headOid }));
+}
+
+/**
+ * Evaluate fixed-priority pre-DB / pre-GitHub worktree safety guards (steps 1-5).
+ */
+export function checkWorktreeStructuralGuards({
+  isPrimaryMain, wtPath, rawPath, primaryRealPath, gitDirReal, gitCommonDirReal,
+  branch, isSymlink, cwdReal, locked, detached,
+}) {
+  if (
+    isPrimaryMain || wtPath === primaryRealPath ||
+    (gitDirReal && gitCommonDirReal && gitDirReal === gitCommonDirReal) ||
+    branch === 'main' || isSymlink || isPathAncestorOrSame(rawPath, cwdReal)
+  ) {
+    return { reason: 'skip-primary', detail: '' };
+  }
+  if (locked) return { reason: 'skip-locked', detail: '' };
+  if (listInProgressOpsInGitDir(gitDirReal).length > 0) return { reason: 'skip-in-progress-op', detail: '' };
+  if (detached || !branch) return { reason: 'skip-detached', detail: '' };
+  if (!parseWorktreeBranchIssue(branch)) return { reason: 'skip-unparseable-issue', detail: '' };
+  return null;
+}
+
+/**
  * Mark an item as skipped and clear eligibility.
  */
 export function finalizeSkippedItem(item, reason, reasonDetail = '') {
@@ -530,6 +634,7 @@ export async function evaluateThreeTierMergeProofs({
   hasOriginMain,
   mergedMainPrs,
   closedPrsTruncated,
+  canonicalSlug = '',
   commitExists,
   isAncestor,
 }) {
@@ -547,6 +652,7 @@ export async function evaluateThreeTierMergeProofs({
     }
 
     let tier = 0;
+    let missingMergeCommit = false;
     if (await isAncestor(item.headOid, 'refs/remotes/origin/main')) {
       tier = 1;
     } else {
@@ -555,7 +661,10 @@ export async function evaluateThreeTierMergeProofs({
         const headSha = String(pr.head?.sha || '').trim();
         const mergeSha = String(pr.merge_commit_sha || '').trim();
         if (headRef !== item.branch || headSha !== item.headOid) continue;
-        if (!(await commitExists(mergeSha))) continue;
+        if (!(await commitExists(mergeSha))) {
+          missingMergeCommit = true;
+          continue;
+        }
         if (await isAncestor(mergeSha, 'refs/remotes/origin/main')) {
           tier = 2;
           break;
@@ -572,7 +681,10 @@ export async function evaluateThreeTierMergeProofs({
         verifiedWorkHeadsByIssue.get(item.issueNumber).add(item.headOid);
       }
     } else if (item.role === 'sensor') {
+      item._tier2MissingMergeCommit = missingMergeCommit;
       sensorCandidates.push(item);
+    } else if (missingMergeCommit) {
+      finalizeSkippedItem(item, 'skip-verify-failed', 'missing_merge_commit');
     } else {
       finalizeSkippedItem(item, 'skip-unmerged', closedPrsTruncated ? 'pr_history_truncated' : 'unmerged');
     }
@@ -580,12 +692,18 @@ export async function evaluateThreeTierMergeProofs({
 
   for (const item of sensorCandidates) {
     const targetShas = new Set(verifiedWorkHeadsByIssue.get(item.issueNumber) || []);
+    let missingMergeCommit = Boolean(item._tier2MissingMergeCommit);
+    delete item._tier2MissingMergeCommit;
     for (const pr of mergedMainPrs) {
-      const linked = extractStrictPrIssueRefs(pr);
+      const linked = extractStrictPrIssueRefs(pr, canonicalSlug);
       if (linked.length !== 1 || linked[0] !== item.issueNumber) continue;
       const headSha = String(pr.head?.sha || '').trim();
       const mergeSha = String(pr.merge_commit_sha || '').trim();
-      if (!(await commitExists(mergeSha)) || !(await commitExists(headSha))) continue;
+      if (!(await commitExists(mergeSha))) {
+        missingMergeCommit = true;
+        continue;
+      }
+      if (!(await commitExists(headSha))) continue;
       if (await isAncestor(mergeSha, 'refs/remotes/origin/main')) {
         targetShas.add(headSha);
       }
@@ -600,6 +718,8 @@ export async function evaluateThreeTierMergeProofs({
     }
     if (tier3Passed) {
       item.mergeProofTier = 3;
+    } else if (missingMergeCommit) {
+      finalizeSkippedItem(item, 'skip-verify-failed', 'missing_merge_commit');
     } else {
       finalizeSkippedItem(item, 'skip-unmerged', closedPrsTruncated ? 'pr_history_truncated' : 'unmerged');
     }
@@ -639,30 +759,14 @@ export function buildWorktreePruneResult({
     exitCode: ok ? 0 : 1,
     text: '',
     data: {
-      ok,
-      dryRun,
-      repo: canonicalSlug,
-      scopeKey,
-      localPath: primaryRealPath,
-      filterIssue,
-      total: candidateItems.length,
-      removed,
-      skipped,
-      failed,
-      stalePruned,
-      stalePruneSkippedReason,
-      deletedBranches,
-      plannedBranchDeletes,
-      removedParentDirs,
-      reasonCounts,
+      ok, dryRun, repo: canonicalSlug, scopeKey, localPath: primaryRealPath, filterIssue,
+      total: candidateItems.length, removed, skipped, failed,
+      stalePruned, stalePruneSkippedReason, deletedBranches, plannedBranchDeletes,
+      removedParentDirs, reasonCounts,
       summary: {
-        total: candidateItems.length,
-        eligible: eligibleItems.length,
-        removed: removed.length,
-        skipped: skipped.length,
-        failed: failed.length,
-        deletedBranches: deletedBranches.length,
-        removedParentDirs: removedParentDirs.length,
+        total: candidateItems.length, eligible: eligibleItems.length,
+        removed: removed.length, skipped: skipped.length, failed: failed.length,
+        deletedBranches: deletedBranches.length, removedParentDirs: removedParentDirs.length,
       },
       items,
     },

@@ -1071,3 +1071,344 @@ test('negative & boundaries: read-only DB zero side-effects, fail-closed DB erro
   assert.equal(fs.existsSync(wtCas.path), false, 'wtCas worktree should be removed before CAS branch delete');
   assert.equal(gitSync(sb.primaryDir, ['rev-parse', 'refs/heads/work/issue-52']), sb.baseSha, 'CAS must preserve concurrently moved branch');
 });
+
+test('regression (Challenger): merged prunable worktree passes dry-run, prunes via --apply, and defers under --issue filter', async (t) => {
+  const sb = makeSandbox(t);
+  const wtPrunable = sb.addWorktree({ dir: 'work-issue-60/sample-repo', branch: 'work/issue-60', commitFile: 'f60.txt' });
+  sb.mergeIntoOriginMain('work/issue-60');
+  fs.rmSync(wtPrunable.path, { recursive: true, force: true });
+
+  seedV8Db(sb.dbPath, { items: [{ number: 60, state: 'closed' }] });
+  const { execFn } = sb.createFakeExec({
+    closedIssues: [{ number: 60, state: 'closed' }],
+    issueByNumber: { 60: { number: 60, state: 'closed' } },
+  });
+
+  const dryRes = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--dry-run', '--delete-branches'], {
+    env: sb.makeEnv(), cwd: sb.baseDir, execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+  });
+  assert.equal(dryRes.exitCode, 0);
+  assert.equal(findItemByBranch(dryRes.data.items, 'work/issue-60')?.reason, 'prune-ready');
+  assert.equal(dryRes.data.stalePruneSkippedReason, 'dry_run');
+  assert.equal(dryRes.data.plannedBranchDeletes.some((b) => b.branch === 'work/issue-60'), true);
+
+  const filteredApply = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--issue', '60', '--delete-branches'], {
+    env: sb.makeEnv(), cwd: sb.baseDir, execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+  });
+  assert.equal(filteredApply.exitCode, 0);
+  assert.equal(filteredApply.data.stalePruned, false);
+  assert.equal(filteredApply.data.stalePruneSkippedReason, 'filtered_by_issue');
+  assert.equal(filteredApply.data.removed.length, 0);
+  assert.equal(filteredApply.data.deletedBranches.length, 0);
+  assert.equal(findItemByBranch(filteredApply.data.items, 'work/issue-60')?.reason, 'skip-verify-failed');
+
+  const applyRes = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sb.makeEnv(), cwd: sb.baseDir, execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+  });
+  assert.equal(applyRes.exitCode, 0);
+  assert.equal(applyRes.data.stalePruned, true);
+  assert.equal(applyRes.data.stalePruneSkippedReason, null);
+  assert.equal(applyRes.data.removed.length, 1);
+  assert.equal(applyRes.data.deletedBranches.length, 1);
+  assert.equal(findItemByBranch(applyRes.data.items, 'work/issue-60')?.reason, 'removed');
+  assert.equal(fs.existsSync(wtPrunable.parentDir), false);
+});
+
+test('regression (Judge-1): TOCTOU re-checks worktree identity, branch, HEAD OID, and in-progress ops before unlink/remove', async (t) => {
+  const cases = [
+    { name: 'local-new-commit', issue: 70, expectedReason: 'skip-unmerged' },
+    { name: 'switched-unrelated-branch', issue: 71, expectedReason: 'skip-unparseable-issue' },
+    { name: 'detached-head', issue: 72, expectedReason: 'skip-detached' },
+    { name: 'cherry-pick-head', issue: 73, expectedReason: 'skip-in-progress-op' },
+  ];
+
+  for (const c of cases) {
+    const sb = makeSandbox(t);
+    const wt = sb.addWorktree({ dir: `work-issue-${c.issue}/sample-repo`, branch: `work/issue-${c.issue}`, commitFile: `f${c.issue}.txt` });
+    sb.mergeIntoOriginMain(`work/issue-${c.issue}`);
+    fs.symlinkSync(path.join(sb.primaryDir, 'node_modules'), path.join(wt.path, 'node_modules'));
+    seedV8Db(sb.dbPath, { items: [{ number: c.issue, state: 'closed' }] });
+
+    let mutated = false;
+    const { execFn } = sb.createFakeExec(
+      {
+        closedIssues: [{ number: c.issue, state: 'closed' }],
+        issueByNumber: { [c.issue]: { number: c.issue, state: 'closed' } },
+      },
+      {
+        onCommentsFetched: (num) => {
+          if (num !== c.issue || mutated) return;
+          mutated = true;
+          if (c.name === 'local-new-commit') {
+            fs.writeFileSync(path.join(wt.path, 'extra.txt'), 'new\n', 'utf8');
+            gitSync(wt.path, ['add', 'extra.txt']);
+            gitSync(wt.path, ['commit', '-m', 'late local commit']);
+          } else if (c.name === 'switched-unrelated-branch') {
+            gitSync(wt.path, ['checkout', '-b', 'feat/unrelated']);
+          } else if (c.name === 'detached-head') {
+            gitSync(wt.path, ['checkout', '--detach']);
+          } else if (c.name === 'cherry-pick-head') {
+            fs.writeFileSync(path.join(wt.gitDir, 'CHERRY_PICK_HEAD'), `${sb.baseSha}\n`, 'utf8');
+          }
+        },
+      }
+    );
+
+    const res = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply'], {
+      env: sb.makeEnv(), cwd: sb.baseDir, execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+    });
+    assert.equal(res.exitCode, 0, c.name);
+    assert.equal(res.data.removed.length, 0, `${c.name} must not remove worktree`);
+    assert.equal(fs.existsSync(wt.path), true, `${c.name} dir must stay on disk`);
+    assert.equal(fs.lstatSync(path.join(wt.path, 'node_modules')).isSymbolicLink(), true, `${c.name} must not unlink node_modules`);
+    assert.equal(findItemByPath(res.data.items, wt.path)?.reason, c.expectedReason, `${c.name} reason`);
+  }
+});
+
+test('regression (Judge-2): --delete-branches preserves ref checked out in locked/other worktree or switched primary', async (t) => {
+  const sb = makeSandbox(t);
+  const wtEligible = sb.addWorktree({ dir: 'work-issue-80/sample-repo', branch: 'work/issue-80', commitFile: 'f80.txt' });
+  sb.mergeIntoOriginMain('work/issue-80');
+  // Force a second locked worktree onto the exact same branch & SHA.
+  const wtLockedSame = path.join(sb.worktreesRoot, 'locked-80/sample-repo');
+  fs.mkdirSync(path.dirname(wtLockedSame), { recursive: true });
+  gitSync(sb.primaryDir, ['worktree', 'add', '--force', wtLockedSame, 'work/issue-80']);
+  gitSync(sb.primaryDir, ['worktree', 'lock', wtLockedSame]);
+
+  const wtPrimarySwitch = sb.addWorktree({ dir: 'work-issue-81/sample-repo', branch: 'work/issue-81', commitFile: 'f81.txt' });
+  sb.mergeIntoOriginMain('work/issue-81');
+
+  seedV8Db(sb.dbPath, { items: [{ number: 80, state: 'closed' }, { number: 81, state: 'closed' }] });
+  let switchedPrimary = false;
+  const { execFn } = sb.createFakeExec(
+    {
+      closedIssues: [{ number: 80, state: 'closed' }, { number: 81, state: 'closed' }],
+      issueByNumber: { 80: { number: 80, state: 'closed' }, 81: { number: 81, state: 'closed' } },
+    },
+    {
+      gitOverride: async (args, opts) => {
+        if (args[0] === 'worktree' && args[1] === 'remove' && args.some((a) => realIfExists(a) === wtPrimarySwitch.path)) {
+          const res = await execFileAsync(REAL_GIT, args, opts);
+          if (!switchedPrimary) {
+            switchedPrimary = true;
+            gitSync(sb.primaryDir, ['checkout', 'work/issue-81']);
+          }
+          return res;
+        }
+        return undefined;
+      },
+    }
+  );
+
+  const dryRes = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--dry-run', '--delete-branches'], {
+    env: sb.makeEnv(), cwd: sb.baseDir, execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+  });
+  assert.equal(dryRes.data.plannedBranchDeletes.some((b) => b.branch === 'work/issue-80'), false, 'locked duplicate branch must not be planned');
+
+  const applyRes = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sb.makeEnv(), cwd: sb.baseDir, execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+  });
+  assert.equal(applyRes.exitCode, 0);
+  assert.equal(applyRes.data.removed.length, 2);
+  assert.equal(applyRes.data.deletedBranches.length, 0);
+  assert.equal(findItemByPath(applyRes.data.items, wtEligible.path)?.branchDeleteSkipped, 'checked_out_in_worktree');
+  assert.equal(findItemByPath(applyRes.data.items, wtPrimarySwitch.path)?.branchDeleteSkipped, 'checked_out_in_worktree');
+  assert.equal(gitSync(wtLockedSame, ['rev-parse', '--verify', 'HEAD']), wtEligible.headOid);
+  assert.equal(gitSync(sb.primaryDir, ['rev-parse', '--verify', 'HEAD']), wtPrimarySwitch.headOid);
+});
+
+test('regression (Judge-3): per-candidate fresh live lease check and conservative missing/invalid expiresAt parsing', async (t) => {
+  const sb = makeSandbox(t);
+  const wtFirst = sb.addWorktree({ dir: 'work-issue-85/sample-repo', branch: 'work/issue-85', commitFile: 'f85.txt' });
+  sb.mergeIntoOriginMain('work/issue-85');
+  const wtSecond = sb.addWorktree({ dir: 'work-issue-86/sample-repo', branch: 'work/issue-86', commitFile: 'f86.txt' });
+  sb.mergeIntoOriginMain('work/issue-86');
+  const wtMissingExp = sb.addWorktree({ dir: 'work-issue-87/sample-repo', branch: 'work/issue-87', commitFile: 'f87.txt' });
+  sb.mergeIntoOriginMain('work/issue-87');
+  const wtInvalidExp = sb.addWorktree({ dir: 'work-issue-88/sample-repo', branch: 'work/issue-88', commitFile: 'f88.txt' });
+  sb.mergeIntoOriginMain('work/issue-88');
+  const wtReleasedMissingExp = sb.addWorktree({ dir: 'work-issue-89/sample-repo', branch: 'work/issue-89', commitFile: 'f89.txt' });
+  sb.mergeIntoOriginMain('work/issue-89');
+
+  seedV8Db(sb.dbPath, { items: [85, 86, 87, 88, 89].map((n) => ({ number: n, state: 'closed' })) });
+  const ghState = {
+    closedIssues: [85, 86, 87, 88, 89].map((n) => ({ number: n, state: 'closed' })),
+    issueByNumber: Object.fromEntries([85, 86, 87, 88, 89].map((n) => [n, { number: n, state: 'closed' }])),
+    commentsByNumber: {
+      85: [{ id: 1, body: '<!-- factory:lease {"unit":"Worker-A","slot":"default","status":"active","expiresAt":"2026-01-01T00:00:00Z"} -->' }],
+      86: [],
+      87: [{ id: 2, body: '<!-- factory:lease {"unit":"Worker-A","slot":"default","status":"active","nonce":"n87"} -->' }],
+      88: [{ id: 3, body: '<!-- factory:lease {"unit":"Worker-A","slot":"default","status":"active","nonce":"n88","expiresAt":"not-a-date"} -->' }],
+      89: [
+        { id: 4, body: '<!-- factory:lease {"unit":"Worker-A","slot":"default","status":"active","nonce":"n89"} -->' },
+        { id: 5, body: '<!-- factory:lease {"unit":"Worker-A","slot":"default","status":"released","nonce":"n89"} -->' },
+      ],
+    },
+  };
+
+  const { execFn } = sb.createFakeExec(ghState, {
+    onBeforeGit: async (args) => {
+      if (args[0] === 'worktree' && args[1] === 'remove' && args.some((a) => realIfExists(a) === wtFirst.path)) {
+        ghState.commentsByNumber[86] = [
+          { id: 6, body: '<!-- factory:lease {"unit":"Worker-B","slot":"default","status":"active","expiresAt":"2099-01-01T00:00:00Z"} -->' },
+        ];
+      }
+    },
+  });
+
+  const res = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply'], {
+    env: sb.makeEnv(), cwd: sb.baseDir, execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+  });
+  assert.equal(res.exitCode, 0);
+  assert.equal(fs.existsSync(wtFirst.path), false, 'expired lease control #85 should be removed');
+  assert.equal(fs.existsSync(wtReleasedMissingExp.path), false, 'released missing-expiry lease #89 should be removed');
+  assert.equal(fs.existsSync(wtSecond.path), true, 'late 2099 lease injected during first remove must block #86');
+  assert.equal(findItemByBranch(res.data.items, 'work/issue-86')?.reason, 'skip-active-lease');
+  assert.equal(fs.existsSync(wtMissingExp.path), true, 'active comment missing expiresAt must block #87');
+  assert.equal(findItemByBranch(res.data.items, 'work/issue-87')?.reason, 'skip-active-lease');
+  assert.equal(fs.existsSync(wtInvalidExp.path), true, 'active comment with invalid expiresAt must block #88');
+  assert.equal(findItemByBranch(res.data.items, 'work/issue-88')?.reason, 'skip-active-lease');
+});
+
+test('regression (Judge-4): same-repo owner/repo#N refs block open PRs and prove Tier 3 while rejecting foreign/multi/markdown/boundary', async (t) => {
+  const sb = makeSandbox(t);
+  const wtSameRepoOpen = sb.addWorktree({ dir: 'work-issue-90/sample-repo', branch: 'work/issue-90', commitFile: 'f90.txt' });
+  sb.mergeIntoOriginMain('work/issue-90');
+  const wtForeignOpen = sb.addWorktree({ dir: 'work-issue-91/sample-repo', branch: 'work/issue-91', commitFile: 'f91.txt' });
+  sb.mergeIntoOriginMain('work/issue-91');
+  const wtPrefixOpen = sb.addWorktree({ dir: 'work-issue-92/sample-repo', branch: 'work/issue-92', commitFile: 'f92.txt' });
+  sb.mergeIntoOriginMain('work/issue-92');
+
+  const wtSensorSameRepo = sb.addWorktree({ dir: 'sensor-issue-93/sample-repo', branch: 'sensor/issue-93', commitFile: 's93.txt' });
+  const w93Head = gitSync(sb.primaryDir, ['commit-tree', `${wtSensorSameRepo.headOid}^{tree}`, '-p', wtSensorSameRepo.headOid, '-m', 'work 93']);
+  const squash93 = sb.createSquashCommitOnOriginMain('w93.txt', 'ok\n', 'squash 93');
+
+  const wtSensorMultiSame = sb.addWorktree({ dir: 'sensor-issue-94/sample-repo', branch: 'sensor/issue-94', commitFile: 's94.txt' });
+  const w94Head = gitSync(sb.primaryDir, ['commit-tree', `${wtSensorMultiSame.headOid}^{tree}`, '-p', wtSensorMultiSame.headOid, '-m', 'work 94']);
+  const squash94 = sb.createSquashCommitOnOriginMain('w94.txt', 'ok\n', 'squash 94');
+
+  const wtSensorForeign = sb.addWorktree({ dir: 'sensor-issue-95/sample-repo', branch: 'sensor/issue-95', commitFile: 's95.txt' });
+  const w95Head = gitSync(sb.primaryDir, ['commit-tree', `${wtSensorForeign.headOid}^{tree}`, '-p', wtSensorForeign.headOid, '-m', 'work 95']);
+  const squash95 = sb.createSquashCommitOnOriginMain('w95.txt', 'ok\n', 'squash 95');
+
+  seedV8Db(sb.dbPath, { items: [90, 91, 92, 93, 94, 95].map((n) => ({ number: n, state: 'closed' })) });
+  const { execFn } = sb.createFakeExec({
+    openPrs: [
+      { number: 601, state: 'open', head: { ref: 'other/pr-a' }, body: 'Closes ACME/Sample-Repo#90' },
+      {
+        number: 602,
+        state: 'open',
+        head: { ref: 'other/pr-b' },
+        body: 'Closes other/repo#91, other-acme/sample-repo#91, acme/sample-repo-2#91, acme/sample-repo#920\n> acme/sample-repo#92\n`acme/sample-repo#92`',
+      },
+    ],
+    closedIssues: [90, 91, 92, 93, 94, 95].map((n) => ({ number: n, state: 'closed' })),
+    issueByNumber: Object.fromEntries([90, 91, 92, 93, 94, 95].map((n) => [n, { number: n, state: 'closed' }])),
+    closedPrs: [
+      { number: 610, state: 'closed', merged_at: '2026-12-20T00:00:00Z', merge_commit_sha: squash93, base: { ref: 'main' }, head: { ref: 'work/issue-93', sha: w93Head }, body: 'Closes acme/sample-repo#93' },
+      { number: 611, state: 'closed', merged_at: '2026-12-20T00:00:00Z', merge_commit_sha: squash94, base: { ref: 'main' }, head: { ref: 'work/issue-94', sha: w94Head }, body: 'Closes acme/sample-repo#94 and acme/sample-repo#96' },
+      { number: 612, state: 'closed', merged_at: '2026-12-20T00:00:00Z', merge_commit_sha: squash95, base: { ref: 'main' }, head: { ref: 'work/issue-95', sha: w95Head }, body: 'Closes other/repo#95' },
+    ],
+  });
+
+  const res = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply'], {
+    env: sb.makeEnv(), cwd: sb.baseDir, execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+  });
+  assert.equal(res.exitCode, 0);
+  assert.equal(findItemByPath(res.data.items, wtSameRepoOpen.path)?.reason, 'skip-open-pr');
+  assert.equal(fs.existsSync(wtSameRepoOpen.path), true);
+  assert.equal(fs.existsSync(wtForeignOpen.path), false, 'foreign repo ref must not block #91');
+  assert.equal(fs.existsSync(wtPrefixOpen.path), false, 'boundary/markdown ref must not block #92');
+  assert.equal(fs.existsSync(wtSensorSameRepo.path), false, 'same-repo single-issue PR must prove Tier 3 #93');
+  assert.equal(findItemByPath(res.data.items, wtSensorMultiSame.path)?.reason, 'skip-unmerged');
+  assert.equal(findItemByPath(res.data.items, wtSensorForeign.path)?.reason, 'skip-unmerged');
+});
+
+test('regression (Judge-5): --dry-run creates zero -wal/-shm on WAL DB, reads live WAL frames, and preserves git index bytes', async (t) => {
+  const sb = makeSandbox(t, { journalMode: 'WAL' });
+  const wt = sb.addWorktree({ dir: 'work-issue-97/sample-repo', branch: 'work/issue-97', commitFile: 'f97.txt' });
+  sb.mergeIntoOriginMain('work/issue-97');
+  seedV8Db(sb.dbPath, { items: [{ number: 97, state: 'closed' }], journalMode: 'WAL' });
+
+  // Cleanly closed WAL DB: only dispatch.db exists in writable dataDir.
+  assert.equal(fs.existsSync(`${sb.dbPath}-wal`), false);
+  assert.equal(fs.existsSync(`${sb.dbPath}-shm`), false);
+
+  // Touch mtime on tracked.txt without changing content, and snapshot index bytes.
+  const indexPath = path.join(wt.gitDir, 'index');
+  const indexBefore = fs.readFileSync(indexPath);
+  const future = new Date(Date.now() + 120_000);
+  fs.utimesSync(path.join(wt.path, 'tracked.txt'), future, future);
+
+  const { execFn } = sb.createFakeExec({
+    closedIssues: [{ number: 97, state: 'closed' }],
+    issueByNumber: { 97: { number: 97, state: 'closed' } },
+  });
+  const dryCleanWal = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--dry-run'], {
+    env: sb.makeEnv(), cwd: sb.baseDir, execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+  });
+  assert.equal(dryCleanWal.exitCode, 0);
+  assert.equal(fs.existsSync(`${sb.dbPath}-wal`), false, 'dry-run must not create -wal');
+  assert.equal(fs.existsSync(`${sb.dbPath}-shm`), false, 'dry-run must not create -shm');
+  assert.equal(Buffer.compare(fs.readFileSync(indexPath), indexBefore), 0, 'dry-run must not rewrite worktree index');
+  assert.equal(findItemByBranch(dryCleanWal.data.items, 'work/issue-97')?.reason, 'prune-ready');
+
+  // Open WAL writer with uncheckpointed occupancy in -wal (without closing) -> must read active occupancy from WAL!
+  const walWriter = new DatabaseSync(sb.dbPath);
+  let walClosed = false;
+  t.after(() => {
+    if (!walClosed) walWriter.close();
+  });
+  walWriter.prepare(`
+    INSERT INTO worker_occupancy (
+      member_id, subscription_id, scope_key, git_host, account_id, repo, number,
+      slot, unit, acquired_at, expires_at, status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run('Worker-A', 'sub:acme__sample-repo:worker', SCOPE_KEY, 'github.com', 'default', REPO_SLUG, 97, 'default', 'Worker-A', FIXED_NOW, FIXED_NOW + 600_000, 'busy');
+
+  const dryLiveWal = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--dry-run'], {
+    env: sb.makeEnv(), cwd: sb.baseDir, execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+  });
+  assert.equal(findItemByBranch(dryLiveWal.data.items, 'work/issue-97')?.reason, 'skip-occupancy-active');
+
+  // Orphan -wal without -shm: snapshot into temp dir reads -wal without creating -shm in dataDir.
+  const walBytes = fs.readFileSync(`${sb.dbPath}-wal`);
+  const dbBytes = fs.readFileSync(sb.dbPath);
+  walWriter.close();
+  walClosed = true;
+  fs.writeFileSync(sb.dbPath, dbBytes);
+  fs.writeFileSync(`${sb.dbPath}-wal`, walBytes);
+  try { fs.rmSync(`${sb.dbPath}-shm`); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+  const dryWalNoShm = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--dry-run'], {
+    env: sb.makeEnv(), cwd: sb.baseDir, execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+  });
+  assert.equal(fs.existsSync(`${sb.dbPath}-shm`), false, 'must not create -shm when reading orphan -wal');
+  assert.equal(findItemByBranch(dryWalNoShm.data.items, 'work/issue-97')?.reason, 'skip-occupancy-active');
+});
+
+test('regression (Judge-6): missing local merge_commit_sha returns skip-verify-failed instead of skip-unmerged', async (t) => {
+  const sb = makeSandbox(t);
+  const wtWorkMissing = sb.addWorktree({ dir: 'work-issue-98/sample-repo', branch: 'work/issue-98', commitFile: 'f98.txt' });
+  const wtSensorMissing = sb.addWorktree({ dir: 'sensor-issue-99/sample-repo', branch: 'sensor/issue-99', commitFile: 's99.txt' });
+  const w99Head = gitSync(sb.primaryDir, ['commit-tree', `${wtSensorMissing.headOid}^{tree}`, '-p', wtSensorMissing.headOid, '-m', 'work 99']);
+  const missingSha = 'a'.repeat(40);
+
+  seedV8Db(sb.dbPath, { items: [{ number: 98, state: 'closed' }, { number: 99, state: 'closed' }] });
+  const { execFn } = sb.createFakeExec({
+    closedIssues: [{ number: 98, state: 'closed' }, { number: 99, state: 'closed' }],
+    issueByNumber: { 98: { number: 98, state: 'closed' }, 99: { number: 99, state: 'closed' } },
+    closedPrs: [
+      { number: 701, state: 'closed', merged_at: '2026-12-20T00:00:00Z', merge_commit_sha: missingSha, base: { ref: 'main' }, head: { ref: 'work/issue-98', sha: wtWorkMissing.headOid }, body: 'Closes #98' },
+      { number: 702, state: 'closed', merged_at: '2026-12-20T00:00:00Z', merge_commit_sha: missingSha, base: { ref: 'main' }, head: { ref: 'work/issue-99', sha: w99Head }, body: 'Closes #99' },
+    ],
+  });
+
+  const res = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--dry-run'], {
+    env: sb.makeEnv(), cwd: sb.baseDir, execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+  });
+  assert.equal(res.exitCode, 0);
+  assert.equal(findItemByPath(res.data.items, wtWorkMissing.path)?.reason, 'skip-verify-failed');
+  assert.equal(findItemByPath(res.data.items, wtWorkMissing.path)?.reasonDetail, 'missing_merge_commit');
+  assert.equal(findItemByPath(res.data.items, wtSensorMissing.path)?.reason, 'skip-verify-failed');
+  assert.equal(findItemByPath(res.data.items, wtSensorMissing.path)?.reasonDetail, 'missing_merge_commit');
+});
