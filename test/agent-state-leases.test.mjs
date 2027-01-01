@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { buildSanitizedScopeProjection } from '../src/control/state-projection.mjs';
+import { normalizeConfig, saveConfig } from '../src/shared/config.mjs';
+import { DispatchDb } from '../src/shared/db.mjs';
 import { buildPresetSubscriptions } from '../src/shared/factory-init.mjs';
+import { getActiveLeasesBySlot } from '../src/shared/factory-protocol.mjs';
 import { createUiTestHarness } from './helpers/ui-harness.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -880,4 +885,1096 @@ test('shared lease helpers and resolveRepoAgentStates tolerate non-string JSON o
   assert.equal(workerState.activeTasks.some((at) => at.number === 501), false);
   assert.equal(workerState.activeTasks.find((at) => at.number === 502)?.slot, 'candidate-b');
   assert.equal(workerState.activeTasks.find((at) => at.number === 503)?.acquiredAt, 0);
+});
+
+test('agent-state-leases.mjs stays independent of agent-state.mjs and respects line budgets (#455)', () => {
+  const leaseSrc = fs.readFileSync(LEASE_MODULE_PATH, 'utf8');
+  assert.equal(/agent-state\.mjs/.test(leaseSrc), false, 'agent-state-leases.mjs must not reverse-import agent-state.mjs');
+  for (const [rel, maxLines] of [
+    ['src/shared/agent-state-leases.mjs', 800],
+    ['src/shared/agent-state.mjs', 1000],
+    ['src/ui/lib/status.ts', 1518],
+  ]) {
+    const src = fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf8');
+    const lines = src.replace(/\r?\n$/, '').split(/\r?\n/).length;
+    assert.ok(lines <= maxLines, `${rel} must be <= ${maxLines} lines, got ${lines}`);
+    assert.equal(src.includes('\u00b7'), false, `${rel} must not contain U+00B7`);
+  }
+});
+
+test('resolveLeaseTarget never short-circuits single candidate and reports stageMatched accurately (#455)', async () => {
+  const { resolveLeaseTarget } = await loadLeaseModule();
+  const repo = 'acme/stale-target-repo';
+  const subs = buildPresetSubscriptions(repo, 'factory-v3');
+  const workerSub = subs.find((s) => s.role === 'worker');
+  const matchByAllLabels = (it, sub) =>
+    (sub.rules?.allLabels || []).every((lbl) => (it.labels || []).includes(lbl));
+
+  // Omitted matchItemFn preserves compatibility with stageMatched: true
+  const omitted = resolveLeaseTarget({ unit: 'Worker-A' }, subs);
+  assert.ok(omitted);
+  assert.equal(omitted.subscription.id, workerSub.id);
+  assert.equal(omitted.memberId, 'worker-a');
+  assert.equal(omitted.stageMatched, true);
+
+  // Single candidate matching item stage -> stageMatched: true
+  const matched = resolveLeaseTarget(
+    { unit: 'Worker-A' },
+    subs,
+    { stage: 'stage:work', labels: ['stage:work'] },
+    matchByAllLabels
+  );
+  assert.ok(matched);
+  assert.equal(matched.subscription.id, workerSub.id);
+  assert.equal(matched.memberId, 'worker-a');
+  assert.equal(matched.stageMatched, true);
+
+  // Single candidate NOT matching item stage -> still returns candidates[0] with stageMatched: false
+  const staleSingle = resolveLeaseTarget(
+    { unit: 'Worker-A' },
+    subs,
+    { stage: 'stage:judge', labels: ['stage:judge'] },
+    matchByAllLabels
+  );
+  assert.ok(staleSingle, 'Single stale cross-stage candidate must still resolve to original holder');
+  assert.equal(staleSingle.subscription.id, workerSub.id);
+  assert.equal(staleSingle.memberId, 'worker-a');
+  assert.equal(staleSingle.unit, 'Worker-A');
+  assert.equal(staleSingle.stageMatched, false);
+
+  // Multiple candidates all failing matchItemFn -> returns candidates[0] with stageMatched: false
+  const dupSubs = [
+    { id: 'sub:acme:r1', repo, unit: 'Reviewer', role: 'judge', enabled: true, routeMode: 'ephemeral', rules: { allLabels: ['stage:plan'] }, poolMembers: [] },
+    { id: 'sub:acme:r2', repo, unit: 'Reviewer', role: 'judge', enabled: true, routeMode: 'ephemeral', rules: { allLabels: ['stage:judge'] }, poolMembers: [] },
+  ];
+  const staleMulti = resolveLeaseTarget(
+    { unit: 'Reviewer' },
+    dupSubs,
+    { stage: 'stage:work', labels: ['stage:work'] },
+    matchByAllLabels
+  );
+  assert.equal(staleMulti.subscription.id, 'sub:acme:r1');
+  assert.equal(staleMulti.stageMatched, false);
+});
+
+test('projectActiveLeasesForSubscriptions marks isStaleCrossStageLease only when stageMatched is false (#455)', async () => {
+  const { projectActiveLeasesForSubscriptions } = await loadLeaseModule();
+  const repo = 'acme/stale-proj-repo';
+  const scopeKey = `github.com|default|${repo}`;
+  const nowMs = Date.parse('2027-01-01T08:00:00.000Z');
+  const subs = buildPresetSubscriptions(repo, 'factory-v3', { scopeKey });
+  const workerSub = subs.find((s) => s.role === 'worker');
+  const matchByAllLabels = (it, sub) =>
+    (sub.rules?.allLabels || []).every((lbl) => (it.labels || []).includes(lbl));
+
+  const openTasks = [
+    makeTask(repo, scopeKey, 449, {
+      stage: 'stage:judge',
+      labels: ['stage:judge', 'P1', 'track:full'],
+      active_leases: {
+        default: makeActiveLease(nowMs, { issue: 449, unit: 'Worker-A' }),
+      },
+    }),
+    makeTask(repo, scopeKey, 380, {
+      stage: 'stage:work',
+      labels: ['stage:work', 'P1', 'track:full'],
+      active_leases: {
+        default: makeActiveLease(nowMs, { issue: 380, unit: 'Worker-B' }),
+      },
+    }),
+  ];
+
+  const projected = projectActiveLeasesForSubscriptions({
+    openTasks,
+    allRepoSubs: subs,
+    taskByNumber: new Map(openTasks.map((t) => [t.number, t])),
+    matchItemFn: matchByAllLabels,
+    nowMs,
+  });
+
+  const workerEntries = projected.get(workerSub.id) || [];
+  const stale449 = workerEntries.find((e) => e.number === 449);
+  const normal380 = workerEntries.find((e) => e.number === 380);
+  assert.ok(stale449, 'Cross-stage unreleased lease #449 must remain visible on Worker-A');
+  assert.equal(stale449.source, 'github_lease');
+  assert.equal(stale449.isStaleCrossStageLease, true);
+  assert.ok(normal380, 'Same-stage lease #380 must project onto Worker-B');
+  assert.equal(normal380.source, 'github_lease');
+  assert.equal(Boolean(normal380.isStaleCrossStageLease), false, 'Same-stage lease must not set isStaleCrossStageLease');
+  for (const forbidden of ['machine', 'nonce', 'commentId', 'githubUser']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(stale449, forbidden), false, `must not leak ${forbidden}`);
+  }
+});
+
+test('shouldSkipPendingDueToActiveLease filters only strict earlier stage with positive sync lag (#455)', async () => {
+  const { shouldSkipPendingDueToActiveLease } = await loadLeaseModule();
+  assert.equal(typeof shouldSkipPendingDueToActiveLease, 'function', 'must export shouldSkipPendingDueToActiveLease');
+
+  const repo = 'acme/sync-lag-repo';
+  const scopeKey = `github.com|default|${repo}`;
+  const nowMs = Date.parse('2027-01-01T08:00:00.000Z');
+  const subs = buildPresetSubscriptions(repo, 'factory-v3', { scopeKey });
+  const sensorSub = subs.find((s) => s.role === 'sensor');
+  const workerSub = subs.find((s) => s.role === 'worker');
+  const judgeSub = subs.find((s) => s.role === 'judge');
+  const challengerSub = {
+    id: 'sub:acme__sync-lag-repo:challenger',
+    scopeKey,
+    repo,
+    name: 'Challenger',
+    unit: 'Challenger',
+    role: 'judge',
+    enabled: true,
+    routeMode: 'ephemeral',
+    rules: { itemKinds: ['issue'], allLabels: ['stage:judge'] },
+    poolMembers: [],
+  };
+  const allSubs = [...subs, challengerSub];
+  const matchByAllLabels = (it, sub) =>
+    (sub.rules?.allLabels || []).every((lbl) => (it.labels || []).includes(lbl));
+
+  // Positive sync lag: item still stage:sensor, Worker-A acquiredAt > item.updated_at_ms
+  const laggedSensorItem = makeTask(repo, scopeKey, 457, {
+    stage: 'stage:sensor',
+    labels: ['stage:sensor', 'P1'],
+    updated_at_ms: nowMs - 120_000,
+    active_leases: {
+      default: makeActiveLease(nowMs, {
+        issue: 457,
+        unit: 'Worker-A',
+        acquiredAt: new Date(nowMs - 60_000).toISOString(),
+      }),
+    },
+  });
+  assert.equal(
+    shouldSkipPendingDueToActiveLease(laggedSensorItem, sensorSub, allSubs, matchByAllLabels, nowMs),
+    true
+  );
+
+  // Boundary equality: acquiredAt === item.updated_at_ms still counts as sync lag
+  const equalTsItem = makeTask(repo, scopeKey, 4570, {
+    stage: 'stage:sensor',
+    labels: ['stage:sensor', 'P1'],
+    updated_at_ms: nowMs - 60_000,
+    active_leases: {
+      default: makeActiveLease(nowMs, {
+        issue: 4570,
+        unit: 'Worker-A',
+        acquiredAt: new Date(nowMs - 60_000).toISOString(),
+      }),
+    },
+  });
+  assert.equal(
+    shouldSkipPendingDueToActiveLease(equalTsItem, sensorSub, allSubs, matchByAllLabels, nowMs),
+    true
+  );
+
+  // Rework bounce-back: updated_at_ms > lease.acquiredAt -> MUST NOT hide rework task
+  const reworkWorkItem = makeTask(repo, scopeKey, 458, {
+    stage: 'stage:work',
+    labels: ['stage:work', 'P1'],
+    updated_at_ms: nowMs - 30_000,
+    active_leases: {
+      default: makeActiveLease(nowMs, {
+        issue: 458,
+        unit: 'Judge',
+        acquiredAt: new Date(nowMs - 120_000).toISOString(),
+      }),
+    },
+  });
+  assert.equal(
+    shouldSkipPendingDueToActiveLease(reworkWorkItem, workerSub, allSubs, matchByAllLabels, nowMs),
+    false,
+    'Judge bounce-back to stage:work (updated_at_ms > acquiredAt) must never be hidden'
+  );
+  const reworkSensorItem = makeTask(repo, scopeKey, 459, {
+    stage: 'stage:sensor',
+    labels: ['stage:sensor', 'P1'],
+    updated_at_ms: nowMs - 30_000,
+    active_leases: {
+      default: makeActiveLease(nowMs, {
+        issue: 459,
+        unit: 'Worker-A',
+        acquiredAt: new Date(nowMs - 120_000).toISOString(),
+      }),
+    },
+  });
+  assert.equal(
+    shouldSkipPendingDueToActiveLease(reworkSensorItem, sensorSub, allSubs, matchByAllLabels, nowMs),
+    false,
+    'Bounce-back to stage:sensor (updated_at_ms > acquiredAt) must never be hidden'
+  );
+
+  // Missing or invalid acquiredAt must NOT fall back to createdAt for sync-lag proof
+  const missingAcquiredItem = makeTask(repo, scopeKey, 4591, {
+    stage: 'stage:sensor',
+    labels: ['stage:sensor', 'P1'],
+    updated_at_ms: nowMs - 120_000,
+    active_leases: {
+      default: makeActiveLease(nowMs, {
+        issue: 4591,
+        unit: 'Worker-A',
+        acquiredAt: '',
+        createdAt: '',
+      }),
+    },
+  });
+  assert.equal(
+    shouldSkipPendingDueToActiveLease(missingAcquiredItem, sensorSub, allSubs, matchByAllLabels, nowMs),
+    false
+  );
+  for (const badAcquired of ['', undefined, null, 'not-a-date', 0]) {
+    const renewalFallbackItem = makeTask(repo, scopeKey, 4592, {
+      stage: 'stage:work',
+      labels: ['stage:work', 'P1'],
+      updated_at_ms: nowMs - 20_000,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 4592,
+          unit: 'Judge',
+          acquiredAt: badAcquired,
+          createdAt: new Date(nowMs - 10_000).toISOString(),
+        }),
+      },
+    });
+    assert.equal(
+      shouldSkipPendingDueToActiveLease(renewalFallbackItem, workerSub, allSubs, matchByAllLabels, nowMs),
+      false,
+      `Missing/invalid acquiredAt (${String(badAcquired)}) must never use newer createdAt as sync-lag evidence`
+    );
+  }
+
+  // Holder without proven strictly-later stage (anyLabels overlap, non-stage anyLabels, or role-only) must NOT skip
+  const judgeAnyWorkOrJudge = {
+    ...judgeSub,
+    rules: { itemKinds: ['issue'], allLabels: [], anyLabels: ['stage:work', 'stage:judge'] },
+  };
+  const judgeAnyJudgeOrP1 = {
+    ...judgeSub,
+    rules: { itemKinds: ['issue'], allLabels: [], anyLabels: ['stage:judge', 'P1'] },
+  };
+  const judgeRoleOnly = {
+    ...judgeSub,
+    rules: { itemKinds: ['issue'], allLabels: [], anyLabels: [], matchAllOpen: true },
+  };
+  const workP1Item = makeTask(repo, scopeKey, 4593, {
+    stage: 'stage:work',
+    labels: ['stage:work', 'P1'],
+    updated_at_ms: nowMs - 20_000,
+    active_leases: {
+      default: makeActiveLease(nowMs, {
+        issue: 4593,
+        unit: 'Judge',
+        acquiredAt: new Date(nowMs - 10_000).toISOString(),
+      }),
+    },
+  });
+  for (const variantSub of [judgeAnyWorkOrJudge, judgeAnyJudgeOrP1, judgeRoleOnly]) {
+    const subsVariant = allSubs.map((s) => (s.id === judgeSub.id ? variantSub : s));
+    assert.equal(
+      shouldSkipPendingDueToActiveLease(workP1Item, workerSub, subsVariant, matchByAllLabels, nowMs),
+      false,
+      `Unproven later-stage rule (${JSON.stringify(variantSub.rules)}) must not hide Worker pending`
+    );
+  }
+  // When all branches of anyLabels are strictly later than Sensor (stage:work | stage:judge > stage:sensor), Sensor IS skipped
+  assert.equal(
+    shouldSkipPendingDueToActiveLease(
+      {
+        ...laggedSensorItem,
+        active_leases: {
+          default: makeActiveLease(nowMs, {
+            issue: 457,
+            unit: 'Judge',
+            acquiredAt: new Date(nowMs - 60_000).toISOString(),
+          }),
+        },
+      },
+      sensorSub,
+      allSubs.map((s) => (s.id === judgeSub.id ? judgeAnyWorkOrJudge : s)),
+      matchByAllLabels,
+      nowMs
+    ),
+    true
+  );
+
+  // Same-stage peers: Judge vs Challenger and mode:best-of-2 Workers must NOT be suppressed
+  const judgePeerItem = makeTask(repo, scopeKey, 460, {
+    stage: 'stage:judge',
+    labels: ['stage:judge', 'P1'],
+    updated_at_ms: nowMs - 120_000,
+    active_leases: {
+      default: makeActiveLease(nowMs, {
+        issue: 460,
+        unit: 'Judge',
+        acquiredAt: new Date(nowMs - 60_000).toISOString(),
+      }),
+    },
+  });
+  assert.equal(
+    shouldSkipPendingDueToActiveLease(judgePeerItem, challengerSub, allSubs, matchByAllLabels, nowMs),
+    false,
+    'Same-stage Judge/Challenger peers must not hide pending tasks'
+  );
+  const bestOf2Item = makeTask(repo, scopeKey, 461, {
+    stage: 'stage:work',
+    labels: ['stage:work', 'mode:best-of-2', 'P1'],
+    updated_at_ms: nowMs - 120_000,
+    active_leases: {
+      'candidate-a': makeActiveLease(nowMs, {
+        issue: 461,
+        slot: 'candidate-a',
+        unit: 'Worker-A',
+        acquiredAt: new Date(nowMs - 60_000).toISOString(),
+      }),
+    },
+  });
+  assert.equal(
+    shouldSkipPendingDueToActiveLease(bestOf2Item, workerSub, allSubs, matchByAllLabels, nowMs),
+    false,
+    'Same-stage best-of-2 worker slot must not suppress peer worker'
+  );
+
+  // Later stage (Judge) must never be skipped by earlier stage's (Worker-A) stale lease
+  const staleWorkerOnJudgeItem = makeTask(repo, scopeKey, 449, {
+    stage: 'stage:judge',
+    labels: ['stage:judge', 'P1'],
+    updated_at_ms: nowMs - 120_000,
+    active_leases: {
+      default: makeActiveLease(nowMs, {
+        issue: 449,
+        unit: 'Worker-A',
+        acquiredAt: new Date(nowMs - 60_000).toISOString(),
+      }),
+    },
+  });
+  assert.equal(
+    shouldSkipPendingDueToActiveLease(staleWorkerOnJudgeItem, judgeSub, allSubs, matchByAllLabels, nowMs),
+    false
+  );
+
+  // Expired, exact-now, released, and malformed active_leases must return false safely
+  const expiredItem = makeTask(repo, scopeKey, 462, {
+    stage: 'stage:sensor',
+    labels: ['stage:sensor', 'P1'],
+    updated_at_ms: nowMs - 120_000,
+    active_leases: {
+      a: makeActiveLease(nowMs, { issue: 462, unit: 'Worker-A', expiresAt: new Date(nowMs).toISOString() }),
+      b: makeActiveLease(nowMs, { issue: 462, unit: 'Worker-A', status: 'released' }),
+    },
+  });
+  assert.equal(
+    shouldSkipPendingDueToActiveLease(expiredItem, sensorSub, allSubs, matchByAllLabels, nowMs),
+    false
+  );
+  assert.equal(
+    shouldSkipPendingDueToActiveLease({ ...laggedSensorItem, active_leases: null }, sensorSub, allSubs, matchByAllLabels, nowMs),
+    false
+  );
+  assert.equal(
+    shouldSkipPendingDueToActiveLease({ ...laggedSensorItem, active_leases: ['bad'] }, sensorSub, allSubs, matchByAllLabels, nowMs),
+    false
+  );
+});
+
+test('resolveLeaseTarget and shouldSkipPendingDueToActiveLease stay order-independent for shared unit names (#455)', async () => {
+  const { resolveLeaseTarget, shouldSkipPendingDueToActiveLease } = await loadLeaseModule();
+  const repo = 'acme/shared-unit-unit';
+  const scopeKey = `github.com|default|${repo}`;
+  const nowMs = Date.parse('2027-01-01T08:00:00.000Z');
+  const updatedIso = '2027-01-01T07:59:40.000Z';
+  const acquiredIso = '2027-01-01T07:59:50.000Z';
+
+  const preset = buildPresetSubscriptions(repo, 'factory-v3', { scopeKey });
+  const workerSub = preset.find((s) => s.role === 'worker');
+  const plannerBase = preset.find((s) => s.role === 'planner');
+  const judgeBase = preset.find((s) => s.role === 'judge');
+  const plannerReviewer = {
+    ...plannerBase,
+    unit: 'Reviewer',
+    name: 'Reviewer',
+    routeMode: 'ephemeral',
+    rules: { itemKinds: ['issue'], allLabels: ['stage:plan'] },
+  };
+  const judgeReviewer = {
+    ...judgeBase,
+    unit: 'Reviewer',
+    name: 'Reviewer',
+    routeMode: 'ephemeral',
+    rules: { itemKinds: ['issue'], allLabels: ['stage:judge'] },
+  };
+  const mergeReviewer = {
+    id: `sub:${repo.replace('/', '__')}:merge-reviewer`,
+    scopeKey,
+    repo,
+    unit: 'Reviewer',
+    name: 'Reviewer',
+    role: 'custom',
+    enabled: true,
+    routeMode: 'ephemeral',
+    rules: { itemKinds: ['issue'], allLabels: ['stage:merge-queue'] },
+    poolMembers: [],
+  };
+  const matchByAllLabels = (it, sub) =>
+    (sub.rules?.allLabels || []).every((lbl) => (it.labels || []).includes(lbl));
+
+  const workItemBase = makeTask(repo, scopeKey, 465, {
+    stage: 'stage:work',
+    labels: ['stage:work', 'P1', 'track:full'],
+    updated_at_ms: Date.parse(updatedIso),
+    updated_at_iso: updatedIso,
+  });
+
+  for (const [orderName, orderedSubs] of [
+    ['Judge-first', [workerSub, judgeReviewer, plannerReviewer]],
+    ['Planner-first', [workerSub, plannerReviewer, judgeReviewer]],
+  ]) {
+    const plannerLeaseItem = {
+      ...workItemBase,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 465,
+          unit: 'Reviewer',
+          subscriptionId: plannerReviewer.id,
+          acquiredAt: acquiredIso,
+        }),
+      },
+    };
+    const judgeLeaseItem = {
+      ...workItemBase,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 465,
+          unit: 'Reviewer',
+          subscriptionId: judgeReviewer.id,
+          acquiredAt: acquiredIso,
+        }),
+      },
+    };
+    const noIdLeaseItem = {
+      ...workItemBase,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 465,
+          unit: 'Reviewer',
+          acquiredAt: acquiredIso,
+        }),
+      },
+    };
+    const missingSubLeaseItem = {
+      ...workItemBase,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 465,
+          unit: 'Reviewer',
+          subscriptionId: 'sub:acme__shared-unit-unit:disabled-or-missing',
+          acquiredAt: acquiredIso,
+        }),
+      },
+    };
+
+    const resolvedPlanner = resolveLeaseTarget(plannerLeaseItem.active_leases.default, orderedSubs, plannerLeaseItem, matchByAllLabels);
+    assert.equal(resolvedPlanner?.subscription?.id, plannerReviewer.id, `${orderName}: explicit Planner ID resolves to Planner`);
+    assert.equal(resolvedPlanner?.stageMatched, false);
+
+    const resolvedJudge = resolveLeaseTarget(judgeLeaseItem.active_leases.default, orderedSubs, judgeLeaseItem, matchByAllLabels);
+    assert.equal(resolvedJudge?.subscription?.id, judgeReviewer.id, `${orderName}: explicit Judge ID resolves to Judge`);
+    assert.equal(resolvedJudge?.stageMatched, false);
+
+    const expectedFallbackId = orderedSubs[1].id;
+    const resolvedNoId = resolveLeaseTarget(noIdLeaseItem.active_leases.default, orderedSubs, noIdLeaseItem, matchByAllLabels);
+    assert.equal(resolvedNoId?.subscription?.id, expectedFallbackId, `${orderName}: no-ID fallback preserves candidates[0]`);
+    assert.equal(resolvedNoId?.stageMatched, false);
+
+    assert.equal(
+      resolveLeaseTarget(missingSubLeaseItem.active_leases.default, orderedSubs, missingSubLeaseItem, matchByAllLabels),
+      null,
+      `${orderName}: explicit unknown/disabled subscriptionId must not fall back to another role`
+    );
+
+    assert.equal(
+      shouldSkipPendingDueToActiveLease(plannerLeaseItem, workerSub, orderedSubs, matchByAllLabels, nowMs),
+      false,
+      `${orderName}: explicit Planner lease must never hide Worker pending`
+    );
+    assert.equal(
+      shouldSkipPendingDueToActiveLease(judgeLeaseItem, workerSub, orderedSubs, matchByAllLabels, nowMs),
+      true,
+      `${orderName}: explicit Judge lease with positive lag hides Worker pending`
+    );
+    assert.equal(
+      shouldSkipPendingDueToActiveLease(noIdLeaseItem, workerSub, orderedSubs, matchByAllLabels, nowMs),
+      false,
+      `${orderName}: ambiguous no-ID Reviewer lease spanning plan/judge must not hide Worker pending`
+    );
+    assert.equal(
+      shouldSkipPendingDueToActiveLease(missingSubLeaseItem, workerSub, orderedSubs, matchByAllLabels, nowMs),
+      false,
+      `${orderName}: unverified subscriptionId must not hide Worker pending`
+    );
+  }
+
+  // Ambiguous no-ID candidates ALL strictly later than Worker (stage:judge & stage:merge-queue) still skip
+  for (const subsAllLater of [
+    [workerSub, judgeReviewer, mergeReviewer],
+    [workerSub, mergeReviewer, judgeReviewer],
+  ]) {
+    assert.equal(
+      shouldSkipPendingDueToActiveLease(
+        {
+          ...workItemBase,
+          active_leases: {
+            default: makeActiveLease(nowMs, {
+              issue: 465,
+              unit: 'Reviewer',
+              acquiredAt: acquiredIso,
+            }),
+          },
+        },
+        workerSub,
+        subsAllLater,
+        matchByAllLabels,
+        nowMs
+      ),
+      true,
+      'No-ID lease may skip only when ALL matching holders prove a strictly later stage'
+    );
+  }
+});
+
+test('agent-state.mjs and status.ts mirror stale cross-stage lease flags, sync lag skip, and rework protection (#455)', async (t) => {
+  const { buildAgentStatesForRepo } = await import('../src/shared/agent-state.mjs');
+  const { ui } = await loadSharedUiBundle(t);
+  const repo = 'acme/mirror-lease-repo';
+  const scopeKey = `github.com|default|${repo}`;
+  const nowMs = Date.parse('2027-01-01T08:00:00.000Z');
+  const baseSubs = buildPresetSubscriptions(repo, 'factory-v3', { scopeKey });
+  const challengerSub = {
+    id: 'sub:acme__mirror-lease-repo:challenger',
+    scopeKey,
+    repo,
+    name: 'Challenger',
+    unit: 'Challenger',
+    role: 'judge',
+    enabled: true,
+    routeMode: 'ephemeral',
+    rules: { itemKinds: ['issue'], allLabels: ['stage:judge'] },
+    poolMembers: [],
+  };
+  const subscriptions = [...baseSubs, challengerSub];
+
+  const tasks = [
+    // #449: stage:judge with stale Worker-A lease -> Worker-A shows isStaleCrossStageLease, Judge keeps pending
+    makeTask(repo, scopeKey, 449, {
+      stage: 'stage:judge',
+      labels: ['stage:judge', 'P1', 'track:full'],
+      updated_at_ms: nowMs - 120_000,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 449,
+          unit: 'Worker-A',
+          acquiredAt: new Date(nowMs - 60_000).toISOString(),
+        }),
+      },
+    }),
+    // #380: normal same-stage Worker-B lease -> no stale flag
+    makeTask(repo, scopeKey, 380, {
+      stage: 'stage:work',
+      labels: ['stage:work', 'P1', 'track:full'],
+      updated_at_ms: nowMs - 120_000,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 380,
+          unit: 'Worker-B',
+          acquiredAt: new Date(nowMs - 60_000).toISOString(),
+        }),
+      },
+    }),
+    // #457: positive sync lag -> excluded from Sensor.pendingTasks on both backends
+    makeTask(repo, scopeKey, 457, {
+      stage: 'stage:sensor',
+      labels: ['stage:sensor', 'P1', 'track:full'],
+      updated_at_ms: nowMs - 120_000,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 457,
+          unit: 'Worker-A',
+          acquiredAt: new Date(nowMs - 60_000).toISOString(),
+        }),
+      },
+    }),
+    // #458: Judge bounced back to stage:work (updated_at_ms > acquiredAt) -> MUST stay in Worker.pendingTasks
+    makeTask(repo, scopeKey, 458, {
+      stage: 'stage:work',
+      labels: ['stage:work', 'P1', 'track:full'],
+      updated_at_ms: nowMs - 30_000,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 458,
+          unit: 'Judge',
+          acquiredAt: new Date(nowMs - 120_000).toISOString(),
+        }),
+      },
+    }),
+    // #459: bounced back to stage:sensor (updated_at_ms > acquiredAt) -> MUST stay in Sensor.pendingTasks
+    makeTask(repo, scopeKey, 459, {
+      stage: 'stage:sensor',
+      labels: ['stage:sensor', 'P1', 'track:full'],
+      updated_at_ms: nowMs - 30_000,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 459,
+          unit: 'Worker-A',
+          acquiredAt: new Date(nowMs - 120_000).toISOString(),
+        }),
+      },
+    }),
+    // #460: Judge holds active lease on stage:judge -> same-stage Challenger MUST keep #460 pending
+    makeTask(repo, scopeKey, 460, {
+      stage: 'stage:judge',
+      labels: ['stage:judge', 'P1', 'track:full'],
+      updated_at_ms: nowMs - 120_000,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 460,
+          unit: 'Judge',
+          acquiredAt: new Date(nowMs - 60_000).toISOString(),
+        }),
+      },
+    }),
+  ];
+
+  const nodeAgents = buildAgentStatesForRepo({
+    repo,
+    scopeKey,
+    subscriptions,
+    tasks,
+    occupancies: [],
+    nowMs,
+  }).agents;
+  const uiAgents = ui.resolveRepoAgentStates({
+    repo,
+    scopeKey,
+    subscriptions,
+    tasks,
+    occupancies: [],
+    nowMs,
+  });
+
+  for (const [label, agents] of [['agent-state.mjs', nodeAgents], ['status.ts', uiAgents]]) {
+    const sensor = agents.find((a) => a.role === 'sensor');
+    const worker = agents.find((a) => a.role === 'worker');
+    const judge = agents.find((a) => a.unit === 'Judge');
+    const challenger = agents.find((a) => a.unit === 'Challenger');
+
+    const workerA = worker.memberStates.find((m) => m.unit === 'Worker-A');
+    const workerB = worker.memberStates.find((m) => m.unit === 'Worker-B');
+    const lease449 = workerA.activeTasks.find((at) => at.number === 449);
+    const lease380 = workerB.activeTasks.find((at) => at.number === 380);
+
+    assert.ok(lease449, `${label}: Worker-A must keep stale lease #449 visible`);
+    assert.equal(lease449.source, 'github_lease', `${label}: #449 must keep github_lease source`);
+    assert.equal(lease449.isStaleCrossStageLease, true, `${label}: #449 must be flagged isStaleCrossStageLease`);
+    assert.ok(lease380, `${label}: Worker-B must show same-stage lease #380`);
+    assert.equal(Boolean(lease380.isStaleCrossStageLease), false, `${label}: #380 must not be flagged stale`);
+
+    assert.equal(judge.pendingTasks.some((pt) => pt.number === 449), true, `${label}: Judge pendingTasks must keep #449`);
+    assert.equal(sensor.pendingTasks.some((pt) => pt.number === 457), false, `${label}: Sensor pendingTasks must skip sync-lagged #457`);
+    assert.equal(sensor.pendingTasks.some((pt) => pt.number === 459), true, `${label}: Sensor pendingTasks must keep rework #459`);
+    assert.equal(worker.pendingTasks.some((pt) => pt.number === 458), true, `${label}: Worker pendingTasks must keep rework #458`);
+    assert.equal(challenger.pendingTasks.some((pt) => pt.number === 460), true, `${label}: Challenger pendingTasks must keep peer #460`);
+  }
+});
+
+test('dual-end regression: renewal missing acquiredAt never suppresses rework and ambiguous holder rules never suppress Worker (#455)', async (t) => {
+  const { buildAgentStatesForRepo } = await import('../src/shared/agent-state.mjs');
+  const { ui } = await loadSharedUiBundle(t);
+  const repo = 'acme/rework-lease-regression';
+  const scopeKey = `github.com|default|${repo}`;
+  const nowMs = Date.parse('2027-01-01T08:00:00.000Z');
+  const claimIso = '2027-01-01T07:59:30.000Z';
+  const reworkIso = '2027-01-01T07:59:40.000Z';
+  const renewIso = '2027-01-01T07:59:50.000Z';
+  const expiresIso = '2027-01-01T08:45:00.000Z';
+
+  // Case 1: Replay getActiveLeasesBySlot with initial claim (07:59:30), rework bounce-back (07:59:40),
+  // and same-nonce renewal missing acquiredAt (07:59:50) -> createdAt must NOT hide Worker rework task
+  const replayMissingAcquired = getActiveLeasesBySlot(
+    [
+      {
+        id: 1,
+        created_at_iso: claimIso,
+        author_login: 'octocat',
+        body: `<!-- factory:lease ${JSON.stringify({
+          issue: 461,
+          slot: 'default',
+          unit: 'Judge',
+          nonce: 'nonce-renew-461',
+          acquiredAt: claimIso,
+          expiresAt: expiresIso,
+          status: 'active',
+        })} -->`,
+      },
+      {
+        id: 2,
+        created_at_iso: renewIso,
+        author_login: 'octocat',
+        body: `<!-- factory:lease ${JSON.stringify({
+          issue: 461,
+          slot: 'default',
+          unit: 'Judge',
+          nonce: 'nonce-renew-461',
+          expiresAt: '2027-01-01T08:50:00.000Z',
+          status: 'active',
+        })} -->`,
+      },
+    ],
+    nowMs
+  );
+  assert.equal(replayMissingAcquired.default.acquiredAt, undefined);
+  assert.equal(replayMissingAcquired.default.createdAt, renewIso);
+
+  const replayPreservedAcquired = getActiveLeasesBySlot(
+    [
+      {
+        id: 1,
+        created_at_iso: claimIso,
+        author_login: 'octocat',
+        body: `<!-- factory:lease ${JSON.stringify({
+          issue: 462,
+          slot: 'default',
+          unit: 'Judge',
+          nonce: 'nonce-renew-462',
+          acquiredAt: claimIso,
+          expiresAt: expiresIso,
+          status: 'active',
+        })} -->`,
+      },
+      {
+        id: 2,
+        created_at_iso: renewIso,
+        author_login: 'octocat',
+        body: `<!-- factory:lease ${JSON.stringify({
+          issue: 462,
+          slot: 'default',
+          unit: 'Judge',
+          nonce: 'nonce-renew-462',
+          acquiredAt: claimIso,
+          expiresAt: '2027-01-01T08:50:00.000Z',
+          status: 'active',
+        })} -->`,
+      },
+    ],
+    nowMs
+  );
+
+  const baseSubs = buildPresetSubscriptions(repo, 'factory-v3', { scopeKey });
+  const reworkTasks = [
+    makeTask(repo, scopeKey, 461, {
+      stage: 'stage:work',
+      labels: ['stage:work', 'P1', 'track:full'],
+      updated_at_ms: Date.parse(reworkIso),
+      updated_at_iso: reworkIso,
+      active_leases: replayMissingAcquired,
+    }),
+    makeTask(repo, scopeKey, 462, {
+      stage: 'stage:work',
+      labels: ['stage:work', 'P1', 'track:full'],
+      updated_at_ms: Date.parse(reworkIso),
+      updated_at_iso: reworkIso,
+      active_leases: replayPreservedAcquired,
+    }),
+  ];
+
+  for (const [label, agents] of [
+    [
+      'agent-state.mjs',
+      buildAgentStatesForRepo({
+        repo,
+        scopeKey,
+        subscriptions: baseSubs,
+        tasks: reworkTasks,
+        occupancies: [],
+        nowMs,
+      }).agents,
+    ],
+    [
+      'status.ts',
+      ui.resolveRepoAgentStates({
+        repo,
+        scopeKey,
+        subscriptions: baseSubs,
+        tasks: reworkTasks,
+        occupancies: [],
+        nowMs,
+      }),
+    ],
+  ]) {
+    const worker = agents.find((a) => a.role === 'worker');
+    const judge = agents.find((a) => a.unit === 'Judge');
+    assert.equal(worker.pendingTasks.some((pt) => pt.number === 461), true, `${label}: renewal missing acquiredAt must keep #461`);
+    assert.equal(worker.pendingTasks.some((pt) => pt.number === 462), true, `${label}: renewal preserving initial acquiredAt must keep #462`);
+    const display461 = judge.activeTasks.find((at) => at.number === 461);
+    assert.ok(display461, `${label}: display lease #461 remains projected`);
+    assert.equal(display461.acquiredAt, Date.parse(renewIso), `${label}: display field retains createdAt compatibility`);
+  }
+
+  // Cases 2 & 3: Judge rules with anyLabels ['stage:work','stage:judge'] or ['stage:judge','P1'] vs contrast allLabels ['stage:work']
+  for (const [ruleName, judgeRules, expectStaleFlag] of [
+    ['anyLabels work|judge', { itemKinds: ['issue'], allLabels: [], anyLabels: ['stage:work', 'stage:judge'] }, false],
+    ['anyLabels judge|P1', { itemKinds: ['issue'], allLabels: [], anyLabels: ['stage:judge', 'P1'] }, false],
+    ['allLabels work contrast', { itemKinds: ['issue'], allLabels: ['stage:work'], anyLabels: [] }, false],
+  ]) {
+    const customSubs = baseSubs.map((s) =>
+      s.role === 'judge' ? { ...s, rules: judgeRules } : s
+    );
+    const workItem = makeTask(repo, scopeKey, 463, {
+      stage: 'stage:work',
+      labels: ['stage:work', 'P1', 'track:full'],
+      updated_at_ms: Date.parse(reworkIso),
+      updated_at_iso: reworkIso,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 463,
+          unit: 'Judge',
+          acquiredAt: renewIso,
+          createdAt: renewIso,
+          expiresAt: expiresIso,
+        }),
+      },
+    });
+    const sensorLagItem = makeTask(repo, scopeKey, 464, {
+      stage: 'stage:sensor',
+      labels: ['stage:sensor', 'P1', 'track:full'],
+      updated_at_ms: Date.parse(reworkIso),
+      updated_at_iso: reworkIso,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 464,
+          unit: 'Worker-A',
+          acquiredAt: renewIso,
+          createdAt: renewIso,
+          expiresAt: expiresIso,
+        }),
+      },
+    });
+
+    for (const [label, agents] of [
+      [
+        'agent-state.mjs',
+        buildAgentStatesForRepo({
+          repo,
+          scopeKey,
+          subscriptions: customSubs,
+          tasks: [workItem, sensorLagItem],
+          occupancies: [],
+          nowMs,
+        }).agents,
+      ],
+      [
+        'status.ts',
+        ui.resolveRepoAgentStates({
+          repo,
+          scopeKey,
+          subscriptions: customSubs,
+          tasks: [workItem, sensorLagItem],
+          occupancies: [],
+          nowMs,
+        }),
+      ],
+    ]) {
+      const worker = agents.find((a) => a.role === 'worker');
+      const sensor = agents.find((a) => a.role === 'sensor');
+      const judge = agents.find((a) => a.unit === 'Judge');
+      assert.equal(
+        worker.pendingTasks.some((pt) => pt.number === 463),
+        true,
+        `${label} (${ruleName}): Worker pendingTasks must keep #463`
+      );
+      assert.equal(
+        Boolean(judge.activeTasks.find((at) => at.number === 463)?.isStaleCrossStageLease),
+        expectStaleFlag,
+        `${label} (${ruleName}): Judge #463 stale flag mismatch`
+      );
+      assert.equal(
+        sensor.pendingTasks.some((pt) => pt.number === 464),
+        false,
+        `${label} (${ruleName}): positive Sensor sync lag #464 must still be skipped`
+      );
+    }
+  }
+});
+
+test('three-path regression: subscription order never alters Worker pending count for shared Reviewer unit across Planner, Judge, and no-ID leases (#455)', async (t) => {
+  const { buildAgentStatesForRepo } = await import('../src/shared/agent-state.mjs');
+  const { ui } = await loadSharedUiBundle(t);
+  const repo = 'acme/reviewer-order-regression';
+  const scopeKey = `github.com|default|${repo}`;
+  const nowMs = Date.parse('2027-01-01T08:00:00.000Z');
+  const updatedIso = '2027-01-01T07:59:40.000Z';
+  const acquiredIso = '2027-01-01T07:59:50.000Z';
+  const expiresIso = '2027-01-01T08:45:00.000Z';
+
+  const preset = buildPresetSubscriptions(repo, 'factory-v3', { scopeKey });
+  const workerSub = preset.find((s) => s.role === 'worker');
+  const plannerBase = preset.find((s) => s.role === 'planner');
+  const judgeBase = preset.find((s) => s.role === 'judge');
+  const restSubs = preset.filter((s) => s.role !== 'planner' && s.role !== 'judge');
+
+  const plannerReviewer = {
+    ...plannerBase,
+    unit: 'Reviewer',
+    name: 'Reviewer',
+    routeMode: 'ephemeral',
+    rules: { itemKinds: ['issue'], allLabels: ['stage:plan'], anyLabels: [], excludeLabels: [] },
+  };
+  const judgeReviewer = {
+    ...judgeBase,
+    unit: 'Reviewer',
+    name: 'Reviewer',
+    routeMode: 'ephemeral',
+    rules: { itemKinds: ['issue'], allLabels: ['stage:judge'], anyLabels: [], excludeLabels: [] },
+  };
+
+  const permutations = [
+    ['Judge-first', [judgeReviewer, plannerReviewer, ...restSubs]],
+    ['Planner-first', [plannerReviewer, judgeReviewer, ...restSubs]],
+  ];
+  const scenarios = [
+    { name: 'Planner-held', leaseSubId: plannerReviewer.id, expectedPending: 1, expectedHolderId: plannerReviewer.id },
+    { name: 'Judge-held', leaseSubId: judgeReviewer.id, expectedPending: 0, expectedHolderId: judgeReviewer.id },
+    { name: 'No-subscriptionId', leaseSubId: '', expectedPending: 1, expectedHolderId: '' },
+  ];
+
+  for (const [orderLabel, rawSubs] of permutations) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-reviewer-order-'));
+    try {
+      const cfgPath = path.join(tmpDir, 'config.json');
+      const dbPath = path.join(tmpDir, 'dispatch.db');
+      const cfg = normalizeConfig({
+        repos: [{ repo, alias: 'reviewer-order', enabled: true }],
+        subscriptions: rawSubs,
+      });
+      saveConfig(cfg, cfgPath);
+
+      const subs = cfg.subscriptions;
+      for (const scenario of scenarios) {
+        const leasePayload = {
+          issue: 465,
+          slot: 'default',
+          unit: 'Reviewer',
+          nonce: `nonce-${scenario.name}`,
+          acquiredAt: acquiredIso,
+          expiresAt: expiresIso,
+          status: 'active',
+          ...(scenario.leaseSubId ? { subscriptionId: scenario.leaseSubId } : {}),
+        };
+        const activeLeases = getActiveLeasesBySlot(
+          [
+            {
+              id: 1,
+              created_at_iso: acquiredIso,
+              author_login: 'octocat',
+              body: `<!-- factory:lease ${JSON.stringify(leasePayload)} -->`,
+            },
+          ],
+          nowMs
+        );
+        assert.equal(
+          activeLeases.default?.subscriptionId || '',
+          scenario.leaseSubId,
+          `${orderLabel}/${scenario.name}: getActiveLeasesBySlot must preserve subscriptionId`
+        );
+
+        const db = new DispatchDb(dbPath);
+        try {
+          db.upsertRepoItem(
+            {
+              scopeKey,
+              repo,
+              number: 465,
+              kind: 'issue',
+              title: 'Shared Reviewer ordering regression',
+              state: 'open',
+              html_url: `https://github.com/${repo}/issues/465`,
+              labels: ['stage:work', 'P1', 'track:full'],
+              stage: 'stage:work',
+              priority: 'P1',
+              priority_rank: 1,
+              track: 'track:full',
+              active_leases: activeLeases,
+              updated_at_iso: updatedIso,
+              updated_at_ms: Date.parse(updatedIso),
+            },
+            nowMs
+          );
+
+          const storedItem = db.getRepoItem(scopeKey, 465);
+          assert.equal(
+            storedItem.active_leases?.default?.subscriptionId || '',
+            scenario.leaseSubId,
+            `${orderLabel}/${scenario.name}: DispatchDb readback must preserve subscriptionId`
+          );
+
+          const nodeAgents = buildAgentStatesForRepo({
+            repo,
+            scopeKey,
+            subscriptions: subs,
+            tasks: [storedItem],
+            occupancies: [],
+            nowMs,
+          }).agents;
+          const uiAgents = ui.resolveRepoAgentStates({
+            repo,
+            scopeKey,
+            subscriptions: subs,
+            tasks: [storedItem],
+            occupancies: [],
+            nowMs,
+          });
+          const proj = buildSanitizedScopeProjection(db, cfgPath, scopeKey, nowMs, {
+            rawCfg: cfg,
+            livenessProbe: 'none',
+          });
+          const projAgents = proj.agentStates[scopeKey] || [];
+
+          const expectedDisplaySubId =
+            scenario.expectedHolderId || subs.find((s) => s.unit === 'Reviewer').id;
+
+          for (const [pathLabel, agents] of [
+            ['buildAgentStatesForRepo', nodeAgents],
+            ['resolveRepoAgentStates', uiAgents],
+            ['buildSanitizedScopeProjection', projAgents],
+          ]) {
+            const worker = agents.find((a) => a.role === 'worker');
+            assert.equal(
+              worker.pendingTasks.length,
+              scenario.expectedPending,
+              `${orderLabel}/${scenario.name}/${pathLabel}: Worker pendingTasks count mismatch`
+            );
+            assert.equal(
+              worker.pendingTasks.some((pt) => pt.number === 465),
+              scenario.expectedPending === 1,
+              `${orderLabel}/${scenario.name}/${pathLabel}: Worker #465 presence mismatch`
+            );
+            const displaySub = agents.find((a) => a.subscriptionId === expectedDisplaySubId);
+            const leaseEntry = displaySub?.activeTasks?.find((at) => at.number === 465);
+            assert.ok(
+              leaseEntry,
+              `${orderLabel}/${scenario.name}/${pathLabel}: expected stale cross-stage lease visible on ${expectedDisplaySubId}`
+            );
+            assert.equal(
+              leaseEntry.isStaleCrossStageLease,
+              true,
+              `${orderLabel}/${scenario.name}/${pathLabel}: expected isStaleCrossStageLease: true`
+            );
+          }
+        } finally {
+          db.close();
+        }
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
 });

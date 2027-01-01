@@ -3,6 +3,17 @@
  * Zero Node built-in or database dependencies.
  */
 
+export const PIPELINE_STAGE_RANK = Object.freeze({
+  'stage:spec': 0,
+  'stage:plan': 1,
+  'stage:sensor': 2,
+  'stage:work': 3,
+  'stage:judge': 4,
+  'stage:human-gate': 5,
+  'stage:merge-queue': 6,
+  'stage:done': 7,
+});
+
 /**
  * @param {unknown} value
  * @returns {value is Record<string, any>}
@@ -101,21 +112,25 @@ export function hasActiveLease(activeLeases, nowMs = Date.now()) {
 }
 
 /**
- * Resolve an active lease's unit to an enabled subscription or pool member within the same repo.
- * Never falls back to another role when only disabled matches or no exact matches exist.
+ * Collect enabled matching holder candidates for a lease in the same repository.
+ * When lease.subscriptionId (or lease.memberId) is set, narrows strictly to exact matches.
  *
  * @param {Record<string, any> | null | undefined} lease
  * @param {Array<Record<string, any>>} allRepoSubs
- * @param {Record<string, any> | null} [item]
- * @param {((item: Record<string, any>, sub: Record<string, any>) => boolean) | null} [matchItemFn]
- * @returns {{ subscription: Record<string, any>, member: Record<string, any> | null, memberId: string, unit: string } | null}
+ * @returns {{ poolMatches: Array<{ subscription: Record<string, any>, member: Record<string, any> | null, memberId: string, unit: string }>, nonPoolMatches: Array<{ subscription: Record<string, any>, member: Record<string, any> | null, memberId: string, unit: string }>, exactMatches: Array<{ subscription: Record<string, any>, member: Record<string, any> | null, memberId: string, unit: string }>, hasExplicitOwner: boolean }}
  */
-export function resolveLeaseTarget(lease, allRepoSubs, item = null, matchItemFn = null) {
-  if (!isPlainObject(lease)) return null;
+function collectLeaseCandidates(lease, allRepoSubs) {
+  if (!isPlainObject(lease)) {
+    return { poolMatches: [], nonPoolMatches: [], exactMatches: [], hasExplicitOwner: false };
+  }
   const unitLower = trimNonEmptyString(lease.unit).toLowerCase();
   if (!unitLower || !Array.isArray(allRepoSubs) || allRepoSubs.length === 0) {
-    return null;
+    return { poolMatches: [], nonPoolMatches: [], exactMatches: [], hasExplicitOwner: false };
   }
+
+  const leaseSubId = trimNonEmptyString(lease.subscriptionId);
+  const leaseMemberId = trimNonEmptyString(lease.memberId);
+  const hasExplicitOwner = Boolean(leaseSubId || leaseMemberId);
 
   /** @type {Array<{ subscription: Record<string, any>, member: Record<string, any> | null, memberId: string, unit: string }>} */
   const poolMatches = [];
@@ -153,15 +168,198 @@ export function resolveLeaseTarget(lease, allRepoSubs, item = null, matchItemFn 
     }
   }
 
-  const candidates = poolMatches.length > 0 ? poolMatches : nonPoolMatches;
+  if (!hasExplicitOwner) {
+    return { poolMatches, nonPoolMatches, exactMatches: [], hasExplicitOwner: false };
+  }
+
+  const exactMatches = [...poolMatches, ...nonPoolMatches].filter((c) => {
+    if (leaseSubId && trimNonEmptyString(c.subscription?.id) !== leaseSubId) return false;
+    if (leaseMemberId && c.memberId !== leaseMemberId) return false;
+    return true;
+  });
+  return { poolMatches, nonPoolMatches, exactMatches, hasExplicitOwner: true };
+}
+
+/**
+ * Resolve an active lease's unit to an enabled subscription or pool member within the same repo.
+ * Never falls back to another role when only disabled matches or no exact matches exist.
+ *
+ * @param {Record<string, any> | null | undefined} lease
+ * @param {Array<Record<string, any>>} allRepoSubs
+ * @param {Record<string, any> | null} [item]
+ * @param {((item: Record<string, any>, sub: Record<string, any>) => boolean) | null} [matchItemFn]
+ * @returns {{ subscription: Record<string, any>, member: Record<string, any> | null, memberId: string, unit: string, stageMatched: boolean } | null}
+ */
+export function resolveLeaseTarget(lease, allRepoSubs, item = null, matchItemFn = null) {
+  const { poolMatches, nonPoolMatches, exactMatches, hasExplicitOwner } = collectLeaseCandidates(
+    lease,
+    allRepoSubs
+  );
+  const candidates = hasExplicitOwner
+    ? exactMatches
+    : poolMatches.length > 0
+      ? poolMatches
+      : nonPoolMatches;
   if (candidates.length === 0) return null;
-  if (candidates.length === 1) return candidates[0];
 
   if (item && typeof matchItemFn === 'function') {
     const matched = candidates.find((c) => Boolean(matchItemFn(item, c.subscription)));
-    if (matched) return matched;
+    if (matched) return { ...matched, stageMatched: true };
+    return { ...candidates[0], stageMatched: false };
   }
-  return candidates[0];
+  return { ...candidates[0], stageMatched: true };
+}
+
+/**
+ * @param {Record<string, any>} item
+ * @returns {string[]}
+ */
+function extractItemLabels(item) {
+  if (Array.isArray(item?.labels)) return item.labels.map(String);
+  if (typeof item?.labels_json === 'string' && item.labels_json.trim()) {
+    try {
+      const parsed = JSON.parse(item.labels_json);
+      if (Array.isArray(parsed)) return parsed.map(String);
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+/**
+ * @param {Record<string, any>} item
+ * @returns {string}
+ */
+function resolveItemStageName(item) {
+  const explicit = trimNonEmptyString(item?.stage);
+  if (explicit) return explicit;
+  return extractItemLabels(item).find((lbl) => lbl.startsWith('stage:')) || '';
+}
+
+/**
+ * @param {string} stage
+ * @param {((stage: string) => number | null | undefined) | null} stageRankFn
+ * @returns {number | null}
+ */
+function rankForStage(stage, stageRankFn) {
+  if (!stage) return null;
+  if (typeof stageRankFn === 'function') {
+    const custom = stageRankFn(stage);
+    if (typeof custom === 'number' && Number.isFinite(custom)) return custom;
+  }
+  return Object.prototype.hasOwnProperty.call(PIPELINE_STAGE_RANK, stage)
+    ? PIPELINE_STAGE_RANK[stage]
+    : null;
+}
+
+/**
+ * Resolve proven [minRank, maxRank] stage bounds solely from explicit subscription label rules.
+ * Returns null whenever rules allow matching without a ranked stage (e.g. non-stage labels in
+ * anyLabels or matchAllOpen) so role names or unmatched optional labels never prove stage order.
+ *
+ * @param {Record<string, any>} sub
+ * @param {((stage: string) => number | null | undefined) | null} stageRankFn
+ * @returns {{ minRank: number, maxRank: number } | null}
+ */
+function resolveSubStageBounds(sub, stageRankFn = null) {
+  const allLabels = Array.isArray(sub?.rules?.allLabels) ? sub.rules.allLabels : [];
+  let allRank = null;
+  for (const lbl of allLabels) {
+    const rank = rankForStage(trimNonEmptyString(lbl), stageRankFn);
+    if (rank !== null && (allRank === null || rank > allRank)) {
+      allRank = rank;
+    }
+  }
+  if (allRank !== null) {
+    return { minRank: allRank, maxRank: allRank };
+  }
+
+  const anyLabels = Array.isArray(sub?.rules?.anyLabels) ? sub.rules.anyLabels : [];
+  let minRank = null;
+  let maxRank = null;
+  for (const lbl of anyLabels) {
+    const label = trimNonEmptyString(lbl);
+    if (!label) continue;
+    const rank = rankForStage(label, stageRankFn);
+    if (rank === null) {
+      return null;
+    }
+    if (minRank === null || rank < minRank) minRank = rank;
+    if (maxRank === null || rank > maxRank) maxRank = rank;
+  }
+  if (minRank !== null && maxRank !== null) {
+    return { minRank, maxRank };
+  }
+  return null;
+}
+
+/**
+ * Suppress stale pending items on strictly earlier pipeline stages only when there is positive
+ * sync-lag evidence (an active later-stage lease acquired at or after item.updated_at_ms).
+ * Never suppresses rework bounce-backs or same-stage peers.
+ *
+ * @param {Record<string, any>} item
+ * @param {Record<string, any>} sub
+ * @param {Array<Record<string, any>>} allRepoSubs
+ * @param {((item: Record<string, any>, sub: Record<string, any>) => boolean) | null} [matchItemFn]
+ * @param {number} [nowMs]
+ * @param {((stage: string) => number | null | undefined) | null} [stageRankFn]
+ * @returns {boolean}
+ */
+export function shouldSkipPendingDueToActiveLease(
+  item,
+  sub,
+  allRepoSubs,
+  matchItemFn = null,
+  nowMs = Date.now(),
+  stageRankFn = null
+) {
+  if (!isPlainObject(item) || !isPlainObject(sub) || !Array.isArray(allRepoSubs) || allRepoSubs.length === 0) {
+    return false;
+  }
+  if (item.state !== undefined && item.state !== 'open') return false;
+  const itemStage = resolveItemStageName(item);
+  if (itemStage === 'stage:blocked') return false;
+
+  const rawLeases = item.active_leases;
+  if (!isPlainObject(rawLeases)) return false;
+
+  const subBounds = resolveSubStageBounds(sub, stageRankFn);
+  if (!subBounds) return false;
+
+  const rawUpdated = Number(item.updated_at_ms);
+  const itemUpdatedAtMs =
+    Number.isFinite(rawUpdated) && rawUpdated > 0
+      ? rawUpdated
+      : parseLivenessTimestampMs(item.updated_at_iso);
+
+  for (const lease of Object.values(rawLeases)) {
+    if (!isLeaseRecordActive(lease, nowMs)) continue;
+    const leaseAcquiredMs = parseLivenessTimestampMs(lease.acquiredAt);
+    if (leaseAcquiredMs <= 0 || leaseAcquiredMs < itemUpdatedAtMs) continue;
+
+    const { poolMatches, nonPoolMatches, exactMatches, hasExplicitOwner } = collectLeaseCandidates(
+      lease,
+      allRepoSubs
+    );
+    const possibleHolders = hasExplicitOwner
+      ? exactMatches
+      : [...poolMatches, ...nonPoolMatches];
+    if (possibleHolders.length === 0) continue;
+
+    // Require every verified/possible holder to prove a strictly later stage so subscription
+    // ordering never hides work when ownership is ambiguous or belongs to an earlier stage.
+    const allHoldersStrictlyLater = possibleHolders.every((holder) => {
+      if (!holder?.subscription || holder.subscription.id === sub.id) return false;
+      const holderBounds = resolveSubStageBounds(holder.subscription, stageRankFn);
+      return Boolean(holderBounds && subBounds.maxRank < holderBounds.minRank);
+    });
+    if (allHoldersStrictlyLater) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -307,6 +505,7 @@ export function projectActiveLeasesForSubscriptions({
         dependencyState: depMeta.dependencyState,
         blockedByOpen: depMeta.blockedByOpen,
         ...(depMeta.cyclePeers?.length ? { cyclePeers: depMeta.cyclePeers } : {}),
+        ...(target.stageMatched === false ? { isStaleCrossStageLease: true } : {}),
         progress,
       };
 
