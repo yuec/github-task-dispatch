@@ -424,6 +424,10 @@ export function buildClientUiState({
     pendingPaneCount: Number(cs.pendingPaneCount ?? snapshot.pendingPaneCount ?? 0),
     agentStates: pickPlainObject(scope.agentStates, cs.agentStates, snapshot.agentStates) || {},
     syncSummary: pickPlainObject(scope.syncSummary, cs.syncSummary, snapshot.syncSummary) || {},
+    ephemeralSpecialists:
+      pickArray(scope.ephemeralSpecialists, cs.ephemeralSpecialists, snapshot.ephemeralSpecialists) || [],
+    ephemeralReceipts:
+      pickArray(scope.ephemeralReceipts, cs.ephemeralReceipts, snapshot.ephemeralReceipts) || [],
     dependencySummary,
     controlServer: localControlServer,
     controlRuntime: pickPlainObject(cs.controlRuntime, snapshot.controlRuntime),

@@ -13,7 +13,9 @@ import {
   createInitialClientState,
   createInitialDirectoryState,
   extractDirectoryPayload,
+  extractScopePayload,
 } from '../src/client/control-client-state.mjs';
+import { projectEphemeralSpecialists } from '../src/shared/ephemeral-specialist-state.mjs';
 import { registerControlActions } from '../src/server/actions/control.mjs';
 import { createControlServer } from '../src/control/server.mjs';
 import { loadOrCreateNodeIdentity } from '../src/shared/cluster/identity.mjs';
@@ -2318,4 +2320,261 @@ test('Issue #376: buildClientUiState projects 5 remote Center guard fields witho
     });
     assert.equal(out.fencedAt, null, `expected null fencedAt for ${String(badTs)}`);
   }
+});
+
+test('Issue #440: buildClientUiState passes through ephemeralSpecialists and ephemeralReceipts with pickArray priority, safe [] fallback, redaction boundary, offline snapshot, and multi-scope isolation', () => {
+  const adapter = getHostAdapter('codex');
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  const SCOPE_B = 'github.com|default|acme/beta';
+  const SCOPE_C = 'github.com|default|acme/gamma';
+  const cfg = {
+    controlClient: {
+      discoveryMode: 'lan',
+      manualUrl: 'https://127.0.0.1:49443',
+      expectedPubKeyFp: 'a'.repeat(64),
+      registryUrl: '',
+    },
+    controlServer: { enabled: false, host: '127.0.0.1', port: 0, displayName: '' },
+  };
+
+  // Produce realistic sanitized projections through projectEphemeralSpecialists (verifying secret stripping)
+  const kvStore = {
+    ephemeral_specialist_rounds: {
+      [`${SCOPE_A}#101`]: {
+        scopeKey: SCOPE_A,
+        issueNumber: 101,
+        subscriptionId: 'sub:alpha:challenger',
+        round: 1,
+        maxRounds: 2,
+        headSha: 'abc1234',
+        status: 'in_flight',
+        sessionId: 'conv-secret-specialist-alpha-101',
+        createdAtMs: 1798700000000,
+        deadlineMs: 1798799999000,
+      },
+    },
+    ephemeral_specialist_receipts: [
+      {
+        scopeKey: SCOPE_A,
+        repo: 'acme/alpha',
+        issueNumber: 100,
+        subscriptionId: 'sub:alpha:challenger',
+        unit: 'Challenger',
+        verdict: 'challenge',
+        round: 1,
+        maxRounds: 2,
+        headSha: 'def5678',
+        cleanupStatus: 'archived',
+        status: 'completed',
+        summary: 'Found edge-case failure in conv-secret-specialist-alpha-101',
+        conversationId: 'conv-secret-specialist-alpha-101',
+        sessionId: 'sess-secret-alpha-100',
+        createdAtMs: 1798699000000,
+      },
+      {
+        scopeKey: SCOPE_B,
+        repo: 'acme/beta',
+        issueNumber: 202,
+        subscriptionId: 'sub:beta:challenger',
+        unit: 'Challenger',
+        verdict: 'pass',
+        round: 1,
+        maxRounds: 2,
+        headSha: '999aaaa',
+        cleanupStatus: 'archived',
+        status: 'completed',
+        summary: 'All checks passed for beta',
+        createdAtMs: 1798699500000,
+      },
+    ],
+    ephemeral_specialist_sessions: {
+      'conv-secret-specialist-alpha-101': { scopeKey: SCOPE_A },
+    },
+  };
+  const fakeDb = { getKv: (key, def) => (key in kvStore ? kvStore[key] : def) };
+  const centerCfg = {
+    repos: [
+      { scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true },
+      { scopeKey: SCOPE_B, repo: 'acme/beta', enabled: true },
+    ],
+    subscriptions: [
+      {
+        id: 'sub:alpha:challenger',
+        scopeKey: SCOPE_A,
+        repo: 'acme/alpha',
+        unit: 'Challenger',
+        name: 'Challenger',
+        enabled: true,
+        lifecycle: 'ephemeral',
+        routeMode: 'ephemeral',
+        hostId: 'codex',
+        model: 'gpt-5',
+        specialist: { enabled: true, maxRounds: 2, timeoutSec: 120 },
+      },
+    ],
+  };
+
+  const projectedScopeA = projectEphemeralSpecialists(
+    { scopeKey: SCOPE_A, subscriptions: centerCfg.subscriptions, agentStates: { [SCOPE_A]: [] } },
+    { db: fakeDb, cfg: centerCfg, scopeKey: SCOPE_A, centerHostId: 'antigravity', nowMs: 1798700010000 }
+  );
+  const projectedScopeB = projectEphemeralSpecialists(
+    { scopeKey: SCOPE_B, subscriptions: [], agentStates: { [SCOPE_B]: [] } },
+    { db: fakeDb, cfg: centerCfg, scopeKey: SCOPE_B, centerHostId: 'antigravity', nowMs: 1798700010000 }
+  );
+
+  // 1. AC-1: Online scope passthrough via extractScopePayload -> buildClientSnapshotState -> buildClientUiState
+  const extractedA = extractScopePayload({ scope: projectedScopeA }, SCOPE_A);
+  const clientSnapA = buildClientSnapshotState({
+    state: { ...createInitialClientState('node:center'), connectionState: 'online', readonlySnapshot: false, lastSyncedAt: 1798700010000 },
+    directory: { ...createInitialDirectoryState(), configuredScopeKeys: [SCOPE_A, SCOPE_B], repos: centerCfg.repos },
+    scope: extractedA,
+    activeScopeKey: SCOPE_A,
+  });
+  const onlineUiA = buildClientUiState({
+    clientState: {
+      ...clientSnapA,
+      ephemeralSpecialists: [{ subscriptionId: 'shadow-cs', scopeKey: SCOPE_A }],
+      ephemeralReceipts: [{ issueNumber: 999, scopeKey: SCOPE_A }],
+      snapshot: {
+        ephemeralSpecialists: [{ subscriptionId: 'shadow-snapshot', scopeKey: SCOPE_A }],
+        ephemeralReceipts: [{ issueNumber: 888, scopeKey: SCOPE_A }],
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(onlineUiA.ephemeralSpecialists.length, 1);
+  assert.equal(onlineUiA.ephemeralSpecialists[0].subscriptionId, 'sub:alpha:challenger');
+  assert.equal(onlineUiA.ephemeralSpecialists[0].activeGuest?.issueNumber, 101);
+  assert.equal(onlineUiA.ephemeralSpecialists[0].activeGuest?.status, 'in_flight');
+  assert.equal(onlineUiA.ephemeralReceipts.length, 1);
+  assert.equal(onlineUiA.ephemeralReceipts[0].issueNumber, 100);
+  assert.equal(onlineUiA.ephemeralReceipts[0].verdict, 'challenge');
+
+  // AC-3: Verify sensitive keys are never present or restored on ephemeralSpecialists / ephemeralReceipts
+  const forbiddenKeys = new Set(['conversationId', 'sessionId', 'token', 'targetConversationId', 'convId']);
+  const assertNoForbiddenKeys = (node, label) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      node.forEach((item, idx) => assertNoForbiddenKeys(item, `${label}[${idx}]`));
+      return;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      assert.equal(forbiddenKeys.has(k), false, `${label} must not expose sensitive key "${k}"`);
+      assertNoForbiddenKeys(v, `${label}.${k}`);
+    }
+  };
+  assertNoForbiddenKeys(onlineUiA.ephemeralSpecialists, 'onlineUiA.ephemeralSpecialists');
+  assertNoForbiddenKeys(onlineUiA.ephemeralReceipts, 'onlineUiA.ephemeralReceipts');
+  assert.equal(
+    onlineUiA.ephemeralReceipts[0].summary.includes('conv-secret-specialist-alpha-101'),
+    false,
+    'Sanitized receipt summary must remain redacted'
+  );
+
+  // Verify pickArray priority order: scope -> cs -> snapshot -> []
+  const fromCsOnly = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      scope: { scopeKey: SCOPE_A },
+      ephemeralSpecialists: [{ subscriptionId: 'from-cs', scopeKey: SCOPE_A }],
+      ephemeralReceipts: [{ issueNumber: 2, scopeKey: SCOPE_A }],
+      snapshot: {
+        ephemeralSpecialists: [{ subscriptionId: 'from-snapshot', scopeKey: SCOPE_A }],
+        ephemeralReceipts: [{ issueNumber: 3, scopeKey: SCOPE_A }],
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(fromCsOnly.ephemeralSpecialists[0]?.subscriptionId, 'from-cs');
+  assert.equal(fromCsOnly.ephemeralReceipts[0]?.issueNumber, 2);
+
+  const fromSnapshotOnly = buildClientUiState({
+    clientState: {
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      scope: null,
+      snapshot: {
+        ephemeralSpecialists: [{ subscriptionId: 'from-snapshot-offline', scopeKey: SCOPE_A }],
+        ephemeralReceipts: [{ issueNumber: 3, scopeKey: SCOPE_A }],
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(fromSnapshotOnly.ephemeralSpecialists.length, 1);
+  assert.equal(fromSnapshotOnly.ephemeralSpecialists[0]?.subscriptionId, 'from-snapshot-offline');
+  assert.equal(fromSnapshotOnly.ephemeralReceipts.length, 1);
+  assert.equal(fromSnapshotOnly.ephemeralReceipts[0]?.issueNumber, 3);
+
+  // 2. AC-2: Missing / undefined / non-array values safely fall back to []
+  const coldEmpty = buildClientUiState({ cfg, hostAdapter: adapter });
+  assert.deepEqual(coldEmpty.ephemeralSpecialists, []);
+  assert.deepEqual(coldEmpty.ephemeralReceipts, []);
+
+  for (const invalidVal of [undefined, null, 'bad', 42, false, { items: [] }]) {
+    const fallbackOut = buildClientUiState({
+      clientState: {
+        connectionState: 'online',
+        scope: { scopeKey: SCOPE_A, ephemeralSpecialists: invalidVal, ephemeralReceipts: invalidVal },
+        ephemeralSpecialists: invalidVal,
+        ephemeralReceipts: invalidVal,
+        snapshot: { ephemeralSpecialists: invalidVal, ephemeralReceipts: invalidVal },
+      },
+      cfg,
+      hostAdapter: adapter,
+    });
+    assert.deepEqual(fallbackOut.ephemeralSpecialists, [], `non-array ${String(invalidVal)} must fall back to []`);
+    assert.deepEqual(fallbackOut.ephemeralReceipts, [], `non-array ${String(invalidVal)} must fall back to []`);
+  }
+
+  // 3. AC-4: Offline cached scope fallback & multi-scope switch isolation (no cross-repo leak)
+  const offlineCachedA = buildClientUiState({
+    clientState: {
+      ...clientSnapA,
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      offlineReason: 'CONTROL_UNREACHABLE',
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(offlineCachedA.ephemeralSpecialists.length, 1);
+  assert.equal(offlineCachedA.ephemeralSpecialists[0].scopeKey, SCOPE_A);
+  assert.equal(offlineCachedA.ephemeralReceipts.length, 1);
+  assert.equal(offlineCachedA.ephemeralReceipts[0].scopeKey, SCOPE_A);
+
+  const extractedB = extractScopePayload({ scope: projectedScopeB }, SCOPE_B);
+  const clientSnapB = buildClientSnapshotState({
+    state: { ...createInitialClientState('node:center'), connectionState: 'online', readonlySnapshot: false, lastSyncedAt: 1798700020000 },
+    directory: { ...createInitialDirectoryState(), configuredScopeKeys: [SCOPE_A, SCOPE_B], repos: centerCfg.repos },
+    scope: extractedB,
+    activeScopeKey: SCOPE_B,
+  });
+  const onlineUiB = buildClientUiState({ clientState: clientSnapB, cfg, hostAdapter: adapter });
+  assert.equal(onlineUiB.activeScopeKey, SCOPE_B);
+  assert.equal(onlineUiB.ephemeralSpecialists.length, 1);
+  assert.equal(onlineUiB.ephemeralSpecialists[0].scopeKey, SCOPE_B);
+  assert.equal(onlineUiB.ephemeralSpecialists[0].isTemplate, true);
+  assert.equal(onlineUiB.ephemeralSpecialists.some((s) => s.scopeKey === SCOPE_A), false);
+  assert.equal(onlineUiB.ephemeralReceipts.length, 1);
+  assert.equal(onlineUiB.ephemeralReceipts[0].scopeKey, SCOPE_B);
+  assert.equal(onlineUiB.ephemeralReceipts[0].issueNumber, 202);
+  assert.equal(onlineUiB.ephemeralReceipts.some((r) => r.scopeKey === SCOPE_A), false);
+
+  const unreadyScopeC = buildClientUiState({
+    clientState: buildClientSnapshotState({
+      state: { ...createInitialClientState('node:center'), connectionState: 'online', readonlySnapshot: false },
+      directory: { ...createInitialDirectoryState(), configuredScopeKeys: [SCOPE_A, SCOPE_B, SCOPE_C], repos: centerCfg.repos },
+      scope: null,
+      activeScopeKey: SCOPE_C,
+    }),
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(unreadyScopeC.activeScopeKey, SCOPE_C);
+  assert.deepEqual(unreadyScopeC.ephemeralSpecialists, []);
+  assert.deepEqual(unreadyScopeC.ephemeralReceipts, []);
 });
