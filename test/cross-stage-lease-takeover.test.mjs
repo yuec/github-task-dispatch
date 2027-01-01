@@ -1356,6 +1356,149 @@ test('lease-claim: readback takeover, Path 1 missing local A1, release, bounce, 
   assert.equal(claim29.ok, true, claim29.reason);
   assert.equal(claim29.claimPayload.stage, 'stage:judge');
   assert.equal(claim29.claimPayload.takeoverNonce, 'A1-29');
+
+  // 11. Multi-round [A1, J1, W2, J2 (no local W2 hint)] -> confirmBody writes takeoverNonce: W2 (NOT A1),
+  //     subsequent bounce back to stage:work + syncItemDetails keeps J2 without resurrecting W2 or A1,
+  //     and releasing J2 clears slot to {}
+  const item35Judge = makeItem({ number: 35, labels: ['stage:judge', 'P2'], updatedAtMs: T0 + 20_000 });
+  const evA1_35 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 35,
+      unit: 'Worker-A',
+      subscriptionId: workerSub.id,
+      nonce: 'A1-35',
+      stage: 'stage:work',
+      expiresAtMs: T0 + 60 * 60_000,
+    }),
+    { id: 392, login: 'worker-bot', createdAtMs: T0 - 90_000 }
+  );
+  const evJ1_35 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 35,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j1',
+      nonce: 'J1-35',
+      stage: 'stage:judge',
+      takeoverNonce: 'A1-35',
+      expiresAtMs: T0 + 60 * 60_000,
+    }),
+    { id: 393, login: 'judge-bot', createdAtMs: T0 - 60_000 }
+  );
+  const evW2_35 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 35,
+      unit: 'Worker-B',
+      subscriptionId: workerSub.id,
+      instanceId: 'inst-w2',
+      nonce: 'W2-35',
+      stage: 'stage:work',
+      takeoverNonce: 'J1-35',
+      expiresAtMs: T0 + 60 * 60_000,
+    }),
+    { id: 394, login: 'worker-bot', createdAtMs: T0 - 30_000 }
+  );
+  // Local DB only knows up to J1-35 (missing remote W2-35), so precheck cannot set takeoverNonce
+  db.upsertRepoItem(item35Judge, T0 + 20_000);
+  db.upsertRepoEvents(SCOPE_KEY, 35, [evA1_35, evJ1_35]);
+  const raw35Judge = { ...rawJudgeNoScope, number: 35 };
+  const gh35 = makeMockGhCommentTracker({
+    rawIssue: raw35Judge,
+    initialComments: [
+      { id: 392, body: evA1_35.body, user: { login: 'worker-bot' }, created_at: evA1_35.created_at_iso },
+      { id: 393, body: evJ1_35.body, user: { login: 'judge-bot' }, created_at: evJ1_35.created_at_iso },
+      { id: 394, body: evW2_35.body, user: { login: 'worker-bot' }, created_at: evW2_35.created_at_iso },
+    ],
+    login: 'judge-bot',
+    nowMs: T0 + 20_000,
+  });
+  const claimJ2_35 = await claimAndVerifyLeaseWithReadback(db, {
+    subscription: judgeSub,
+    target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+    item: item35Judge,
+    cfg,
+    instanceId: 'inst-j2',
+    nowMs: T0 + 20_000,
+    execFn: gh35.execFn,
+  });
+  assert.equal(claimJ2_35.ok, true, claimJ2_35.reason);
+  assert.equal(claimJ2_35.claimPayload.takeoverNonce, undefined);
+  const postedJ2Payloads = gh35.postedBodies.map(parseLeasePayloadFromBody);
+  assert.equal(postedJ2Payloads.length, 2, 'must post initial claim and takeover confirmation');
+  assert.equal(postedJ2Payloads[0]?.takeoverNonce, undefined);
+  assert.equal(postedJ2Payloads[1]?.nonce, claimJ2_35.claimNonce);
+  assert.equal(postedJ2Payloads[1]?.takeoverNonce, 'W2-35');
+  assert.equal(db.getRepoItem(SCOPE_KEY, 35)?.active_leases?.default?.nonce, claimJ2_35.claimNonce);
+
+  // Bounce back to stage:work while A1-35 and W2-35 are still unexpired -> J2 stays active, W2/A1 do NOT resurrect
+  const raw35Work = { ...raw35Judge, labels: [{ name: 'stage:work' }, { name: 'P2' }] };
+  await syncItemDetails(db, cfg.repos[0], raw35Work, { cfg, nowMs: T0 + 25_000, execFn: gh35.execFn });
+  assert.equal(db.getRepoItem(SCOPE_KEY, 35)?.active_leases?.default?.nonce, claimJ2_35.claimNonce);
+  await releaseClaimedLeaseOnAbort(db, claimJ2_35, { reason: 'done_bounce', nowMs: T0 + 30_000, execFn: gh35.execFn });
+  assert.deepEqual(db.getRepoItem(SCOPE_KEY, 35)?.active_leases, {});
+
+  // 12. Prior takeover already released [A1, J1(takeoverNonce='A1'), J1_released, J2] -> slot was empty,
+  //     must NOT post redundant takeover confirmation with takeoverNonce: 'A1'
+  const item36 = makeItem({ number: 36, labels: ['stage:judge', 'P2'], updatedAtMs: T0 + 20_000 });
+  const evA1_36 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 36,
+      unit: 'Worker-A',
+      subscriptionId: workerSub.id,
+      nonce: 'A1-36',
+      stage: 'stage:work',
+      expiresAtMs: T0 + 60 * 60_000,
+    }),
+    { id: 395, login: 'worker-bot', createdAtMs: T0 - 90_000 }
+  );
+  const evJ1_36 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 36,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j1',
+      nonce: 'J1-36',
+      stage: 'stage:judge',
+      takeoverNonce: 'A1-36',
+      expiresAtMs: T0 + 60 * 60_000,
+    }),
+    { id: 396, login: 'judge-bot', createdAtMs: T0 - 60_000 }
+  );
+  const evJ1Rel_36 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 36,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j1',
+      nonce: 'J1-36',
+      status: 'released',
+    }),
+    { id: 397, login: 'judge-bot', createdAtMs: T0 - 30_000 }
+  );
+  db.upsertRepoItem(item36, T0 + 20_000);
+  const gh36 = makeMockGhCommentTracker({
+    rawIssue: { ...rawJudgeNoScope, number: 36 },
+    initialComments: [
+      { id: 395, body: evA1_36.body, user: { login: 'worker-bot' }, created_at: evA1_36.created_at_iso },
+      { id: 396, body: evJ1_36.body, user: { login: 'judge-bot' }, created_at: evJ1_36.created_at_iso },
+      { id: 397, body: evJ1Rel_36.body, user: { login: 'judge-bot' }, created_at: evJ1Rel_36.created_at_iso },
+    ],
+    login: 'judge-bot',
+    nowMs: T0 + 20_000,
+  });
+  const claimJ2_36 = await claimAndVerifyLeaseWithReadback(db, {
+    subscription: judgeSub,
+    target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+    item: item36,
+    cfg,
+    instanceId: 'inst-j2',
+    nowMs: T0 + 20_000,
+    execFn: gh36.execFn,
+  });
+  assert.equal(claimJ2_36.ok, true, claimJ2_36.reason);
+  assert.equal(gh36.postedBodies.length, 1, 'empty slot after released takeover must not post redundant confirmation');
+  assert.equal(parseLeasePayloadFromBody(gh36.postedBodies[0])?.takeoverNonce, undefined);
+  assert.equal(db.getRepoItem(SCOPE_KEY, 36)?.active_leases?.default?.nonce, claimJ2_36.claimNonce);
 });
 
 test('github-sync: syncRepo (update & 304), syncItemDetails, and syncSingleTask preserve J1 with cfg or repoSubs-only and honor disabled sub guard', async (t) => {

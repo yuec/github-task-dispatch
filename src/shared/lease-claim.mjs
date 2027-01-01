@@ -4,6 +4,7 @@ import {
   extractItemSignals,
   getActiveLeasesBySlot,
   normalizeLabels,
+  parseLeaseRecords,
   STAGE_LABELS,
 } from './factory-protocol.mjs';
 import {
@@ -274,7 +275,10 @@ function evaluateClaimReadback(
   }
   const takeoverOpts = buildClaimTakeoverOpts(normalizedItem, repoSubs, nowMs);
   const activeLeases = getActiveLeasesBySlot(readbackEvents, nowMs, takeoverOpts);
-  const baseWinner = getActiveLeasesBySlot(readbackEvents, nowMs)[slot] || null;
+  const priorEvents = readbackEvents.filter(
+    (ev) => !parseLeaseRecords([ev]).some((r) => r.nonce === nonce && r.subscriptionId === subscription.id)
+  );
+  const priorWinner = getActiveLeasesBySlot(priorEvents, nowMs, takeoverOpts)[slot] || null;
   const winner = activeLeases[slot] || null;
   const isOwnWinner = Boolean(
     winner &&
@@ -307,7 +311,7 @@ function evaluateClaimReadback(
       reason: `github_identity_mismatch: factory:lease author @${actualAuthor} != expected @${cleanExpected}`,
     };
   }
-  return { ok: true, remoteAssignees, holder: winner, baseWinner };
+  return { ok: true, remoteAssignees, holder: winner, priorWinner };
 }
 
 /**
@@ -433,7 +437,7 @@ async function verifyReadbackStep(
   }
 
   let didConfirmTakeover = Boolean(confirmedTakeover);
-  const supersededNonce = String(check.baseWinner?.nonce || '').trim();
+  const supersededNonce = String(check.priorWinner?.nonce || '').trim();
   if (!didConfirmTakeover && !claimPayload.takeoverNonce && claimPayload.stage && supersededNonce && supersededNonce !== nonce) {
     const confirmBody = buildLeaseCommentBody({ ...claimPayload, takeoverNonce: supersededNonce }, '认领');
     try {
