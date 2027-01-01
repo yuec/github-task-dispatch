@@ -309,10 +309,60 @@ test('stale-lease-guard: classifyLeaseForSubscription & shouldIgnoreStaleLease e
   const sharedJudge = makeJudgeSub({ unit: 'SharedAgent' });
   const sharedLease = { slot: 'default', unit: 'SharedAgent', nonce: 'n-shared', status: 'active' };
   const sharedSubs = [sharedWorker, sharedJudge, plannerSub];
-  // On stage:judge, sharedJudge still matches -> owning (do NOT misclassify via bare unit string)
+  // Legacy lease without subscriptionId on stage:judge -> conservative owning (do NOT misclassify via bare unit string)
   assert.equal(classifyLeaseForSubscription(sharedLease, sharedJudge, judgeItem, sharedSubs, matchesLabelCompoundRule), 'owning');
-  // On stage:plan, neither sharedWorker nor sharedJudge matches -> stale_cross_stage for Planner
+  // Legacy lease without subscriptionId on stage:plan -> stale_cross_stage for Planner
   assert.equal(classifyLeaseForSubscription(sharedLease, plannerSub, planItem, sharedSubs, matchesLabelCompoundRule), 'stale_cross_stage');
+
+  // Explicit subscriptionId takes precedence over shared unit name
+  const explicitWorkerLease = {
+    slot: 'default',
+    unit: 'SharedAgent',
+    subscriptionId: sharedWorker.id,
+    nonce: 'n-shared-sub',
+    status: 'active',
+  };
+  assert.equal(
+    classifyLeaseForSubscription(explicitWorkerLease, sharedJudge, judgeItem, sharedSubs, matchesLabelCompoundRule),
+    'stale_cross_stage'
+  );
+  // Unknown subscriptionId -> conservative owning even if unit matches enabled member
+  const unknownSubLease = {
+    slot: 'default',
+    unit: 'SharedAgent',
+    subscriptionId: 'sub:acme__lease-app:unknown',
+    nonce: 'n-unk-sub',
+    status: 'active',
+  };
+  assert.equal(
+    classifyLeaseForSubscription(unknownSubLease, sharedJudge, judgeItem, sharedSubs, matchesLabelCompoundRule),
+    'owning'
+  );
+  // Disabled subscriptionId -> conservative owning even if another enabled sub has same unit
+  const disabledSharedWorker = makeWorkerPoolSub({ id: 'sub:acme__lease-app:worker-disabled', enabled: false, workerAUnit: 'SharedAgent' });
+  const disabledSubLease = {
+    slot: 'default',
+    unit: 'SharedAgent',
+    subscriptionId: disabledSharedWorker.id,
+    nonce: 'n-dis-sub',
+    status: 'active',
+  };
+  assert.equal(
+    classifyLeaseForSubscription(disabledSubLease, sharedJudge, judgeItem, [disabledSharedWorker, sharedWorker, sharedJudge], matchesLabelCompoundRule),
+    'owning'
+  );
+  // Unit mismatch under explicit subscriptionId -> conservative owning
+  const mismatchedUnitLease = {
+    slot: 'default',
+    unit: 'OtherUnit',
+    subscriptionId: sharedWorker.id,
+    nonce: 'n-mismatch-unit',
+    status: 'active',
+  };
+  assert.equal(
+    classifyLeaseForSubscription(mismatchedUnitLease, sharedJudge, judgeItem, sharedSubs, matchesLabelCompoundRule),
+    'owning'
+  );
 
   // Another enabled subscription still matching the current stage -> owning
   const judgeHelper = makeJudgeSub({ id: 'sub:acme__lease-app:judge-helper', unit: 'JudgeHelper' });
@@ -483,6 +533,42 @@ test('pool-scheduler: ignores stale cross-stage leases across ephemeral, per-rol
   assert.equal(workRes.targets[0].status, 'skipped_leased');
   assert.equal(workRes.targets[1].status, 'ready');
   assert.equal(workRes.targets[1].memberId, 'worker-b');
+
+  // Shared unit name with explicit subscriptionId in scheduler + evaluateStaleCrossStageLeases
+  const sharedWorkerSub = makeWorkerPoolSub({ workerAUnit: 'SharedAgent' });
+  const sharedJudgeSub = makeJudgeSub({ unit: 'SharedAgent' });
+  const sharedSubs = [sharedWorkerSub, sharedJudgeSub];
+  const makeSubLeaseComment = (num, subId, nonce) => ({
+    event_uid: `c-${num}-${nonce}`,
+    event_type: 'comment',
+    author_login: 'octocat',
+    body: `<!-- factory:lease ${JSON.stringify({
+      issue: num,
+      slot: 'default',
+      unit: 'SharedAgent',
+      subscriptionId: subId,
+      nonce,
+      acquiredAt: new Date(T0 - 60_000).toISOString(),
+      expiresAt: new Date(T0 + 45 * 60_000).toISOString(),
+      status: 'active',
+    })} -->`,
+    created_at_iso: new Date(T0 - 60_000).toISOString(),
+    created_at_ms: T0 - 60_000,
+  });
+  const sharedFromWorkerSig = extractItemSignals(judgeItem, [makeSubLeaseComment(70, sharedWorkerSub.id, 'n-sw')], T0);
+  const sharedReadyRes = selectDispatchTargets(db, sharedJudgeSub, judgeItem, sharedFromWorkerSig, { nowMs: T0, repoSubs: sharedSubs });
+  assert.equal(sharedReadyRes.targets[0].status, 'ready');
+  assert.equal(sharedReadyRes.ignoredStaleLeases?.length, 1);
+
+  const unknownSubSig = extractItemSignals(judgeItem, [makeSubLeaseComment(70, 'sub:acme__lease-app:unknown', 'n-su')], T0);
+  assert.equal(selectDispatchTargets(db, sharedJudgeSub, judgeItem, unknownSubSig, { nowMs: T0, repoSubs: sharedSubs }).targets[0].status, 'skipped_leased');
+
+  const disabledWorkerSub = makeWorkerPoolSub({ id: 'sub:acme__lease-app:worker-dis', enabled: false, workerAUnit: 'SharedAgent' });
+  const disabledSubSig = extractItemSignals(judgeItem, [makeSubLeaseComment(70, disabledWorkerSub.id, 'n-sd')], T0);
+  assert.equal(
+    selectDispatchTargets(db, sharedJudgeSub, judgeItem, disabledSubSig, { nowMs: T0, repoSubs: [disabledWorkerSub, sharedWorkerSub, sharedJudgeSub] }).targets[0].status,
+    'skipped_leased'
+  );
 });
 
 test('orchestrator: passes full subs (incl. specialist), retries stale-leased jobs, and sends single Slack-only 2m alert without waking Control or releasing lease', async (t) => {
@@ -533,6 +619,8 @@ test('orchestrator: passes full subs (incl. specialist), retries stale-leased jo
   const dispatchedPrompts = [];
   const execCalls = [];
   const slackPosts = [];
+  const desktopNotifications = [];
+  const notifyFn = async (title, body) => desktopNotifications.push({ title, body });
   let seq = 0;
   const execFn = async (_bin, args) => {
     seq += 1;
@@ -551,24 +639,34 @@ test('orchestrator: passes full subs (incl. specialist), retries stale-leased jo
   };
   const hostAdapter = createMockHostAdapter({ execFn });
 
-  // Tick 1 at T0: #80 dispatches Judge and #81 dispatches Worker immediately, zero Slack alerts, zero Control wake
-  const tick1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0, execFn, fetchFn, secretsPath, hostAdapter });
-  assert.equal(tick1.dispatched.find((d) => d.number === 80)?.status, 'sent');
-  assert.equal(tick1.dispatched.find((d) => d.number === 81)?.status, 'sent');
+  // Tick 1 at T0: #80 dispatches Judge and #81 dispatches Worker immediately with ignoredStaleLeases, zero Slack/desktop alerts, zero Control wake
+  const tick1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0, execFn, notifyFn, fetchFn, secretsPath, hostAdapter });
+  const d80 = tick1.dispatched.find((d) => d.number === 80);
+  const d81 = tick1.dispatched.find((d) => d.number === 81);
+  assert.equal(d80?.status, 'sent');
+  assert.equal(d80?.ignoredStaleLeases?.length, 1);
+  assert.equal(d80?.ignoredStaleLeases?.[0]?.unit, 'Worker-A');
+  assert.equal(d80?.ignoredStaleLeases?.[0]?.nonce, 'n-80');
+  assert.equal(d81?.status, 'sent');
+  assert.equal(d81?.ignoredStaleLeases?.length, 1);
+  assert.equal(d81?.ignoredStaleLeases?.[0]?.unit, 'Challenger');
   assert.equal(slackPosts.some((p) => String(p.text || '').includes('n-80') || String(p.text || '').includes(EXPECTED_ALERT_NOTE)), false);
+  assert.equal(desktopNotifications.length, 0);
   assert.equal(dispatchedPrompts.some((p) => p.includes('conv-control-454') || p.includes('to: Control')), false);
   assert.equal(execCalls.some((args) => args.some((a) => String(a).includes('factory:lease'))), false);
   assert.equal(db.getRepoItem(SCOPE_KEY, 80).labels.includes('stage:blocked'), false);
 
-  // Tick 2 at T0 + 119s: still below 2m grace
-  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 119_000, execFn, fetchFn, secretsPath, hostAdapter });
+  // Tick 2 at T0 + 119_999ms: still below 2m grace, zero desktop notifications
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 119_999, execFn, notifyFn, fetchFn, secretsPath, hostAdapter });
   assert.equal(slackPosts.some((p) => String(p.text || '').includes('n-80') || String(p.text || '').includes(EXPECTED_ALERT_NOTE)), false);
+  assert.equal(desktopNotifications.length, 0);
 
-  // Tick 3 at T0 + 120s: single Slack-only alert per stale lease, anchored to #80 thread, no Control wake, no lease release
-  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 120_000, execFn, fetchFn, secretsPath, hostAdapter });
+  // Tick 3 at T0 + 120_000ms: single Slack-only alert per stale lease (0 desktop alerts), anchored to #80 thread, no Control wake, no lease release
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 120_000, execFn, notifyFn, fetchFn, secretsPath, hostAdapter });
   const alert80 = slackPosts.find((p) => String(p.text || '').includes('n-80'));
   assert.ok(alert80, 'expected Slack alert for #80 stale Worker-A lease');
   assert.equal(alert80.thread_ts, '1000.01');
+  assert.equal(desktopNotifications.length, 0, '2m stale-lease alert must be Slack-only without desktop notification');
   for (const token of ['Worker-A', 'default', 'n-80', expiresAtIso, EXPECTED_ALERT_NOTE]) {
     assert.ok(String(alert80.text || '').includes(token), `Slack alert missing ${token}`);
   }
@@ -576,19 +674,20 @@ test('orchestrator: passes full subs (incl. specialist), retries stale-leased jo
   assert.equal(execCalls.some((args) => args.some((a) => String(a).includes('factory:lease'))), false);
   assert.equal(db.getRepoItem(SCOPE_KEY, 80).labels.includes('stage:blocked'), false);
 
-  // Tick 4 at T0 + 180s: no duplicate Slack alert
+  // Tick 4 at T0 + 180_000ms: no duplicate Slack alert and still 0 desktop notifications
   const postCountAfterAlert = slackPosts.length;
-  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 180_000, execFn, fetchFn, secretsPath, hostAdapter });
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 180_000, execFn, notifyFn, fetchFn, secretsPath, hostAdapter });
   assert.equal(slackPosts.length, postCountAfterAlert);
+  assert.equal(desktopNotifications.length, 0);
 
   // Release #80 lease -> KV key cleaned automatically
   db.upsertRepoEvents(SCOPE_KEY, 80, [
     makeLeaseComment({ eventUid: 'c80-rel', number: 80, slot: 'default', unit: 'Worker-A', nonce: 'n-80', status: 'released', expiresAtMs: undefined, createdAtMs: T0 + 190_000 }),
   ]);
-  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 200_000, execFn, fetchFn, secretsPath, hostAdapter });
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 200_000, execFn, notifyFn, fetchFn, secretsPath, hostAdapter });
   assert.equal(Object.hasOwn(db.getKv(ALERT_KV_KEY, {}), `${SCOPE_KEY}#80:default:n-80`), false);
 
-  // Retry loop (processDueRetries): free #80 slot so #82 tests stale-lease bypass (sent) and #83 tests owning lease (skipped_leased)
+  // Retry loop (processDueRetries): free #80 slot so #82 tests stale-lease bypass (sent + ignoredStaleLeases) and #83 tests owning lease (skipped_leased)
   db.releaseOccupancy({ subscriptionId: judgeSub.id, scopeKey: SCOPE_KEY, number: 80 });
   seedIssue(db, { number: 82, labels: ['stage:judge', 'P1'], updatedAtMs: T0 });
   db.upsertRepoEvents(SCOPE_KEY, 82, [makeLeaseComment({ eventUid: 'c82', number: 82, slot: 'default', unit: 'Worker-A', nonce: 'n-82' })]);
@@ -600,9 +699,94 @@ test('orchestrator: passes full subs (incl. specialist), retries stale-leased jo
   db.claimDispatchEvent({ eventKey: 'retry:83', subscriptionId: judgeSub.id, scopeKey: SCOPE_KEY, repo: REPO, number: 83, unit: 'Judge', slot: 'default', routeMode: 'ephemeral', ruleReason: 'retry_test', nowMs: T0 });
   db.updateDispatchStatus('retry:83', 'failed', { nextRetryAt: T0 + 1000, retryCount: 1 }, T0);
 
-  const retries = await processDueRetries(db, cfg, { nowMs: T0 + 210_000, execFn, fetchFn, secretsPath, hostAdapter });
-  assert.equal(retries.find((r) => r.number === 82)?.status, 'sent');
-  assert.equal(retries.find((r) => r.number === 83)?.status, 'skipped_leased');
+  const retries = await processDueRetries(db, cfg, { nowMs: T0 + 210_000, execFn, notifyFn, fetchFn, secretsPath, hostAdapter });
+  const r82 = retries.find((r) => r.number === 82);
+  const r83 = retries.find((r) => r.number === 83);
+  assert.equal(r82?.status, 'sent');
+  assert.equal(r82?.ignoredStaleLeases?.length, 1);
+  assert.equal(r82?.ignoredStaleLeases?.[0]?.nonce, 'n-82');
+  assert.equal(r83?.status, 'skipped_leased');
+  assert.equal(r83?.ignoredStaleLeases, undefined);
+});
+
+test('orchestrator: Slack failure during 2m alert does not mark alertedAt, retries after 60s cooldown, and succeeds once without desktop notify', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t);
+  const workerSub = makeWorkerPoolSub();
+  const judgeSub = makeJudgeSub();
+  const controlSub = makeControlSub();
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: true,
+    repos: [{ scopeKey: SCOPE_KEY, repo: REPO, enabled: true }],
+    subscriptions: [workerSub, judgeSub, controlSub],
+  });
+  setChannelSecret('acct-ctrl-454', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  seedIssue(db, { number: 85, labels: ['stage:judge', 'P1'], updatedAtMs: T0 });
+  db.upsertRepoEvents(SCOPE_KEY, 85, [
+    makeLeaseComment({ eventUid: 'c85', number: 85, slot: 'default', unit: 'Worker-A', nonce: 'n-85', expiresAtMs: T0 + 45 * 60_000 }),
+  ]);
+
+  const desktopNotifications = [];
+  const notifyFn = async (title, body) => desktopNotifications.push({ title, body });
+  const execFn = async () => ({ stdout: JSON.stringify({ conversationId: 'conv-j-85' }), stderr: '' });
+  const hostAdapter = createMockHostAdapter({ execFn });
+
+  let slackShouldFail = true;
+  let staleSlackAttempts = 0;
+  let staleSlackSuccesses = 0;
+  const fetchFn = async (url, init = {}) => {
+    const u = String(url);
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : {};
+    if (u.endsWith('/chat.postMessage')) {
+      const isStaleAlert = String(body.text || '').includes('n-85');
+      if (isStaleAlert) {
+        staleSlackAttempts += 1;
+        if (slackShouldFail) {
+          return { ok: false, status: 500, json: async () => ({ ok: false, error: 'slack_down' }) };
+        }
+        staleSlackSuccesses += 1;
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, channel: body.channel || 'C_CTRL_454', ts: `2100.0${staleSlackAttempts}` }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+
+  const kvKey = `${SCOPE_KEY}#85:default:n-85`;
+  const escKey = `esc:dag:${controlSub.id}:stale_lease:${kvKey}`;
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0, execFn, notifyFn, fetchFn, secretsPath, hostAdapter });
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 119_999, execFn, notifyFn, fetchFn, secretsPath, hostAdapter });
+  assert.equal(staleSlackAttempts, 0);
+  assert.equal(desktopNotifications.length, 0);
+
+  // At 120s: Slack fails -> escalation log is failed, KV alertedAt stays 0
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 120_000, execFn, notifyFn, fetchFn, secretsPath, hostAdapter });
+  assert.equal(staleSlackAttempts, 1);
+  assert.equal(staleSlackSuccesses, 0);
+  assert.equal(db.getEscalationPushByKey(escKey)?.status, 'failed');
+  assert.equal(db.getKv(ALERT_KV_KEY, {})[kvKey]?.alertedAt, 0);
+  assert.equal(desktopNotifications.length, 0);
+
+  // At 150s (< 60s cooldown): does not spam Slack or mark alertedAt
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 150_000, execFn, notifyFn, fetchFn, secretsPath, hostAdapter });
+  assert.equal(staleSlackAttempts, 1);
+  assert.equal(db.getKv(ALERT_KV_KEY, {})[kvKey]?.alertedAt, 0);
+
+  // At 181s (past 60s cooldown, Slack recovered): retries and succeeds once, marks alertedAt
+  slackShouldFail = false;
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 181_000, execFn, notifyFn, fetchFn, secretsPath, hostAdapter });
+  assert.equal(staleSlackAttempts, 2);
+  assert.equal(staleSlackSuccesses, 1);
+  assert.equal(db.getEscalationPushByKey(escKey)?.status, 'sent');
+  assert.equal(db.getKv(ALERT_KV_KEY, {})[kvKey]?.alertedAt, T0 + 181_000);
+  assert.equal(desktopNotifications.length, 0);
+
+  // At 245s: does not re-send after success
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 245_000, execFn, notifyFn, fetchFn, secretsPath, hostAdapter });
+  assert.equal(staleSlackAttempts, 2);
+  assert.equal(staleSlackSuccesses, 1);
+  assert.equal(desktopNotifications.length, 0);
 });
 
 test('dispatcher, tasks, cli, and ui_trigger_dispatch: dry-run passes repoSubs, defaults force=false, and surfaces real reason', async (t) => {
@@ -649,23 +833,30 @@ test('dispatcher, tasks, cli, and ui_trigger_dispatch: dry-run passes repoSubs, 
   assert.equal(dryRevoked.reason, 'target_node_revoked');
   assert.equal(dryRevoked.detail, 'target_node_revoked');
 
-  // 2. performManualTrigger & opTriggerTask pass repoSubs and default force=!dryRun
+  // 2. performManualTrigger & opTriggerTask pass repoSubs, propagate ignoredStaleLeases, and default force=!dryRun
   const manualStale = await performManualTrigger(db, cfg, { repo: REPO, number: 90, subscriptionId: judgeSub.id, dryRun: true, force: false });
   assert.equal(manualStale.status, 'ready');
+  assert.equal(manualStale.ignoredStaleLeases?.length, 1);
+  assert.equal(manualStale.ignoredStaleLeases?.[0]?.nonce, 'n-90');
+  const opDryStale = await opTriggerTask(db, cfg, { repo: REPO, number: 90, subscriptionId: judgeSub.id, dryRun: true });
+  assert.equal(opDryStale.status, 'ready');
+  assert.equal(opDryStale.ignoredStaleLeases?.length, 1);
   const opDryOwning = await opTriggerTask(db, cfg, { repo: REPO, number: 91, subscriptionId: judgeSub.id, dryRun: true });
   assert.equal(opDryOwning.status, 'skipped_leased');
   assert.equal(opDryOwning.reason, 'leased_on_github:Judge');
+  assert.equal(opDryOwning.ignoredStaleLeases, undefined);
   const opDryForce = await opTriggerTask(db, cfg, { repo: REPO, number: 91, subscriptionId: judgeSub.id, dryRun: true, force: true });
   assert.equal(opDryForce.status, 'ready');
   // Non-dryRun without force keeps force=true default (bypasses owning lease, hits unconfigured on unbound per-role sub)
   const opLiveDefaultForce = await opTriggerTask(db, cfg, { repo: REPO, number: 91, subscriptionId: judgePerRoleUnbound.id, dryRun: false });
   assert.equal(opLiveDefaultForce.status, 'unconfigured');
 
-  // 3. CLI `task trigger` honors dry-run default force=false, --force, and --no-force
+  // 3. CLI `task trigger` honors dry-run default force=false, --force, --no-force, and surfaces ignoredStaleLeases
   const cliEnv = { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: dir };
   const cliDryOwning = await runCli(['task', 'trigger', '--repo', REPO, '--number', '91', '--sub', judgeSub.id, '--dry-run'], { env: cliEnv, configPath });
   assert.equal(cliDryOwning.data.status, 'skipped_leased');
   assert.equal(cliDryOwning.data.reason, 'leased_on_github:Judge');
+  assert.equal(cliDryOwning.data.ignoredStaleLeases, undefined);
   const cliDryForce = await runCli(['task', 'trigger', '--repo', REPO, '--number', '91', '--sub', judgeSub.id, '--dry-run', '--force'], { env: cliEnv, configPath });
   assert.equal(cliDryForce.data.status, 'ready');
   const cliDryNoForce = await runCli(['task', 'trigger', '--repo', REPO, '--number', '91', '--sub', judgeSub.id, '--dry-run', '--no-force'], { env: cliEnv, configPath });
@@ -673,8 +864,10 @@ test('dispatcher, tasks, cli, and ui_trigger_dispatch: dry-run passes repoSubs, 
   assert.equal(cliDryNoForce.data.reason, 'leased_on_github:Judge');
   const cliDryStale = await runCli(['task', 'trigger', '--repo', REPO, '--number', '90', '--sub', judgeSub.id, '--dry-run'], { env: cliEnv, configPath });
   assert.equal(cliDryStale.data.status, 'ready');
+  assert.equal(cliDryStale.data.ignoredStaleLeases?.length, 1);
+  assert.equal(cliDryStale.data.ignoredStaleLeases?.[0]?.nonce, 'n-90');
 
-  // 4. UI action `ui_trigger_dispatch` honors dryRun default force=false and optional force override
+  // 4. UI action `ui_trigger_dispatch` honors dryRun default force=false, optional force override, and surfaces ignoredStaleLeases
   const actions = new Map();
   registerTaskActions((name, spec, handler) => actions.set(name, { spec, handler }), {
     stateRuntime: { buildStateForCall: async () => ({ ok: true }) },
@@ -685,10 +878,13 @@ test('dispatcher, tasks, cli, and ui_trigger_dispatch: dry-run passes repoSubs, 
   const uiDryOwning = parsePayload(await uiTrigger.handler({ repo: REPO, number: 91, subscriptionId: judgeSub.id, dryRun: true }, {}));
   assert.equal(uiDryOwning.status, 'skipped_leased');
   assert.equal(uiDryOwning.reason, 'leased_on_github:Judge');
+  assert.equal(uiDryOwning.ignoredStaleLeases, undefined);
   const uiDryForce = parsePayload(await uiTrigger.handler({ repo: REPO, number: 91, subscriptionId: judgeSub.id, dryRun: true, force: true }, {}));
   assert.equal(uiDryForce.status, 'ready');
   const uiDryStale = parsePayload(await uiTrigger.handler({ repo: REPO, number: 90, subscriptionId: judgeSub.id, dryRun: true }, {}));
   assert.equal(uiDryStale.status, 'ready');
+  assert.equal(uiDryStale.ignoredStaleLeases?.length, 1);
+  assert.equal(uiDryStale.ignoredStaleLeases?.[0]?.nonce, 'n-90');
 });
 
 test('boundary: file line-count budgets hold for stale-lease-guard, dispatcher, orchestrator, and run-cli', () => {

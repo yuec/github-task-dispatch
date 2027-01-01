@@ -12,19 +12,40 @@ export function resolveLeaseNonce(lease) {
   ).trim();
 }
 
+function isSameScopeSub(sub, item, targetSub) {
+  const expectedScope = String(
+    item?.scope_key || item?.scopeKey || targetSub?.scopeKey || targetSub?.scope_key || ''
+  ).trim();
+  const subScope = String(sub?.scopeKey || sub?.scope_key || '').trim();
+  if (expectedScope && subScope && expectedScope !== subScope) {
+    return false;
+  }
+  const expectedRepo = String(item?.repo || targetSub?.repo || '').trim().toLowerCase();
+  const subRepo = String(sub?.repo || '').trim().toLowerCase();
+  if (expectedRepo && subRepo && expectedRepo !== subRepo) {
+    return false;
+  }
+  return true;
+}
+
 function findUnitOwnership(sub, unitLower) {
   if (!sub || !unitLower) return null;
-  if (String(sub.unit || '').trim().toLowerCase() === unitLower) {
-    return { sub, memberDisabled: false };
-  }
-  if (Array.isArray(sub.poolMembers)) {
-    const matchingMembers = sub.poolMembers.filter(
+  const members = Array.isArray(sub.poolMembers) ? sub.poolMembers : [];
+  if (members.length > 0) {
+    const matchingMembers = members.filter(
       (m) => String(m?.unit || '').trim().toLowerCase() === unitLower
     );
     if (matchingMembers.length > 0) {
+      const anyDisabled = matchingMembers.some((m) => m?.enabled === false);
       const anyEnabled = matchingMembers.some((m) => m?.enabled !== false);
-      return { sub, memberDisabled: !anyEnabled };
+      return {
+        sub,
+        memberDisabled: !anyEnabled || (anyDisabled && matchingMembers.length > 1),
+      };
     }
+  }
+  if (String(sub.unit || '').trim().toLowerCase() === unitLower) {
+    return { sub, memberDisabled: false };
   }
   return null;
 }
@@ -32,7 +53,8 @@ function findUnitOwnership(sub, unitLower) {
 /**
  * Classify whether an active GitHub CAS lease is still owning (`'owning'`)
  * or is a stale cross-stage holdover (`'stale_cross_stage'`).
- * Empty/omitted `repoSubs`, disabled owners, and unknown/manual units stay conservatively `'owning'`.
+ * Empty/omitted `repoSubs`, unknown/disabled/conflicting `subscriptionId`,
+ * disabled owners, and unknown/manual units stay conservatively `'owning'`.
  */
 export function classifyLeaseForSubscription(
   lease,
@@ -52,12 +74,35 @@ export function classifyLeaseForSubscription(
     return 'owning';
   }
 
+  const scopedSubs = repoSubs.filter((s) => s && isSameScopeSub(s, item, subscription));
+  const matchFn = typeof matchRuleFn === 'function' ? matchRuleFn : matchesLabelCompoundRule;
+  const leaseSubId = String(lease.subscriptionId || '').trim();
+
+  if (leaseSubId) {
+    const matchedSubs = scopedSubs.filter((s) => String(s.id || '').trim() === leaseSubId);
+    if (matchedSubs.length !== 1) {
+      return 'owning';
+    }
+    const ownerSub = matchedSubs[0];
+    if (ownerSub.enabled === false) {
+      return 'owning';
+    }
+    if (subscription && String(subscription.id || '').trim() === leaseSubId) {
+      return 'owning';
+    }
+    const ownership = findUnitOwnership(ownerSub, leaseUnitLower);
+    if (!ownership || ownership.memberDisabled) {
+      return 'owning';
+    }
+    return matchFn(item, ownerSub.rules || {}) ? 'owning' : 'stale_cross_stage';
+  }
+
   if (subscription && findUnitOwnership(subscription, leaseUnitLower)) {
     return 'owning';
   }
 
   const ownerships = [];
-  for (const candidate of repoSubs) {
+  for (const candidate of scopedSubs) {
     const found = findUnitOwnership(candidate, leaseUnitLower);
     if (found) ownerships.push(found);
   }
@@ -69,7 +114,6 @@ export function classifyLeaseForSubscription(
     return 'owning';
   }
 
-  const matchFn = typeof matchRuleFn === 'function' ? matchRuleFn : matchesLabelCompoundRule;
   if (ownerships.some((o) => matchFn(item, o.sub.rules || {}))) {
     return 'owning';
   }
@@ -186,12 +230,21 @@ export async function evaluateStaleCrossStageLeases({
           alertTitle,
           alertText,
         };
+        let alertOk = true;
         if (typeof onAlert === 'function') {
-          await onAlert(payload);
+          const alertRes = await onAlert(payload);
+          alertOk =
+            alertRes !== false &&
+            alertRes?.ok !== false &&
+            alertRes?.status !== 'failed' &&
+            alertRes?.status !== 'deferred' &&
+            alertRes?.status !== 'skipped_no_channel';
         }
-        nextStore[kvKey] = { ...existing, alertedAt: nowMs };
-        alertsSent.push(payload);
-        changed = true;
+        if (alertOk) {
+          nextStore[kvKey] = { ...existing, alertedAt: nowMs };
+          alertsSent.push(payload);
+          changed = true;
+        }
       }
     }
   }
