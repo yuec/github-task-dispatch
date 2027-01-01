@@ -43,6 +43,12 @@ export interface ApprovalModeCardProps {
   onStateUpdated: (next: AppState) => void;
 }
 
+function isReadonlyPendingFailure(value: any): boolean {
+  if (!value) return false;
+  if (isControlWritePending(value) || isControlWritePending(value?.cause)) return true;
+  return typeof value?.message === 'string' && value.message.includes('CONTROL_WRITE_PENDING');
+}
+
 /**
  * Unified repository approval mode card with 4-mode Select, full-auto hard-floor AlertDialog,
  * and inline single-account self-review warning + Checkbox.
@@ -82,6 +88,10 @@ export function ApprovalModeCard({
       ? approvalState.hardFloorItems
       : DEFAULT_HARD_FLOOR_ITEMS;
 
+  const notifyReadonlyProjection = () => {
+    toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+  };
+
   const saveRepoApproval = async (
     patch: {
       approvalMode?: ApprovalMode;
@@ -99,8 +109,8 @@ export function ApprovalModeCard({
         ...(repoConfig.scopeKey ? { scopeKey: repoConfig.scopeKey } : {}),
         ...patch,
       });
-      if (isControlWritePending(res)) {
-        toast({ title: '当前为只读投影', description: res?.error || WAVE2_READONLY_HINT });
+      if (isReadonlyPendingFailure(res)) {
+        notifyReadonlyProjection();
         return false;
       }
       if (res?.ok === false) {
@@ -112,8 +122,8 @@ export function ApprovalModeCard({
       toast(successTitle);
       return true;
     } catch (err: any) {
-      if (isControlWritePending(err)) {
-        toast({ title: '当前为只读投影', description: err?.message || WAVE2_READONLY_HINT });
+      if (isReadonlyPendingFailure(err)) {
+        notifyReadonlyProjection();
         return false;
       }
       const msg = err?.message || '保存审批设置失败';

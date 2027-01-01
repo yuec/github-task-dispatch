@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildHardFloorSummaryLines } from '../src/shared/approval-mode.mjs';
+import { buildControlWritePendingResponse } from '../src/server/thin-client-writes.mjs';
 import { countFileLines, REAL_TOKEN_PATTERN } from '../scripts/static-hygiene.mjs';
 import { createUiTestHarness } from './helpers/ui-harness.mjs';
 
@@ -684,6 +685,45 @@ test('negative: Thin Client CONTROL_WRITE_PENDING surfaces WAVE2_READONLY_HINT w
   assert.equal(fieldsets.length >= 1, true, 'readonly SettingsDialog must wrap repo tab in disabled fieldset');
   roMounted.unmount();
   mounted.unmount();
+});
+
+test('negative: full buildControlWritePendingResponse and coded error keep WAVE2_READONLY_HINT intact', async (t) => {
+  const realPending = buildControlWritePendingResponse('ui_save_repo').structuredContent;
+  assert.equal(Boolean(realPending?.error), true, 'backend response must carry non-empty error');
+  for (const mode of ['response', 'throw']) {
+    const harness = createUiTestHarness(t, { prefix: `gtd-amode-ui-real-ro-${mode}-` });
+    const ctrl = createMountedSettingsHarness(t, {
+      repoConfig: makeRepoConfig({ approvalMode: 'risk-only', autoMergeAllowSingleAccount: false }),
+      repoApprovalStates: {
+        [SCOPE_KEY]: makeApprovalState({
+          approvalMode: 'risk-only', allowSingleAccount: false, isSingleAccountRepo: true, singleAccountReason: 'shared_worker_judge_account',
+        }),
+      },
+      toolHandler: async (name) => {
+        if (name !== 'ui_save_repo') return { ok: true };
+        if (mode === 'throw') throw Object.assign(new Error(realPending.error), { code: 'CONTROL_WRITE_PENDING' });
+        return realPending;
+      },
+    });
+    const { mounted } = await ctrl.mount(harness);
+    const assertReadonly = async (step, act) => {
+      await act(); await flushAsync(); mounted.settle();
+      const txt = mounted.textOf();
+      assert.equal(txt.includes(WAVE2_READONLY_HINT), true, `[${mode}:${step}] must show WAVE2_READONLY_HINT`);
+      assert.equal(txt.includes(realPending.error), false, `[${mode}:${step}] must not leak English error`);
+      assert.equal(/已更新审批模式|已启用全自动审批模式|已允许单账号自审自动合入/.test(txt), false, `[${mode}:${step}] no fake success`);
+      assert.equal(findApprovalSelectRoots(mounted)[0].props['data-value'], 'risk-only');
+      assert.equal(findSelfReviewCheckboxes(mounted)[0].props['aria-checked'], false);
+    };
+    await assertReadonly('switch', () => mounted.clickElement(findSelectItemButton(mounted, findApprovalSelectRoots(mounted)[0], 'strict')));
+    await assertReadonly('checkbox', () => mounted.clickElement(findSelfReviewCheckboxes(mounted)[0]));
+    await assertReadonly('full-auto', async () => {
+      mounted.clickElement(findSelectItemButton(mounted, findApprovalSelectRoots(mounted)[0], 'full-auto'));
+      await flushAsync(); mounted.settle();
+      mounted.clickElement(mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('确认启用 full-auto'), findFullAutoConfirmContent(mounted))[0]);
+    });
+    assert.equal(ctrl.calls.length, 3); mounted.unmount();
+  }
 });
 
 test('boundary: saving localPath omits unmodified approvalMode and autoMergeAllowSingleAccount', async (t) => {
