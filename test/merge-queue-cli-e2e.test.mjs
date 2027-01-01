@@ -868,7 +868,7 @@ process.exit(0);
 }
 
 test('CLI registration, flags, help, line budgets, and Slice 3 doc contracts are wired', () => {
-  assert.equal(CLI_COMMANDS.length, 56);
+  assert.equal(CLI_COMMANDS.length, 57);
   assert.equal(CLI_COMMANDS.includes('merge-queue run'), true);
   assert.equal(BOOLEAN_FLAGS.has('sync'), true);
   assert.equal(BOOLEAN_FLAGS.has('notify'), true);
