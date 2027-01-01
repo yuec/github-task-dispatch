@@ -3026,4 +3026,228 @@ test('Issue #440: buildClientUiState enforces scope isolation, account/missing-k
     assert.equal(out.ephemeralReceipts[0].issueNumber, 109);
     assert.equal(out.ephemeralReceipts[0].verdict, 'challenge');
   }
+
+  // 9. Judge Round 2 AC-4 regressions:
+  // 9a. Selected B (or alt account) vs stale scope=A when cs or snapshot provides B's fallback arrays
+  const receiptsBOnly = projB.ephemeralReceipts.filter((r) => r.scopeKey === SCOPE_B);
+  const altSpecialists = projAlt.ephemeralSpecialists;
+  const altReceipts = [
+    {
+      scopeKey: SCOPE_A_ALT,
+      repo: 'acme/alpha',
+      issueNumber: 112,
+      subscriptionId: 'sub:alpha-alt:challenger',
+      unit: 'Challenger',
+      verdict: 'pass',
+      round: 1,
+      maxRounds: 2,
+      headSha: 'alt1122',
+      cleanupStatus: 'archived',
+      status: 'completed',
+      summary: 'Alt account receipt',
+      createdAtMs: nowMs,
+    },
+  ];
+
+  for (const [label, selectedScope, selectedSpecs, selectedReceipts] of [
+    ['cross-repo B vs stale scope A', SCOPE_B, projB.ephemeralSpecialists, receiptsBOnly],
+    ['same-repo alt account vs stale scope A', SCOPE_A_ALT, altSpecialists, altReceipts],
+  ]) {
+    const withCsFallback = buildClientUiState({
+      clientState: {
+        connectionState: 'online',
+        activeScopeKey: selectedScope,
+        scope: { scopeKey: SCOPE_A },
+        ephemeralSpecialists: selectedSpecs,
+        ephemeralReceipts: selectedReceipts,
+      },
+      cfg,
+      hostAdapter: adapter,
+    });
+    assert.equal(withCsFallback.activeScopeKey, SCOPE_A, `${label} (cs): preserves existing activeScopeKey ownership`);
+    assert.equal(withCsFallback.scopeKey, SCOPE_A);
+    assert.equal(withCsFallback.scope?.scopeKey, SCOPE_A);
+    assert.deepEqual(withCsFallback.ephemeralSpecialists, [], `${label} (cs): must fail closed on scope conflict`);
+    assert.deepEqual(withCsFallback.ephemeralReceipts, [], `${label} (cs): must fail closed on scope conflict`);
+
+    const withSnapshotFallback = buildClientUiState({
+      clientState: {
+        connectionState: 'online',
+        activeScopeKey: selectedScope,
+        scope: { scopeKey: SCOPE_A },
+        snapshot: {
+          scopeKey: selectedScope,
+          ephemeralSpecialists: selectedSpecs,
+          ephemeralReceipts: selectedReceipts,
+        },
+      },
+      cfg,
+      hostAdapter: adapter,
+    });
+    assert.equal(withSnapshotFallback.activeScopeKey, SCOPE_A, `${label} (snapshot): preserves existing activeScopeKey ownership`);
+    assert.deepEqual(withSnapshotFallback.ephemeralSpecialists, [], `${label} (snapshot): must fail closed on scope conflict`);
+    assert.deepEqual(withSnapshotFallback.ephemeralReceipts, [], `${label} (snapshot): must fail closed on scope conflict`);
+  }
+
+  // Internal cs.activeScopeKey vs cs.scopeKey conflict also fails closed
+  const internalCsConflict = buildClientUiState({
+    clientState: {
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      activeScopeKey: SCOPE_B,
+      scopeKey: SCOPE_A,
+      scope: null,
+      ephemeralSpecialists: projB.ephemeralSpecialists,
+      ephemeralReceipts: receiptsBOnly,
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.deepEqual(internalCsConflict.ephemeralSpecialists, []);
+  assert.deepEqual(internalCsConflict.ephemeralReceipts, []);
+
+  // 9b. Explicitly cleared cs.activeScopeKey / cs.scopeKey must NOT resurrect stale scope A records
+  for (const [clearLabel, clearedPatch] of [
+    ['empty strings', { activeScopeKey: '', scopeKey: '' }],
+    ['empty activeScopeKey only', { activeScopeKey: '' }],
+    ['null values', { activeScopeKey: null, scopeKey: null }],
+  ]) {
+    const clearedOut = buildClientUiState({
+      clientState: {
+        connectionState: 'online',
+        ...clearedPatch,
+        scope: {
+          scopeKey: SCOPE_A,
+          ephemeralSpecialists: projA.ephemeralSpecialists,
+          ephemeralReceipts: projA.ephemeralReceipts.filter((r) => r.scopeKey === SCOPE_A),
+        },
+        snapshot: {
+          scopeKey: SCOPE_A,
+          ephemeralSpecialists: projA.ephemeralSpecialists,
+          ephemeralReceipts: projA.ephemeralReceipts.filter((r) => r.scopeKey === SCOPE_A),
+        },
+      },
+      cfg,
+      hostAdapter: adapter,
+    });
+    assert.deepEqual(clearedOut.ephemeralSpecialists, [], `${clearLabel}: must not return stale A specialists`);
+    assert.deepEqual(clearedOut.ephemeralReceipts, [], `${clearLabel}: must not return stale A receipts`);
+  }
+
+  // 9c. Unscoped offline snapshot (no top-level scopeKey) with mixed scopes or missing scopeKey fails closed
+  const unscopedCrossRepoMixed = buildClientUiState({
+    clientState: {
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      scope: null,
+      snapshot: {
+        ephemeralSpecialists: [
+          { subscriptionId: 'from-snapshot-a', scopeKey: SCOPE_A },
+          { subscriptionId: 'from-snapshot-b', scopeKey: SCOPE_B },
+        ],
+        ephemeralReceipts: [
+          { issueNumber: 3, scopeKey: SCOPE_A },
+          { issueNumber: 4, scopeKey: SCOPE_B },
+        ],
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(unscopedCrossRepoMixed.activeScopeKey, '');
+  assert.deepEqual(unscopedCrossRepoMixed.ephemeralSpecialists, []);
+  assert.deepEqual(unscopedCrossRepoMixed.ephemeralReceipts, []);
+
+  const unscopedAltAccountMixed = buildClientUiState({
+    clientState: {
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      scope: null,
+      snapshot: {
+        ephemeralSpecialists: [
+          { subscriptionId: 'from-snapshot-a', scopeKey: SCOPE_A },
+          { subscriptionId: 'from-snapshot-alt', scopeKey: SCOPE_A_ALT },
+        ],
+        ephemeralReceipts: [
+          { issueNumber: 3, scopeKey: SCOPE_A },
+          { issueNumber: 5, scopeKey: SCOPE_A_ALT },
+        ],
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(unscopedAltAccountMixed.activeScopeKey, '');
+  assert.deepEqual(unscopedAltAccountMixed.ephemeralSpecialists, []);
+  assert.deepEqual(unscopedAltAccountMixed.ephemeralReceipts, []);
+
+  // Cross-list mismatch on unscoped snapshot (specialists=A, receipts=B) also fails closed
+  const unscopedCrossListMismatch = buildClientUiState({
+    clientState: {
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      scope: null,
+      snapshot: {
+        ephemeralSpecialists: [{ subscriptionId: 'from-snapshot-a', scopeKey: SCOPE_A }],
+        ephemeralReceipts: [{ issueNumber: 4, scopeKey: SCOPE_B }],
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.deepEqual(unscopedCrossListMismatch.ephemeralSpecialists, []);
+  assert.deepEqual(unscopedCrossListMismatch.ephemeralReceipts, []);
+
+  // Unscoped snapshot with missing item.scopeKey fails closed
+  const unscopedMissingItemScope = buildClientUiState({
+    clientState: {
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      scope: null,
+      snapshot: {
+        ephemeralSpecialists: [{ subscriptionId: 'from-snapshot-a', scopeKey: SCOPE_A }],
+        ephemeralReceipts: [{ issueNumber: 6, repo: 'acme/alpha' }],
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.deepEqual(unscopedMissingItemScope.ephemeralSpecialists, []);
+  assert.deepEqual(unscopedMissingItemScope.ephemeralReceipts, []);
+
+  // Snapshot with conflicting top-level scope headers fails closed
+  const snapshotTopConflict = buildClientUiState({
+    clientState: {
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      scope: null,
+      snapshot: {
+        activeScopeKey: SCOPE_A,
+        scopeKey: SCOPE_B,
+        ephemeralSpecialists: [{ subscriptionId: 'from-snapshot-a', scopeKey: SCOPE_A }],
+        ephemeralReceipts: [{ issueNumber: 3, scopeKey: SCOPE_A }],
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.deepEqual(snapshotTopConflict.ephemeralSpecialists, []);
+  assert.deepEqual(snapshotTopConflict.ephemeralReceipts, []);
+
+  // Positive consistency check: returned records always match out.activeScopeKey when a scope is active
+  for (const [targetScope, snapInput] of [
+    [SCOPE_A, clientSnapA],
+    [SCOPE_B, clientSnapBFromDb],
+  ]) {
+    const out = buildClientUiState({ clientState: snapInput, cfg, hostAdapter: adapter });
+    assert.equal(out.activeScopeKey, targetScope);
+    assert.equal(out.scopeKey, targetScope);
+    assert.equal(out.scope?.scopeKey, targetScope);
+    for (const spec of out.ephemeralSpecialists) {
+      assert.equal(spec.scopeKey, out.activeScopeKey);
+    }
+    for (const rec of out.ephemeralReceipts) {
+      assert.equal(rec.scopeKey, out.activeScopeKey);
+    }
+  }
 });

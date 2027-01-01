@@ -48,29 +48,83 @@ function normalizeScopeKeyCandidate(raw) {
   return parseScopeKey(trimmed)?.scopeKey || trimmed;
 }
 
+function hasExplicitEmptyValue(obj, key) {
+  if (!isPlainObject(obj) || !Object.prototype.hasOwnProperty.call(obj, key)) return false;
+  const val = obj[key];
+  if (val === null) return true;
+  return typeof val === 'string' && val.trim() === '';
+}
+
 /**
- * Resolve the authoritative selected scopeKey for ephemeral projection filtering without letting
- * a stale `scope.scopeKey` override an explicitly selected `cs.activeScopeKey`.
+ * Resolve the authoritative selected scopeKey for ephemeral projection filtering, failing closed
+ * when `cs` selection is explicitly cleared, conflicts with `scope.scopeKey`, or `snapshot`
+ * carries conflicting scope headers.
  */
 export function resolveEphemeralTargetScope(cs, scope, snapshot) {
-  const csActive = normalizeScopeKeyCandidate(cs.activeScopeKey);
-  if (csActive) return { scopeKey: csActive, explicitEmpty: false };
-  const csKey = normalizeScopeKeyCandidate(cs.scopeKey);
-  if (csKey) return { scopeKey: csKey, explicitEmpty: false };
-  const scopeKey = normalizeScopeKeyCandidate(scope.scopeKey);
-  if (scopeKey) return { scopeKey, explicitEmpty: false };
-  const hasExplicitEmptyCs =
-    (typeof cs.activeScopeKey === 'string' && cs.activeScopeKey.trim() === '') ||
-    (typeof cs.scopeKey === 'string' && cs.scopeKey.trim() === '');
-  if (hasExplicitEmptyCs) {
-    return { scopeKey: '', explicitEmpty: true };
+  const csObj = isPlainObject(cs) ? cs : {};
+  const scopeObj = isPlainObject(scope) ? scope : {};
+  const snapObj = isPlainObject(snapshot) ? snapshot : {};
+
+  const csActive = normalizeScopeKeyCandidate(csObj.activeScopeKey);
+  const csKey = normalizeScopeKeyCandidate(csObj.scopeKey);
+  const scopeKey = normalizeScopeKeyCandidate(scopeObj.scopeKey);
+  const snapKeys = [
+    ...new Set(
+      [
+        normalizeScopeKeyCandidate(snapObj.activeScopeKey),
+        normalizeScopeKeyCandidate(snapObj.scopeKey),
+        normalizeScopeKeyCandidate(snapObj.scope?.scopeKey),
+      ].filter(Boolean)
+    ),
+  ];
+  const hasSnapConflict = snapKeys.length > 1;
+  const snapOwnKey = snapKeys.length === 1 ? snapKeys[0] : '';
+
+  if (
+    hasExplicitEmptyValue(csObj, 'activeScopeKey') ||
+    (!csActive && hasExplicitEmptyValue(csObj, 'scopeKey'))
+  ) {
+    return { scopeKey: '', failClosed: true, reason: 'explicit_empty_cs', hasSnapConflict, snapOwnKey };
   }
-  const snapKey =
-    normalizeScopeKeyCandidate(snapshot.activeScopeKey) ||
-    normalizeScopeKeyCandidate(snapshot.scopeKey) ||
-    normalizeScopeKeyCandidate(snapshot.scope?.scopeKey);
-  if (snapKey) return { scopeKey: snapKey, explicitEmpty: false };
-  return { scopeKey: '', explicitEmpty: false };
+
+  if (csActive && csKey && csActive !== csKey) {
+    return { scopeKey: '', failClosed: true, reason: 'cs_scope_conflict', hasSnapConflict, snapOwnKey };
+  }
+
+  const csSelected = csActive || csKey;
+  if (csSelected && scopeKey && csSelected !== scopeKey) {
+    return { scopeKey: '', failClosed: true, reason: 'cs_vs_scope_conflict', hasSnapConflict, snapOwnKey };
+  }
+
+  if (csSelected) {
+    return { scopeKey: csSelected, failClosed: false, reason: 'cs', hasSnapConflict, snapOwnKey };
+  }
+
+  if (scopeKey) {
+    return { scopeKey, failClosed: false, reason: 'scope', hasSnapConflict, snapOwnKey };
+  }
+
+  if (hasExplicitEmptyValue(scopeObj, 'scopeKey')) {
+    return { scopeKey: '', failClosed: true, reason: 'explicit_empty_scope', hasSnapConflict, snapOwnKey };
+  }
+
+  if (hasSnapConflict) {
+    return { scopeKey: '', failClosed: true, reason: 'snapshot_scope_conflict', hasSnapConflict: true, snapOwnKey: '' };
+  }
+
+  if (snapOwnKey) {
+    return { scopeKey: snapOwnKey, failClosed: false, reason: 'snapshot', hasSnapConflict: false, snapOwnKey };
+  }
+
+  if (
+    hasExplicitEmptyValue(snapObj, 'activeScopeKey') ||
+    hasExplicitEmptyValue(snapObj, 'scopeKey') ||
+    hasExplicitEmptyValue(snapObj.scope, 'scopeKey')
+  ) {
+    return { scopeKey: '', failClosed: true, reason: 'explicit_empty_snapshot', hasSnapConflict: false, snapOwnKey: '' };
+  }
+
+  return { scopeKey: '', failClosed: false, reason: 'unscoped', hasSnapConflict: false, snapOwnKey: '' };
 }
 
 function collectKnownRepoScopeMap(repos, configuredScopeKeys, extraScopeKeys = []) {
@@ -101,7 +155,7 @@ function collectKnownRepoScopeMap(repos, configuredScopeKeys, extraScopeKeys = [
 
 function matchesEphemeralTargetScope(item, { targetScopeKey, targetParsed, repoScopesMap }) {
   if (!isPlainObject(item)) return false;
-  if (!targetScopeKey) return true;
+  if (!targetScopeKey) return false;
   const itemScopeKey = normalizeScopeKeyCandidate(item.scopeKey);
   const rawRepo = typeof item.repo === 'string' ? item.repo.trim() : '';
   const itemRepoSlug = rawRepo ? normalizeRepoSlug(rawRepo) : '';
@@ -227,44 +281,49 @@ function sanitizeEphemeralReceiptEntry(raw) {
   };
 }
 
-function pickScopedEphemeralList(
-  field,
-  { cs, scope, snapshot, targetScope, repos, configuredScopeKeys, sanitizeFn }
-) {
-  if (targetScope.explicitEmpty) return [];
+function selectCandidateArray(field, { cs, scope, snapshot, targetScope }) {
   const targetScopeKey = targetScope.scopeKey;
-  const targetParsed = targetScopeKey ? parseScopeKey(targetScopeKey) : null;
-
   const scopeOwnKey = normalizeScopeKeyCandidate(scope.scopeKey);
-  const snapOwnKey =
-    normalizeScopeKeyCandidate(snapshot.activeScopeKey) ||
-    normalizeScopeKeyCandidate(snapshot.scopeKey) ||
-    normalizeScopeKeyCandidate(snapshot.scope?.scopeKey);
-
   const candidates = [];
   if (!targetScopeKey || !scopeOwnKey || scopeOwnKey === targetScopeKey) {
     candidates.push(scope[field]);
   }
   candidates.push(cs[field]);
-  if (!targetScopeKey || !snapOwnKey || snapOwnKey === targetScopeKey) {
+  if (
+    !targetScope.hasSnapConflict &&
+    (!targetScopeKey || !targetScope.snapOwnKey || targetScope.snapOwnKey === targetScopeKey)
+  ) {
     candidates.push(snapshot[field]);
   }
+  return pickArray(...candidates);
+}
 
-  const selected = pickArray(...candidates);
-  if (!selected) return [];
+function resolveUniqueUnscopedKey(items) {
+  if (!Array.isArray(items) || items.length === 0) return '';
+  const observedScopes = new Set();
+  for (const item of items) {
+    if (!isPlainObject(item)) return '';
+    const itemScopeKey = normalizeScopeKeyCandidate(item.scopeKey);
+    const parsed = itemScopeKey ? parseScopeKey(itemScopeKey) : null;
+    if (!parsed) return '';
+    const rawRepo = typeof item.repo === 'string' ? item.repo.trim() : '';
+    if (rawRepo) {
+      const itemRepoSlug = normalizeRepoSlug(rawRepo);
+      if (!itemRepoSlug || itemRepoSlug.toLowerCase() !== parsed.repo.toLowerCase()) {
+        return '';
+      }
+    }
+    observedScopes.add(parsed.scopeKey);
+    if (observedScopes.size > 1) return '';
+  }
+  return observedScopes.size === 1 ? [...observedScopes][0] : '';
+}
 
-  const extraScopeKeys = [
-    targetScopeKey,
-    cs.activeScopeKey,
-    cs.scopeKey,
-    scope.scopeKey,
-    snapshot.activeScopeKey,
-    snapshot.scopeKey,
-    snapshot.scope?.scopeKey,
-    ...selected.map((item) => (isPlainObject(item) ? item.scopeKey : '')),
-  ];
-  const repoScopesMap = collectKnownRepoScopeMap(repos, configuredScopeKeys, extraScopeKeys);
-
+function filterAndSanitizeEphemeralList(
+  selected,
+  { targetScopeKey, targetParsed, repoScopesMap, sanitizeFn }
+) {
+  if (!Array.isArray(selected) || !targetScopeKey) return [];
   const out = [];
   for (const item of selected) {
     if (!matchesEphemeralTargetScope(item, { targetScopeKey, targetParsed, repoScopesMap })) {
@@ -279,7 +338,8 @@ function pickScopedEphemeralList(
 /**
  * Project `ephemeralSpecialists` and `ephemeralReceipts` for `buildClientUiState` in
  * `scope -> cs -> snapshot -> []` order while preserving explicit empty arrays to block stale
- * fallbacks, filtering out foreign/ambiguous scope records, and enforcing whitelist redaction.
+ * fallbacks, failing closed on scope conflicts / explicit empty selection / ambiguous unscoped
+ * snapshots, filtering out foreign/ambiguous scope records, and enforcing whitelist redaction.
  */
 export function projectClientEphemeralLists({
   cs,
@@ -288,15 +348,68 @@ export function projectClientEphemeralLists({
   repos,
   configuredScopeKeys,
 }) {
-  const targetScope = resolveEphemeralTargetScope(cs, scope, snapshot);
-  const shared = { cs, scope, snapshot, targetScope, repos, configuredScopeKeys };
+  const csObj = isPlainObject(cs) ? cs : {};
+  const scopeObj = isPlainObject(scope) ? scope : {};
+  const snapObj = isPlainObject(snapshot) ? snapshot : {};
+
+  const targetScope = resolveEphemeralTargetScope(csObj, scopeObj, snapObj);
+  if (targetScope.failClosed) {
+    return { ephemeralSpecialists: [], ephemeralReceipts: [] };
+  }
+
+  const rawSpecialists = selectCandidateArray('ephemeralSpecialists', {
+    cs: csObj,
+    scope: scopeObj,
+    snapshot: snapObj,
+    targetScope,
+  });
+  const rawReceipts = selectCandidateArray('ephemeralReceipts', {
+    cs: csObj,
+    scope: scopeObj,
+    snapshot: snapObj,
+    targetScope,
+  });
+
+  const effectiveTargetScopeKey =
+    targetScope.scopeKey ||
+    resolveUniqueUnscopedKey([
+      ...(Array.isArray(rawSpecialists) ? rawSpecialists : []),
+      ...(Array.isArray(rawReceipts) ? rawReceipts : []),
+    ]);
+
+  if (!effectiveTargetScopeKey) {
+    return { ephemeralSpecialists: [], ephemeralReceipts: [] };
+  }
+
+  const targetParsed = parseScopeKey(effectiveTargetScopeKey);
+  const extraScopeKeys = [
+    effectiveTargetScopeKey,
+    csObj.activeScopeKey,
+    csObj.scopeKey,
+    scopeObj.scopeKey,
+    snapObj.activeScopeKey,
+    snapObj.scopeKey,
+    snapObj.scope?.scopeKey,
+    ...(Array.isArray(rawSpecialists) ? rawSpecialists : []).map((item) =>
+      isPlainObject(item) ? item.scopeKey : ''
+    ),
+    ...(Array.isArray(rawReceipts) ? rawReceipts : []).map((item) =>
+      isPlainObject(item) ? item.scopeKey : ''
+    ),
+  ];
+  const repoScopesMap = collectKnownRepoScopeMap(repos, configuredScopeKeys, extraScopeKeys);
+
   return {
-    ephemeralSpecialists: pickScopedEphemeralList('ephemeralSpecialists', {
-      ...shared,
+    ephemeralSpecialists: filterAndSanitizeEphemeralList(rawSpecialists, {
+      targetScopeKey: effectiveTargetScopeKey,
+      targetParsed,
+      repoScopesMap,
       sanitizeFn: sanitizeEphemeralSpecialistEntry,
     }),
-    ephemeralReceipts: pickScopedEphemeralList('ephemeralReceipts', {
-      ...shared,
+    ephemeralReceipts: filterAndSanitizeEphemeralList(rawReceipts, {
+      targetScopeKey: effectiveTargetScopeKey,
+      targetParsed,
+      repoScopesMap,
       sanitizeFn: sanitizeEphemeralReceiptEntry,
     }),
   };
