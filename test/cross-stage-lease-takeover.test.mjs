@@ -1,0 +1,1444 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { countFileLines } from '../scripts/static-hygiene.mjs';
+import { setChannelSecret } from '../src/shared/channels/secret-store.mjs';
+import { normalizeConfig } from '../src/shared/config.mjs';
+import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
+import {
+  STAGE_LABELS,
+  extractItemSignals,
+  getActiveLeasesBySlot,
+} from '../src/shared/factory-protocol.mjs';
+import { syncItemDetails, syncRepo, syncSingleTask } from '../src/shared/github-sync.mjs';
+import {
+  claimAndVerifyLeaseWithReadback,
+  releaseClaimedLeaseOnAbort,
+} from '../src/shared/lease-claim.mjs';
+import { opReadTask, performManualTrigger } from '../src/shared/operations/tasks.mjs';
+import { evaluateAndDispatchRepo, processDueRetries } from '../src/shared/orchestrator.mjs';
+import { matchesLabelCompoundRule } from '../src/shared/rule-engine.mjs';
+import { classifyLeaseForSubscription } from '../src/shared/stale-lease-guard.mjs';
+import {
+  createMockHostAdapter,
+  installHostEnvIsolationHooks,
+} from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
+
+const __filename = fileURLToPath(import.meta.url);
+const PROJECT_ROOT = path.resolve(path.dirname(__filename), '..');
+const REPO = 'acme/takeover-app';
+const OTHER_REPO = 'acme/other-app';
+const SCOPE_KEY = `github.com|default|${REPO}`;
+const OTHER_SCOPE_KEY = `github.com|default|${OTHER_REPO}`;
+const ALERT_KV_KEY = 'stale_cross_stage_lease_alerts';
+const T0 = Date.parse('2027-01-01T12:00:00.000Z');
+const MOCK_SLACK_BOT_TOKEN = 'xoxb-mock-takeover-token';
+
+const loadLeaseTakeover = () => import('../src/shared/lease-takeover.mjs');
+
+function makeTempEnv(t, prefix = 'gtd-takeover-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dbPath = path.join(dir, 'dispatch.db');
+  const configPath = path.join(dir, 'config.json');
+  const secretsPath = path.join(dir, 'channel-secrets.json');
+  const db = new DispatchDb(dbPath);
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  t.after(() => {
+    db.close();
+    closeSharedDb();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { dir, dbPath, configPath, secretsPath, db };
+}
+
+function makeWorkerSub({
+  id = 'sub:acme__takeover-app:worker-pool',
+  scopeKey = SCOPE_KEY,
+  repo = REPO,
+  enabled = true,
+  workerAUnit = 'Worker-A',
+  workerBUnit = 'Worker-B',
+  workerAEnabled = true,
+  allLabels = ['stage:work'],
+  claimReadback = false,
+} = {}) {
+  return {
+    id,
+    scopeKey,
+    repo,
+    name: 'Worker Pool',
+    unit: 'Worker',
+    role: 'worker',
+    enabled,
+    routeMode: 'pool',
+    model: 'pro',
+    fallbackModels: ['flash'],
+    cooldownSec: 0,
+    rules: {
+      itemKinds: ['issue'],
+      allLabels,
+      anyLabels: [],
+      excludeLabels: ['stage:blocked'],
+      wakeAgentIds: ['worker'],
+      respectLeases: true,
+      claimReadback,
+      bestOf2Enabled: false,
+      bestOf2Slots: ['candidate-a', 'candidate-b'],
+    },
+    poolMembers: [
+      {
+        memberId: 'worker-a',
+        unit: workerAUnit,
+        windowMode: 'ephemeral',
+        conversationId: '',
+        model: 'pro',
+        fallbackModels: ['flash'],
+        modelFamily: 'gemini',
+        capabilities: ['fullstack'],
+        maxConcurrent: 1,
+        enabled: workerAEnabled,
+      },
+      {
+        memberId: 'worker-b',
+        unit: workerBUnit,
+        windowMode: 'ephemeral',
+        conversationId: '',
+        model: 'claude-sonnet',
+        fallbackModels: [],
+        modelFamily: 'claude',
+        capabilities: ['fullstack'],
+        maxConcurrent: 1,
+        enabled: true,
+      },
+    ],
+  };
+}
+
+function makeJudgeSub({
+  id = 'sub:acme__takeover-app:judge',
+  scopeKey = SCOPE_KEY,
+  repo = REPO,
+  unit = 'Judge',
+  routeMode = 'ephemeral',
+  enabled = true,
+  allLabels = ['stage:judge'],
+  claimReadback = true,
+  poolMembers = [],
+} = {}) {
+  return {
+    id,
+    scopeKey,
+    repo,
+    name: unit,
+    unit,
+    role: 'judge',
+    enabled,
+    routeMode,
+    conversationId: '',
+    model: 'pro',
+    fallbackModels: ['flash'],
+    cooldownSec: 0,
+    rules: {
+      itemKinds: ['issue', 'pr'],
+      allLabels,
+      anyLabels: [],
+      excludeLabels: ['stage:blocked'],
+      wakeAgentIds: ['judge'],
+      respectLeases: true,
+      claimReadback,
+    },
+    poolMembers,
+  };
+}
+
+function makePlannerSub({
+  id = 'sub:acme__takeover-app:planner',
+  scopeKey = SCOPE_KEY,
+  repo = REPO,
+} = {}) {
+  return {
+    id,
+    scopeKey,
+    repo,
+    name: 'Planner',
+    unit: 'Planner',
+    role: 'planner',
+    enabled: true,
+    routeMode: 'ephemeral',
+    conversationId: '',
+    model: 'pro',
+    fallbackModels: ['flash'],
+    cooldownSec: 0,
+    rules: {
+      itemKinds: ['issue'],
+      allLabels: ['stage:plan'],
+      anyLabels: [],
+      excludeLabels: ['stage:blocked'],
+      wakeAgentIds: ['planner'],
+      respectLeases: true,
+    },
+  };
+}
+
+function makeControlSub({ channelId = 'C_CTRL_460', accountId = 'acct-ctrl-460' } = {}) {
+  return {
+    id: 'sub:acme__takeover-app:control',
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    enabled: true,
+    routeMode: 'per-role',
+    conversationId: 'conv-ctrl-460',
+    model: 'pro',
+    fallbackModels: [],
+    cooldownSec: 0,
+    rules: {
+      itemKinds: ['issue', 'pr'],
+      allLabels: [],
+      anyLabels: ['stage:spec', 'stage:blocked', 'stage:human-gate', 'stage:merge-queue'],
+      excludeLabels: [],
+      wakeAgentIds: ['control'],
+      respectLeases: false,
+    },
+    humanChannel: {
+      enabled: true,
+      provider: 'slack',
+      accountId,
+      channelId,
+      notifyOnEscalation: true,
+    },
+  };
+}
+
+function makeItem({
+  number = 460,
+  scopeKey = SCOPE_KEY,
+  repo = REPO,
+  labels = ['stage:judge', 'P2'],
+  stage = undefined,
+  state = 'open',
+  title = 'Cross-stage lease takeover test',
+  body = 'Spec-Rev: r3',
+  assignees = [],
+  updatedAtMs = T0,
+} = {}) {
+  const resolvedStage =
+    stage !== undefined
+      ? stage
+      : labels.find((l) => STAGE_LABELS.includes(l)) || labels.find((l) => l.startsWith('stage:')) || '';
+  return {
+    scope_key: scopeKey,
+    scopeKey,
+    git_host: 'github.com',
+    account_id: 'default',
+    repo,
+    number,
+    kind: 'issue',
+    title,
+    body,
+    state,
+    labels,
+    assignees,
+    stage: resolvedStage,
+    priority: 'P2',
+    priority_rank: 2,
+    updated_at_iso: new Date(updatedAtMs).toISOString(),
+    updated_at_ms: updatedAtMs,
+    synced_at: updatedAtMs,
+  };
+}
+
+function makeLeasePayload({
+  issue = 460,
+  slot = 'default',
+  unit = 'Worker-A',
+  subscriptionId = '',
+  instanceId = 'inst-1',
+  nonce = 'A1',
+  stage = '',
+  takeoverNonce = '',
+  status = 'active',
+  acquiredAtMs = T0,
+  expiresAtMs = T0 + 45 * 60_000,
+} = {}) {
+  return {
+    issue,
+    slot,
+    unit,
+    ...(subscriptionId ? { subscriptionId } : {}),
+    ...(instanceId ? { instanceId } : {}),
+    nonce,
+    ...(stage ? { stage } : {}),
+    ...(takeoverNonce ? { takeoverNonce } : {}),
+    status,
+    ...(status === 'active'
+      ? {
+          acquiredAt: new Date(acquiredAtMs).toISOString(),
+          expiresAt: new Date(expiresAtMs).toISOString(),
+        }
+      : {}),
+  };
+}
+
+function makeLeaseEvent(payload, { id = 1, login = 'bot', createdAtMs = T0 } = {}) {
+  const tag = `<!-- factory:lease ${JSON.stringify(payload)} -->`;
+  const text =
+    payload.status === 'released'
+      ? `【${payload.unit}】释放租约 (slot=${payload.slot})`
+      : `【${payload.unit}】【认领】占位 (slot=${payload.slot})`;
+  return {
+    event_uid: `comment:${id}`,
+    commentId: id,
+    event_type: 'comment',
+    author_login: login,
+    body: `${tag}\n${text}`,
+    created_at_iso: new Date(createdAtMs).toISOString(),
+    created_at_ms: createdAtMs,
+  };
+}
+
+function parseLeasePayloadFromBody(body = '') {
+  const match = String(body).match(/<!--\s*factory:lease\s*(\{[\s\S]*?\})\s*-->/);
+  return match ? JSON.parse(match[1]) : null;
+}
+
+function makeHttpResponse(body, { status = 200, etag = '"etag-1"' } = {}) {
+  const headerLines = [`HTTP/2.0 ${status} ${status === 304 ? 'Not Modified' : 'OK'}`];
+  if (etag) headerLines.push(`etag: ${etag}`);
+  if (status === 304) return `${headerLines.join('\r\n')}\r\n\r\n`;
+  return `${headerLines.join('\r\n')}\r\n\r\n${JSON.stringify(body)}`;
+}
+
+function makeTakeoverCtx(mod, item, repoSubs, nowMs = T0) {
+  return mod.buildLeaseTakeoverContext({
+    item,
+    repoSubs,
+    matchRuleFn: matchesLabelCompoundRule,
+    classifyLeaseFn: classifyLeaseForSubscription,
+    stageLabels: STAGE_LABELS,
+    nowMs,
+  });
+}
+
+function makeMockGhCommentTracker({ rawIssue, initialComments = [], login = 'octocat', nowMs = T0 }) {
+  const comments = [...initialComments];
+  const postedBodies = [];
+  let nextId = 5000;
+
+  const execFn = async (bin, args) => {
+    const isGh = path.basename(String(bin)) === 'gh' || args[0] === 'api';
+    if (!isGh) {
+      throw new Error(`Unexpected binary in gh mock: ${bin} ${args.join(' ')}`);
+    }
+    const isPost = args.includes('-X') && args[args.indexOf('-X') + 1] === 'POST';
+    const endpoint = args.find((a) => typeof a === 'string' && a.startsWith('/repos/')) || '';
+    if (isPost && endpoint.endsWith('/comments')) {
+      const bodyArg = args.find((a) => typeof a === 'string' && a.startsWith('body=')) || '';
+      const body = bodyArg.slice('body='.length);
+      postedBodies.push(body);
+      const comment = {
+        id: nextId++,
+        body,
+        user: { login },
+        created_at: new Date(nowMs + postedBodies.length * 1000).toISOString(),
+      };
+      comments.push(comment);
+      return { stdout: JSON.stringify(comment), stderr: '' };
+    }
+    if (endpoint.includes('/comments')) {
+      const pageMatch = endpoint.match(/[?&]page=(\d+)/);
+      const page = pageMatch ? Number(pageMatch[1]) : 1;
+      const data = page === 1 ? comments : [];
+      return {
+        stdout: args.includes('-i') ? makeHttpResponse(data, { status: 200, etag: `"c-${comments.length}"` }) : JSON.stringify(data),
+        stderr: '',
+      };
+    }
+    if (/\/issues\/\d+$/.test(endpoint)) {
+      return {
+        stdout: args.includes('-i') ? makeHttpResponse(rawIssue, { status: 200 }) : JSON.stringify(rawIssue),
+        stderr: '',
+      };
+    }
+    return { stdout: JSON.stringify({}), stderr: '' };
+  };
+
+  return { execFn, comments, postedBodies };
+}
+
+test('lease-takeover: pure leaf buildLeaseTakeoverContext and canCrossStageTakeOver enforce ownership, scope, Path 1, Path 2, and anti-spoof rules', async () => {
+  const mod = await loadLeaseTakeover();
+  assert.equal(typeof mod.buildLeaseTakeoverContext, 'function');
+  assert.equal(typeof mod.canCrossStageTakeOver, 'function');
+
+  const workerSub = makeWorkerSub();
+  const judgeSub = makeJudgeSub();
+  const plannerSub = makePlannerSub();
+  const otherRepoSub = makeWorkerSub({
+    id: 'sub:acme__other-app:worker-pool',
+    scopeKey: OTHER_SCOPE_KEY,
+    repo: OTHER_REPO,
+  });
+  const disabledCollidingWorker = makeWorkerSub({
+    id: 'sub:acme__takeover-app:worker-legacy',
+    enabled: false,
+    workerAUnit: 'Worker-A',
+    workerBUnit: 'Worker-Legacy-B',
+  });
+  const secondEnabledWorker = makeWorkerSub({
+    id: 'sub:acme__takeover-app:worker-dup',
+    enabled: true,
+    workerAUnit: 'Worker-A',
+    workerBUnit: 'Worker-Dup-B',
+  });
+  const disabledMemberWorker = makeWorkerSub({ workerAEnabled: false });
+
+  const judgeItem = makeItem({ number: 1, labels: ['stage:judge', 'P2'] });
+  const workItem = makeItem({ number: 1, labels: ['stage:work', 'P2'] });
+
+  // 1. Missing item or empty repoSubs -> null (conservative mode)
+  assert.equal(mod.buildLeaseTakeoverContext({ item: null, repoSubs: [workerSub, judgeSub] }), null);
+  assert.equal(mod.buildLeaseTakeoverContext({ item: judgeItem, repoSubs: [] }), null);
+  assert.equal(mod.buildLeaseTakeoverContext({ item: judgeItem, repoSubs: null }), null);
+
+  // 2. Scope filtering prevents raw item lacking repo/scopeKey from matching cross-repo subs
+  const rawJudgeNoScope = { number: 1, kind: 'issue', labels: ['stage:judge', 'P2'] };
+  const scopedCtx = makeTakeoverCtx(mod, judgeItem, [workerSub, judgeSub, otherRepoSub]);
+  assert.ok(scopedCtx);
+  const A1 = makeLeasePayload({ issue: 1, unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'A1' });
+  const J1NoNonce = makeLeasePayload({ issue: 1, unit: 'Judge', subscriptionId: judgeSub.id, nonce: 'J1', instanceId: 'inst-j' });
+  assert.equal(mod.canCrossStageTakeOver(A1, J1NoNonce, null), false);
+  // Path 1: even without takeoverNonce or stage, stale_cross_stage + matching candidate rule succeeds
+  assert.equal(mod.canCrossStageTakeOver(A1, J1NoNonce, scopedCtx), true);
+  // Candidate not matching current item rules -> denied
+  const P1 = makeLeasePayload({ issue: 1, unit: 'Planner', subscriptionId: plannerSub.id, nonce: 'P1' });
+  const ctxWithPlanner = makeTakeoverCtx(mod, judgeItem, [workerSub, judgeSub, plannerSub]);
+  assert.equal(mod.canCrossStageTakeOver(A1, P1, ctxWithPlanner), false);
+  // Raw item lacking repo/scopeKey with cross-repo sub having same unit cannot pollute ownership
+  const crossScopeA1 = makeLeasePayload({ issue: 1, unit: 'Worker-A', subscriptionId: '', nonce: 'A1-raw' });
+  const rawCtx = makeTakeoverCtx(mod, rawJudgeNoScope, [workerSub, judgeSub, otherRepoSub]);
+  assert.equal(mod.canCrossStageTakeOver(crossScopeA1, J1NoNonce, rawCtx), false);
+
+  // 3. Conservative rejections: non-active, expired, missing candidate sub/unit, same sub, disabled sub/member, multi-hit unit, unknown manual
+  assert.equal(mod.canCrossStageTakeOver({ ...A1, status: 'released' }, J1NoNonce, scopedCtx), false);
+  assert.equal(mod.canCrossStageTakeOver(A1, { ...J1NoNonce, status: 'released' }, scopedCtx), false);
+  assert.equal(mod.canCrossStageTakeOver({ ...A1, expiresAt: new Date(T0 - 1000).toISOString() }, J1NoNonce, scopedCtx), false);
+  assert.equal(mod.canCrossStageTakeOver(A1, { ...J1NoNonce, expiresAt: new Date(T0 - 1000).toISOString() }, scopedCtx), false);
+  assert.equal(mod.canCrossStageTakeOver(A1, { ...J1NoNonce, subscriptionId: '' }, scopedCtx), false);
+  assert.equal(mod.canCrossStageTakeOver(A1, { ...J1NoNonce, unit: '' }, scopedCtx), false);
+  const sameSubA2 = makeLeasePayload({ issue: 1, unit: 'Worker-B', subscriptionId: workerSub.id, nonce: 'A2' });
+  assert.equal(mod.canCrossStageTakeOver(A1, sameSubA2, scopedCtx), false);
+  // Disabled current owner sub
+  const disabledOwnerCtx = makeTakeoverCtx(mod, judgeItem, [disabledCollidingWorker, judgeSub]);
+  const A1Disabled = makeLeasePayload({ issue: 1, unit: 'Worker-A', subscriptionId: disabledCollidingWorker.id, nonce: 'A1-dis' });
+  assert.equal(mod.canCrossStageTakeOver(A1Disabled, J1NoNonce, disabledOwnerCtx), false);
+  // Disabled current pool member
+  const disabledMemberCtx = makeTakeoverCtx(mod, judgeItem, [disabledMemberWorker, judgeSub]);
+  assert.equal(mod.canCrossStageTakeOver(A1, J1NoNonce, disabledMemberCtx), false);
+  // Disabled candidate sub
+  const disabledJudgeCtx = makeTakeoverCtx(mod, judgeItem, [workerSub, makeJudgeSub({ enabled: false })]);
+  assert.equal(mod.canCrossStageTakeOver(A1, J1NoNonce, disabledJudgeCtx), false);
+  // Missing subscriptionId + colliding disabled sub (unfiltered repoSubs MUST catch it!)
+  const unfilteredCollisionCtx = makeTakeoverCtx(mod, judgeItem, [workerSub, disabledCollidingWorker, judgeSub]);
+  assert.equal(mod.canCrossStageTakeOver(crossScopeA1, J1NoNonce, unfilteredCollisionCtx), false);
+  // Missing subscriptionId + colliding TWO enabled subs (stricter than stale-lease-guard:119!)
+  const multiEnabledCtx = makeTakeoverCtx(mod, judgeItem, [workerSub, secondEnabledWorker, judgeSub]);
+  assert.equal(mod.canCrossStageTakeOver(crossScopeA1, J1NoNonce, multiEnabledCtx), false);
+  // Unknown manual lease
+  const manualLease = makeLeasePayload({ issue: 1, unit: 'ExternalHuman', subscriptionId: '', nonce: 'M1' });
+  assert.equal(mod.canCrossStageTakeOver(manualLease, J1NoNonce, scopedCtx), false);
+
+  // 4. Path 2: stage bounce anti-zombie + dual auth + compound rules + anti-spoof
+  const bounceCtx = makeTakeoverCtx(mod, workItem, [workerSub, judgeSub, plannerSub]);
+  const J1Bounce = makeLeasePayload({
+    issue: 1,
+    unit: 'Judge',
+    subscriptionId: judgeSub.id,
+    nonce: 'J1',
+    stage: 'stage:judge',
+    takeoverNonce: 'A1',
+  });
+  assert.equal(mod.canCrossStageTakeOver(A1, J1Bounce, bounceCtx), true);
+  // Missing or mismatched takeoverNonce on bounced item -> denied
+  assert.equal(mod.canCrossStageTakeOver(A1, { ...J1Bounce, takeoverNonce: '' }, bounceCtx), false);
+  assert.equal(mod.canCrossStageTakeOver(A1, { ...J1Bounce, takeoverNonce: 'WRONG' }, bounceCtx), false);
+  assert.equal(mod.canCrossStageTakeOver({ ...A1, nonce: '' }, J1Bounce, bounceCtx), false);
+  // Non-whitelisted stage -> denied
+  assert.equal(mod.canCrossStageTakeOver(A1, { ...J1Bounce, stage: 'stage:evil' }, bounceCtx), false);
+  // Spoofed takeover by Planner or Worker-B claiming stage: 'stage:judge' -> denied
+  const spoofPlanner = makeLeasePayload({
+    issue: 1,
+    unit: 'Planner',
+    subscriptionId: plannerSub.id,
+    nonce: 'SP1',
+    stage: 'stage:judge',
+    takeoverNonce: 'A1',
+  });
+  assert.equal(mod.canCrossStageTakeOver(A1, spoofPlanner, bounceCtx), false);
+  const workerBSub = makeWorkerSub({
+    id: 'sub:acme__takeover-app:worker-shard-b',
+    workerAUnit: 'Worker-Shard-B',
+    workerBUnit: 'Worker-Shard-B2',
+  });
+  const spoofShardCtx = makeTakeoverCtx(mod, workItem, [workerSub, workerBSub, judgeSub]);
+  const spoofWorkerB = makeLeasePayload({
+    issue: 1,
+    unit: 'Worker-Shard-B',
+    subscriptionId: workerBSub.id,
+    nonce: 'SB1',
+    stage: 'stage:judge',
+    takeoverNonce: 'A1',
+  });
+  assert.equal(mod.canCrossStageTakeOver(A1, spoofWorkerB, spoofShardCtx), false);
+
+  // Compound rule preservation on non-stage labels (e.g. cap:frontend / cap:backend)
+  const feWorker = makeWorkerSub({ allLabels: ['stage:work', 'cap:frontend'] });
+  const feJudge = makeJudgeSub({ allLabels: ['stage:judge', 'cap:frontend'] });
+  const beJudge = makeJudgeSub({
+    id: 'sub:acme__takeover-app:judge-be',
+    unit: 'Judge-BE',
+    allLabels: ['stage:judge', 'cap:backend'],
+  });
+  const feItem = makeItem({ number: 2, labels: ['stage:work', 'cap:frontend', 'P2'] });
+  const compoundCtx = makeTakeoverCtx(mod, feItem, [feWorker, feJudge, beJudge]);
+  const feA1 = makeLeasePayload({ issue: 2, unit: 'Worker-A', subscriptionId: feWorker.id, nonce: 'FEA1' });
+  const feJ1 = makeLeasePayload({
+    issue: 2,
+    unit: 'Judge',
+    subscriptionId: feJudge.id,
+    nonce: 'FEJ1',
+    stage: 'stage:judge',
+    takeoverNonce: 'FEA1',
+  });
+  const beJ1 = makeLeasePayload({
+    issue: 2,
+    unit: 'Judge-BE',
+    subscriptionId: beJudge.id,
+    nonce: 'BEJ1',
+    stage: 'stage:judge',
+    takeoverNonce: 'FEA1',
+  });
+  assert.equal(mod.canCrossStageTakeOver(feA1, feJ1, compoundCtx), true);
+  assert.equal(mod.canCrossStageTakeOver(feA1, beJ1, compoundCtx), false);
+
+  // Dual stage:* transient blocks takeover via Path 1
+  const dualStageItem = makeItem({ number: 3, labels: ['stage:work', 'stage:judge', 'P2'] });
+  const dualCtx = makeTakeoverCtx(mod, dualStageItem, [workerSub, judgeSub]);
+  assert.equal(mod.canCrossStageTakeOver(A1, J1NoNonce, dualCtx), false);
+});
+
+test('factory-protocol: getActiveLeasesBySlot and extractItemSignals support takeover, concurrency, release, bounce, and supersededNonces', async () => {
+  const mod = await loadLeaseTakeover();
+  const workerSub = makeWorkerSub();
+  const judgeSub = makeJudgeSub();
+  const repoSubs = [workerSub, judgeSub];
+  const judgeItem = makeItem({ number: 10, labels: ['stage:judge', 'P2'] });
+  const workItem = makeItem({ number: 10, labels: ['stage:work', 'P2'] });
+  const judgeCtx = makeTakeoverCtx(mod, judgeItem, repoSubs, T0);
+  const workCtx = makeTakeoverCtx(mod, workItem, repoSubs, T0);
+
+  const evA1 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 10,
+      unit: 'Worker-A',
+      subscriptionId: workerSub.id,
+      nonce: 'A1',
+      acquiredAtMs: T0,
+      expiresAtMs: T0 + 60 * 60_000,
+    }),
+    { id: 1, createdAtMs: T0 }
+  );
+  const evJ1NoNonce = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 10,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j1',
+      nonce: 'J1',
+      acquiredAtMs: T0 + 60_000,
+      expiresAtMs: T0 + 10 * 60_000,
+    }),
+    { id: 2, createdAtMs: T0 + 60_000 }
+  );
+  const evJ1 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 10,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j1',
+      nonce: 'J1',
+      stage: 'stage:judge',
+      takeoverNonce: 'A1',
+      acquiredAtMs: T0 + 60_000,
+      expiresAtMs: T0 + 10 * 60_000,
+    }),
+    { id: 2, createdAtMs: T0 + 60_000 }
+  );
+  const evJ2 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 10,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j2',
+      nonce: 'J2',
+      stage: 'stage:judge',
+      takeoverNonce: 'A1',
+      acquiredAtMs: T0 + 65_000,
+      expiresAtMs: T0 + 45 * 60_000,
+    }),
+    { id: 3, createdAtMs: T0 + 65_000 }
+  );
+  const evJ2Released = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 10,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j2',
+      nonce: 'J2',
+      status: 'released',
+    }),
+    { id: 4, createdAtMs: T0 + 66_000 }
+  );
+  const evJ1Released = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 10,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j1',
+      nonce: 'J1',
+      status: 'released',
+    }),
+    { id: 5, createdAtMs: T0 + 70_000 }
+  );
+  const evW2 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 10,
+      unit: 'Worker-B',
+      subscriptionId: workerSub.id,
+      instanceId: 'inst-w2',
+      nonce: 'W2',
+      stage: 'stage:work',
+      takeoverNonce: 'J1',
+      acquiredAtMs: T0 + 120_000,
+      expiresAtMs: T0 + 50 * 60_000,
+    }),
+    { id: 6, createdAtMs: T0 + 120_000 }
+  );
+
+  // Without opts: 100% first-come-first-served (existing CAS semantics preserved)
+  assert.equal(getActiveLeasesBySlot([evA1, evJ1], T0 + 70_000).default?.nonce, 'A1');
+  assert.equal(extractItemSignals(judgeItem, [evA1, evJ1], T0 + 70_000).activeLeases.default?.nonce, 'A1');
+
+  // With takeoverCtx: Path 1 without takeoverNonce works
+  assert.equal(
+    getActiveLeasesBySlot([evA1, evJ1NoNonce], T0 + 70_000, { takeoverCtx: judgeCtx }).default?.nonce,
+    'J1'
+  );
+  assert.equal(
+    extractItemSignals(judgeItem, [evA1, evJ1NoNonce], T0 + 70_000, { takeoverCtx: judgeCtx }).activeLeases.default?.nonce,
+    'J1'
+  );
+
+  // Concurrent [A1, J1, J2] and [A1, J1, J2, J2_released]: J1 stays winner
+  assert.equal(
+    getActiveLeasesBySlot([evA1, evJ1, evJ2], T0 + 70_000, { takeoverCtx: judgeCtx }).default?.nonce,
+    'J1'
+  );
+  assert.equal(
+    getActiveLeasesBySlot([evA1, evJ1, evJ2, evJ2Released], T0 + 70_000, { takeoverCtx: judgeCtx }).default?.nonce,
+    'J1'
+  );
+
+  // [A1, J1, J1_released]: clears slot to {}, A1 does not resurrect
+  assert.deepEqual(
+    getActiveLeasesBySlot([evA1, evJ1, evJ1Released], T0 + 75_000, { takeoverCtx: judgeCtx }),
+    {}
+  );
+
+  // Bounce back to stage:work: [A1, J1] holds J1 via Path 2; [A1, J1, W2] hands over to W2 via Path 1
+  assert.equal(
+    getActiveLeasesBySlot([evA1, evJ1], T0 + 130_000, { takeoverCtx: workCtx }).default?.nonce,
+    'J1'
+  );
+  assert.equal(
+    getActiveLeasesBySlot([evA1, evJ1, evW2], T0 + 130_000, { takeoverCtx: workCtx }).default?.nonce,
+    'W2'
+  );
+
+  // TTL inversion: J1 expires at T0+10m while A1 expires at T0+60m -> A1 MUST NOT resurrect at T0+20m
+  const judgeCtxLater = makeTakeoverCtx(mod, judgeItem, repoSubs, T0 + 20 * 60_000);
+  assert.deepEqual(
+    getActiveLeasesBySlot([evA1, evJ1], T0 + 20 * 60_000, { takeoverCtx: judgeCtxLater }),
+    {}
+  );
+  // Explicit J1_expired record also keeps A1 suppressed
+  const evJ1Expired = makeLeaseEvent(
+    makeLeasePayload({ issue: 10, unit: 'Judge', subscriptionId: judgeSub.id, nonce: 'J1', status: 'expired' }),
+    { id: 7, createdAtMs: T0 + 11 * 60_000 }
+  );
+  assert.deepEqual(
+    getActiveLeasesBySlot([evA1, evJ1, evJ1Expired], T0 + 5 * 60_000, { takeoverCtx: judgeCtx }),
+    {}
+  );
+  // Renewal of superseded A1 after J1 took over MUST NOT resurrect A1
+  const evA1Renew = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 10,
+      unit: 'Worker-A',
+      subscriptionId: workerSub.id,
+      nonce: 'A1',
+      acquiredAtMs: T0,
+      expiresAtMs: T0 + 120 * 60_000,
+    }),
+    { id: 8, createdAtMs: T0 + 2 * 60_000 }
+  );
+  assert.equal(
+    getActiveLeasesBySlot([evA1, evJ1, evA1Renew], T0 + 5 * 60_000, { takeoverCtx: judgeCtx }).default?.nonce,
+    'J1'
+  );
+
+  // Negative guard: expired same-stage competitor MUST NOT delete or supersede active A1
+  const evW2ExpiredSameStage = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 10,
+      unit: 'Worker-B',
+      subscriptionId: workerSub.id,
+      nonce: 'W2-exp',
+      acquiredAtMs: T0 + 60_000,
+      expiresAtMs: T0 + 10 * 60_000,
+    }),
+    { id: 9, createdAtMs: T0 + 60_000 }
+  );
+  const workCtxLater = makeTakeoverCtx(mod, workItem, repoSubs, T0 + 20 * 60_000);
+  assert.equal(
+    getActiveLeasesBySlot([evA1, evW2ExpiredSameStage], T0 + 20 * 60_000, { takeoverCtx: workCtxLater }).default?.nonce,
+    'A1'
+  );
+});
+
+test('lease-claim: readback takeover, Path 1 missing local A1, release, bounce, concurrent J1/J2, dual-stage guard, and never releasing A1', async (t) => {
+  const { db } = makeTempEnv(t);
+  const workerSub = makeWorkerSub();
+  const judgeSub = makeJudgeSub({ claimReadback: true });
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    repos: [{ scopeKey: SCOPE_KEY, repo: REPO, enabled: true }],
+    subscriptions: [workerSub, judgeSub],
+  });
+
+  const evA1 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 20,
+      unit: 'Worker-A',
+      subscriptionId: workerSub.id,
+      nonce: 'A1',
+      acquiredAtMs: T0 - 60_000,
+      expiresAtMs: T0 + 45 * 60_000,
+    }),
+    { id: 101, login: 'worker-bot', createdAtMs: T0 - 60_000 }
+  );
+  const judgeItem = makeItem({ number: 20, labels: ['stage:judge', 'P2'] });
+  db.upsertRepoItem(judgeItem, T0);
+  db.upsertRepoEvents(SCOPE_KEY, 20, [evA1]);
+
+  // 1. Positive takeover with local A1 synced -> writes stage + takeoverNonce: 'A1', wins readback, never releases A1
+  const rawJudgeNoScope = {
+    number: 20,
+    title: 'Claim takeover',
+    body: 'Spec-Rev: r3',
+    state: 'open',
+    labels: [{ name: 'stage:judge' }, { name: 'P2' }],
+    assignees: [],
+    updated_at: new Date(T0).toISOString(),
+  };
+  const gh1 = makeMockGhCommentTracker({
+    rawIssue: rawJudgeNoScope,
+    initialComments: [{ id: 101, body: evA1.body, user: { login: 'worker-bot' }, created_at: evA1.created_at_iso }],
+    login: 'judge-bot',
+    nowMs: T0,
+  });
+  const claimJ1 = await claimAndVerifyLeaseWithReadback(db, {
+    subscription: judgeSub,
+    target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+    item: judgeItem,
+    cfg,
+    instanceId: 'inst-j1',
+    nowMs: T0,
+    execFn: gh1.execFn,
+  });
+  assert.equal(claimJ1.ok, true, claimJ1.reason);
+  assert.equal(claimJ1.claimPayload.stage, 'stage:judge');
+  assert.equal(claimJ1.claimPayload.takeoverNonce, 'A1');
+  assert.equal(db.getRepoItem(SCOPE_KEY, 20)?.active_leases?.default?.nonce, claimJ1.claimNonce);
+  assert.equal(
+    gh1.postedBodies.some((b) => {
+      const p = parseLeasePayloadFromBody(b);
+      return p?.status === 'released' && p?.nonce === 'A1';
+    }),
+    false,
+    'must never post status:released for someone else lease A1'
+  );
+
+  // 2. Release J1 -> clears slot to {} without resurrecting A1
+  await releaseClaimedLeaseOnAbort(db, claimJ1, { reason: 'abort_test', nowMs: T0 + 5_000, execFn: gh1.execFn });
+  assert.deepEqual(db.getRepoItem(SCOPE_KEY, 20)?.active_leases, {});
+
+  // 3. Local DB missing remote A1 (no takeoverNonce), readback sees [A1, J1] -> Path 1 still wins & persists J1
+  const item21 = makeItem({ number: 21, labels: ['stage:judge', 'P2'] });
+  db.upsertRepoItem(item21, T0);
+  const raw21 = { ...rawJudgeNoScope, number: 21 };
+  const evA1_21 = makeLeaseEvent(
+    makeLeasePayload({ issue: 21, unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'A1-21', expiresAtMs: T0 + 45 * 60_000 }),
+    { id: 201, login: 'worker-bot', createdAtMs: T0 - 60_000 }
+  );
+  const gh2 = makeMockGhCommentTracker({
+    rawIssue: raw21,
+    initialComments: [{ id: 201, body: evA1_21.body, user: { login: 'worker-bot' }, created_at: evA1_21.created_at_iso }],
+    login: 'judge-bot',
+    nowMs: T0,
+  });
+  const claim21 = await claimAndVerifyLeaseWithReadback(db, {
+    subscription: judgeSub,
+    target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+    item: item21,
+    cfg,
+    instanceId: 'inst-j1',
+    nowMs: T0,
+    execFn: gh2.execFn,
+  });
+  assert.equal(claim21.ok, true, claim21.reason);
+  assert.equal(claim21.claimPayload.takeoverNonce, undefined);
+  assert.equal(claim21.claimPayload.stage, 'stage:judge');
+  assert.equal(db.getRepoItem(SCOPE_KEY, 21)?.active_leases?.default?.nonce, claim21.claimNonce);
+
+  // 4. Bounce back to stage:work after [A1-21, J1] -> W2 pre-check sees J1, writes takeoverNonce: J1, wins
+  const item21Work = makeItem({ number: 21, labels: ['stage:work', 'P2'], updatedAtMs: T0 + 10_000 });
+  db.upsertRepoItem(item21Work, T0 + 10_000);
+  const raw21Work = { ...raw21, labels: [{ name: 'stage:work' }, { name: 'P2' }] };
+  const ghBounce = makeMockGhCommentTracker({
+    rawIssue: raw21Work,
+    initialComments: gh2.comments,
+    login: 'worker-bot',
+    nowMs: T0 + 10_000,
+  });
+  const claimW2 = await claimAndVerifyLeaseWithReadback(db, {
+    subscription: workerSub,
+    target: { status: 'ready', slot: 'default', unit: 'Worker-B', model: 'claude-sonnet' },
+    item: item21Work,
+    cfg,
+    instanceId: 'inst-w2',
+    nowMs: T0 + 10_000,
+    execFn: ghBounce.execFn,
+  });
+  assert.equal(claimW2.ok, true, claimW2.reason);
+  assert.equal(claimW2.claimPayload.stage, 'stage:work');
+  assert.equal(claimW2.claimPayload.takeoverNonce, claim21.claimNonce);
+  assert.equal(db.getRepoItem(SCOPE_KEY, 21)?.active_leases?.default?.nonce, claimW2.claimNonce);
+
+  // 5. Concurrent [A1, J1, J2]: J2 loses with lease_readback_conflict, releases only J2, SQLite stays J1 (NOT A1!)
+  const item22 = makeItem({ number: 22, labels: ['stage:judge', 'P2'] });
+  const evA1_22 = makeLeaseEvent(
+    makeLeasePayload({ issue: 22, unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'A1-22', expiresAtMs: T0 + 45 * 60_000 }),
+    { id: 301, login: 'worker-bot', createdAtMs: T0 - 60_000 }
+  );
+  const evJ1_22 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 22,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j1',
+      nonce: 'J1-22',
+      stage: 'stage:judge',
+      takeoverNonce: 'A1-22',
+      expiresAtMs: T0 + 45 * 60_000,
+    }),
+    { id: 302, login: 'judge-bot', createdAtMs: T0 - 10_000 }
+  );
+  db.upsertRepoItem(item22, T0);
+  db.upsertRepoEvents(SCOPE_KEY, 22, [evA1_22]);
+  const ghRace = makeMockGhCommentTracker({
+    rawIssue: { ...rawJudgeNoScope, number: 22 },
+    initialComments: [
+      { id: 301, body: evA1_22.body, user: { login: 'worker-bot' }, created_at: evA1_22.created_at_iso },
+      { id: 302, body: evJ1_22.body, user: { login: 'judge-bot' }, created_at: evJ1_22.created_at_iso },
+    ],
+    login: 'judge-bot',
+    nowMs: T0,
+  });
+  const claimJ2 = await claimAndVerifyLeaseWithReadback(db, {
+    subscription: judgeSub,
+    target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+    item: item22,
+    cfg,
+    instanceId: 'inst-j2',
+    nowMs: T0,
+    execFn: ghRace.execFn,
+  });
+  assert.equal(claimJ2.ok, false);
+  assert.equal(claimJ2.status, 'claim_backoff');
+  assert.match(String(claimJ2.reason || ''), /lease_readback_conflict/);
+  assert.equal(db.getRepoItem(SCOPE_KEY, 22)?.active_leases?.default?.nonce, 'J1-22');
+  const releasedNonces = ghRace.postedBodies
+    .map(parseLeasePayloadFromBody)
+    .filter((p) => p?.status === 'released')
+    .map((p) => p.nonce);
+  assert.deepEqual(releasedNonces, [claimJ2.claimNonce]);
+
+  // 6. Dual stage:* transient -> claimPayload.stage MUST be omitted/empty
+  const item23 = makeItem({ number: 23, labels: ['stage:work', 'stage:judge', 'P2'] });
+  db.upsertRepoItem(item23, T0);
+  const ghDual = makeMockGhCommentTracker({
+    rawIssue: { ...rawJudgeNoScope, number: 23, labels: [{ name: 'stage:work' }, { name: 'stage:judge' }, { name: 'P2' }] },
+    initialComments: [],
+    login: 'judge-bot',
+    nowMs: T0,
+  });
+  const claimDual = await claimAndVerifyLeaseWithReadback(db, {
+    subscription: judgeSub,
+    target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+    item: item23,
+    cfg,
+    instanceId: 'inst-j1',
+    nowMs: T0,
+    execFn: ghDual.execFn,
+  });
+  assert.equal(claimDual.ok, true, claimDual.reason);
+  assert.equal(claimDual.claimPayload.stage, undefined);
+});
+
+test('github-sync: syncRepo (update & 304), syncItemDetails, and syncSingleTask preserve J1 with cfg or repoSubs-only and honor disabled sub guard', async (t) => {
+  const { db } = makeTempEnv(t);
+  const workerSub = makeWorkerSub();
+  const judgeSub = makeJudgeSub();
+  const repoSubs = [workerSub, judgeSub];
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    repos: [{ scopeKey: SCOPE_KEY, repo: REPO, enabled: true }],
+    subscriptions: repoSubs,
+  });
+  const repoCfg = cfg.repos[0];
+
+  const evA1 = makeLeaseEvent(
+    makeLeasePayload({ issue: 30, unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'A1-30', expiresAtMs: T0 + 45 * 60_000 }),
+    { id: 401, login: 'worker-bot', createdAtMs: T0 - 60_000 }
+  );
+  const evJ1 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 30,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j1',
+      nonce: 'J1-30',
+      stage: 'stage:judge',
+      takeoverNonce: 'A1-30',
+      expiresAtMs: T0 + 45 * 60_000,
+    }),
+    { id: 402, login: 'judge-bot', createdAtMs: T0 - 10_000 }
+  );
+  const updatedIso = new Date(T0).toISOString();
+  const raw30 = {
+    number: 30,
+    title: 'Sync takeover preservation',
+    body: 'Spec-Rev: r3',
+    state: 'open',
+    labels: [{ name: 'stage:judge' }, { name: 'P2' }],
+    assignees: [],
+    updated_at: updatedIso,
+  };
+  const comments30 = [
+    { id: 401, body: evA1.body, user: { login: 'worker-bot' }, created_at: evA1.created_at_iso },
+    { id: 402, body: evJ1.body, user: { login: 'judge-bot' }, created_at: evJ1.created_at_iso },
+  ];
+
+  db.upsertRepoItem(makeItem({ number: 30, labels: ['stage:judge', 'P2'], updatedAtMs: T0 }), T0);
+  db.upsertRepoEvents(SCOPE_KEY, 30, [evA1, evJ1]);
+
+  let return304 = false;
+  const syncExec = async (_bin, args) => {
+    const endpoint = args.find((a) => typeof a === 'string' && a.startsWith('/repos/')) || '';
+    if (endpoint.includes('/issues?state=open')) {
+      return {
+        stdout: return304
+          ? makeHttpResponse(null, { status: 304, etag: '"repo-30"' })
+          : makeHttpResponse([raw30], { status: 200, etag: '"repo-30"' }),
+        stderr: '',
+      };
+    }
+    if (endpoint.includes('/comments')) {
+      return { stdout: makeHttpResponse(comments30, { status: 200, etag: '"c-30"' }), stderr: '' };
+    }
+    if (endpoint.endsWith('/issues/30')) {
+      return { stdout: JSON.stringify(raw30), stderr: '' };
+    }
+    return { stdout: makeHttpResponse([], { status: 200 }), stderr: '' };
+  };
+
+  // 1. syncRepo update branch (needDetails = false, raw30 missing repo/scopeKey) with cfg
+  await syncRepo(db, repoCfg, { cfg, nowMs: T0 + 1000, execFn: syncExec });
+  assert.equal(db.getRepoItem(SCOPE_KEY, 30)?.active_leases?.default?.nonce, 'J1-30');
+
+  // 2. syncRepo 304 branch with repoSubs-only (no cfg)
+  return304 = true;
+  await syncRepo(db, repoCfg, { repoSubs, nowMs: T0 + 2000, execFn: syncExec });
+  assert.equal(db.getRepoItem(SCOPE_KEY, 30)?.active_leases?.default?.nonce, 'J1-30');
+
+  // 3. syncRepo update branch (needDetails = false) with repoSubs-only (no cfg)
+  return304 = false;
+  db.upsertRepoItem(
+    { ...makeItem({ number: 30, labels: ['stage:judge', 'P2'], updatedAtMs: T0 }), active_leases: {} },
+    T0 + 2500
+  );
+  await syncRepo(db, repoCfg, { repoSubs, nowMs: T0 + 3000, execFn: syncExec });
+  assert.equal(db.getRepoItem(SCOPE_KEY, 30)?.active_leases?.default?.nonce, 'J1-30');
+
+  // 4. syncRepo nested needDetails=true -> syncItemDetails & syncSingleTask preserve repoSubs-only
+  db.upsertRepoItem(
+    { ...makeItem({ number: 30, labels: ['stage:judge', 'P2'], updatedAtMs: T0 - 5000 }), events_synced_at: 0, active_leases: {} },
+    T0 + 3500
+  );
+  await syncRepo(db, repoCfg, { repoSubs, nowMs: T0 + 4000, execFn: syncExec });
+  assert.equal(db.getRepoItem(SCOPE_KEY, 30)?.active_leases?.default?.nonce, 'J1-30');
+
+  await syncItemDetails(db, repoCfg, raw30, { repoSubs, nowMs: T0 + 4500, execFn: syncExec });
+  assert.equal(db.getRepoItem(SCOPE_KEY, 30)?.active_leases?.default?.nonce, 'J1-30');
+
+  await syncSingleTask(db, repoCfg, 30, { repoSubs, nowMs: T0 + 5000, execFn: syncExec });
+  assert.equal(db.getRepoItem(SCOPE_KEY, 30)?.active_leases?.default?.nonce, 'J1-30');
+
+  // 5. Disabled sub collision on missing subscriptionId keeps A1 conservatively
+  const disabledCollision = makeWorkerSub({
+    id: 'sub:acme__takeover-app:worker-disabled',
+    enabled: false,
+    workerAUnit: 'Worker-A',
+    workerBUnit: 'Worker-Old-B',
+  });
+  const evA1NoSub = makeLeaseEvent(
+    makeLeasePayload({ issue: 31, unit: 'Worker-A', subscriptionId: '', nonce: 'A1-31', expiresAtMs: T0 + 45 * 60_000 }),
+    { id: 411, login: 'worker-bot', createdAtMs: T0 - 60_000 }
+  );
+  const evJ1_31 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 31,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      nonce: 'J1-31',
+      stage: 'stage:judge',
+      takeoverNonce: 'A1-31',
+      expiresAtMs: T0 + 45 * 60_000,
+    }),
+    { id: 412, login: 'judge-bot', createdAtMs: T0 - 10_000 }
+  );
+  db.upsertRepoItem(makeItem({ number: 31, labels: ['stage:judge', 'P2'], updatedAtMs: T0 }), T0);
+  db.upsertRepoEvents(SCOPE_KEY, 31, [evA1NoSub, evJ1_31]);
+  await syncRepo(db, repoCfg, {
+    repoSubs: [workerSub, disabledCollision, judgeSub],
+    nowMs: T0 + 6000,
+    execFn: async (_bin, args) => {
+      const endpoint = args.find((a) => typeof a === 'string' && a.startsWith('/repos/')) || '';
+      if (endpoint.includes('/issues?state=open')) {
+        return { stdout: makeHttpResponse([{ ...raw30, number: 31 }], { status: 200, etag: '"repo-31"' }), stderr: '' };
+      }
+      return { stdout: makeHttpResponse([], { status: 200 }), stderr: '' };
+    },
+  });
+  assert.equal(db.getRepoItem(SCOPE_KEY, 31)?.active_leases?.default?.nonce, 'A1-31');
+});
+
+test('operations/tasks & orchestrator: all active recomputation call sites preserve J1 and disabled-sub guard', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t);
+  setChannelSecret('acct-ctrl-460', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const workerSub = makeWorkerSub();
+  const judgeSub = makeJudgeSub({ claimReadback: true });
+  const controlSub = makeControlSub();
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    defaultOccupancyTtlMin: 45,
+    repos: [{ scopeKey: SCOPE_KEY, repo: REPO, enabled: true }],
+    subscriptions: [workerSub, judgeSub, controlSub],
+  });
+  const repoCfg = cfg.repos[0];
+
+  const evA1_40 = makeLeaseEvent(
+    makeLeasePayload({ issue: 40, unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'A1-40', expiresAtMs: T0 + 45 * 60_000 }),
+    { id: 501, login: 'worker-bot', createdAtMs: T0 - 60_000 }
+  );
+  const evJ1_40 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 40,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j1',
+      nonce: 'J1-40',
+      stage: 'stage:judge',
+      takeoverNonce: 'A1-40',
+      expiresAtMs: T0 + 45 * 60_000,
+    }),
+    { id: 502, login: 'judge-bot', createdAtMs: T0 - 10_000 }
+  );
+  db.upsertRepoItem(makeItem({ number: 40, labels: ['stage:judge', 'P2'] }), T0);
+  db.upsertRepoEvents(SCOPE_KEY, 40, [evA1_40, evJ1_40]);
+
+  // 1. operations/tasks.mjs:81 (performManualTrigger) & :222 (opReadTask)
+  const triggerRes = await performManualTrigger(db, cfg, {
+    repo: REPO,
+    scopeKey: SCOPE_KEY,
+    number: 40,
+    subscriptionId: judgeSub.id,
+    dryRun: true,
+  });
+  assert.equal(triggerRes.status, 'skipped_leased');
+  assert.equal(triggerRes.reason, 'leased_on_github:Judge');
+  assert.equal(triggerRes.ignoredStaleLeases, undefined);
+
+  const readRes = await opReadTask(db, { repo: REPO, scopeKey: SCOPE_KEY, number: 40, cfg, refresh: false });
+  assert.equal(readRes.signals.activeLeases.default?.nonce, 'J1-40');
+
+  // Disabled sub collision in performManualTrigger keeps A1 conservatively (does not hand over to J1)
+  const disabledCollision = makeWorkerSub({
+    id: 'sub:acme__takeover-app:worker-legacy',
+    enabled: false,
+    workerAUnit: 'Worker-A',
+    workerBUnit: 'Worker-Legacy-B',
+  });
+  const cfgWithDisabled = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    repos: [{ scopeKey: SCOPE_KEY, repo: REPO, enabled: true }],
+    subscriptions: [workerSub, disabledCollision, judgeSub, controlSub],
+  });
+  const evA1NoSub = makeLeaseEvent(
+    makeLeasePayload({ issue: 41, unit: 'Worker-A', subscriptionId: '', nonce: 'A1-41', expiresAtMs: T0 + 45 * 60_000 }),
+    { id: 511, login: 'worker-bot', createdAtMs: T0 - 60_000 }
+  );
+  const evJ1_41 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 41,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      nonce: 'J1-41',
+      stage: 'stage:judge',
+      takeoverNonce: 'A1-41',
+      expiresAtMs: T0 + 45 * 60_000,
+    }),
+    { id: 512, login: 'judge-bot', createdAtMs: T0 - 10_000 }
+  );
+  db.upsertRepoItem(makeItem({ number: 41, labels: ['stage:judge', 'P2'] }), T0);
+  db.upsertRepoEvents(SCOPE_KEY, 41, [evA1NoSub, evJ1_41]);
+  const triggerDisabled = await performManualTrigger(db, cfgWithDisabled, {
+    repo: REPO,
+    scopeKey: SCOPE_KEY,
+    number: 41,
+    subscriptionId: judgeSub.id,
+    dryRun: true,
+  });
+  assert.equal(triggerDisabled.reason, 'leased_on_github:Worker-A');
+
+  // 2. orchestrator.mjs:1796 — no duplicate Judge dispatch and no stale_cross_stage alert for #40
+  const hostOk = createMockHostAdapter({
+    execFn: async () => ({
+      stdout: JSON.stringify({ conversationId: 'conv-j-unused' }),
+      stderr: '',
+    }),
+  });
+  const tick1 = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+    nowMs: T0,
+    secretsPath,
+    hostAdapter: hostOk,
+    fetchFn: async () => ({ ok: true, json: async () => ({ ok: true, ts: '1.1' }) }),
+  });
+  assert.equal(tick1.dispatched.filter((d) => d.number === 40).length, 0);
+  const alertStore = db.getKv(ALERT_KV_KEY, {});
+  assert.equal(
+    Object.keys(alertStore).some((k) => k.includes('#40:')),
+    false,
+    'taken-over J1 must not trigger stale_cross_stage alert'
+  );
+
+  // 3. orchestrator.mjs:1796 with disabled sub collision (#41) -> A1 stays owning, no Judge dispatch
+  const tickDisabled = await evaluateAndDispatchRepo(db, cfgWithDisabled, repoCfg, {
+    nowMs: T0,
+    secretsPath,
+    hostAdapter: hostOk,
+  });
+  assert.equal(tickDisabled.dispatched.filter((d) => d.number === 41).length, 0);
+
+  // 4. orchestrator.mjs:2241 — mid-tick itemChanged still preserves J1 on #42
+  db.upsertRepoItem(makeItem({ number: 39, labels: ['stage:judge', 'P0'] }), T0);
+  db.upsertRepoItem(makeItem({ number: 42, labels: ['stage:judge', 'P2'] }), T0);
+  db.upsertRepoEvents(SCOPE_KEY, 42, [
+    makeLeaseEvent(
+      makeLeasePayload({ issue: 42, unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'A1-42', expiresAtMs: T0 + 45 * 60_000 }),
+      { id: 521, createdAtMs: T0 - 60_000 }
+    ),
+    makeLeaseEvent(
+      makeLeasePayload({
+        issue: 42,
+        unit: 'Judge',
+        subscriptionId: judgeSub.id,
+        nonce: 'J1-42',
+        stage: 'stage:judge',
+        takeoverNonce: 'A1-42',
+        expiresAtMs: T0 + 45 * 60_000,
+      }),
+      { id: 522, createdAtMs: T0 - 10_000 }
+    ),
+  ]);
+  const judgePlainCfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    repos: [{ scopeKey: SCOPE_KEY, repo: REPO, enabled: true }],
+    subscriptions: [workerSub, makeJudgeSub({ claimReadback: false }), controlSub],
+  });
+  const hostMutates42 = createMockHostAdapter({
+    execFn: async () => {
+      db.upsertRepoItem(makeItem({ number: 42, labels: ['stage:judge', 'P2'], updatedAtMs: T0 + 5000 }), T0 + 5000);
+      return { stdout: JSON.stringify({ conversationId: 'conv-j-39' }), stderr: '' };
+    },
+  });
+  const tickMidChange = await evaluateAndDispatchRepo(db, judgePlainCfg, repoCfg, {
+    nowMs: T0,
+    secretsPath,
+    hostAdapter: hostMutates42,
+  });
+  assert.equal(tickMidChange.dispatched.filter((d) => d.number === 42).length, 0);
+
+  // 5. orchestrator.mjs:2339 — claimReadback Judge taking over A1 then aborting clears slot to {} (NOT A1)
+  const item43 = makeItem({ number: 43, labels: ['stage:judge', 'P1'] });
+  const evA1_43 = makeLeaseEvent(
+    makeLeasePayload({ issue: 43, unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'A1-43', expiresAtMs: T0 + 45 * 60_000 }),
+    { id: 531, login: 'worker-bot', createdAtMs: T0 - 60_000 }
+  );
+  const cfg43 = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    repos: [{ scopeKey: SCOPE_KEY, repo: REPO, enabled: true }],
+    subscriptions: [workerSub, makeJudgeSub({ claimReadback: true })],
+  });
+  db.upsertRepoItem(item43, T0);
+  db.upsertRepoEvents(SCOPE_KEY, 43, [evA1_43]);
+  const gh43 = makeMockGhCommentTracker({
+    rawIssue: {
+      number: 43,
+      title: 'Abort takeover',
+      body: 'Spec-Rev: r3',
+      state: 'open',
+      labels: [{ name: 'stage:judge' }, { name: 'P1' }],
+      assignees: [],
+      updated_at: new Date(T0).toISOString(),
+    },
+    initialComments: [{ id: 531, body: evA1_43.body, user: { login: 'worker-bot' }, created_at: evA1_43.created_at_iso }],
+    login: 'judge-bot',
+    nowMs: T0,
+  });
+  const hostFail43 = createMockHostAdapter({
+    execFn: async () => {
+      throw new Error('simulated_send_failure');
+    },
+  });
+  await evaluateAndDispatchRepo(db, cfg43, repoCfg, {
+    nowMs: T0,
+    execFn: gh43.execFn,
+    secretsPath,
+    hostAdapter: hostFail43,
+  });
+  assert.deepEqual(db.getRepoItem(SCOPE_KEY, 43)?.active_leases, {});
+  const claim43Posted = gh43.postedBodies.map(parseLeasePayloadFromBody).find((p) => p?.status === 'active');
+  assert.equal(claim43Posted?.takeoverNonce, 'A1-43');
+  assert.equal(claim43Posted?.stage, 'stage:judge');
+
+  // 6. orchestrator.mjs:2808 — processDueRetries preserves J1 on #40 (must not dispatch duplicate Judge)
+  const retryEventKey = `rule:${judgeSub.id}:${SCOPE_KEY}#40:retry-test`;
+  db.claimDispatchEvent({
+    eventKey: retryEventKey,
+    subscriptionId: judgeSub.id,
+    scopeKey: SCOPE_KEY,
+    gitHost: 'github.com',
+    accountId: 'default',
+    repo: REPO,
+    number: 40,
+    unit: 'Judge',
+    slot: 'default',
+    routeMode: 'ephemeral',
+    ruleReason: 'stage_enter',
+    promptPreview: 'retry #40',
+    nowMs: T0 - 5000,
+  });
+  db.updateDispatchStatus(
+    retryEventKey,
+    'failed',
+    { detail: 'transient error', retryCount: 0, nextRetryAt: T0 - 1000 },
+    T0 - 5000
+  );
+  const retries = await processDueRetries(db, cfg, {
+    nowMs: T0,
+    secretsPath,
+    hostAdapter: hostOk,
+  });
+  assert.equal(retries.filter((r) => r.dispatched === true && r.number === 40).length, 0);
+
+  // 7. orchestrator.mjs:649 — watchdog session_dead handoff releases J1 over stale A1 without resurrecting A1
+  const { db: wdDb, secretsPath: wdSecrets } = makeTempEnv(t, 'gtd-takeover-wd-');
+  const judgePoolSub = makeJudgeSub({
+    routeMode: 'pool',
+    claimReadback: false,
+    poolMembers: [
+      {
+        memberId: 'judge-1',
+        unit: 'Judge-1',
+        windowMode: 'ephemeral',
+        conversationId: '',
+        model: 'pro',
+        fallbackModels: [],
+        modelFamily: 'gemini',
+        capabilities: [],
+        maxConcurrent: 1,
+        enabled: true,
+      },
+      {
+        memberId: 'judge-2',
+        unit: 'Judge-2',
+        windowMode: 'ephemeral',
+        conversationId: '',
+        model: 'pro',
+        fallbackModels: [],
+        modelFamily: 'claude',
+        capabilities: [],
+        maxConcurrent: 1,
+        enabled: true,
+      },
+    ],
+  });
+  const wdCfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    defaultOccupancyTtlMin: 45,
+    repos: [{ scopeKey: SCOPE_KEY, repo: REPO, enabled: true }],
+    subscriptions: [workerSub, judgePoolSub],
+  });
+  const item50 = makeItem({ number: 50, labels: ['stage:judge', 'P1'] });
+  const evA1_50 = makeLeaseEvent(
+    makeLeasePayload({ issue: 50, unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'A1-50', expiresAtMs: T0 + 45 * 60_000 }),
+    { id: 601, login: 'worker-bot', createdAtMs: T0 - 60_000 }
+  );
+  const evJ1_50 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 50,
+      unit: 'Judge-1',
+      subscriptionId: judgePoolSub.id,
+      instanceId: 'inst-j1',
+      nonce: 'J1-50',
+      stage: 'stage:judge',
+      takeoverNonce: 'A1-50',
+      expiresAtMs: T0 + 45 * 60_000,
+    }),
+    { id: 602, login: 'judge-bot', createdAtMs: T0 - 30_000 }
+  );
+  wdDb.upsertRepoItem(item50, T0);
+  wdDb.upsertRepoEvents(SCOPE_KEY, 50, [evA1_50, evJ1_50]);
+  wdDb.acquireOccupancy({
+    memberId: 'judge-1',
+    subscriptionId: judgePoolSub.id,
+    scopeKey: SCOPE_KEY,
+    gitHost: 'github.com',
+    accountId: 'default',
+    repo: REPO,
+    number: 50,
+    slot: 'default',
+    conversationId: 'conv-j1-dead',
+    unit: 'Judge-1',
+    ttlMs: 45 * 60_000,
+    nowMs: T0 - 30_000,
+  });
+  const wdEventKey = `rule:${judgePoolSub.id}:${SCOPE_KEY}#50:e1`;
+  wdDb.claimDispatchEvent({
+    eventKey: wdEventKey,
+    subscriptionId: judgePoolSub.id,
+    scopeKey: SCOPE_KEY,
+    gitHost: 'github.com',
+    accountId: 'default',
+    repo: REPO,
+    number: 50,
+    unit: 'Judge-1',
+    slot: 'default',
+    routeMode: 'pool',
+    ruleReason: 'stage_enter',
+    promptPreview: 'watchdog #50',
+    nowMs: T0 - 200_000,
+  });
+  wdDb.updateDispatchStatus(
+    wdEventKey,
+    'sent',
+    { targetConversationId: 'conv-j1-dead', detail: 'sent' },
+    T0 - 200_000
+  );
+  const ghWd = makeMockGhCommentTracker({
+    rawIssue: {
+      number: 50,
+      title: 'Watchdog handoff',
+      body: 'Spec-Rev: r3',
+      state: 'open',
+      labels: [{ name: 'stage:judge' }, { name: 'P1' }],
+      assignees: [],
+      updated_at: new Date(T0).toISOString(),
+    },
+    initialComments: [
+      { id: 601, body: evA1_50.body, user: { login: 'worker-bot' }, created_at: evA1_50.created_at_iso },
+      { id: 602, body: evJ1_50.body, user: { login: 'judge-bot' }, created_at: evJ1_50.created_at_iso },
+    ],
+    login: 'judge-bot',
+    nowMs: T0 + 310_000,
+  });
+  const hostWd = createMockHostAdapter({
+    execFn: async () => ({
+      stdout: JSON.stringify({ conversationId: 'conv-j2-new' }),
+      stderr: '',
+    }),
+  });
+  const tickWd = await evaluateAndDispatchRepo(wdDb, wdCfg, repoCfg, {
+    nowMs: T0 + 310_000,
+    livenessGraceMs: 60_000,
+    execFn: ghWd.execFn,
+    secretsPath: wdSecrets,
+    hostAdapter: hostWd,
+    localConversations: [
+      { id: 'conv-j1-dead', runState: 'RUN_STATE_IDLE', updateTime: new Date(T0 + 100_000).toISOString() },
+    ],
+  });
+  assert.equal(tickWd.dispatched.length, 1);
+  assert.equal(tickWd.dispatched[0].watchdogReason, 'session_dead');
+  assert.equal(tickWd.dispatched[0].unit, 'Judge-2');
+  assert.deepEqual(wdDb.getRepoItem(SCOPE_KEY, 50)?.active_leases, {});
+});
+
+test('boundary: pure leaf acyclic imports and file line-count budgets hold', async () => {
+  const takeoverPath = path.join(PROJECT_ROOT, 'src/shared/lease-takeover.mjs');
+  assert.equal(fs.existsSync(takeoverPath), true, 'src/shared/lease-takeover.mjs must exist');
+  const takeoverSrc = fs.readFileSync(takeoverPath, 'utf8');
+  assert.doesNotMatch(takeoverSrc, /from\s+['"]\.\/factory-protocol\.mjs['"]/);
+  assert.doesNotMatch(takeoverSrc, /from\s+['"]\.\/rule-engine\.mjs['"]/);
+  assert.doesNotMatch(takeoverSrc, /from\s+['"]\.\/stale-lease-guard\.mjs['"]/);
+
+  const fpSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/shared/factory-protocol.mjs'), 'utf8');
+  assert.doesNotMatch(fpSrc, /from\s+['"]\.\/rule-engine\.mjs['"]/);
+  assert.doesNotMatch(fpSrc, /from\s+['"]\.\/stale-lease-guard\.mjs['"]/);
+
+  await import('../src/shared/factory-protocol.mjs').then(() => import('../src/shared/rule-engine.mjs'));
+
+  assert.ok(countFileLines(takeoverPath) <= 800, 'lease-takeover.mjs must be <= 800 lines');
+  assert.ok(countFileLines(path.join(PROJECT_ROOT, 'src/shared/factory-protocol.mjs')) <= 1000, 'factory-protocol.mjs must be <= 1000 lines');
+  assert.ok(countFileLines(path.join(PROJECT_ROOT, 'src/shared/lease-claim.mjs')) <= 800, 'lease-claim.mjs must be <= 800 lines');
+  assert.ok(countFileLines(path.join(PROJECT_ROOT, 'src/shared/github-sync.mjs')) <= 1175, 'github-sync.mjs must be <= 1175 lines');
+  assert.ok(countFileLines(path.join(PROJECT_ROOT, 'src/shared/operations/tasks.mjs')) <= 800, 'operations/tasks.mjs must be <= 800 lines');
+  assert.ok(countFileLines(path.join(PROJECT_ROOT, 'src/shared/orchestrator.mjs')) <= 3534, 'orchestrator.mjs must be <= 3534 lines');
+});
