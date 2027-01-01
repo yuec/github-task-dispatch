@@ -230,12 +230,7 @@ export function listLabelEpochScopeKeysForRepo(conn, repo, number = null) {
 }
 
 // ---------- Worker Occupancy ----------
-export function reapExpiredOccupancy(conn, nowMs = Date.now()) {
-  const res = conn
-    .prepare(`DELETE FROM worker_occupancy WHERE status = 'released' OR expires_at <= ?`)
-    .run(nowMs);
-  return Number(res?.changes || 0);
-}
+export { reapExpiredOccupancyWithAlerts as reapExpiredOccupancy } from './occupancy-alerts.mjs';
 
 export function listActiveOccupancy(conn, opts = {}) {
   const { memberId = '', subscriptionId = '', number = null, nowMs = Date.now() } = opts || {};

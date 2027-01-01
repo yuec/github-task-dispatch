@@ -506,7 +506,7 @@ test('race: state.mjs buildUiState and operations/status.mjs opStatus reap befor
   const stateRuntime = createStateRuntime({
     hostAdapter,
     sidecarWatch: { health: (_db, _cfg, h) => h },
-    slackOAuthManager: {},
+    slackOAuthManager: { getStatus: () => ({ status: 'idle' }) },
     server: {},
   });
   stateRuntime.buildUiState(db, cfg, {});
@@ -569,7 +569,7 @@ test('race: state.mjs buildUiState and operations/status.mjs opStatus reap befor
     nowMs: Date.now() - 48 * 60_000,
   });
   await opStatus(db, cfg, { execFn, hostAdapter, dataDir: dir, secretsPath });
-  assert.equal(db.conn.prepare('SELECT COUNT(*) AS cnt FROM worker_occupancy').get().cnt, 0);
+  assert.equal(db.conn.prepare('SELECT COUNT(*) AS cnt FROM worker_occupancy WHERE number = 33').get().cnt, 0);
 
   await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
     nowMs: Date.now(),
@@ -655,7 +655,7 @@ test('stall-alerts: DEFAULT_NO_PROGRESS_ALERT_MS=30m, Sensor no-lease alert with
   });
   assert.equal(slackPosts.length, 0);
   assert.equal(
-    db.conn.prepare(`SELECT COUNT(*) AS cnt FROM escalation_pushes WHERE stage = 'no_progress_warning'`).get().cnt,
+    db.conn.prepare(`SELECT COUNT(*) AS cnt FROM channel_escalation_log WHERE stage = 'no_progress_warning'`).get().cnt,
     0
   );
 
@@ -674,7 +674,7 @@ test('stall-alerts: DEFAULT_NO_PROGRESS_ALERT_MS=30m, Sensor no-lease alert with
     assert.ok(firstAlertText.includes(token), `no_progress_warning alert missing ${token}`);
   }
   const escRows = db.conn
-    .prepare(`SELECT stage, number FROM escalation_pushes WHERE stage = 'no_progress_warning'`)
+    .prepare(`SELECT stage, number FROM channel_escalation_log WHERE stage = 'no_progress_warning'`)
     .all();
   assert.equal(escRows.length, 1);
   assert.equal(Number(escRows[0].number), 50);

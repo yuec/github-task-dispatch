@@ -207,7 +207,7 @@ function renderSensorPlaybook(repo) {
 
 1. 先读取 Issue 完整正文、验收例及 \`factory/advisories.md\`。
 2. 在独立分支 \`sensor/issue-<N>\` 中新增或完善自动化测试（单测 / 集成 / E2E），严禁修改业务功能实现去凑绿灯。
-3. 本地运行新增测试，确认在未实现功能前处于预期的失败状态（红灯基线）。
+3. 本地运行新增测试（建议加上超时护栏 \`node --test --test-timeout=30000 <test-file>\`，迭代时优先跑聚焦单测；若遇到挂死或超时套件应及时拆分排查而非无限等待），确认在未实现功能前处于预期的失败状态（红灯基线）。
 4. 将测试基线结果与复现命令发回 Issue 评论（不擅自跳过现有测试），随后推进到 \`stage:work\`。
 `;
 }
@@ -234,8 +234,8 @@ export function renderWorkerPlaybook(repo) {
    node factory/runner/lease.mjs acquire --issue <N> --unit Worker-A --slot default
    \`\`\`
 3. 创建独立 worktree 与分支 \`work/issue-<N>\`（Best-of-2 用 \`work/issue-<N>-<slot>\`），严禁直接在 \`main\` 提交。
-4. 聚焦改动范围，补齐或更新测试并跑通全部校验（typecheck / build / test / lint），然后提交 PR（正文关联 \`Closes #<N>\` 及验证命令输出）。
-5. PR 就绪后将关联 Issue 流转到 \`stage:judge\` 并释放本地租约（\`node factory/runner/lease.mjs release --issue <N> --unit Worker-A --slot default\`）。
+4. 聚焦改动范围，补齐或更新测试并跑通全部校验（typecheck / build / test / lint；运行测试时建议加超时护栏如 \`node --test --test-timeout=30000\`，迭代优先跑聚焦单测，遇到挂死或超时套件及时拆分排查而非无限等待），然后提交 PR（正文关联 \`Closes #<N>\` 及验证命令输出）。
+5. PR 就绪后先释放 GitHub CAS 租约（\`node factory/runner/lease.mjs release --issue <N> --unit Worker-A --slot default\`）并校验退出码 \`0\`，确认释放成功后再将关联 Issue 流转到 \`stage:judge\`。
 
 ${renderSpecContractSection('worker')}
 

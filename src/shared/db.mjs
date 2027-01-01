@@ -64,6 +64,7 @@ import {
   updateDispatchStatus,
   upsertSubscriptionItem,
 } from './db/layer2-subscriptions.mjs';
+import { drainExpiredOccupancyAlerts } from './db/occupancy-alerts.mjs';
 import {
   PANE_CLAIM_TTL_MS,
   claimPendingPaneDispatch,
@@ -343,6 +344,10 @@ export class DispatchDb {
   // ---------- Worker Occupancy ----------
   reapExpiredOccupancy(nowMs = Date.now()) {
     return reapExpiredOccupancy(this.conn, nowMs);
+  }
+
+  drainExpiredOccupancyAlerts(scopeKey, nowMs = Date.now()) {
+    return drainExpiredOccupancyAlerts(this.conn, scopeKey, nowMs);
   }
 
   listActiveOccupancy(opts = {}) {

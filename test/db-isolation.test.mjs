@@ -252,6 +252,7 @@ test('src/shared/db.mjs facade preserves exports and src/shared/db/*.mjs remain 
     'coordination.mjs',
     'layer1-repos.mjs',
     'layer2-subscriptions.mjs',
+    'occupancy-alerts.mjs',
     'pane-dispatch.mjs',
     'lease-watchdog.mjs',
     'channels.mjs',

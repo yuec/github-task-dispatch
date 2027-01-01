@@ -65,6 +65,7 @@ import {
 } from './config.mjs';
 import { resolveActiveHostAdapter } from './hosts/index.mjs';
 import { resolveScopeComponents } from './scope-key.mjs';
+import { evaluateStallAndOccupancyAlerts } from './stall-alerts.mjs';
 
 function resolveOrchScope(itemOrConfig, fallbackRepo = null) {
   return (
@@ -2682,15 +2683,14 @@ export async function evaluateAndDispatchRepo(
     );
   }
 
-  await evaluateStaleCrossStageLeases({
-    db, scopeKey, repo, items: allRepoItems, signalsByNumber, subs, nowMs,
-    onAlert: ({ number, alertKey, alertTitle, alertText }) =>
-      emitControlDependencyAlert(db, cfg, subs, {
-        scopeKey, repo, kind: 'stale_cross_stage_lease', alertKey, anchorItem: null,
-        alertTitle, alertText, nowMs, execFn, fetchFn, secretsPath, env,
-        hostAdapter, hostRegistry, slackOnly: true, extra: { number },
-      }),
-  });
+  const sendSlackOnlyAlert = ({ kind = 'stale_cross_stage_lease', number, alertKey, alertTitle, alertText }) =>
+    emitControlDependencyAlert(db, cfg, subs, {
+      scopeKey, repo, kind, alertKey, anchorItem: null,
+      alertTitle, alertText, nowMs, execFn, fetchFn, secretsPath, env,
+      hostAdapter, hostRegistry, slackOnly: true, extra: { number },
+    });
+  await evaluateStaleCrossStageLeases({ db, scopeKey, repo, items: allRepoItems, signalsByNumber, subs, nowMs, onAlert: sendSlackOnlyAlert });
+  await evaluateStallAndOccupancyAlerts({ db, cfg, scopeKey, repo, items: allRepoItems, eventsByNumber, subs, nowMs, onAlert: sendSlackOnlyAlert });
 
   const escalations = await pushControlEscalationsForRepo(db, cfg, repoConfig, {
     allRepoItems,
