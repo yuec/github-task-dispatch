@@ -40,7 +40,7 @@ import { getPerRoleBindGuard, type UnbindConfirmContext } from '@/lib/per-role-b
 import { PendingRebindBlock } from '@/components/PendingRebindBlock';
 import { formatTriggerSummary, ROLE_DESC_FALLBACK } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
-import { cleanupPolicyLabel, EPHEMERAL_GUIDANCE, isEphemeralRole } from '@/lib/ephemeral-specialist';
+import { cleanupPolicyLabel, EPHEMERAL_GUIDANCE, formatSpecialistTriggerPreview, isEphemeralRole } from '@/lib/ephemeral-specialist';
 import { RoleSettingsForm } from '@/components/RoleSettingsForm';
 import { UnbindConfirmAlertDialog } from '@/components/UnbindConfirmAlertDialog';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -166,6 +166,7 @@ export function RoleDetailSheet({
   const isNewRole = Boolean(sub && !sub.id);
   const ephemeral = isEphemeralRole(sub);
   const effectiveCenterNodeId = centerNodeId || controlNodeId || '';
+  const effectiveCenterHostId = centerHostId || (!isThinClient ? hostInfo?.id || '' : '');
   const targetCtx = { centerNodeId: effectiveCenterNodeId, centerHostId, controlOnline };
   const readiness = sub ? getRoleReadiness(sub, bindingWait, hostRuntimes, targetCtx) : null;
   const bindingContext = {
@@ -266,6 +267,7 @@ export function RoleDetailSheet({
             identityMismatches={identityMismatches}
             hostInfo={hostInfo}
             controlNodeId={controlNodeId}
+            centerHostId={effectiveCenterHostId}
             hostRuntimes={hostRuntimes}
             availableHostAdapters={availableHostAdapters}
             readonly={readonly}
@@ -328,6 +330,7 @@ export function RoleDetailSheet({
                           <ItemTitle>临时岗位（禁绑固定窗口）</ItemTitle>
                           {renderTaskSourceBadges(roleAgentState?.activeTasks || [])}
                           <ItemDescription className="whitespace-normal">{EPHEMERAL_GUIDANCE}</ItemDescription>
+                          {sub.isTemplate && <ItemDescription className="whitespace-normal text-amber-600 dark:text-amber-400">当前为内置只读模板，请前往「设置」开启订阅并保存以启用。</ItemDescription>}
                         </ItemContent>
                       </Item>
                     </ItemGroup>
@@ -606,8 +609,8 @@ export function RoleDetailSheet({
                 <div className="space-y-1.5">
                   <div className="text-xs font-medium text-muted-foreground">触发条件</div>
                   <div className="space-y-1.5 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-                    <div>{formatTriggerSummary(sub)}</div>
-                    {((sub.rules?.excludeLabels?.length ?? 0) > 0 ||
+                    <div>{ephemeral ? formatSpecialistTriggerPreview(sub) : formatTriggerSummary(sub)}</div>
+                    {!ephemeral && ((sub.rules?.excludeLabels?.length ?? 0) > 0 ||
                       (sub.rules?.assignees?.length ?? 0) > 0 ||
                       sub.rules?.unassignedOnly ||
                       sub.rules?.respectLeases ||
@@ -742,6 +745,7 @@ export function RoleDetailSheet({
                 identityMismatches={identityMismatches}
                 hostInfo={hostInfo}
                 controlNodeId={controlNodeId}
+                centerHostId={effectiveCenterHostId}
                 hostRuntimes={hostRuntimes}
                 availableHostAdapters={availableHostAdapters}
                 readonly={readonly}

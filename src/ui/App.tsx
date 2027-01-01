@@ -996,7 +996,7 @@ export function App() {
       <TeamSheet
         open={teamSheetOpen}
         onOpenChange={setTeamSheetOpen}
-        subscriptions={activeSubs}
+        subscriptions={activeSubs} ephemeralSpecialists={activeEphemeral.specialists}
         repoConfig={activeRepoConfig}
         githubAccounts={state.config.githubAccounts || []}
         githubAccountsAuth={state.githubAccountsAuth || {}}

@@ -8,6 +8,7 @@ import type {
   SpecialistConfig,
   SpecialistHeterogeneityWarning,
   SubscriptionConfig,
+  SubscriptionRulesConfig,
 } from '@/types';
 
 /** Shared copy for every surface that hides fixed-window binding for ephemeral roles. */
@@ -61,12 +62,27 @@ export function cleanupPolicyLabel(policy: unknown): string {
   return normalizeCleanupPolicy(policy) === 'keep' ? '保留会话' : '自动归档';
 }
 
+export function buildEphemeralRules(triggerStage = 'stage:judge'): SubscriptionRulesConfig {
+  return {
+    itemKinds: ['pr'],
+    matchAllOpen: false,
+    allLabels: [triggerStage || 'stage:judge'],
+    anyLabels: [],
+    excludeLabels: ['stage:blocked'],
+    wakeAgentIds: [],
+    watchMentions: [],
+    allowSelfWakeMarkers: true,
+    respectLeases: true,
+    bestOf2Enabled: false,
+    bestOf2Slots: [],
+    assignees: [],
+    unassignedOnly: false,
+  };
+}
+
 export function formatSpecialistTriggerPreview(sub: SubscriptionConfig): string {
   const spec = resolveSpecialistConfig(sub.specialist);
-  const kinds = sub.rules?.itemKinds?.length ? sub.rules.itemKinds : ['pr'];
-  const target = kinds.map((k) => (k === 'pr' ? 'PR' : 'Issue')).join(' / ');
-  const labels = sub.rules?.allLabels?.length ? sub.rules.allLabels.join(', ') : spec.triggerStage;
-  return `监听 ${target} | 命中标签: ${labels} | 最大往返: ${spec.maxRounds} 轮 | 权限: 仅只读评审`;
+  return `关联 PR（Issue 进入 ${spec.triggerStage} 时触发） | 最大往返: ${spec.maxRounds} 轮 | 权限: 仅只读评审`;
 }
 
 function sameScope(a: SubscriptionConfig, b: SubscriptionConfig): boolean {
@@ -122,18 +138,50 @@ export interface GuestDesk {
   leaving?: boolean;
 }
 
-function projectionToSub(p: EphemeralSpecialistProjection): SubscriptionConfig {
+function projectionToSub(
+  p: EphemeralSpecialistProjection,
+  { isTemplate = false, centerHostId = '' } = {}
+): SubscriptionConfig {
+  const spec = resolveSpecialistConfig(p.specialist);
+  const cleanCenterHost = String(centerHostId || '').trim().toLowerCase();
+  const cleanHost = String(p.hostId || '').trim();
+  const cleanNode = String(p.nodeId || '').trim();
+  const inheritCenterDefault =
+    isTemplate &&
+    !cleanNode &&
+    (!cleanHost || (cleanCenterHost && cleanHost.toLowerCase() === cleanCenterHost));
   return {
-    id: p.subscriptionId, scopeKey: p.scopeKey, repo: p.repo, name: p.name, unit: p.unit, role: 'custom',
-    enabled: p.enabled, routeMode: 'ephemeral', conversationId: '', maxConcurrent: 1, model: p.model,
+    id: p.subscriptionId, scopeKey: p.scopeKey, repo: p.repo, name: p.name || p.unit || 'Challenger',
+    ...(isTemplate ? { description: 'PR 进入验收前执行独立只读挑战评审，用完自动归档', isTemplate: true } : {}),
+    unit: p.unit || p.name || 'Challenger', role: 'custom',
+    enabled: p.enabled, routeMode: 'ephemeral', conversationId: '', maxConcurrent: 1, model: p.model || 'pro',
     fallbackModels: p.fallbackModels || [], playbookPath: '', promptTemplate: '', cooldownSec: 0,
-    rules: {
-      itemKinds: ['pr'], matchAllOpen: false, allLabels: [p.specialist?.triggerStage || 'stage:judge'],
-      anyLabels: [], excludeLabels: [], wakeAgentIds: [], watchMentions: [], allowSelfWakeMarkers: true,
-      respectLeases: true, bestOf2Enabled: false, bestOf2Slots: [],
-    },
-    poolMembers: [], nodeId: p.nodeId, hostId: p.hostId, lifecycle: 'ephemeral', specialist: p.specialist,
+    rules: buildEphemeralRules(spec.triggerStage),
+    poolMembers: [],
+    nodeId: inheritCenterDefault ? '' : cleanNode,
+    hostId: inheritCenterDefault ? '' : cleanHost,
+    lifecycle: 'ephemeral', specialist: spec,
   } as SubscriptionConfig;
+}
+
+/** Merge unsaved built-in ephemeral templates (e.g. Challenger) into TeamSheet without duplicating persisted rows. */
+export function mergeTeamSubscriptions(
+  subscriptions: SubscriptionConfig[] = [],
+  ephemeralSpecialists: EphemeralSpecialistProjection[] = [],
+  centerHostId = ''
+): SubscriptionConfig[] {
+  const existingIds = new Set(subscriptions.map((s) => s.id).filter(Boolean));
+  const hasPersistedChallenger = subscriptions.some(
+    (s) => isEphemeralRole(s) && s.specialist?.builtinTemplate === 'challenger'
+  );
+  const extras: SubscriptionConfig[] = [];
+  for (const p of ephemeralSpecialists) {
+    if (!p?.isTemplate) continue;
+    if (existingIds.has(p.subscriptionId)) continue;
+    if (p.specialist?.builtinTemplate === 'challenger' && hasPersistedChallenger) continue;
+    extras.push(projectionToSub(p, { isTemplate: true, centerHostId }));
+  }
+  return extras.length > 0 ? [...subscriptions, ...extras] : subscriptions;
 }
 
 /**

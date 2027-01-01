@@ -148,5 +148,7 @@ test('lifecycle choice and submit payload: ephemeral drafts drop fixed windows, 
   assert.equal(payload.conversationId, '');
   assert.equal(payload.specialist.cleanupPolicy, 'archive', 'delete is never submitted');
   assert.equal(JSON.stringify(payload).includes('conv-leak-432'), false);
-  assert.equal(lib.formatSpecialistTriggerPreview(form), '监听 PR | 命中标签: stage:judge | 最大往返: 2 轮 | 权限: 仅只读评审');
+  assert.equal(lib.formatSpecialistTriggerPreview(form), '关联 PR（Issue 进入 stage:judge 时触发） | 最大往返: 2 轮 | 权限: 仅只读评审');
+  const staleWorkerForm = challenger({ rules: rules({ itemKinds: ['issue'], allLabels: ['stage:work'], wakeAgentIds: ['worker'] }) });
+  assert.equal(lib.formatSpecialistTriggerPreview(staleWorkerForm), '关联 PR（Issue 进入 stage:judge 时触发） | 最大往返: 2 轮 | 权限: 仅只读评审');
 });

@@ -2,6 +2,7 @@ import * as React from 'react';
 import { AlertTriangle, Info } from 'lucide-react';
 import type { RoleLifecycle, SpecialistCleanupPolicy, SubscriptionConfig } from '@/types';
 import {
+  buildEphemeralRules,
   EPHEMERAL_GUIDANCE,
   evaluateSpecialistHeterogeneity,
   formatSpecialistTriggerPreview,
@@ -30,8 +31,12 @@ export function applyLifecycleChoice(
   original: SubscriptionConfig
 ): SubscriptionConfig {
   if (next === 'ephemeral') {
+    const spec = resolveSpecialistConfig(form.specialist);
+    const isUntouchedWorkerDefault = form.role === 'worker' && form.unit === 'Worker';
     return {
       ...form,
+      role: 'custom',
+      ...(isUntouchedWorkerDefault ? { unit: 'Reviewer' } : {}),
       lifecycle: 'ephemeral',
       routeMode: 'ephemeral',
       conversationId: '',
@@ -39,11 +44,16 @@ export function applyLifecycleChoice(
       boundNodeId: '',
       boundHostId: '',
       poolMembers: [],
-      specialist: resolveSpecialistConfig(form.specialist),
+      specialist: spec,
+      rules: buildEphemeralRules(spec.triggerStage),
     };
   }
+  const restoreWorkerUnit = form.role === 'custom' && form.unit === 'Reviewer' && original.unit === 'Worker';
   return {
     ...form,
+    role: original.lifecycle === 'ephemeral' ? 'custom' : original.role,
+    ...(restoreWorkerUnit ? { unit: 'Worker' } : {}),
+    rules: original.lifecycle === 'ephemeral' ? form.rules : structuredClone(original.rules),
     specialist: undefined,
     lifecycle: 'resident',
     routeMode: original.lifecycle === 'ephemeral' ? 'per-role' : original.routeMode,
@@ -86,11 +96,16 @@ export function RoleLifecycleField({
 export function EphemeralRoleNotice({
   form,
   subs,
+  centerHostId = '',
 }: {
   form: SubscriptionConfig;
   subs: SubscriptionConfig[];
+  centerHostId?: string;
 }) {
-  const warning = React.useMemo(() => evaluateSpecialistHeterogeneity(form, subs), [form, subs]);
+  const warning = React.useMemo(
+    () => evaluateSpecialistHeterogeneity(form, subs, centerHostId),
+    [form, subs, centerHostId]
+  );
   return (
     <>
       {warning && (

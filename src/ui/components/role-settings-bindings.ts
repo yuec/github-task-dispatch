@@ -5,7 +5,7 @@ import type {
   SubscriptionConfig,
 } from '@/types';
 import { splitCsv } from '@/lib/utils';
-import { normalizeEphemeralSub, resolveSpecialistConfig } from '@/lib/ephemeral-specialist';
+import { buildEphemeralRules, normalizeEphemeralSub, resolveSpecialistConfig } from '@/lib/ephemeral-specialist';
 
 export interface DirtyBindingsState {
   conversationId: boolean;
@@ -296,6 +296,13 @@ export function buildRoleSubmitPayload({
 
 /** Ephemeral roles always submit routeMode "ephemeral", no conversationId and an archive|keep policy. */
 function finalizeLifecyclePayload(payload: SubscriptionConfig): SubscriptionConfig {
-  if (payload.lifecycle !== 'ephemeral') return payload;
-  return { ...normalizeEphemeralSub(payload), specialist: resolveSpecialistConfig(payload.specialist) };
+  const { isTemplate: _omitTemplate, ...cleanPayload } = payload;
+  if (cleanPayload.lifecycle !== 'ephemeral') return cleanPayload;
+  const specialist = resolveSpecialistConfig(cleanPayload.specialist);
+  return {
+    ...normalizeEphemeralSub(cleanPayload),
+    role: 'custom',
+    rules: buildEphemeralRules(specialist.triggerStage),
+    specialist,
+  };
 }

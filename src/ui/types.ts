@@ -265,7 +265,7 @@ export interface SubscriptionConfig {
   githubAccountId?: string;
   nodeId?: string; hostId?: string;
   windowBound?: boolean; boundNodeId?: string; boundHostId?: string;
-  lifecycle?: RoleLifecycle; specialist?: SpecialistConfig;
+  lifecycle?: RoleLifecycle; specialist?: SpecialistConfig; isTemplate?: boolean;
 }
 
 export interface RepoGithubProjectConfig {

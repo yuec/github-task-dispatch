@@ -1,3 +1,4 @@
+import * as React from 'react';
 import { ChevronRight, MessageCircle, Plus, Users } from 'lucide-react';
 import type {
   BindingWaitState,
@@ -5,6 +6,7 @@ import type {
   ChannelAccountConfig,
   ChannelCursorInfo,
   ChannelRuntimeStatus,
+  EphemeralSpecialistProjection,
   GithubAccountAuthEntry,
   GithubAccountConfig,
   HostRuntimeItem,
@@ -31,7 +33,7 @@ import { describeRoleBindingDisplay, bindingWindowTitle } from '@/lib/role-bindi
 import { summarizePendingRebindsForRole } from '@/lib/binding-status';
 import { cn } from '@/lib/utils';
 import { RoleAvatar, type AvatarStatus } from '@/components/RoleAvatar';
-import { cleanupPolicyLabel, isEphemeralRole, normalizeEphemeralSub } from '@/lib/ephemeral-specialist';
+import { cleanupPolicyLabel, isEphemeralRole, mergeTeamSubscriptions, normalizeEphemeralSub } from '@/lib/ephemeral-specialist';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty';
@@ -58,6 +60,7 @@ interface TeamSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   subscriptions: SubscriptionConfig[];
+  ephemeralSpecialists?: EphemeralSpecialistProjection[];
   repoConfig?: RepoConfig | null;
   githubAccounts?: GithubAccountConfig[];
   githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
@@ -99,6 +102,7 @@ export function TeamSheet({
   open,
   onOpenChange,
   subscriptions,
+  ephemeralSpecialists = [],
   repoConfig = null,
   githubAccounts = [],
   githubAccountsAuth = {},
@@ -137,6 +141,11 @@ export function TeamSheet({
     thisWindowConvId: thisWindow.convId,
   };
 
+  const displaySubs = React.useMemo(
+    () => mergeTeamSubscriptions(subscriptions, ephemeralSpecialists, centerHostId),
+    [subscriptions, ephemeralSpecialists, centerHostId]
+  );
+
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent>
@@ -146,7 +155,7 @@ export function TeamSheet({
         </SheetHeader>
 
         <SheetBody>
-          {subscriptions.length === 0 ? (
+          {displaySubs.length === 0 ? (
             <EmptyState
               icon={<Users className="h-7 w-7" />}
               title="尚未配置协作角色"
@@ -154,7 +163,7 @@ export function TeamSheet({
             />
           ) : (
             <ItemGroup>
-              {subscriptions.map((rawSub) => {
+              {displaySubs.map((rawSub) => {
                 // Ephemeral roles sit in the same flat list; only their window state differs (新窗).
                 const ephemeral = isEphemeralRole(rawSub);
                 const sub = normalizeEphemeralSub(rawSub);

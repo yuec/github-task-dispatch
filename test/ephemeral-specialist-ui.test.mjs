@@ -429,6 +429,7 @@ async function loadCoreUiBundle(t) {
         `export { TeamOffice } from '@/components/TeamOffice';`,
         `export { TeamSheet } from '@/components/TeamSheet';`,
         `export { RoleDetailSheet } from '@/components/RoleDetailSheet';`,
+        `export { useRoleManager } from '@/hooks/useRoleManager';`,
         `export { ActivityView } from '@/components/ActivityView';`,
         `export { TaskSheet } from '@/components/TaskSheet';`,
         `export { describeRoleBindingDisplay } from '@/lib/role-binding-display';`,
@@ -1214,4 +1215,447 @@ test('EphemeralReceiptList, ActivityView, TaskSheet & App wiring: collapsible 4-
   assert.equal(appSrc.includes('ephemeralSpecialists'), true, 'App.tsx must wire state.ephemeralSpecialists');
   assert.equal(appSrc.includes('ephemeralReceipts'), true, 'App.tsx must wire state.ephemeralReceipts');
   assert.equal(stationsSrc.includes('ephemeralSpecialists'), true, 'RoleStationsView.tsx must forward ephemeralSpecialists to TeamOffice');
+});
+
+test('regression (AC-4 new ephemeral role): useRoleManager openCreateCustomRole -> 临时岗位 defaults, preview, upsertSubscription & runner dispatch align', async (t) => {
+  const { harness, ui } = await loadCoreUiBundle(t);
+  const { createElement, RoleDetailSheet, TooltipProvider, useRoleManager } = ui;
+  const { upsertSubscription } = await import('../src/shared/config.mjs');
+  const { evaluateEphemeralSpecialistsForRepo } = await import('../src/shared/ephemeral-specialist-runner.mjs');
+  const {
+    HEAD_SHA_1,
+    REPO_ALPHA,
+    SCOPE_ALPHA,
+    makeCfg,
+    makeDbEnv,
+    makeGhExec,
+    makeSpyAdapter,
+    seedIssue,
+    seedPr,
+  } = await import('./helpers/ephemeral-specialist-fixtures.mjs');
+
+  const cfg = makeCfg({ includeChallenger: false });
+  const savedRequests = [];
+  let roleMgrApi = null;
+
+  function NewRoleHarness() {
+    const [subs, setSubs] = ui.useState(cfg.subscriptions);
+    const mgr = useRoleManager({
+      state: { config: { ...cfg, subscriptions: subs }, agentStates: {}, tasks: {} },
+      activeScopeKey: SCOPE_ALPHA,
+      activeRepo: REPO_ALPHA,
+      activeSubs: subs,
+      setErrorMsg: () => {},
+      beginBusy: () => 1,
+      endBusy: () => {},
+      callUiTool: async (name, args) => {
+        if (name === 'ui_save_subscription') {
+          savedRequests.push(args);
+          const upserted = upsertSubscription({ ...cfg, subscriptions: subs }, args.subscription, { ensureUniqueId: !args.subscription?.id });
+          setSubs(upserted.config.subscriptions);
+          return { ok: true, subscription: upserted.subscription, state: { config: upserted.config, agentStates: {}, tasks: {} } };
+        }
+        return { ok: true, labels: [] };
+      },
+      applyNextState: () => {},
+      toast: () => {},
+    });
+    roleMgrApi = mgr;
+    return createElement(
+      TooltipProvider,
+      null,
+      createElement(RoleDetailSheet, {
+        sub: mgr.detailSub,
+        repos: [REPO_ALPHA],
+        allRepoSubs: subs,
+        occupancies: [],
+        conversationTitles: {},
+        bindingWait: null,
+        hostRuntimes: [{ nodeId: NODE_CENTER, hostId: 'codex', online: true, status: 'online' }],
+        centerNodeId: NODE_CENTER,
+        centerHostId: 'codex',
+        localNodeId: NODE_CENTER,
+        controlOnline: true,
+        activeTab: mgr.detailTab,
+        onTabChange: mgr.setDetailTab,
+        onClose: mgr.closeRoleDetail,
+        onOpenBindDialog: () => {},
+        onUnbind: () => {},
+        onOpenHumanChannel: () => {},
+        onSaveSub: mgr.handleSaveSub,
+        onDeleteSub: mgr.handleDeleteSub,
+      })
+    );
+  }
+
+  const mounted = await harness.mount(() => createElement(NewRoleHarness), {}, { ui });
+  roleMgrApi.openCreateCustomRole();
+  mounted.update({});
+
+  const ephemRadio = mounted.findAll((n) => n.tag === 'button' && n.props?.['data-value'] === 'ephemeral')[0];
+  assert.ok(ephemRadio, 'Expected 临时岗位 RadioGroup choice');
+  mounted.clickElement(ephemRadio);
+
+  const previewText = mounted.textOf();
+  assert.equal(previewText.includes('stage:work'), false, 'Ephemeral trigger preview must NOT display invalid stage:work Worker rule');
+  assert.equal(previewText.includes('必须满足标签'), false, 'Ephemeral form must NOT expose resident Worker rule inputs');
+  assert.match(previewText, /PR[\s\S]*stage:judge[\s\S]*2[\s\S]*只读/, 'Preview must state Issue entering stage:judge triggers associated PR read-only review');
+
+  const formEl = mounted.findAll((n) => n.tag === 'form')[0];
+  assert.ok(formEl, 'Expected RoleSettingsForm');
+  mounted.submitForm(formEl);
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.equal(savedRequests.length, 1, 'Expected ui_save_subscription to be called once');
+  const submitted = savedRequests[0].subscription;
+  assert.equal(submitted.lifecycle, 'ephemeral');
+  assert.equal(submitted.role, 'custom', 'Submitted ephemeral role must be custom, not worker');
+  assert.deepEqual(submitted.rules.allLabels, ['stage:judge'], 'Submitted rules.allLabels must align with stage:judge');
+  assert.deepEqual(submitted.rules.wakeAgentIds, [], 'Submitted rules.wakeAgentIds must NOT carry worker');
+  assert.equal(submitted.specialist?.triggerStage, 'stage:judge');
+
+  // Verify real upsertSubscription + evaluateEphemeralSpecialistsForRepo behavior across stage:work vs stage:judge
+  const persisted = upsertSubscription(cfg, submitted, { ensureUniqueId: true });
+  const savedSub = persisted.subscription;
+  assert.equal(savedSub.role, 'custom');
+  assert.deepEqual(savedSub.rules.allLabels, ['stage:judge']);
+  assert.equal(savedSub.specialist.triggerStage, 'stage:judge');
+
+  const { db } = makeDbEnv(t, 'gtd-432-r1-');
+  const spy = makeSpyAdapter({ id: 'codex' });
+  const ghExec = makeGhExec({
+    openPrs: [{ number: 201, state: 'OPEN', body: 'Closes #101', headRefOid: HEAD_SHA_1, headRefName: 'work/issue-101', baseRefName: 'main', url: `https://github.com/${REPO_ALPHA}/pull/201` }],
+  });
+  seedPr(db, { number: 201, issueNumber: 101 });
+
+  // 1) In stage:work -> 0 sessions created
+  seedIssue(db, { number: 101, labels: ['stage:work'], stage: 'stage:work', updatedAtMs: 10_000 });
+  const workRes = await evaluateEphemeralSpecialistsForRepo(db, persisted.config, persisted.config.repos[0], {
+    specialistSubs: [savedSub],
+    residentSubs: cfg.subscriptions,
+    allRepoItems: [db.getRepoItem(SCOPE_ALPHA, 101), db.getRepoItem(SCOPE_ALPHA, 201)],
+    hostAdapter: spy.adapter,
+    execFn: ghExec,
+    nowMs: 20_000,
+  });
+  assert.equal(spy.createCalls.length, 0, 'stage:work must create 0 ephemeral specialist sessions');
+  assert.equal(workRes.deferredIssues.has(101), false);
+
+  // 2) In stage:judge -> 1 session created & Judge deferred
+  seedIssue(db, { number: 101, labels: ['stage:judge'], stage: 'stage:judge', updatedAtMs: 30_000 });
+  const judgeRes = await evaluateEphemeralSpecialistsForRepo(db, persisted.config, persisted.config.repos[0], {
+    specialistSubs: [savedSub],
+    residentSubs: cfg.subscriptions,
+    allRepoItems: [db.getRepoItem(SCOPE_ALPHA, 101), db.getRepoItem(SCOPE_ALPHA, 201)],
+    hostAdapter: spy.adapter,
+    execFn: ghExec,
+    nowMs: 40_000,
+  });
+  assert.equal(spy.createCalls.length, 1, 'stage:judge must create 1 ephemeral specialist session');
+  assert.equal(judgeRes.deferredIssues.get(101)?.has('stage:judge'), true, 'stage:judge must defer Judge');
+});
+
+test('regression (AC-4 heterogeneity): default host following Control (centerHostId) warns 未形成异构 without blocking save and clears on change', async (t) => {
+  const { harness, ui } = await loadCoreUiBundle(t);
+  const { createElement, RoleDetailSheet, TooltipProvider } = ui;
+  const planner = makeSub({
+    id: 'sub:planner',
+    name: 'Planner',
+    unit: 'Planner',
+    role: 'planner',
+    enabled: true,
+    hostId: 'codex',
+    model: 'pro',
+    routeMode: 'ephemeral',
+    conversationId: '',
+    windowBound: false,
+  });
+  const defaultHostChallenger = makeChallengerSub({
+    nodeId: '',
+    hostId: '', // 本机默认宿主 | 跟随 Control
+    model: 'pro',
+  });
+  const savedPayloads = [];
+
+  const mounted = await harness.mount(
+    (props) =>
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(RoleDetailSheet, {
+          sub: props.sub,
+          repos: [REPO],
+          allRepoSubs: [planner, props.sub],
+          occupancies: [],
+          conversationTitles: {},
+          bindingWait: null,
+          hostRuntimes: makeHostRuntimes(),
+          centerNodeId: NODE_CENTER,
+          centerHostId: 'codex',
+          localNodeId: NODE_CENTER,
+          controlOnline: true,
+          activeTab: 'settings',
+          onTabChange: () => {},
+          onClose: () => {},
+          onOpenBindDialog: () => {},
+          onUnbind: () => {},
+          onOpenHumanChannel: () => {},
+          onSaveSub: async (payload) => { savedPayloads.push(payload); },
+          onDeleteSub: async () => {},
+        })
+      ),
+    { sub: defaultHostChallenger },
+    { ui }
+  );
+
+  assert.equal(
+    mounted.textOf().includes('未形成异构'),
+    true,
+    'Default host following Control (centerHostId="codex") with matching Planner codex+pro must show 未形成异构'
+  );
+  const saveBtn = findButtonByLabelOrText(mounted, '保存')[0];
+  assert.ok(saveBtn);
+  assert.equal(Boolean(saveBtn.props.disabled), false, 'Heterogeneity warning must NOT block save');
+  mounted.submitForm(mounted.findAll((n) => n.tag === 'form')[0]);
+  await Promise.resolve();
+  assert.equal(savedPayloads.length, 1, 'Saving with 未形成异构 warning must succeed');
+
+  // Explicit same host codex + pro also warns
+  mounted.update({ sub: makeChallengerSub({ nodeId: NODE_CENTER, hostId: 'codex', model: 'pro' }) });
+  assert.equal(mounted.textOf().includes('未形成异构'), true, 'Explicit codex + pro must show 未形成异构');
+
+  // Switching to different host via HostTargetSelect clears warning
+  const antigravityOpt = mounted.findAll((n) => n.tag === 'button' && n.props?.['data-value'] === `${NODE_CENTER}::antigravity`)[0];
+  assert.ok(antigravityOpt, 'Expected antigravity host option in HostTargetSelect');
+  mounted.clickElement(antigravityOpt);
+  assert.equal(mounted.textOf().includes('未形成异构'), false, 'Different host antigravity must clear 未形成异构');
+
+  // Switching back to default host (跟随 Control) restores warning, then changing 主模型 input to flash clears it
+  const defaultHostOpt = mounted.findAll((n) => n.tag === 'button' && n.props?.['data-value'] === '__local_default__')[0];
+  assert.ok(defaultHostOpt, 'Expected __local_default__ host option in HostTargetSelect');
+  mounted.clickElement(defaultHostOpt);
+  assert.equal(mounted.textOf().includes('未形成异构'), true, 'Switching back to default host must restore 未形成异构');
+
+  const modelInput = mounted.findAll((n) => n.tag === 'input' && n.props?.value === 'pro')[0];
+  assert.ok(modelInput, 'Expected 主模型 input');
+  modelInput.props.onChange({ target: { value: 'flash' } });
+  mounted.update({ sub: defaultHostChallenger });
+  assert.equal(mounted.textOf().includes('未形成异构'), false, 'Different model flash must clear 未形成异构');
+});
+
+test('regression (AC-3/4 builtin Challenger template): TeamSheet + RoleDetailSheet surface read-only template, persist only on explicit enable with zero duplicates', async (t) => {
+  const { harness, ui } = await loadCoreUiBundle(t);
+  const { createElement, TeamOffice, TeamSheet, RoleDetailSheet, TooltipProvider, useRoleManager } = ui;
+  const { projectEphemeralSpecialists } = await import('../src/shared/ephemeral-specialist-projection.mjs');
+  const { upsertSubscription } = await import('../src/shared/config.mjs');
+  const { makeCfg } = await import('./helpers/ephemeral-specialist-fixtures.mjs');
+
+  const initialCfg = makeCfg({ includeChallenger: false });
+  const scopeKey = initialCfg.repos[0].scopeKey;
+  const repo = initialCfg.repos[0].repo;
+  const initialProjection = projectEphemeralSpecialists(
+    { config: initialCfg, agentStates: { [scopeKey]: [] }, configuredScopeKeys: [scopeKey] },
+    { cfg: initialCfg, scopeKey, centerHostId: 'codex' }
+  );
+  assert.equal(initialProjection.ephemeralSpecialists.length, 1);
+  assert.equal(initialProjection.ephemeralSpecialists[0].isTemplate, true);
+  assert.equal(initialProjection.ephemeralSpecialists[0].enabled, false);
+
+  const saveCalls = [];
+  let mgrRef = null;
+  let teamOpen = true;
+
+  function TemplateLifecycleApp() {
+    const [cfgState, setCfgState] = ui.useState(initialCfg);
+    const [projState, setProjState] = ui.useState(initialProjection);
+    const [isTeamOpen, setIsTeamOpen] = ui.useState(true);
+    teamOpen = isTeamOpen;
+    const subs = cfgState.subscriptions;
+
+    const mgr = useRoleManager({
+      state: { config: cfgState, agentStates: {}, tasks: {}, ephemeralSpecialists: projState.ephemeralSpecialists },
+      activeScopeKey: scopeKey,
+      activeRepo: repo,
+      activeSubs: subs,
+      setErrorMsg: () => {},
+      beginBusy: () => 1,
+      endBusy: () => {},
+      callUiTool: async (name, args) => {
+        if (name === 'ui_save_subscription') {
+          saveCalls.push(args);
+          const upserted = upsertSubscription(cfgState, args.subscription, { ensureUniqueId: !args.subscription?.id });
+          const nextProj = projectEphemeralSpecialists(
+            { config: upserted.config, agentStates: { [scopeKey]: [] }, configuredScopeKeys: [scopeKey] },
+            { cfg: upserted.config, scopeKey, centerHostId: 'codex' }
+          );
+          setCfgState(upserted.config);
+          setProjState(nextProj);
+          return {
+            ok: true,
+            subscription: upserted.subscription,
+            state: { config: upserted.config, agentStates: {}, tasks: {}, ephemeralSpecialists: nextProj.ephemeralSpecialists },
+          };
+        }
+        return { ok: true, labels: [] };
+      },
+      applyNextState: () => {},
+      toast: () => {},
+    });
+    mgrRef = mgr;
+
+    const residentAgents = subs.map((s) => makeAgent(s));
+    return createElement(
+      TooltipProvider,
+      null,
+      createElement(
+        'div',
+        null,
+        createElement(TeamOffice, {
+          agents: residentAgents,
+          blocked: new Set(),
+          subscriptions: new Map(subs.map((s) => [s.id, s])),
+          ephemeralSpecialists: projState.ephemeralSpecialists,
+          channelAccountAvatars: {},
+          hostRuntimes: makeHostRuntimes(),
+          centerNodeId: NODE_CENTER,
+          centerHostId: 'codex',
+          localNodeId: NODE_CENTER,
+          localHostId: 'codex',
+          controlOnline: true,
+          onInspect: () => {},
+          onQueue: () => {},
+        }),
+        createElement(TeamSheet, {
+          open: isTeamOpen,
+          onOpenChange: setIsTeamOpen,
+          subscriptions: subs,
+          ephemeralSpecialists: projState.ephemeralSpecialists,
+          bindingWait: null,
+          thisWindow: { convId: '' },
+          thisWindowHasRole: false,
+          conversationTitles: {},
+          hostRuntimes: makeHostRuntimes(),
+          centerNodeId: NODE_CENTER,
+          centerHostId: 'codex',
+          localNodeId: NODE_CENTER,
+          localHostId: 'codex',
+          controlOnline: true,
+          onBindThisWindow: () => {},
+          onOpenBindDialog: () => {},
+          onOpenRoleDetail: mgr.openRoleDetail,
+          onOpenCreateCustom: mgr.openCreateCustomRole,
+        }),
+        createElement(RoleDetailSheet, {
+          sub: mgr.detailSub,
+          repos: [repo],
+          allRepoSubs: subs,
+          occupancies: [],
+          conversationTitles: {},
+          bindingWait: null,
+          hostRuntimes: makeHostRuntimes(),
+          centerNodeId: NODE_CENTER,
+          centerHostId: 'codex',
+          localNodeId: NODE_CENTER,
+          controlOnline: true,
+          activeTab: mgr.detailTab,
+          onTabChange: mgr.setDetailTab,
+          onClose: mgr.closeRoleDetail,
+          onOpenBindDialog: () => {},
+          onUnbind: () => {},
+          onOpenHumanChannel: () => {},
+          onSaveSub: mgr.handleSaveSub,
+          onDeleteSub: mgr.handleDeleteSub,
+        })
+      )
+    );
+  }
+
+  const mounted = await harness.mount(() => createElement(TemplateLifecycleApp), {}, { ui });
+
+  // Idle office still strictly 6 seats
+  const roomBefore = mounted.findAll((n) => classOf(n).includes('gtd-office-room'))[0];
+  assert.equal(String(roomBefore.props['data-seats']), '6', 'Template Challenger must NOT occupy a 7th office desk');
+
+  // TeamSheet shows Challenger template row in the single ItemGroup with single add button
+  const itemGroupsBefore = findItemGroups(mounted);
+  assert.equal(itemGroupsBefore.length, 1);
+  assert.equal(findButtonByLabelOrText(mounted, /新增/).length, 1);
+  const challengerRowsBefore = findItemRowByText(mounted, 'Challenger', itemGroupsBefore[0]);
+  assert.equal(challengerRowsBefore.length, 1, 'TeamSheet must show built-in Challenger template row when only resident subs exist');
+  const rowTextBefore = mounted.textOf(challengerRowsBefore[0]);
+  assert.equal(rowTextBefore.includes('已停用'), true);
+  assert.equal(rowTextBefore.includes('新窗'), true);
+  assert.equal(rowTextBefore.includes('自动归档'), true);
+  assert.equal(saveCalls.length, 0, 'Viewing template in TeamSheet must NOT persist anything');
+
+  // Clicking template row opens RoleDetailSheet without persisting
+  mounted.clickElement(challengerRowsBefore[0]);
+  assert.equal(teamOpen, false);
+  assert.ok(mgrRef.detailSub, 'Clicking template row must open RoleDetailSheet (detailSub non-null)');
+  assert.equal(saveCalls.length, 0, 'Opening template RoleDetailSheet must NOT persist anything');
+
+  // Switch to settings tab: delete button hidden, save disabled while enabled=false
+  const settingsTab = mounted.findAll((n) => n.tag === 'button' && n.props?.role === 'tab' && n.props?.['data-value'] === 'settings')[0];
+  assert.ok(settingsTab);
+  mounted.clickElement(settingsTab);
+  assert.equal(findButtonByLabelOrText(mounted, '删除角色').length, 0, 'Unsaved template must hide 删除角色 button');
+  const saveDisabledBtn = findButtonByLabelOrText(mounted, '保存')[0];
+  assert.equal(Boolean(saveDisabledBtn.props.disabled), true, 'Template cannot be saved before explicitly enabling');
+
+  // Toggle 启用该角色订阅 ON and save -> persists and deduplicates
+  const enableSwitch = mounted.findAll((n) => n.tag === 'button' && n.props?.role === 'switch' && n.props?.['aria-label'] === '启用该角色订阅')[0];
+  assert.ok(enableSwitch);
+  mounted.clickElement(enableSwitch);
+  const saveReadyBtn = findButtonByLabelOrText(mounted, '保存')[0];
+  assert.equal(Boolean(saveReadyBtn.props.disabled), false, 'Enabling template unlocks 保存 button');
+
+  mounted.submitForm(mounted.findAll((n) => n.tag === 'form')[0]);
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.equal(saveCalls.length, 1, 'Explicit enable + save must persist template via ui_save_subscription');
+  assert.equal(saveCalls[0].subscription.enabled, true);
+  assert.equal(saveCalls[0].subscription.lifecycle, 'ephemeral');
+  assert.equal(saveCalls[0].subscription.specialist?.builtinTemplate, 'challenger');
+  assert.equal(Object.prototype.hasOwnProperty.call(saveCalls[0].subscription, 'isTemplate'), false, 'isTemplate must be stripped from saved payload');
+
+  // Re-open TeamSheet: strictly 1 Challenger row (no duplicate), now enabled, and office still 6 desks when idle
+  const roomAfter = mounted.findAll((n) => classOf(n).includes('gtd-office-room'))[0];
+  assert.equal(String(roomAfter.props['data-seats']), '6', 'Enabled idle Challenger still leaves office at 6 desks');
+  const openTeamAction = mounted.findAll((n) => n.tag === 'div').length;
+  assert.ok(openTeamAction > 0);
+  // Check TeamSheet directly with updated subscriptions & non-template projection
+  const recheckMounted = await harness.mount(
+    () =>
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(TeamSheet, {
+          open: true,
+          onOpenChange: () => {},
+          subscriptions: saveCalls.length ? upsertSubscription(initialCfg, saveCalls[0].subscription).config.subscriptions : initialCfg.subscriptions,
+          ephemeralSpecialists: [makeSpecialistProjection(makeChallengerSub({ id: saveCalls[0].subscription.id }), { isTemplate: false, enabled: true })],
+          bindingWait: null,
+          thisWindow: { convId: '' },
+          thisWindowHasRole: false,
+          conversationTitles: {},
+          hostRuntimes: makeHostRuntimes(),
+          centerNodeId: NODE_CENTER,
+          centerHostId: 'codex',
+          localNodeId: NODE_CENTER,
+          localHostId: 'codex',
+          controlOnline: true,
+          onBindThisWindow: () => {},
+          onOpenBindDialog: () => {},
+          onOpenRoleDetail: () => {},
+          onOpenCreateCustom: () => {},
+        })
+      ),
+    {},
+    { ui }
+  );
+  const rowsAfter = findItemRowByText(recheckMounted, 'Challenger', findItemGroups(recheckMounted)[0]);
+  assert.equal(rowsAfter.length, 1, 'After persisting Challenger, TeamSheet must show strictly ONE Challenger row (no duplicate)');
+  assert.equal(recheckMounted.textOf(rowsAfter[0]).includes('已停用'), false, 'Persisted enabled Challenger must no longer show 已停用');
 });

@@ -38,6 +38,7 @@ export function useRoleManager({
   toast,
 }: UseRoleManagerParams) {
   const [detailSubId, setDetailSubId] = React.useState<string>('');
+  const [detailTemplateSub, setDetailTemplateSub] = React.useState<SubscriptionConfig | null>(null);
   const [newRoleDraft, setNewRoleDraft] = React.useState<SubscriptionConfig | null>(null);
   const [detailTab, setDetailTab] = React.useState<'overview' | 'settings'>('overview');
   const [repoLabelsMap, setRepoLabelsMap] = React.useState<Record<string, RepoLabelInfo[]>>({});
@@ -79,27 +80,34 @@ export function useRoleManager({
   const detailSub = React.useMemo(() => {
     if (newRoleDraft) return newRoleDraft;
     if (!detailSubId) return null;
-    return activeSubs.find((s) => s.id === detailSubId) || null;
-  }, [newRoleDraft, detailSubId, activeSubs]);
+    return (
+      activeSubs.find((s) => s.id === detailSubId) ||
+      (detailTemplateSub?.id === detailSubId ? detailTemplateSub : null)
+    );
+  }, [newRoleDraft, detailSubId, activeSubs, detailTemplateSub]);
 
   const openRoleDetail = (sub: SubscriptionConfig) => {
     setNewRoleDraft(null);
+    setDetailTemplateSub(sub.isTemplate ? sub : null);
     setDetailSubId(sub.id);
     setDetailTab('overview');
   };
 
   const openRoleDetailById = React.useCallback((subId: string) => {
     setNewRoleDraft(null);
+    setDetailTemplateSub(null);
     setDetailSubId(subId);
     setDetailTab('overview');
   }, []);
 
   const closeRoleDetail = () => {
     setNewRoleDraft(null);
+    setDetailTemplateSub(null);
     setDetailSubId('');
   };
 
   const openCreateCustomRole = React.useCallback(() => {
+    setDetailTemplateSub(null);
     setDetailSubId('');
     setNewRoleDraft({
       id: '',
@@ -174,6 +182,7 @@ export function useRoleManager({
           : null;
         const savedId = sub.id || created?.id || '';
         setNewRoleDraft(null);
+        setDetailTemplateSub(null);
         if (savedId) {
           setDetailSubId(savedId);
           setDetailTab('overview');
@@ -335,6 +344,7 @@ export function useRoleManager({
         if (res?.state) applyNextState(res.state as AppState);
         if (isWriteLockedNow()) return;
         setNewRoleDraft(null);
+        setDetailTemplateSub(null);
         setDetailSubId('');
         toast('已移除角色订阅');
       } catch (err: any) {
