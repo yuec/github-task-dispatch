@@ -25,6 +25,7 @@ export function SettingsDialog({
   channelFocus = '',
   channelFocusKey = 0,
   repoConfig,
+  repoApprovalStates = {},
   subscriptions,
   allSubscriptions = [],
   workspaceLocalPath = '',
@@ -208,8 +209,10 @@ export function SettingsDialog({
             <RepoGeneralTab
               open={open}
               repoConfig={repoConfig}
+              repoApprovalStates={repoApprovalStates}
               subscriptions={subscriptions}
               workspaceLocalPath={workspaceLocalPath}
+              readonly={isBusinessReadonly}
               callUiTool={callUiTool}
               onStateUpdated={onStateUpdated}
               onClose={onClose}

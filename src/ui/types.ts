@@ -4,6 +4,8 @@ export type EphemeralSessionCleanupMode = 'archive' | 'keep' | 'delete';
 import type { ClusterConflictSummary, ClusterDiagnosticItem, ClusterRole, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostAdapterCapabilities, HostAdapterInfo, HostRuntimeItem, HostRuntimeStatus, LocalRepoProjection, PendingRebindRecord, ScopeMappingItem } from './types-cluster';
 import type { PendingQuickReplyThread } from '@/lib/boss-todos';
 import type { EphemeralReceipt, EphemeralSpecialistProjection, RoleLifecycle, SpecialistConfig } from './types-ephemeral';
+import type { ApprovalMode, RepoApprovalStateView } from './types/approval-mode';
+export type { ApprovalMode, RepoApprovalStateView, SingleAccountReason } from './types/approval-mode';
 export type * from './types-ephemeral';
 export type { PendingQuickReplyThread };
 export type { ClusterConflictSummary, ClusterDiagnosticItem, ClusterGuardState, ClusterRole, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostAdapterCapabilities, HostAdapterInfo, HostRuntimeItem, HostRuntimeStatus, HostTargetOption, LocalRepoProjection, PairedPeerItem, PendingRebindRecord, ScopeMappingItem } from './types-cluster';
@@ -295,6 +297,7 @@ export interface RepoConfig {
   strictPriorityBarrier?: boolean;
   githubAccountId?: string;
   githubProject?: RepoGithubProjectConfig;
+  approvalMode?: ApprovalMode; autoMergeAllowSingleAccount?: boolean;
 }
 
 export type GithubAccountSource = 'gh-cli' | 'token';
@@ -892,6 +895,7 @@ export interface AppState {
   activeScopeKey?: string; scopeKey?: string; scope?: { scopeKey?: string } | null; scopeResyncing?: boolean; scopeError?: string; directoryHash?: string;
   hostRuntimes?: HostRuntimeItem[]; availableHostAdapters?: HostAdapterInfo[];
   networkDiagnostics?: ClusterDiagnosticItem[]; discoveryDiagnostics?: ClusterDiagnosticItem[];
+  repoApprovalStates?: Record<string, RepoApprovalStateView>;
 }
 
 export type BusinessFlowReceiptState = 'verified' | 'failed' | 'stale' | 'unverified';
