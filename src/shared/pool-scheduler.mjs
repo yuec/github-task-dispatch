@@ -2,6 +2,8 @@ import { resolveTargetScope } from './cluster/target-binding.mjs';
 import { isTrustedPeerRevoked } from './db/cluster-state.mjs';
 import { normalizeLabels } from './factory-protocol.mjs';
 import { getPendingRebind } from './pending-rebinds-store.mjs';
+import { matchesLabelCompoundRule } from './rule-engine.mjs';
+import { shouldIgnoreStaleLease } from './stale-lease-guard.mjs';
 
 function isRevokedNodeTarget(db, targetNodeId, centerNodeId = '') {
   const cleanTarget = String(targetNodeId || '').trim();
@@ -62,7 +64,7 @@ export function selectDispatchTargets(
   subscription,
   item,
   signals,
-  { nowMs = Date.now(), slotOverride = '', force = false } = {}
+  { nowMs = Date.now(), slotOverride = '', force = false, repoSubs = [] } = {}
 ) {
   const mode = subscription.routeMode || 'per-role';
   const rules = subscription.rules || {};
@@ -70,6 +72,26 @@ export function selectDispatchTargets(
   const subNodeId = String(subscription.nodeId || '').trim();
   const subHostId = String(subscription.hostId || '').trim();
   const centerNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
+  const ignoredBySlot = new Map();
+  const isStaleLease = (lease) =>
+    shouldIgnoreStaleLease(lease, {
+      subscription,
+      item,
+      repoSubs,
+      matchRuleFn: matchesLabelCompoundRule,
+    });
+  const recordIgnored = (slotName, lease) => {
+    ignoredBySlot.set(slotName, {
+      slot: slotName,
+      unit: lease?.unit || '',
+      nonce: lease?.nonce || '',
+      expiresAt: lease?.expiresAt || '',
+    });
+  };
+  const withIgnored = (result) =>
+    ignoredBySlot.size > 0
+      ? { ...result, ignoredStaleLeases: Array.from(ignoredBySlot.values()) }
+      : result;
 
   // Non-pool single-target modes
   if (mode === 'notify-only' || mode === 'active-pane') {
@@ -111,17 +133,21 @@ export function selectDispatchTargets(
   if (mode === 'ephemeral') {
     const slot = slotOverride || 'default';
     if (!force && rules.respectLeases && activeLeases[slot]) {
-      return {
-        targets: [
-          {
-            status: 'skipped_leased',
-            slot,
-            routeMode: 'ephemeral',
-            unit: activeLeases[slot].unit || subscription.unit,
-            reason: `leased_on_github:${activeLeases[slot].unit || 'unknown'}`,
-          },
-        ],
-      };
+      if (isStaleLease(activeLeases[slot])) {
+        recordIgnored(slot, activeLeases[slot]);
+      } else {
+        return {
+          targets: [
+            {
+              status: 'skipped_leased',
+              slot,
+              routeMode: 'ephemeral',
+              unit: activeLeases[slot].unit || subscription.unit,
+              reason: `leased_on_github:${activeLeases[slot].unit || 'unknown'}`,
+            },
+          ],
+        };
+      }
     }
     const scopeKey = item.scope_key || item.scopeKey || subscription.scopeKey || subscription.scope_key;
     const existingLocal = db
@@ -133,7 +159,7 @@ export function selectDispatchTargets(
       })
       .filter((o) => o.slot === slot);
     if (!force && existingLocal.length > 0) {
-      return {
+      return withIgnored({
         targets: [
           {
             status: 'skipped_occupied',
@@ -143,10 +169,10 @@ export function selectDispatchTargets(
             reason: `occupied_locally:${existingLocal[0].unit || existingLocal[0].member_id}`,
           },
         ],
-      };
+      });
     }
     if (isRevokedNodeTarget(db, subNodeId, centerNodeId)) {
-      return {
+      return withIgnored({
         targets: [
           buildRevokedTargetResult({
             slot,
@@ -156,14 +182,14 @@ export function selectDispatchTargets(
             hostId: subHostId,
           }),
         ],
-      };
+      });
     }
     const ephemeralDraining = buildPendingRebindDrainingResult(db, subscription, slot, 'ephemeral', force);
-    if (ephemeralDraining) return ephemeralDraining;
+    if (ephemeralDraining) return withIgnored(ephemeralDraining);
     const busyCount = db.countActiveOccupancyForSubscription(subscription.id, nowMs);
     const limit = Math.max(1, Number(subscription.maxConcurrent) || 1);
     if (!force && busyCount >= limit) {
-      return {
+      return withIgnored({
         targets: [
           {
             status: 'queued_busy',
@@ -173,9 +199,9 @@ export function selectDispatchTargets(
             reason: `subscription_busy (${busyCount}/${limit})`,
           },
         ],
-      };
+      });
     }
-    return {
+    return withIgnored({
       targets: [
         {
           status: 'ready',
@@ -191,23 +217,27 @@ export function selectDispatchTargets(
           isEphemeral: true,
         },
       ],
-    };
+    });
   }
 
   if (mode === 'per-role') {
     const slot = slotOverride || 'default';
     if (!force && rules.respectLeases && activeLeases[slot]) {
-      return {
-        targets: [
-          {
-            status: 'skipped_leased',
-            slot,
-            routeMode: 'per-role',
-            unit: activeLeases[slot].unit || subscription.unit,
-            reason: `leased_on_github:${activeLeases[slot].unit}`,
-          },
-        ],
-      };
+      if (isStaleLease(activeLeases[slot])) {
+        recordIgnored(slot, activeLeases[slot]);
+      } else {
+        return {
+          targets: [
+            {
+              status: 'skipped_leased',
+              slot,
+              routeMode: 'per-role',
+              unit: activeLeases[slot].unit || subscription.unit,
+              reason: `leased_on_github:${activeLeases[slot].unit}`,
+            },
+          ],
+        };
+      }
     }
     const scopeKey = item.scope_key || item.scopeKey || subscription.scopeKey || subscription.scope_key;
     const existingLocal = db.listActiveOccupancy({
@@ -218,7 +248,7 @@ export function selectDispatchTargets(
       nowMs,
     });
     if (!force && existingLocal.length > 0) {
-      return {
+      return withIgnored({
         targets: [
           {
             status: 'skipped_occupied',
@@ -228,10 +258,10 @@ export function selectDispatchTargets(
             reason: `occupied_locally:${existingLocal[0].unit}`,
           },
         ],
-      };
+      });
     }
     if (isRevokedNodeTarget(db, subNodeId, centerNodeId)) {
-      return {
+      return withIgnored({
         targets: [
           buildRevokedTargetResult({
             slot,
@@ -241,12 +271,12 @@ export function selectDispatchTargets(
             hostId: subHostId,
           }),
         ],
-      };
+      });
     }
     const perRoleDraining = buildPendingRebindDrainingResult(db, subscription, slot, 'per-role', force);
-    if (perRoleDraining) return perRoleDraining;
+    if (perRoleDraining) return withIgnored(perRoleDraining);
     if (!subscription.conversationId) {
-      return {
+      return withIgnored({
         targets: [
           {
             status: 'unconfigured',
@@ -256,12 +286,12 @@ export function selectDispatchTargets(
             reason: 'missing_conversation_id',
           },
         ],
-      };
+      });
     }
     const busyCount = db.countActiveOccupancyForSubscription(subscription.id, nowMs);
     const limit = Math.max(1, Number(subscription.maxConcurrent) || 1);
     if (!force && busyCount >= limit) {
-      return {
+      return withIgnored({
         targets: [
           {
             status: 'queued_busy',
@@ -271,9 +301,9 @@ export function selectDispatchTargets(
             reason: `role_busy (${busyCount}/${limit})`,
           },
         ],
-      };
+      });
     }
-    return {
+    return withIgnored({
       targets: [
         {
           status: 'ready',
@@ -289,7 +319,7 @@ export function selectDispatchTargets(
           isEphemeral: false,
         },
       ],
-    };
+    });
   }
 
   // `pool` mode: multi-coder pool + factory:lease + Best-of-2 + capabilities + backpressure
@@ -314,6 +344,10 @@ export function selectDispatchTargets(
 
   for (const [slotName, lease] of Object.entries(activeLeases)) {
     if (!slots.includes(slotName) && !isBestOf2) continue;
+    if (!force && rules.respectLeases && isStaleLease(lease)) {
+      recordIgnored(slotName, lease);
+      continue;
+    }
     if (lease?.unit) takenUnitsOnItem.add(String(lease.unit).toLowerCase());
     if (lease?.model) takenFamiliesOnItem.add(String(lease.model).toLowerCase());
   }
@@ -351,15 +385,19 @@ export function selectDispatchTargets(
     // 1. Respect GitHub CAS lease for this slot
     if (!force && rules.respectLeases && activeLeases[slot]) {
       const lease = activeLeases[slot];
-      if (lease.unit) takenUnitsOnItem.add(String(lease.unit).toLowerCase());
-      targets.push({
-        status: 'skipped_leased',
-        slot,
-        routeMode: 'pool',
-        unit: lease.unit || subscription.unit,
-        reason: `leased_on_github:${lease.unit || 'unknown'}`,
-      });
-      continue;
+      if (isStaleLease(lease)) {
+        recordIgnored(slot, lease);
+      } else {
+        if (lease.unit) takenUnitsOnItem.add(String(lease.unit).toLowerCase());
+        targets.push({
+          status: 'skipped_leased',
+          slot,
+          routeMode: 'pool',
+          unit: lease.unit || subscription.unit,
+          reason: `leased_on_github:${lease.unit || 'unknown'}`,
+        });
+        continue;
+      }
     }
 
     // 2. Respect local occupancy for this (item, slot)
@@ -495,5 +533,5 @@ export function selectDispatchTargets(
     });
   }
 
-  return { targets };
+  return withIgnored({ targets });
 }

@@ -1,0 +1,210 @@
+import { matchesLabelCompoundRule } from './rule-engine.mjs';
+
+export const STALE_LEASE_ALERT_GRACE_MS = 120_000;
+export const STALE_LEASE_ALERT_KV = 'stale_cross_stage_lease_alerts';
+
+/**
+ * Resolve deterministic nonce fallback chain for a lease record.
+ */
+export function resolveLeaseNonce(lease) {
+  return String(
+    lease?.nonce || lease?.commentId || lease?.expiresAt || lease?.acquiredAt || 'no-nonce'
+  ).trim();
+}
+
+function findUnitOwnership(sub, unitLower) {
+  if (!sub || !unitLower) return null;
+  if (String(sub.unit || '').trim().toLowerCase() === unitLower) {
+    return { sub, memberDisabled: false };
+  }
+  if (Array.isArray(sub.poolMembers)) {
+    const matchingMembers = sub.poolMembers.filter(
+      (m) => String(m?.unit || '').trim().toLowerCase() === unitLower
+    );
+    if (matchingMembers.length > 0) {
+      const anyEnabled = matchingMembers.some((m) => m?.enabled !== false);
+      return { sub, memberDisabled: !anyEnabled };
+    }
+  }
+  return null;
+}
+
+/**
+ * Classify whether an active GitHub CAS lease is still owning (`'owning'`)
+ * or is a stale cross-stage holdover (`'stale_cross_stage'`).
+ * Empty/omitted `repoSubs`, disabled owners, and unknown/manual units stay conservatively `'owning'`.
+ */
+export function classifyLeaseForSubscription(
+  lease,
+  subscription,
+  item,
+  repoSubs = [],
+  matchRuleFn = matchesLabelCompoundRule
+) {
+  if (!Array.isArray(repoSubs) || repoSubs.length === 0) {
+    return 'owning';
+  }
+  if (!lease || typeof lease !== 'object') {
+    return 'owning';
+  }
+  const leaseUnitLower = String(lease.unit || '').trim().toLowerCase();
+  if (!leaseUnitLower) {
+    return 'owning';
+  }
+
+  if (subscription && findUnitOwnership(subscription, leaseUnitLower)) {
+    return 'owning';
+  }
+
+  const ownerships = [];
+  for (const candidate of repoSubs) {
+    const found = findUnitOwnership(candidate, leaseUnitLower);
+    if (found) ownerships.push(found);
+  }
+
+  if (ownerships.length === 0) {
+    return 'owning';
+  }
+  if (ownerships.some((o) => o.sub.enabled === false || o.memberDisabled)) {
+    return 'owning';
+  }
+
+  const matchFn = typeof matchRuleFn === 'function' ? matchRuleFn : matchesLabelCompoundRule;
+  if (ownerships.some((o) => matchFn(item, o.sub.rules || {}))) {
+    return 'owning';
+  }
+
+  return 'stale_cross_stage';
+}
+
+/**
+ * Return true only when a lease is classified as `'stale_cross_stage'`.
+ */
+export function shouldIgnoreStaleLease(lease, ctx = {}) {
+  return (
+    classifyLeaseForSubscription(
+      lease,
+      ctx?.subscription,
+      ctx?.item,
+      ctx?.repoSubs,
+      ctx?.matchRuleFn
+    ) === 'stale_cross_stage'
+  );
+}
+
+/**
+ * Track stale cross-stage leases in KV, emit a single alert after 2m grace, and prune cleared keys.
+ */
+export async function evaluateStaleCrossStageLeases({
+  db,
+  scopeKey = '',
+  repo = '',
+  items = [],
+  signalsByNumber = new Map(),
+  subs = [],
+  nowMs = Date.now(),
+  onAlert = null,
+  matchRuleFn = matchesLabelCompoundRule,
+} = {}) {
+  if (!db || typeof db.getKv !== 'function' || typeof db.setKv !== 'function') {
+    return [];
+  }
+  const matchFn = typeof matchRuleFn === 'function' ? matchRuleFn : matchesLabelCompoundRule;
+  const rawStore = db.getKv(STALE_LEASE_ALERT_KV, {});
+  const nextStore = rawStore && typeof rawStore === 'object' ? { ...rawStore } : {};
+  const activeKeys = new Set();
+  const scopePrefix = `${scopeKey}#`;
+  const alertsSent = [];
+  let changed = false;
+
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || item.state !== 'open') continue;
+    const num = Number(item.number);
+    if (!Number.isInteger(num) || num <= 0) continue;
+
+    const matchingSubs = (Array.isArray(subs) ? subs : []).filter(
+      (s) => s && s.enabled !== false && s.rules?.respectLeases !== false && matchFn(item, s.rules || {})
+    );
+    if (matchingSubs.length === 0) continue;
+
+    const signals = signalsByNumber?.get(num) || signalsByNumber?.get(item.number) || {};
+    const activeLeases = signals?.activeLeases || {};
+
+    for (const [slot, lease] of Object.entries(activeLeases)) {
+      if (!lease || typeof lease !== 'object') continue;
+      const isStale = matchingSubs.some(
+        (sub) => classifyLeaseForSubscription(lease, sub, item, subs, matchFn) === 'stale_cross_stage'
+      );
+      if (!isStale) continue;
+
+      const nonce = resolveLeaseNonce(lease);
+      const kvKey = `${scopeKey}#${num}:${slot}:${nonce}`;
+      activeKeys.add(kvKey);
+
+      const existing = nextStore[kvKey];
+      const unitText = String(lease.unit || '').trim() || 'unknown';
+      const expiresAtText = String(lease.expiresAt || '').trim() || 'unknown';
+
+      if (!existing || typeof existing !== 'object') {
+        nextStore[kvKey] = {
+          firstSeenAt: nowMs,
+          alertedAt: 0,
+          number: num,
+          slot,
+          unit: unitText,
+          nonce,
+          expiresAt: expiresAtText,
+        };
+        changed = true;
+        continue;
+      }
+
+      const firstSeenAt = Number(existing.firstSeenAt || nowMs);
+      const alreadyAlerted = Number(existing.alertedAt || 0) > 0;
+      const elapsedMs = nowMs - firstSeenAt;
+
+      if (!alreadyAlerted && elapsedMs >= STALE_LEASE_ALERT_GRACE_MS) {
+        const alertTitle = `跨阶段遗留租约提醒: ${repo}#${num}`;
+        const alertText = [
+          `检测到跨阶段遗留租约持续超过 2 分钟 (${repo}#${num}):`,
+          `unit=${unitText} | slot=${slot} | nonce=${nonce} | expiresAt=${expiresAtText}`,
+          '下游已忽略放行，但若任务退回原阶段仍须先释锁或等待过期。',
+        ].join('\n');
+        const payload = {
+          scopeKey,
+          repo,
+          number: num,
+          item,
+          slot,
+          unit: unitText,
+          nonce,
+          expiresAt: expiresAtText,
+          firstSeenAt,
+          elapsedMs,
+          kvKey,
+          alertKey: `stale_lease:${kvKey}`,
+          alertTitle,
+          alertText,
+        };
+        if (typeof onAlert === 'function') {
+          await onAlert(payload);
+        }
+        nextStore[kvKey] = { ...existing, alertedAt: nowMs };
+        alertsSent.push(payload);
+        changed = true;
+      }
+    }
+  }
+
+  for (const existingKey of Object.keys(nextStore)) {
+    if (existingKey.startsWith(scopePrefix) && !activeKeys.has(existingKey)) {
+      delete nextStore[existingKey];
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    db.setKv(STALE_LEASE_ALERT_KV, nextStore, nowMs);
+  }
+  return alertsSent;
+}

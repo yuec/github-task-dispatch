@@ -42,7 +42,7 @@ export async function performManualTrigger(
     subscriptionId = '',
     slot = '',
     dryRun = false,
-    force = true,
+    force = undefined,
     controlNodeId = undefined,
     env = undefined,
     hostRegistry = undefined,
@@ -73,12 +73,17 @@ export async function performManualTrigger(
   }
 
   const nowMs = Date.now();
+  const effectiveForce = force !== undefined ? Boolean(force) : !Boolean(dryRun);
+  const repoSubs = (cfg.subscriptions || []).filter(
+    (s) => s.enabled !== false && (s.scopeKey && resolvedScopeKey ? s.scopeKey === resolvedScopeKey : s.repo === slug)
+  );
   const events = db.listRepoEvents(resolvedScopeKey, Number(number));
   const signals = extractItemSignals(item, events, nowMs);
   const { targets } = selectDispatchTargets(db, sub, item, signals, {
     nowMs,
     slotOverride: slot,
-    force,
+    force: effectiveForce,
+    repoSubs,
   });
 
   if (targets.length === 0) {
@@ -94,7 +99,7 @@ export async function performManualTrigger(
       signals,
       triggerReason: 'manual_trigger',
       ignoreCooldown: true,
-      force,
+      force: effectiveForce,
       dryRun,
       ...(controlNodeId !== undefined ? { controlNodeId } : {}),
       ...(env ? { env } : {}),
@@ -217,7 +222,7 @@ export async function opReadTask(
 export async function opTriggerTask(
   db,
   cfg,
-  { repo = '', scopeKey = '', number, subscriptionId = '', slot = '', dryRun = false, force = true }
+  { repo = '', scopeKey = '', number, subscriptionId = '', slot = '', dryRun = false, force = undefined }
 ) {
   return performManualTrigger(db, cfg, {
     repo,
@@ -226,7 +231,7 @@ export async function opTriggerTask(
     subscriptionId: subscriptionId || '',
     slot: slot || '',
     dryRun: Boolean(dryRun),
-    force: force !== false,
+    force: force !== undefined ? Boolean(force) : !Boolean(dryRun),
   });
 }
 

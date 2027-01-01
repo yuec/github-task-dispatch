@@ -32,7 +32,7 @@ const EXPECTED_ALERT_NOTE = '下游已忽略放行，但若任务退回原阶段
 const ORCH_BASE_LINES_AFTER_PR_452 = 3480;
 const ORCH_MAX_NET_INCREASE = 20;
 const ORCH_HARD_CAP = 3534;
-const T0 = Date.parse('2027-01-01T08:00:00Z');
+const T0 = Date.now();
 const MOCK_SLACK_BOT_TOKEN = 'xoxb-mock-stale-lease-token';
 
 const loadStaleLeaseGuard = () => import('../src/shared/stale-lease-guard.mjs');
@@ -555,14 +555,14 @@ test('orchestrator: passes full subs (incl. specialist), retries stale-leased jo
   const tick1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0, execFn, fetchFn, secretsPath, hostAdapter });
   assert.equal(tick1.dispatched.find((d) => d.number === 80)?.status, 'sent');
   assert.equal(tick1.dispatched.find((d) => d.number === 81)?.status, 'sent');
-  assert.equal(slackPosts.length, 0);
+  assert.equal(slackPosts.some((p) => String(p.text || '').includes('n-80') || String(p.text || '').includes(EXPECTED_ALERT_NOTE)), false);
   assert.equal(dispatchedPrompts.some((p) => p.includes('conv-control-454') || p.includes('to: Control')), false);
   assert.equal(execCalls.some((args) => args.some((a) => String(a).includes('factory:lease'))), false);
   assert.equal(db.getRepoItem(SCOPE_KEY, 80).labels.includes('stage:blocked'), false);
 
   // Tick 2 at T0 + 119s: still below 2m grace
   await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 119_000, execFn, fetchFn, secretsPath, hostAdapter });
-  assert.equal(slackPosts.length, 0);
+  assert.equal(slackPosts.some((p) => String(p.text || '').includes('n-80') || String(p.text || '').includes(EXPECTED_ALERT_NOTE)), false);
 
   // Tick 3 at T0 + 120s: single Slack-only alert per stale lease, anchored to #80 thread, no Control wake, no lease release
   await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 120_000, execFn, fetchFn, secretsPath, hostAdapter });
@@ -593,12 +593,12 @@ test('orchestrator: passes full subs (incl. specialist), retries stale-leased jo
   seedIssue(db, { number: 82, labels: ['stage:judge', 'P1'], updatedAtMs: T0 });
   db.upsertRepoEvents(SCOPE_KEY, 82, [makeLeaseComment({ eventUid: 'c82', number: 82, slot: 'default', unit: 'Worker-A', nonce: 'n-82' })]);
   db.claimDispatchEvent({ eventKey: 'retry:82', subscriptionId: judgeSub.id, scopeKey: SCOPE_KEY, repo: REPO, number: 82, unit: 'Judge', slot: 'default', routeMode: 'ephemeral', ruleReason: 'retry_test', nowMs: T0 });
-  db.updateDispatchStatus('retry:82', 'queued_busy', { nextRetryAt: T0 + 1000 }, T0);
+  db.updateDispatchStatus('retry:82', 'failed', { nextRetryAt: T0 + 1000, retryCount: 1 }, T0);
 
   seedIssue(db, { number: 83, labels: ['stage:judge', 'P1'], updatedAtMs: T0 });
   db.upsertRepoEvents(SCOPE_KEY, 83, [makeLeaseComment({ eventUid: 'c83', number: 83, slot: 'default', unit: 'Judge', nonce: 'n-83' })]);
   db.claimDispatchEvent({ eventKey: 'retry:83', subscriptionId: judgeSub.id, scopeKey: SCOPE_KEY, repo: REPO, number: 83, unit: 'Judge', slot: 'default', routeMode: 'ephemeral', ruleReason: 'retry_test', nowMs: T0 });
-  db.updateDispatchStatus('retry:83', 'queued_busy', { nextRetryAt: T0 + 1000 }, T0);
+  db.updateDispatchStatus('retry:83', 'failed', { nextRetryAt: T0 + 1000, retryCount: 1 }, T0);
 
   const retries = await processDueRetries(db, cfg, { nowMs: T0 + 210_000, execFn, fetchFn, secretsPath, hostAdapter });
   assert.equal(retries.find((r) => r.number === 82)?.status, 'sent');

@@ -96,6 +96,7 @@ export function registerTaskActions(registerUiAction, { hostAdapter = null, stat
         subscriptionId: z.string().optional(),
         slot: z.string().optional(),
         dryRun: z.boolean().optional(),
+        force: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -109,7 +110,7 @@ export function registerTaskActions(registerUiAction, { hostAdapter = null, stat
         subscriptionId: args.subscriptionId || '',
         slot: args.slot || '',
         dryRun: Boolean(args.dryRun),
-        force: true,
+        force: args.force !== undefined ? Boolean(args.force) : !Boolean(args.dryRun),
       });
       const latestCfg = loadConfig();
       return jsonToolResponse({

@@ -79,6 +79,7 @@ import {
   syncEphemeralDeleteBaseline,
 } from './ephemeral-cleanup.mjs';
 import { selectDispatchTargets } from './pool-scheduler.mjs';
+import { evaluateStaleCrossStageLeases } from './stale-lease-guard.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
 import {
   detectMisplacedPrWorkSignals,
@@ -527,6 +528,7 @@ async function handleWatchdogRecovery(
     const { targets } = selectDispatchTargets(db, sub, item, signalsForRecovery, {
       nowMs,
       slotOverride: slot,
+      repoSubs: subs,
     });
     const target = targets[0];
     if (!target) return;
@@ -2274,6 +2276,7 @@ export async function evaluateAndDispatchRepo(
       {
         nowMs,
         slotOverride: cand.slotOverride || '',
+        repoSubs: subs,
       }
     );
 
@@ -2417,7 +2420,7 @@ export async function evaluateAndDispatchRepo(
   const watchdogEscalations = [];
   const sortedWatchdogs = sortCandidatesByPriority(watchdogTasks);
   for (const task of sortedWatchdogs) {
-    await handleWatchdogRecovery(db, cfg, subsForEval, {
+    await handleWatchdogRecovery(db, cfg, subs, {
       ...task,
       maxRetries,
       nowMs,
@@ -2679,6 +2682,17 @@ export async function evaluateAndDispatchRepo(
     );
   }
 
+  await evaluateStaleCrossStageLeases({
+    db, scopeKey, repo, items: allRepoItems, signalsByNumber, subs, nowMs,
+    onAlert: async ({ number, alertKey, alertTitle, alertText }) => {
+      await emitControlDependencyAlert(db, cfg, subs, {
+        scopeKey, repo, kind: 'stale_cross_stage_lease', alertKey, anchorItem: null,
+        alertTitle, alertText, nowMs, execFn, notifyFn, fetchFn, secretsPath, env,
+        hostAdapter, hostRegistry, extra: { number },
+      });
+    },
+  });
+
   const escalations = await pushControlEscalationsForRepo(db, cfg, repoConfig, {
     allRepoItems,
     eventsByNumber,
@@ -2800,10 +2814,14 @@ export async function processDueRetries(
         continue;
       }
     }
+    const rowRepoSubs = (cfg.subscriptions || []).filter(
+      (s) => s.enabled !== false && (s.scopeKey ? s.scopeKey === rowScopeKey : s.repo === row.repo)
+    );
     const { targets } = selectDispatchTargets(db, sub, item, signals, {
       nowMs,
       slotOverride: row.slot,
       force: false,
+      repoSubs: rowRepoSubs,
     });
     const target = targets[0];
     if (!target) continue;
