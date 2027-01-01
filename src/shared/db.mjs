@@ -65,6 +65,11 @@ import {
   upsertSubscriptionItem,
 } from './db/layer2-subscriptions.mjs';
 import {
+  drainExpiredOccupancyAlerts,
+  getMaxRepoEventCreatedAtMs,
+  peekExpiredOccupancyAlerts,
+} from './db/occupancy-alerts.mjs';
+import {
   PANE_CLAIM_TTL_MS,
   claimPendingPaneDispatch,
   listPendingPaneDispatches,
@@ -311,6 +316,10 @@ export class DispatchDb {
     return listRepoEvents(this.conn, scopeKey, number, { limit });
   }
 
+  getMaxRepoEventCreatedAtMs(scopeKey, number) {
+    return getMaxRepoEventCreatedAtMs(this.conn, scopeKey, number);
+  }
+
   // ---------- Layer 2: Subscription-Isolated State ----------
   getSubscriptionItem(subscriptionId, scopeKey, number) {
     return getSubscriptionItem(this.conn, subscriptionId, scopeKey, number);
@@ -343,6 +352,14 @@ export class DispatchDb {
   // ---------- Worker Occupancy ----------
   reapExpiredOccupancy(nowMs = Date.now()) {
     return reapExpiredOccupancy(this.conn, nowMs);
+  }
+
+  drainExpiredOccupancyAlerts(scopeKey, nowMsOrOpts = Date.now(), opts = undefined) {
+    return drainExpiredOccupancyAlerts(this.conn, scopeKey, nowMsOrOpts, opts);
+  }
+
+  peekExpiredOccupancyAlerts(scopeKey) {
+    return peekExpiredOccupancyAlerts(this.conn, scopeKey);
   }
 
   listActiveOccupancy(opts = {}) {

@@ -1,0 +1,1652 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createStateRuntime } from '../src/server/state.mjs';
+import { setChannelSecret } from '../src/shared/channels/secret-store.mjs';
+import { loadConfig, normalizeConfig, saveConfig } from '../src/shared/config.mjs';
+import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
+import {
+  buildFactoryScaffoldFiles,
+  renderWorkerPlaybook,
+} from '../src/shared/factory-scaffold.mjs';
+import { opStatus } from '../src/shared/operations/status.mjs';
+import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
+import { countFileLines } from '../scripts/static-hygiene.mjs';
+import {
+  createMockHostAdapter,
+  installHostEnvIsolationHooks,
+} from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
+
+const __filename = fileURLToPath(import.meta.url);
+const PROJECT_ROOT = path.resolve(path.dirname(__filename), '..');
+
+const REPO_A = 'acme/watchdog-app';
+const REPO_B = 'acme/other-app';
+const SCOPE_A = `github.com|default|${REPO_A}`;
+const SCOPE_B = `github.com|default|${REPO_B}`;
+const EXPIRED_OCC_KV = 'expired_occupancy_alerts';
+const NO_PROGRESS_DEDUP_KV = 'no_progress_alert_dedup';
+const MOCK_SLACK_BOT_TOKEN = 'xoxb-mock-watchdog-token';
+const ORCH_BASE_LINES_AT_E05C398 = 3497;
+const ORCH_MAX_NET_INCREASE = 25;
+const ORCH_HARD_CAP = 3534;
+const MIDDLE_DOT = '\u00b7';
+
+const loadOccupancyAlerts = () => import('../src/shared/db/occupancy-alerts.mjs');
+const loadStallAlerts = () => import('../src/shared/stall-alerts.mjs');
+const loadLayer2 = () => import('../src/shared/db/layer2-subscriptions.mjs');
+
+function makeTempEnv(t, prefix = 'gtd-stall-456-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dbPath = path.join(dir, 'dispatch.db');
+  const secretsPath = path.join(dir, 'channel-secrets.json');
+  const db = new DispatchDb(dbPath);
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dir;
+  t.after(() => {
+    db.close();
+    closeSharedDb();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { dir, dbPath, secretsPath, db };
+}
+
+function makeSensorSub({
+  id = 'sub:acme__watchdog-app:sensor',
+  scopeKey = SCOPE_A,
+  repo = REPO_A,
+} = {}) {
+  return {
+    id,
+    scopeKey,
+    repo,
+    name: 'Sensor',
+    unit: 'Sensor',
+    role: 'custom',
+    enabled: true,
+    routeMode: 'ephemeral',
+    conversationId: '',
+    model: 'pro',
+    fallbackModels: [],
+    cooldownSec: 0,
+    rules: {
+      itemKinds: ['issue'],
+      allLabels: ['stage:sensor'],
+      anyLabels: [],
+      excludeLabels: ['stage:blocked'],
+      wakeAgentIds: ['sensor'],
+      respectLeases: false,
+    },
+  };
+}
+
+function makeWorkerSub({
+  id = 'sub:acme__watchdog-app:worker-pool',
+  scopeKey = SCOPE_A,
+  repo = REPO_A,
+} = {}) {
+  return {
+    id,
+    scopeKey,
+    repo,
+    name: 'Worker Pool',
+    unit: 'Worker',
+    role: 'worker',
+    enabled: true,
+    routeMode: 'pool',
+    model: 'pro',
+    fallbackModels: [],
+    cooldownSec: 0,
+    rules: {
+      itemKinds: ['issue'],
+      allLabels: ['stage:work'],
+      anyLabels: [],
+      excludeLabels: ['stage:blocked'],
+      wakeAgentIds: ['worker'],
+      respectLeases: true,
+    },
+    poolMembers: [
+      {
+        memberId: 'worker-a',
+        unit: 'Worker-A',
+        windowMode: 'ephemeral',
+        conversationId: '',
+        model: 'pro',
+        fallbackModels: [],
+        modelFamily: 'gemini',
+        capabilities: ['fullstack'],
+        maxConcurrent: 1,
+        enabled: true,
+      },
+      {
+        memberId: 'worker-b',
+        unit: 'Worker-B',
+        windowMode: 'ephemeral',
+        conversationId: '',
+        model: 'claude-sonnet',
+        fallbackModels: [],
+        modelFamily: 'claude-or-codex',
+        capabilities: ['fullstack'],
+        maxConcurrent: 1,
+        enabled: true,
+      },
+    ],
+  };
+}
+
+function makeControlSub({
+  id = 'sub:acme__watchdog-app:control',
+  scopeKey = SCOPE_A,
+  repo = REPO_A,
+  channelId = 'C_CTRL_A',
+  accountId = 'acct-ctrl-a',
+  conversationId = 'conv-control-a',
+} = {}) {
+  return {
+    id,
+    scopeKey,
+    repo,
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    enabled: true,
+    routeMode: 'per-role',
+    conversationId,
+    model: 'pro',
+    fallbackModels: [],
+    cooldownSec: 0,
+    rules: {
+      itemKinds: ['issue', 'pr'],
+      allLabels: [],
+      anyLabels: ['stage:spec', 'stage:blocked', 'stage:human-gate', 'stage:merge-queue'],
+      excludeLabels: [],
+      wakeAgentIds: ['control'],
+      respectLeases: false,
+    },
+    humanChannel: {
+      enabled: true,
+      provider: 'slack',
+      accountId,
+      channelId,
+      notifyOnEscalation: true,
+    },
+  };
+}
+
+function seedItem(
+  db,
+  {
+    scopeKey = SCOPE_A,
+    repo = REPO_A,
+    number = 50,
+    kind = 'issue',
+    title = `Task #${number}`,
+    body = 'Spec-Rev: r3',
+    state = 'open',
+    labels = ['stage:sensor', 'P1'],
+    updatedAtMs = Date.now(),
+  } = {}
+) {
+  const stage = labels.find((l) => l.startsWith('stage:')) || '';
+  db.upsertRepoItem(
+    {
+      scope_key: scopeKey,
+      scopeKey,
+      repo,
+      number,
+      kind,
+      title,
+      body,
+      state,
+      labels,
+      stage,
+      priority: labels.find((l) => /^P[0-3]$/.test(l)) || 'P1',
+      priority_rank: 1,
+      updated_at_iso: new Date(updatedAtMs).toISOString(),
+      updated_at_ms: updatedAtMs,
+    },
+    updatedAtMs
+  );
+  return db.getRepoItem(scopeKey, number);
+}
+
+function createSlackCapture() {
+  const slackPosts = [];
+  const fetchFn = async (url, init = {}) => {
+    const u = String(url);
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : {};
+    if (u.endsWith('/chat.postMessage')) {
+      slackPosts.push(body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          channel: body.channel || 'C_CTRL_A',
+          ts: `3000.0${slackPosts.length}`,
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  return { slackPosts, fetchFn };
+}
+
+function findDedupKeys(kv, matcher) {
+  const matches = (s) => (matcher instanceof RegExp ? matcher.test(s) : s.includes(matcher));
+  const out = [];
+  if (!kv || typeof kv !== 'object') return out;
+  for (const [k, v] of Object.entries(kv)) {
+    if (matches(k)) {
+      out.push(k);
+    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      for (const innerKey of Object.keys(v)) {
+        if (matches(innerKey)) out.push(`${k}::${innerKey}`);
+      }
+    }
+  }
+  return out;
+}
+
+function seedForeignDedupEntry(db, foreignKey, value, nowMs) {
+  const current = db.getKv(NO_PROGRESS_DEDUP_KV, {});
+  const next = current && typeof current === 'object' ? { ...current } : {};
+  const hasNestedScopeA =
+    next[SCOPE_A] && typeof next[SCOPE_A] === 'object' && !Array.isArray(next[SCOPE_A]);
+  if (hasNestedScopeA) {
+    next[SCOPE_B] = { ...(next[SCOPE_B] || {}), [foreignKey]: value };
+  } else {
+    next[`${SCOPE_B}#${foreignKey}`] = value;
+  }
+  db.setKv(NO_PROGRESS_DEDUP_KV, next, nowMs);
+}
+
+test('occupancy-alerts: raw conn SAVEPOINT, busy-only capture, exact KV key, scopeKey-isolated drain, and oldest-first eviction', async (t) => {
+  const { db } = makeTempEnv(t, 'gtd-occ-alerts-');
+  const occMod = await loadOccupancyAlerts();
+  const layer2 = await loadLayer2();
+
+  assert.equal(typeof occMod.reapExpiredOccupancyWithAlerts, 'function');
+  assert.equal(typeof occMod.drainExpiredOccupancyAlerts, 'function');
+  assert.equal(typeof occMod.peekExpiredOccupancyAlerts, 'function');
+  assert.equal(occMod.ackExpiredOccupancyAlerts, undefined);
+  assert.equal(typeof db.drainExpiredOccupancyAlerts, 'function');
+  assert.equal(typeof db.peekExpiredOccupancyAlerts, 'function');
+  assert.equal(db.ackExpiredOccupancyAlerts, undefined);
+  assert.equal(layer2.reapExpiredOccupancy, occMod.reapExpiredOccupancyWithAlerts);
+
+  const nowMs = 1_790_000_000_000;
+  const subA = 'sub:acme__watchdog-app:sensor';
+  const subB = 'sub:acme__other-app:worker-pool';
+
+  // Negative case: released rows (even with past expires_at) MUST NOT emit expired alerts
+  db.acquireOccupancy({
+    memberId: 'rel-expired',
+    subscriptionId: subA,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 1,
+    slot: 'default',
+    unit: 'Sensor',
+    ttlMs: 60_000,
+    nowMs: nowMs - 120_000,
+  });
+  db.conn
+    .prepare(`UPDATE worker_occupancy SET status = 'released' WHERE member_id = 'rel-expired'`)
+    .run();
+
+  db.acquireOccupancy({
+    memberId: 'rel-future',
+    subscriptionId: subA,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 2,
+    slot: 'default',
+    unit: 'Worker-A',
+    ttlMs: 60 * 60_000,
+    nowMs: nowMs - 60_000,
+  });
+  db.conn
+    .prepare(`UPDATE worker_occupancy SET status = 'released' WHERE member_id = 'rel-future'`)
+    .run();
+
+  db.acquireOccupancy({
+    memberId: 'still-busy',
+    subscriptionId: subA,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 3,
+    slot: 'default',
+    unit: 'Sensor',
+    ttlMs: 45 * 60_000,
+    nowMs: nowMs - 60_000,
+  });
+
+  const releasedCount = occMod.reapExpiredOccupancyWithAlerts(db.conn, nowMs);
+  assert.equal(releasedCount, 2, 'released rows should still be deleted');
+  assert.deepEqual(
+    db.getKv(EXPIRED_OCC_KV, {}),
+    {},
+    'released rows MUST NOT be recorded in expired_occupancy_alerts'
+  );
+  assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, nowMs }).length, 1);
+
+  // Positive case inside an outer BEGIN IMMEDIATE transaction (verifies SAVEPOINT compatibility)
+  const acqA = nowMs - 46 * 60_000;
+  const acqB = nowMs - 50 * 60_000;
+  const keyA = `${SCOPE_A}#11:${subA}:default:${acqA}`;
+  const keyB = `${SCOPE_B}#22:${subB}:slot-b:${acqB}`;
+
+  db.conn.exec('BEGIN IMMEDIATE');
+  try {
+    db.conn
+      .prepare(
+        `INSERT INTO worker_occupancy (
+           member_id, subscription_id, scope_key, git_host, account_id, repo, number, slot,
+           conversation_id, delivery_id, unit, target_node_id, target_host_id, acquired_at, expires_at, status
+         ) VALUES (?, ?, ?, 'github.com', 'default', ?, ?, ?, 'c-a', 'd-a', ?, '', '', ?, ?, 'busy')`
+      )
+      .run('sensor-m1', subA, SCOPE_A, REPO_A, 11, 'default', 'Sensor', acqA, nowMs - 60_000);
+    db.conn
+      .prepare(
+        `INSERT INTO worker_occupancy (
+           member_id, subscription_id, scope_key, git_host, account_id, repo, number, slot,
+           conversation_id, delivery_id, unit, target_node_id, target_host_id, acquired_at, expires_at, status
+         ) VALUES (?, ?, ?, 'github.com', 'default', ?, ?, ?, 'c-b', 'd-b', ?, '', '', ?, ?, 'busy')`
+      )
+      .run('worker-m2', subB, SCOPE_B, REPO_B, 22, 'slot-b', 'Worker-B', acqB, nowMs - 10_000);
+
+    const reaped = occMod.reapExpiredOccupancyWithAlerts(db.conn, nowMs);
+    assert.equal(reaped, 2);
+    db.conn.exec('COMMIT');
+  } catch (err) {
+    db.conn.exec('ROLLBACK');
+    throw err;
+  }
+
+  const storedAfterReap = db.getKv(EXPIRED_OCC_KV, {});
+  assert.ok(Object.hasOwn(storedAfterReap, keyA), `missing expected KV key ${keyA}`);
+  assert.ok(Object.hasOwn(storedAfterReap, keyB), `missing expected KV key ${keyB}`);
+  assert.equal(Object.keys(storedAfterReap).length, 2);
+
+  // Empty key filter MUST be a no-op (never delete all scopeKey entries)
+  assert.deepEqual(db.drainExpiredOccupancyAlerts(SCOPE_A, nowMs, { keys: [] }), []);
+  assert.deepEqual(db.drainExpiredOccupancyAlerts(SCOPE_A, nowMs, { keys: new Set() }), []);
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyA), 'empty keys must keep SCOPE_A alert');
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyB), 'empty keys must keep SCOPE_B alert');
+
+  // Selective key-set drain removes only matching scopeKey keys and ignores foreign keys
+  const acqA2 = nowMs - 44 * 60_000;
+  const keyA2 = `${SCOPE_A}#12:${subA}:default:${acqA2}`;
+  db.conn
+    .prepare(
+      `INSERT INTO worker_occupancy (
+         member_id, subscription_id, scope_key, git_host, account_id, repo, number, slot,
+         conversation_id, delivery_id, unit, target_node_id, target_host_id, acquired_at, expires_at, status
+       ) VALUES (?, ?, ?, 'github.com', 'default', ?, ?, ?, 'c-a2', 'd-a2', ?, '', '', ?, ?, 'busy')`
+    )
+    .run('sensor-m1b', subA, SCOPE_A, REPO_A, 12, 'default', 'Sensor', acqA2, nowMs - 30_000);
+  occMod.reapExpiredOccupancyWithAlerts(db.conn, nowMs);
+
+  const selectiveDrained = db.drainExpiredOccupancyAlerts(SCOPE_A, nowMs, { keys: [keyA, keyB] });
+  assert.deepEqual(selectiveDrained.map((e) => Number(e.number)), [11]);
+  const afterSelective = db.getKv(EXPIRED_OCC_KV, {});
+  assert.equal(Object.hasOwn(afterSelective, keyA), false, 'selected SCOPE_A key must be drained');
+  assert.ok(Object.hasOwn(afterSelective, keyA2), 'unselected SCOPE_A key must remain');
+  assert.ok(Object.hasOwn(afterSelective, keyB), 'foreign SCOPE_B key must remain even if listed in keys');
+
+  // Atomic scopeKey-isolated drain inside an outer transaction (without keys drains remaining SCOPE_A)
+  db.conn.exec('BEGIN IMMEDIATE');
+  let drainedA;
+  try {
+    drainedA = db.drainExpiredOccupancyAlerts(SCOPE_A);
+    db.conn.exec('COMMIT');
+  } catch (err) {
+    db.conn.exec('ROLLBACK');
+    throw err;
+  }
+  assert.equal(drainedA.length, 1);
+  assert.equal(Number(drainedA[0].number), 12);
+  assert.equal(drainedA[0].slot, 'default');
+  assert.equal(drainedA[0].unit, 'Sensor');
+  const afterDrainA = db.getKv(EXPIRED_OCC_KV, {});
+  assert.equal(Object.hasOwn(afterDrainA, keyA2), false, 'drained SCOPE_A key must be removed');
+  assert.ok(Object.hasOwn(afterDrainA, keyB), 'SCOPE_B alert must NOT be deleted when draining SCOPE_A');
+  assert.deepEqual(db.drainExpiredOccupancyAlerts(SCOPE_A), []);
+
+  // Oldest-first eviction when over capacity (preserves newest unread alerts)
+  const capCandidate = Number(
+    occMod.MAX_EXPIRED_OCCUPANCY_ALERTS || occMod.MAX_EXPIRED_OCCUPANCY_ALERT_ENTRIES || 0
+  );
+  const seedCount = capCandidate > 0 ? capCandidate + 5 : 1005;
+  const seeded = {};
+  for (let i = 0; i < seedCount; i += 1) {
+    const acquiredAt = nowMs - (seedCount - i + 100) * 60_000;
+    const expiredAt = acquiredAt + 45 * 60_000;
+    const k = `${SCOPE_B}#${1000 + i}:${subB}:default:${acquiredAt}`;
+    seeded[k] = {
+      scopeKey: SCOPE_B,
+      repo: REPO_B,
+      number: 1000 + i,
+      subscription_id: subB,
+      subscriptionId: subB,
+      slot: 'default',
+      unit: 'Worker-B',
+      acquired_at: acquiredAt,
+      acquiredAt,
+      expires_at: expiredAt,
+      expiredAt,
+    };
+  }
+  const oldestKey = Object.keys(seeded)[0];
+  db.setKv(EXPIRED_OCC_KV, seeded, nowMs);
+
+  const newestAcq = nowMs - 45 * 60_000;
+  const newestKey = `${SCOPE_A}#9999:${subA}:default:${newestAcq}`;
+  db.conn
+    .prepare(
+      `INSERT INTO worker_occupancy (
+         member_id, subscription_id, scope_key, git_host, account_id, repo, number, slot,
+         conversation_id, delivery_id, unit, target_node_id, target_host_id, acquired_at, expires_at, status
+       ) VALUES (?, ?, ?, 'github.com', 'default', ?, ?, ?, 'c-new', 'd-new', ?, '', '', ?, ?, 'busy')`
+    )
+    .run('sensor-new', subA, SCOPE_A, REPO_A, 9999, 'default', 'Sensor', newestAcq, nowMs);
+  occMod.reapExpiredOccupancyWithAlerts(db.conn, nowMs);
+
+  const evictedStore = db.getKv(EXPIRED_OCC_KV, {});
+  const evictedKeys = Object.keys(evictedStore);
+  assert.ok(
+    evictedKeys.length <= seedCount - 5 || (capCandidate > 0 && evictedKeys.length <= capCandidate),
+    `expected capacity eviction to bound expired_occupancy_alerts (got ${evictedKeys.length} vs seeded ${seedCount})`
+  );
+  assert.equal(Object.hasOwn(evictedStore, oldestKey), false, 'oldest alert must be evicted first');
+  assert.ok(Object.hasOwn(evictedStore, newestKey), 'newest unread alert must be preserved');
+});
+
+test('race: state.mjs buildUiState and operations/status.mjs opStatus reap before orchestrator tick without swallowing alerts', async (t) => {
+  const { db, dir, secretsPath } = makeTempEnv(t, 'gtd-occ-race-');
+  await loadOccupancyAlerts();
+  await loadStallAlerts();
+
+  const sensorSub = makeSensorSub();
+  const controlSubA = makeControlSub();
+  const controlSubB = makeControlSub({
+    id: 'sub:acme__other-app:control',
+    scopeKey: SCOPE_B,
+    repo: REPO_B,
+    channelId: 'C_CTRL_B',
+    accountId: 'acct-ctrl-b',
+    conversationId: 'conv-control-b',
+  });
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    repos: [
+      { scopeKey: SCOPE_A, repo: REPO_A, enabled: true },
+      { scopeKey: SCOPE_B, repo: REPO_B, enabled: true },
+    ],
+    subscriptions: [sensorSub, controlSubA, controlSubB],
+  });
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+  setChannelSecret('acct-ctrl-b', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const realNow = Date.now();
+  seedItem(db, { scopeKey: SCOPE_A, repo: REPO_A, number: 31, labels: ['stage:sensor', 'P1'], updatedAtMs: realNow - 60 * 60_000 });
+  seedItem(db, { scopeKey: SCOPE_B, repo: REPO_B, number: 32, labels: ['stage:work', 'P1'], updatedAtMs: realNow - 60 * 60_000 });
+
+  // Sub-case A: buildUiState (src/server/state.mjs) reaps expired busy rows before orchestrator tick
+  const acq31 = realNow - 46 * 60_000;
+  const acq32 = realNow - 50 * 60_000;
+  db.acquireOccupancy({
+    memberId: 'race-sensor-31',
+    subscriptionId: sensorSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 31,
+    slot: 'default',
+    unit: 'Sensor',
+    ttlMs: 45 * 60_000,
+    nowMs: acq31,
+  });
+  db.acquireOccupancy({
+    memberId: 'race-worker-32',
+    subscriptionId: 'sub:acme__other-app:worker-pool',
+    scopeKey: SCOPE_B,
+    repo: REPO_B,
+    number: 32,
+    slot: 'slot-b',
+    unit: 'Worker-B',
+    ttlMs: 45 * 60_000,
+    nowMs: acq32,
+  });
+
+  const execCalls = [];
+  const execFn = async (_bin, args) => {
+    execCalls.push(args);
+    return { stdout: JSON.stringify({ login: 'octo', conversationId: 'conv-other' }), stderr: '' };
+  };
+  const hostAdapter = createMockHostAdapter({ execFn });
+  const stateRuntime = createStateRuntime({
+    hostAdapter,
+    sidecarWatch: { health: (_db, _cfg, h) => h },
+    slackOAuthManager: { getStatus: () => ({ status: 'idle' }) },
+    server: {},
+  });
+  stateRuntime.buildUiState(db, cfg, {});
+  assert.equal(db.conn.prepare('SELECT COUNT(*) AS cnt FROM worker_occupancy').get().cnt, 0);
+
+  const { slackPosts, fetchFn } = createSlackCapture();
+  const desktopNotifications = [];
+  const notifyFn = async (title, body) => desktopNotifications.push({ title, body });
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: realNow,
+    execFn,
+    notifyFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+
+  const alert31 = slackPosts.filter((p) => String(p.text || '').includes('31') && p.channel === 'C_CTRL_A');
+  assert.equal(alert31.length, 1, 'state.mjs reap must NOT swallow expired occupancy Slack alert');
+  for (const token of ['Sensor', '31', 'default']) {
+    assert.ok(String(alert31[0].text || '').includes(token), `expired alert missing ${token}`);
+  }
+  // elapsedMin may reflect TTL elapsed (45m) or wall elapsed at reap (46m)
+  assert.match(String(alert31[0].text || ''), /\b4[56]\b/, 'expired alert missing elapsedMin (45 or 46)');
+  assert.match(String(alert31[0].text || ''), /排查|挂死|中断|测试|会话/);
+  assert.equal(desktopNotifications.length, 0, 'expired occupancy alert must be Slack-only');
+  assert.equal(
+    execCalls.some((args) => args.join(' ').includes('conv-control-a') || args.join(' ').includes('to: Control')),
+    false,
+    'expired occupancy alert must NOT wake Control session'
+  );
+
+  // SCOPE_B alert must remain intact until SCOPE_B tick runs
+  const keyB32 = `${SCOPE_B}#32:sub:acme__other-app:worker-pool:slot-b:${acq32}`;
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyB32));
+
+  // Repeat SCOPE_A tick emits zero duplicates
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: realNow + 60_000,
+    execFn,
+    notifyFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.filter((p) => String(p.text || '').includes('31')).length, 1);
+
+  // Sub-case B: opStatus (src/shared/operations/status.mjs) reaps before orchestrator tick
+  seedItem(db, { scopeKey: SCOPE_A, repo: REPO_A, number: 33, labels: ['stage:sensor', 'P1'], updatedAtMs: realNow - 60 * 60_000 });
+  db.acquireOccupancy({
+    memberId: 'race-worker-33',
+    subscriptionId: sensorSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 33,
+    slot: 'default',
+    unit: 'Worker-A',
+    ttlMs: 45 * 60_000,
+    nowMs: Date.now() - 48 * 60_000,
+  });
+  await opStatus(db, cfg, { execFn, hostAdapter, dataDir: dir, secretsPath });
+  assert.equal(db.conn.prepare('SELECT COUNT(*) AS cnt FROM worker_occupancy WHERE number = 33').get().cnt, 0);
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: Date.now(),
+    execFn,
+    notifyFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  const alert33 = slackPosts.filter((p) => String(p.text || '').includes('33') && p.channel === 'C_CTRL_A');
+  assert.equal(alert33.length, 1, 'opStatus reap must NOT swallow expired occupancy Slack alert');
+  assert.ok(String(alert33[0].text || '').includes('Worker-A'));
+  assert.ok(String(alert33[0].text || '').includes('default'));
+  assert.match(String(alert33[0].text || ''), /排查|挂死|中断|测试|会话/);
+
+  // Sub-case C: interleaved reap appends without clobbering earlier unread alerts; drain returns both for SCOPE_A only
+  const tBase = Date.now() - 60 * 60_000;
+  db.acquireOccupancy({ memberId: 'int-41', subscriptionId: sensorSub.id, scopeKey: SCOPE_A, repo: REPO_A, number: 41, slot: 'default', unit: 'Sensor', ttlMs: 45 * 60_000, nowMs: tBase });
+  db.reapExpiredOccupancy(Date.now());
+  db.acquireOccupancy({ memberId: 'int-42', subscriptionId: sensorSub.id, scopeKey: SCOPE_A, repo: REPO_A, number: 42, slot: 'default', unit: 'Sensor', ttlMs: 45 * 60_000, nowMs: tBase + 1000 });
+  db.reapExpiredOccupancy(Date.now());
+  const drainedBoth = db.drainExpiredOccupancyAlerts(SCOPE_A).map((e) => Number(e.number)).sort((a, b) => a - b);
+  assert.deepEqual(drainedBoth, [41, 42]);
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyB32), 'SCOPE_B alert must still survive interleaved SCOPE_A reaps/drains');
+});
+
+test('stall-alerts: DEFAULT_NO_PROGRESS_ALERT_MS=30m, Sensor no-lease alert without side effects, dedup, and restart reset', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t, 'gtd-stall-30m-');
+  const stallMod = await loadStallAlerts();
+  assert.equal(stallMod.DEFAULT_NO_PROGRESS_ALERT_MS, 30 * 60_000);
+
+  const sensorSub = makeSensorSub();
+  const controlSub = makeControlSub();
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    repos: [{ scopeKey: SCOPE_A, repo: REPO_A, enabled: true }],
+    subscriptions: [sensorSub, controlSub],
+  });
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const T0 = 1_795_000_000_000;
+  seedItem(db, {
+    number: 50,
+    labels: ['stage:sensor', 'P1'],
+    updatedAtMs: T0,
+  });
+  db.acquireOccupancy({
+    memberId: 'sensor-ephem-1',
+    subscriptionId: sensorSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 50,
+    slot: 'default',
+    conversationId: 'conv-sensor-1',
+    deliveryId: 'deliv-sensor-1',
+    unit: 'Sensor',
+    ttlMs: 60 * 60_000,
+    nowMs: T0,
+  });
+
+  const execCalls = [];
+  const execFn = async (bin, args) => {
+    if (String(bin) === 'gh' || String(args?.[0] || '') === 'gh') {
+      throw new Error('unexpected GitHub API call during stall-alert tick');
+    }
+    execCalls.push(args);
+    return { stdout: JSON.stringify({ conversationId: 'conv-unexpected' }), stderr: '' };
+  };
+  const hostAdapter = createMockHostAdapter({ execFn });
+  const { slackPosts, fetchFn } = createSlackCapture();
+  const desktopNotifications = [];
+  const notifyFn = async (title, body) => desktopNotifications.push({ title, body });
+
+  // Below threshold (29m59.999s): zero alerts
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 30 * 60_000 - 1,
+    execFn,
+    notifyFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 0);
+  assert.equal(
+    db.conn.prepare(`SELECT COUNT(*) AS cnt FROM channel_escalation_log WHERE stage = 'no_progress_warning'`).get().cnt,
+    0
+  );
+
+  // At 30m: single no_progress_warning Slack alert, zero side effects
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 30 * 60_000,
+    execFn,
+    notifyFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 1, 'expected exactly 1 no_progress_warning Slack alert at 30m');
+  const firstAlertText = String(slackPosts[0].text || '');
+  for (const token of ['Sensor', '50', 'default', '30']) {
+    assert.ok(firstAlertText.includes(token), `no_progress_warning alert missing ${token}`);
+  }
+  const escRows = db.conn
+    .prepare(`SELECT stage, number FROM channel_escalation_log WHERE stage = 'no_progress_warning'`)
+    .all();
+  assert.equal(escRows.length, 1);
+  assert.equal(Number(escRows[0].number), 50);
+
+  // Forbidden side effects: no Control wake, no desktop notify, no occupancy deletion, no stage:blocked
+  assert.equal(desktopNotifications.length, 0);
+  assert.equal(
+    execCalls.some((args) => args.join(' ').includes('conv-control-a') || args.join(' ').includes('to: Control')),
+    false,
+    'no_progress_warning must NOT wake Control session'
+  );
+  assert.equal(
+    db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 50, nowMs: T0 + 30 * 60_000 }).length,
+    1,
+    'no_progress_warning must NOT delete unexpired worker_occupancy'
+  );
+  assert.deepEqual(db.getRepoItem(SCOPE_A, 50).labels, ['stage:sensor', 'P1']);
+
+  const dedupAfterFirst = db.getKv(NO_PROGRESS_DEDUP_KV, {});
+  const session1Keys = [
+    ...findDedupKeys(dedupAfterFirst, String(T0)),
+    ...findDedupKeys(dedupAfterFirst, 'deliv-sensor-1'),
+  ];
+  assert.ok(session1Keys.length >= 1, 'no_progress_alert_dedup key must include acquired_at or delivery_id');
+
+  // Repeat tick at 35m: no duplicate alert
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 35 * 60_000,
+    execFn,
+    notifyFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 1, 'same occupancy must not emit duplicate no_progress_warning');
+
+  // Restarted Sensor session on same Issue #50 gets independent 30m timer and cleans old dedup key
+  db.releaseOccupancy({ subscriptionId: sensorSub.id, scopeKey: SCOPE_A, number: 50 });
+  const T1 = T0 + 40 * 60_000;
+  db.acquireOccupancy({
+    memberId: 'sensor-ephem-2',
+    subscriptionId: sensorSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 50,
+    slot: 'default',
+    conversationId: 'conv-sensor-2',
+    deliveryId: 'deliv-sensor-2',
+    unit: 'Sensor',
+    ttlMs: 60 * 60_000,
+    nowMs: T1,
+  });
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T1 + 1000,
+    execFn,
+    notifyFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  const dedupAfterRestart = db.getKv(NO_PROGRESS_DEDUP_KV, {});
+  assert.equal(findDedupKeys(dedupAfterRestart, String(T0)).length, 0, 'old session acquired_at dedup key should be cleaned');
+  assert.equal(findDedupKeys(dedupAfterRestart, 'deliv-sensor-1').length, 0, 'old session delivery_id dedup key should be cleaned');
+  assert.equal(slackPosts.length, 1, 'restarted session must not immediately alert');
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T1 + 30 * 60_000 - 1,
+    execFn,
+    notifyFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 1, 'restarted session still below 30m');
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T1 + 30 * 60_000,
+    execFn,
+    notifyFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 2, 'restarted Sensor session MUST emit its own independent 30m alert');
+});
+
+test('stall-alerts: cfg.noProgressAlertMin override, repo_events & linked PR activity suppression, and cleanup on stage-leave/close', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t, 'gtd-stall-activity-');
+  await loadStallAlerts();
+
+  const workerSub = makeWorkerSub();
+  const controlSub = makeControlSub();
+  const cfg = {
+    ...normalizeConfig({
+      dispatchEnabled: true,
+      notifyDesktop: false,
+      repos: [{ scopeKey: SCOPE_A, repo: REPO_A, enabled: true }],
+      subscriptions: [workerSub, controlSub],
+    }),
+    noProgressAlertMin: 10,
+  };
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const T0 = 1_796_000_000_000;
+  // #60: suppressed by recent repo_events.created_at_ms
+  seedItem(db, { number: 60, labels: ['stage:work', 'P1'], updatedAtMs: T0 });
+  db.upsertRepoEvents(SCOPE_A, 60, [
+    {
+      event_uid: 'comment:60-progress',
+      event_type: 'comment',
+      author_login: 'octo',
+      body: 'working on fix',
+      created_at_iso: new Date(T0 + 6 * 60_000).toISOString(),
+      created_at_ms: T0 + 6 * 60_000,
+    },
+  ]);
+  db.acquireOccupancy({
+    memberId: 'worker-a',
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 60,
+    slot: 'default',
+    deliveryId: 'deliv-60',
+    unit: 'Worker-A',
+    ttlMs: 60 * 60_000,
+    nowMs: T0,
+  });
+
+  // #61: suppressed by linked PR body ("Closes #61") updated_at_ms
+  seedItem(db, { number: 61, labels: ['stage:work', 'P1'], updatedAtMs: T0 });
+  seedItem(db, {
+    number: 161,
+    kind: 'pr',
+    title: 'fix: resolve issue',
+    body: 'Closes #61',
+    labels: [],
+    updatedAtMs: T0 + 8 * 60_000,
+  });
+  db.acquireOccupancy({
+    memberId: 'worker-b',
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 61,
+    slot: 'default',
+    deliveryId: 'deliv-61',
+    unit: 'Worker-B',
+    ttlMs: 60 * 60_000,
+    nowMs: T0,
+  });
+
+  // #62: suppressed by linked PR title ("(#62)") via extractLinkedIssueNumbers
+  seedItem(db, { number: 62, labels: ['stage:work', 'P1'], updatedAtMs: T0 });
+  seedItem(db, {
+    number: 162,
+    kind: 'pr',
+    title: 'feat: progress update (#62)',
+    body: 'WIP',
+    labels: [],
+    updatedAtMs: T0 + 9 * 60_000,
+  });
+  db.acquireOccupancy({
+    memberId: 'worker-c',
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 62,
+    slot: 'default',
+    deliveryId: 'deliv-62',
+    unit: 'Worker-C',
+    ttlMs: 60 * 60_000,
+    nowMs: T0,
+  });
+
+  const execFn = async () => ({ stdout: '{}', stderr: '' });
+  const hostAdapter = createMockHostAdapter({ execFn });
+  const { slackPosts, fetchFn } = createSlackCapture();
+
+  // At T0 + 12m: all three suppressed (#60 event at +6m, #61 PR at +8m, #62 PR at +9m)
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 12 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 0, 'recent event or linked PR update must suppress no_progress_warning');
+
+  // At T0 + 16m: only #60 crosses 10m since event (+6m -> +16m)
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 16 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 1);
+  assert.ok(String(slackPosts[0].text || '').includes('60'));
+
+  // At T0 + 18m: #61 crosses 10m since linked PR update (+8m -> +18m); #62 still suppressed (+9m)
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 18 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 2);
+  assert.ok(String(slackPosts[1].text || '').includes('61'));
+
+  // Seed unrelated foreign repo dedup entry to verify cleanup is scopeKey-isolated
+  seedForeignDedupEntry(db, `999:sub-b:default:${T0 - 9999}`, { alertedAt: T0 }, T0 + 18 * 60_000);
+
+  // Move #60 out of stage:work -> stage:judge (while occupancy still busy) and close #61
+  seedItem(db, { number: 60, labels: ['stage:judge', 'P1'], updatedAtMs: T0 + 19 * 60_000 });
+  seedItem(db, { number: 61, labels: ['stage:work', 'P1'], state: 'closed', updatedAtMs: T0 + 19 * 60_000 });
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 19 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  const afterCleanup = db.getKv(NO_PROGRESS_DEDUP_KV, {});
+  assert.equal(
+    findDedupKeys(afterCleanup, /(?:^|[#:])60(?::|$)|deliv-60/).length,
+    0,
+    'dedup entry must be cleaned when issue leaves stage even before occupancy expires'
+  );
+  assert.equal(
+    findDedupKeys(afterCleanup, /(?:^|[#:])61(?::|$)|deliv-61/).length,
+    0,
+    'dedup entry must be cleaned when issue closes'
+  );
+  assert.ok(
+    findDedupKeys(afterCleanup, /(?:^|[#:])999(?::|$)/).length >= 1,
+    'cleanup for SCOPE_A must NOT delete SCOPE_B dedup entries'
+  );
+});
+
+test('templates: worker releases GitHub CAS lease with exit code 0 before stage:judge; sensor & worker include --test-timeout guardrails', () => {
+  const files = buildFactoryScaffoldFiles('acme/watchdog-app', {
+    authLogin: 'octo',
+    cliCommand: 'node /opt/gtd/bin/dispatch.mjs',
+  });
+  const workerMd = files.find((f) => f.relPath === 'factory/playbooks/worker.md')?.content || '';
+  const sensorMd = files.find((f) => f.relPath === 'factory/playbooks/sensor.md')?.content || '';
+
+  assert.equal(workerMd, renderWorkerPlaybook('acme/watchdog-app'));
+
+  // Worker playbook: release GitHub CAS lease and verify exit code 0 BEFORE transitioning to stage:judge
+  assert.match(workerMd, /GitHub CAS 租约/);
+  const releaseCmd = 'node factory/runner/lease.mjs release --issue <N> --unit Worker-A --slot default';
+  const releaseIdx = workerMd.indexOf(releaseCmd);
+  const exitCodeMatch = /退出码[^\n]{0,16}`?0`?|`?0`?[^\n]{0,16}退出码/.exec(workerMd);
+  const stageJudgePhrase = '将关联 Issue 流转到 `stage:judge`';
+  const stageJudgeIdx = workerMd.indexOf(stageJudgePhrase);
+
+  assert.ok(releaseIdx >= 0, 'worker playbook must include exact lease.mjs release command');
+  assert.ok(exitCodeMatch, 'worker playbook must require checking exit code 0 on lease release');
+  assert.ok(stageJudgeIdx >= 0, 'worker playbook must keep exact phrase for rework-circuit-breaker compatibility');
+  assert.ok(
+    releaseIdx < stageJudgeIdx,
+    'worker playbook must release GitHub CAS lease BEFORE moving Issue to stage:judge'
+  );
+  assert.ok(
+    exitCodeMatch.index < stageJudgeIdx,
+    'worker playbook must verify exit code 0 BEFORE moving Issue to stage:judge'
+  );
+
+  // Test timeout guardrails in both sensor.md and worker.md
+  for (const [name, md] of [
+    ['sensor.md', sensorMd],
+    ['worker.md', workerMd],
+  ]) {
+    assert.match(md, /--test-timeout/, `${name} must include --test-timeout guardrail`);
+    assert.match(md, /聚焦|拆分|挂死|超时/, `${name} must guide splitting hung suites or focusing tests`);
+  }
+});
+
+test('boundary: file budgets, coordination/SAVEPOINT/extractLinkedIssueNumbers reuse, and static hygiene', () => {
+  const occPath = path.join(PROJECT_ROOT, 'src/shared/db/occupancy-alerts.mjs');
+  const stallPath = path.join(PROJECT_ROOT, 'src/shared/stall-alerts.mjs');
+  const layer2Path = path.join(PROJECT_ROOT, 'src/shared/db/layer2-subscriptions.mjs');
+  const dbPath = path.join(PROJECT_ROOT, 'src/shared/db.mjs');
+  const orchPath = path.join(PROJECT_ROOT, 'src/shared/orchestrator.mjs');
+  const scaffoldPath = path.join(PROJECT_ROOT, 'src/shared/factory-scaffold.mjs');
+
+  assert.equal(fs.existsSync(occPath), true, 'src/shared/db/occupancy-alerts.mjs must exist');
+  assert.equal(fs.existsSync(stallPath), true, 'src/shared/stall-alerts.mjs must exist');
+
+  const occSrc = fs.readFileSync(occPath, 'utf8');
+  const stallSrc = fs.readFileSync(stallPath, 'utf8');
+  const layer2Src = fs.readFileSync(layer2Path, 'utf8');
+  const dbSrc = fs.readFileSync(dbPath, 'utf8');
+  const scaffoldSrc = fs.readFileSync(scaffoldPath, 'utf8');
+
+  assert.match(occSrc, /import\s*\{[^}]*\bgetKv\b[^}]*\}\s*from\s*['"]\.\/coordination\.mjs['"]/);
+  assert.match(occSrc, /import\s*\{[^}]*\bsetKv\b[^}]*\}\s*from\s*['"]\.\/coordination\.mjs['"]/);
+  assert.match(occSrc, /\bSAVEPOINT\b/i);
+  assert.match(
+    layer2Src,
+    /export\s*\{\s*reapExpiredOccupancyWithAlerts\s+as\s+reapExpiredOccupancy\s*\}\s*from\s*['"]\.\/occupancy-alerts\.mjs['"]/
+  );
+  assert.match(dbSrc, /\bdrainExpiredOccupancyAlerts\s*\(/);
+  assert.equal(occSrc.includes('ackExpiredOccupancyAlerts'), false, 'single drain path must not retain ackExpiredOccupancyAlerts');
+  assert.equal(dbSrc.includes('ackExpiredOccupancyAlerts'), false, 'DispatchDb must not expose ackExpiredOccupancyAlerts');
+  assert.equal(stallSrc.includes('ackExpiredOccupancyAlerts'), false, 'stall-alerts.mjs must not reference ackExpiredOccupancyAlerts');
+  assert.equal(stallSrc.includes('requeueEntries'), false, 'stall-alerts.mjs must not use bare KV requeue backfill');
+  assert.equal(stallSrc.includes('listRepoEvents'), false, 'stall-alerts.mjs must not retain listRepoEvents fallback');
+  assert.match(
+    stallSrc,
+    /import\s*\{[^}]*\bextractLinkedIssueNumbers\b[^}]*\}\s*from\s*['"]\.\/channels\/engine\/anchoring\.mjs['"]/
+  );
+  assert.equal(/close\[sd\]\?|fix\(\?:e\[sd\]\)\?/.test(stallSrc), false, 'stall-alerts.mjs must not re-implement PR-issue regex');
+
+  assert.ok(countFileLines(occSrc) <= 800, 'occupancy-alerts.mjs must be <= 800 lines');
+  assert.ok(countFileLines(stallSrc) <= 800, 'stall-alerts.mjs must be <= 800 lines');
+  assert.ok(countFileLines(layer2Src) <= 824, 'layer2-subscriptions.mjs must be <= 824 lines');
+  assert.ok(countFileLines(dbSrc) <= 800, 'db.mjs must be <= 800 lines');
+  assert.ok(countFileLines(scaffoldSrc) <= 800, 'factory-scaffold.mjs must be <= 800 lines');
+
+  const orchLines = countFileLines(fs.readFileSync(orchPath, 'utf8'));
+  assert.ok(orchLines <= ORCH_HARD_CAP, `orchestrator.mjs (${orchLines}) must be <= ${ORCH_HARD_CAP}`);
+  assert.ok(
+    orchLines <= ORCH_BASE_LINES_AT_E05C398 + ORCH_MAX_NET_INCREASE,
+    `orchestrator.mjs (${orchLines}) must stay within +${ORCH_MAX_NET_INCREASE} net lines over ${ORCH_BASE_LINES_AT_E05C398}`
+  );
+
+  for (const [label, src] of [
+    ['occupancy-alerts.mjs', occSrc],
+    ['stall-alerts.mjs', stallSrc],
+    ['factory-scaffold.mjs', scaffoldSrc],
+  ]) {
+    assert.equal(src.includes(MIDDLE_DOT), false, `${label} must not contain U+00B7 middle dot`);
+  }
+});
+
+test('rework: >200 repo_events do not truncate MAX(created_at_ms); 201st event at T+29m suppresses T+30m alert and fires once at T+59m', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t, 'gtd-stall-ev201-');
+  const sensorSub = makeSensorSub();
+  const controlSub = makeControlSub();
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    repos: [{ scopeKey: SCOPE_A, repo: REPO_A, enabled: true }],
+    subscriptions: [sensorSub, controlSub],
+  });
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const T0 = 1_797_000_000_000;
+  seedItem(db, { number: 70, labels: ['stage:sensor', 'P1'], updatedAtMs: T0 });
+
+  // Insert 200 older events before T0, plus the 201st event at T0 + 29m
+  const oldEvents = [];
+  for (let i = 0; i < 200; i += 1) {
+    const evMs = T0 - (200 - i) * 1000;
+    oldEvents.push({
+      event_uid: `comment:old-${String(i).padStart(3, '0')}`,
+      event_type: 'comment',
+      author_login: 'octo',
+      body: `old comment ${i}`,
+      created_at_iso: new Date(evMs).toISOString(),
+      created_at_ms: evMs,
+    });
+  }
+  db.upsertRepoEvents(SCOPE_A, 70, oldEvents);
+  db.acquireOccupancy({
+    memberId: 'sensor-ev201',
+    subscriptionId: sensorSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 70,
+    slot: 'default',
+    deliveryId: 'deliv-ev201',
+    unit: 'Sensor',
+    ttlMs: 90 * 60_000,
+    nowMs: T0,
+  });
+  db.upsertRepoEvents(SCOPE_A, 70, [
+    {
+      event_uid: 'comment:latest-201',
+      event_type: 'comment',
+      author_login: 'octo',
+      body: '201st event progress',
+      created_at_iso: new Date(T0 + 29 * 60_000).toISOString(),
+      created_at_ms: T0 + 29 * 60_000,
+    },
+  ]);
+
+  const execFn = async () => ({ stdout: '{}', stderr: '' });
+  const hostAdapter = createMockHostAdapter({ execFn });
+  const { slackPosts, fetchFn } = createSlackCapture();
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 30 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 0, '201st event at T+29m must suppress alert at T+30m');
+  assert.equal(
+    findDedupKeys(db.getKv(NO_PROGRESS_DEDUP_KV, {}), 'deliv-ev201').length,
+    0,
+    'suppressed tick must not pre-consume no_progress_alert_dedup key'
+  );
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 59 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 1, 'alert must fire once at T+59m (30m after 201st event)');
+});
+
+test('rework: linked PR outside 300-item preload window suppresses false T+30m alert with zero GitHub API calls', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t, 'gtd-stall-pr300-');
+  const sensorSub = makeSensorSub();
+  const controlSub = makeControlSub();
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    repos: [{ scopeKey: SCOPE_A, repo: REPO_A, enabled: true }],
+    subscriptions: [sensorSub, controlSub],
+  });
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const T0 = 1_797_100_000_000;
+  seedItem(db, { number: 50, labels: ['stage:sensor', 'P1'], updatedAtMs: T0 });
+  seedItem(db, {
+    number: 501,
+    kind: 'pr',
+    title: 'fix: progress',
+    body: 'Closes #50',
+    labels: [],
+    updatedAtMs: T0 + 29 * 60_000,
+  });
+  // Push PR #501 outside orchestrator's 300-item preload limit with 300 newer closed issues
+  for (let i = 0; i < 300; i += 1) {
+    seedItem(db, {
+      number: 1000 + i,
+      kind: 'issue',
+      state: 'closed',
+      labels: ['P1'],
+      updatedAtMs: T0 + 29 * 60_000 + 1,
+    });
+  }
+  assert.equal(
+    db.listRepoItems({ scopeKey: SCOPE_A, limit: 300 }).some((it) => it.number === 501),
+    false,
+    'precondition: PR #501 must sit outside the 300-item preload window'
+  );
+
+  db.acquireOccupancy({
+    memberId: 'sensor-pr300',
+    subscriptionId: sensorSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 50,
+    slot: 'default',
+    deliveryId: 'deliv-pr300',
+    unit: 'Sensor',
+    ttlMs: 90 * 60_000,
+    nowMs: T0,
+  });
+
+  const execFn = async (bin, args) => {
+    if (String(bin) === 'gh' || String(args?.[0] || '') === 'gh') {
+      throw new Error('unexpected GitHub API call');
+    }
+    return { stdout: '{}', stderr: '' };
+  };
+  const hostAdapter = createMockHostAdapter({ execFn });
+  const { slackPosts, fetchFn } = createSlackCapture();
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 30 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 0, 'linked PR updated at T+29m outside 300-item preload must suppress T+30m alert');
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 59 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 1, 'alert must fire once at T+59m (30m after linked PR update)');
+});
+
+test('rework: loadConfig and saveConfig preserve positive noProgressAlertMin across disk round-trip and tick', async (t) => {
+  const { db, dir, secretsPath } = makeTempEnv(t, 'gtd-stall-cfg-');
+  const cfgPath = path.join(dir, 'config.json');
+  const sensorSub = makeSensorSub();
+  const controlSub = makeControlSub();
+
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      version: 1,
+      dispatchEnabled: true,
+      notifyDesktop: false,
+      noProgressAlertMin: 10,
+      repos: [{ scopeKey: SCOPE_A, repo: REPO_A, enabled: true }],
+      subscriptions: [sensorSub, controlSub],
+    }),
+    'utf8'
+  );
+
+  const loaded = loadConfig(cfgPath);
+  assert.equal(loaded.noProgressAlertMin, 10);
+  const saved = saveConfig(loaded, cfgPath);
+  assert.equal(saved.noProgressAlertMin, 10);
+  const reloaded = loadConfig(cfgPath);
+  assert.equal(reloaded.noProgressAlertMin, 10);
+
+  // Invalid values must be discarded and fall back to default 30m
+  for (const badVal of [0, -5, 'abc', null, true]) {
+    assert.equal(normalizeConfig({ noProgressAlertMin: badVal }).noProgressAlertMin, undefined);
+  }
+
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+  const T0 = 1_797_200_000_000;
+  seedItem(db, { number: 80, labels: ['stage:sensor', 'P1'], updatedAtMs: T0 });
+  db.acquireOccupancy({
+    memberId: 'sensor-cfg',
+    subscriptionId: sensorSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 80,
+    slot: 'default',
+    deliveryId: 'deliv-cfg',
+    unit: 'Sensor',
+    ttlMs: 60 * 60_000,
+    nowMs: T0,
+  });
+
+  const execFn = async () => ({ stdout: '{}', stderr: '' });
+  const hostAdapter = createMockHostAdapter({ execFn });
+  const { slackPosts, fetchFn } = createSlackCapture();
+
+  await evaluateAndDispatchRepo(db, reloaded, reloaded.repos[0], {
+    nowMs: T0 + 10 * 60_000 - 1,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 0);
+
+  await evaluateAndDispatchRepo(db, reloaded, reloaded.repos[0], {
+    nowMs: T0 + 10 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 1, 'reloaded cfg.noProgressAlertMin=10 must trigger at T+10m');
+
+  await evaluateAndDispatchRepo(db, reloaded, reloaded.repos[0], {
+    nowMs: T0 + 30 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 1, 'dedup must prevent duplicate alert at T+30m');
+});
+
+test('rework: expired occupancy alerts survive Slack failure and mid-batch abort, retry & dedup on recovery, and isolate scopes', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t, 'gtd-occ-retry-');
+  const { evaluateStallAndOccupancyAlerts } = await loadStallAlerts();
+  const sensorSub = makeSensorSub();
+  const controlSubA = makeControlSub();
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    repos: [
+      { scopeKey: SCOPE_A, repo: REPO_A, enabled: true },
+      { scopeKey: SCOPE_B, repo: REPO_B, enabled: true },
+    ],
+    subscriptions: [sensorSub, controlSubA],
+  });
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const T0 = 1_797_300_000_000;
+  const acqA = T0;
+  const acqB = T0 - 60_000;
+  const keyA = `${SCOPE_A}#91:${sensorSub.id}:default:${acqA}`;
+  const keyB = `${SCOPE_B}#92:sub:acme__other-app:worker-pool:default:${acqB}`;
+
+  seedItem(db, { number: 91, labels: ['stage:sensor', 'P1'], updatedAtMs: T0 });
+  db.acquireOccupancy({
+    memberId: 'sensor-retry-91',
+    subscriptionId: sensorSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 91,
+    slot: 'default',
+    unit: 'Sensor',
+    ttlMs: 45 * 60_000,
+    nowMs: acqA,
+  });
+  db.acquireOccupancy({
+    memberId: 'worker-other-92',
+    subscriptionId: 'sub:acme__other-app:worker-pool',
+    scopeKey: SCOPE_B,
+    repo: REPO_B,
+    number: 92,
+    slot: 'default',
+    unit: 'Worker-B',
+    ttlMs: 45 * 60_000,
+    nowMs: acqB,
+  });
+
+  const tReap = T0 + 45 * 60_000;
+  db.reapExpiredOccupancy(tReap);
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyA));
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyB));
+
+  let slackFailMode = true;
+  let attempts = 0;
+  const delivered = [];
+  const fetchFn = async (url, init = {}) => {
+    if (String(url).endsWith('/chat.postMessage')) {
+      attempts += 1;
+      if (slackFailMode) {
+        return { ok: false, status: 429, json: async () => ({ ok: false, error: 'ratelimited' }) };
+      }
+      const body = JSON.parse(init.body || '{}');
+      delivered.push(body);
+      return { ok: true, status: 200, json: async () => ({ ok: true, channel: body.channel, ts: `4000.${delivered.length}` }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const execFn = async () => ({ stdout: '{}', stderr: '' });
+  const hostAdapter = createMockHostAdapter({ execFn });
+
+  // First tick: Slack fails -> KV entry MUST NOT be removed
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: tReap,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  const attemptsAfterFail = attempts;
+  assert.ok(attemptsAfterFail >= 1);
+  assert.equal(delivered.length, 0);
+  const escAfterFail = db.conn.prepare(`SELECT status FROM channel_escalation_log WHERE number = 91`).get();
+  assert.equal(escAfterFail?.status, 'failed');
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyA), 'failed alert must remain in KV');
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyB), 'other scope alert must remain intact');
+
+  // Within cooldown (tReap + 30s): deferred status must also keep entry in KV
+  slackFailMode = false;
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: tReap + 30_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(delivered.length, 0);
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyA), 'deferred alert must remain in KV');
+
+  // Recovery tick at +47m: succeeds once and acks KV; subsequent +49m tick sends zero duplicates
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 47 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(delivered.length, 1, 'recovered tick must deliver the preserved alert');
+  assert.equal(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyA), false, 'acked alert must be removed from KV');
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyB), 'SCOPE_B alert must remain untouched');
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 49 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(delivered.length, 1, 'already delivered alert must not re-send at +49m');
+
+  // Mid-batch abort: item 1 succeeds (acked), item 2 throws -> item 2 AND unprocessed item 3 stay in KV
+  const tBatch = T0 + 50 * 60_000;
+  for (const num of [93, 94, 95]) {
+    db.acquireOccupancy({
+      memberId: `batch-${num}`,
+      subscriptionId: sensorSub.id,
+      scopeKey: SCOPE_A,
+      repo: REPO_A,
+      number: num,
+      slot: 'default',
+      unit: 'Sensor',
+      ttlMs: 60_000,
+      nowMs: tBatch + num,
+    });
+  }
+  db.reapExpiredOccupancy(tBatch + 65_000);
+
+  await assert.rejects(
+    () =>
+      evaluateStallAndOccupancyAlerts({
+        db,
+        cfg,
+        scopeKey: SCOPE_A,
+        repo: REPO_A,
+        nowMs: tBatch + 65_000,
+        onAlert: async (payload) => {
+          if (payload.number === 94) throw new Error('simulated mid-batch crash');
+          return { ok: true, status: 'sent' };
+        },
+      }),
+    /simulated mid-batch crash/
+  );
+  const kvAfterCrash = db.getKv(EXPIRED_OCC_KV, {});
+  assert.equal(Object.hasOwn(kvAfterCrash, `${SCOPE_A}#93:${sensorSub.id}:default:${tBatch + 93}`), false);
+  assert.ok(Object.hasOwn(kvAfterCrash, `${SCOPE_A}#94:${sensorSub.id}:default:${tBatch + 94}`));
+  assert.ok(Object.hasOwn(kvAfterCrash, `${SCOPE_A}#95:${sensorSub.id}:default:${tBatch + 95}`));
+  assert.ok(Object.hasOwn(kvAfterCrash, keyB), 'mid-batch ack must preserve SCOPE_B entry');
+});
+
+test('rework r2: real evaluateAndDispatchRepo tick uses single peek + key-filtered drain path and enforces 1000-entry cap on concurrent reap', async (t) => {
+  const { db, dbPath, secretsPath } = makeTempEnv(t, 'gtd-occ-r2-');
+  const sensorSub = makeSensorSub();
+  const controlSubA = makeControlSub();
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    repos: [
+      { scopeKey: SCOPE_A, repo: REPO_A, enabled: true },
+      { scopeKey: SCOPE_B, repo: REPO_B, enabled: true },
+    ],
+    subscriptions: [sensorSub, controlSubA],
+  });
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const T0 = 1_798_000_000_000;
+  const execFn = async () => ({ stdout: '{}', stderr: '' });
+  const hostAdapter = createMockHostAdapter({ execFn });
+
+  // Part A: real tick invokes peekExpiredOccupancyAlerts (1x) + drainExpiredOccupancyAlerts(keys) (1x)
+  seedItem(db, { number: 96, labels: ['stage:sensor', 'P1'], updatedAtMs: T0 });
+  const acq96 = T0;
+  const key96 = `${SCOPE_A}#96:${sensorSub.id}:default:${acq96}`;
+  db.acquireOccupancy({
+    memberId: 'sensor-96',
+    subscriptionId: sensorSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 96,
+    slot: 'default',
+    unit: 'Sensor',
+    ttlMs: 45 * 60_000,
+    nowMs: acq96,
+  });
+  db.reapExpiredOccupancy(T0 + 45 * 60_000);
+
+  let peekCalls = 0;
+  const drainInvocations = [];
+  const origPeek = db.peekExpiredOccupancyAlerts.bind(db);
+  const origDrain = db.drainExpiredOccupancyAlerts.bind(db);
+  db.peekExpiredOccupancyAlerts = (sk) => {
+    peekCalls += 1;
+    return origPeek(sk);
+  };
+  db.drainExpiredOccupancyAlerts = (sk, nowArg, optsArg) => {
+    drainInvocations.push({ sk, nowArg, optsArg });
+    return origDrain(sk, nowArg, optsArg);
+  };
+
+  let concurrentInsertedDuringSend = false;
+  const acq97 = T0 + 1000;
+  const key97 = `${SCOPE_A}#97:${sensorSub.id}:default:${acq97}`;
+  const acq98 = T0 + 2000;
+  const key98 = `${SCOPE_B}#98:sub:acme__other-app:worker-pool:default:${acq98}`;
+  const deliveredA = [];
+  const fetchSuccessConcurrent = async (url, init = {}) => {
+    if (String(url).endsWith('/chat.postMessage')) {
+      if (!concurrentInsertedDuringSend) {
+        concurrentInsertedDuringSend = true;
+        const db2 = new DispatchDb(dbPath);
+        try {
+          db2.acquireOccupancy({
+            memberId: 'sensor-97',
+            subscriptionId: sensorSub.id,
+            scopeKey: SCOPE_A,
+            repo: REPO_A,
+            number: 97,
+            slot: 'default',
+            unit: 'Sensor',
+            ttlMs: 45 * 60_000,
+            nowMs: acq97,
+          });
+          db2.acquireOccupancy({
+            memberId: 'worker-98',
+            subscriptionId: 'sub:acme__other-app:worker-pool',
+            scopeKey: SCOPE_B,
+            repo: REPO_B,
+            number: 98,
+            slot: 'default',
+            unit: 'Worker-B',
+            ttlMs: 45 * 60_000,
+            nowMs: acq98,
+          });
+          db2.reapExpiredOccupancy(T0 + 45 * 60_000 + 3000);
+        } finally {
+          db2.close();
+        }
+      }
+      const body = JSON.parse(init.body || '{}');
+      deliveredA.push(body);
+      return { ok: true, status: 200, json: async () => ({ ok: true, channel: body.channel, ts: `5000.${deliveredA.length}` }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+
+  seedItem(db, { number: 97, labels: ['stage:sensor', 'P1'], updatedAtMs: T0 });
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 45 * 60_000 + 3000,
+    execFn,
+    fetchFn: fetchSuccessConcurrent,
+    secretsPath,
+    hostAdapter,
+  });
+
+  assert.equal(deliveredA.length, 1);
+  assert.equal(peekCalls, 1, 'real tick must call peekExpiredOccupancyAlerts once');
+  assert.equal(drainInvocations.length, 1, 'real tick must call drainExpiredOccupancyAlerts once');
+  assert.deepEqual(drainInvocations[0].optsArg, { keys: [key96] }, 'drain must target only delivered keys');
+
+  const kvAfterConcurrent = db.getKv(EXPIRED_OCC_KV, {});
+  assert.equal(Object.hasOwn(kvAfterConcurrent, key96), false, 'delivered key96 must be drained');
+  assert.ok(Object.hasOwn(kvAfterConcurrent, key97), 'concurrently reaped SCOPE_A key97 must survive');
+  assert.ok(Object.hasOwn(kvAfterConcurrent, key98), 'concurrently reaped SCOPE_B key98 must survive');
+
+  // Next tick delivers #97 once and keeps #98 intact
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 46 * 60_000,
+    execFn,
+    fetchFn: fetchSuccessConcurrent,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(deliveredA.length, 2);
+  assert.ok(String(deliveredA[1].text || '').includes('97'));
+  const kvAfterSecondTick = db.getKv(EXPIRED_OCC_KV, {});
+  assert.equal(Object.hasOwn(kvAfterSecondTick, key97), false);
+  assert.ok(Object.hasOwn(kvAfterSecondTick, key98));
+
+  // Part B: Slack failure during concurrent 1000-entry SCOPE_B reap enforces MAX_EXPIRED_OCCUPANCY_ALERTS (1000)
+  db.setKv(EXPIRED_OCC_KV, {}, T0 + 46 * 60_000);
+  seedItem(db, { number: 99, labels: ['stage:sensor', 'P1'], updatedAtMs: T0 });
+  const acq99 = T0 + 46 * 60_000;
+  db.acquireOccupancy({
+    memberId: 'sensor-99',
+    subscriptionId: sensorSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 99,
+    slot: 'default',
+    unit: 'Sensor',
+    ttlMs: 45 * 60_000,
+    nowMs: acq99,
+  });
+  const tReap99 = acq99 + 45 * 60_000;
+  db.reapExpiredOccupancy(tReap99);
+
+  let injectedCapB = false;
+  const fetchFailWithConcurrent1000 = async (url) => {
+    if (String(url).endsWith('/chat.postMessage')) {
+      if (!injectedCapB) {
+        injectedCapB = true;
+        const db2 = new DispatchDb(dbPath);
+        try {
+          db2.conn.exec('BEGIN IMMEDIATE');
+          try {
+            const stmt = db2.conn.prepare(
+              `INSERT INTO worker_occupancy (
+                 member_id, subscription_id, scope_key, git_host, account_id, repo, number, slot,
+                 conversation_id, delivery_id, unit, target_node_id, target_host_id, acquired_at, expires_at, status
+               ) VALUES (?, ?, ?, 'github.com', 'default', ?, ?, ?, ?, ?, ?, '', '', ?, ?, 'busy')`
+            );
+            for (let i = 0; i < 1000; i += 1) {
+              const acq = acq99 + 60_000 + i;
+              stmt.run(
+                `cap-b-${i}`,
+                'sub:acme__other-app:worker-pool',
+                SCOPE_B,
+                REPO_B,
+                2000 + i,
+                'default',
+                `c-b-${i}`,
+                `d-b-${i}`,
+                'Worker-B',
+                acq,
+                tReap99 + 60_000
+              );
+            }
+            db2.reapExpiredOccupancy(tReap99 + 60_000);
+            db2.conn.exec('COMMIT');
+          } catch (err) {
+            db2.conn.exec('ROLLBACK');
+            throw err;
+          }
+        } finally {
+          db2.close();
+        }
+      }
+      return { ok: false, status: 429, json: async () => ({ ok: false, error: 'ratelimited' }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: tReap99 + 60_000,
+    execFn,
+    fetchFn: fetchFailWithConcurrent1000,
+    secretsPath,
+    hostAdapter,
+  });
+
+  const kvAfterCapFail = db.getKv(EXPIRED_OCC_KV, {});
+  const allKeysAfterCap = Object.keys(kvAfterCapFail);
+  assert.equal(allKeysAfterCap.length, 1000, 'concurrent 1000-entry reap + Slack failure MUST NOT exceed 1000 cap');
+  assert.equal(
+    allKeysAfterCap.every((k) => k.startsWith(`${SCOPE_B}#`)),
+    true,
+    'newer 1000 SCOPE_B records must all be retained when older SCOPE_A record fails'
+  );
+});
