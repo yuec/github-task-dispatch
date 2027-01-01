@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { resolveTaskThreadAnchor } from '../shared/channels/engine/anchoring.mjs';
+import { buildSingleAccountBlockedMessage, resolveRepoApprovalPolicy } from '../shared/approval-mode.mjs';
 import { normalizeGithubAccountId, normalizeRepoSlug } from '../shared/config.mjs';
 import {
   buildIsolatedGitEnv,
@@ -24,6 +25,7 @@ import {
   evaluateParentClose,
   evaluatePrReadiness,
   evaluateSpecRevParity,
+  evaluateStrictApprovalForMerge,
   extractParentChildNumbers,
   findUniqueOpenPrForIssue,
   stripMarkdownForMarkers,
@@ -38,19 +40,11 @@ const execFileAsync = promisify(execFile);
 const SHA_40_RE = /^[0-9a-f]{40}$/;
 const EXPECTED_MCP_TOOL_COUNT = 5;
 const MAX_MCP_TOOL_NAME_LEN = 30;
-const ALLOWED_FLAGS = new Set([
-  'repo', 'number', 'dry-run', 'sync', 'notify', 'account', 'gh-account',
-  'sub', 'subscription', 'local-path', 'parent', 'scope-key', 'help',
-]);
+const ALLOWED_FLAGS = new Set(['repo', 'number', 'dry-run', 'sync', 'notify', 'account', 'gh-account', 'sub', 'subscription', 'local-path', 'parent', 'scope-key', 'help']);
 
 function failResult(code, error, extra = {}, knownSecrets = []) {
   const msg = error instanceof Error ? error.message : String(error || 'Unknown error');
-  return {
-    ok: false,
-    exitCode: 1,
-    data: { ok: false, code, error: redactGithubSecrets(msg, { knownSecrets }), ...extra },
-    text: '',
-  };
+  return { ok: false, exitCode: 1, data: { ok: false, code, error: redactGithubSecrets(msg, { knownSecrets }), ...extra }, text: '' };
 }
 
 function parsePositiveInt(raw, flagName) {
@@ -110,14 +104,14 @@ async function ghApiJson(endpoint, ghOpts) {
   return parseGhApiHttpOutput(stdout);
 }
 
-async function fetchPaginatedPullList(slug, prNumber, resource, maxPages, ghOpts) {
+async function fetchPaginatedApi(buildPath, maxPages, errContext, ghOpts) {
   const items = [];
   let reachedEnd = false;
   for (let page = 1; page <= maxPages && !reachedEnd; page += 1) {
-    const res = await ghApiJson(`/repos/${slug}/pulls/${prNumber}/${resource}?per_page=100&page=${page}`, ghOpts);
+    const res = await ghApiJson(buildPath(page), ghOpts);
     if (res.status >= 400 || !Array.isArray(res.data)) {
       const msg = typeof res.data === 'object' && res.data?.message ? res.data.message : `HTTP ${res.status || 500}`;
-      throw new Error(`Failed to fetch PR #${prNumber} ${resource}: ${msg}`);
+      throw new Error(`${errContext}: ${msg}`);
     }
     items.push(...res.data);
     if (res.data.length < 100) reachedEnd = true;
@@ -126,26 +120,14 @@ async function fetchPaginatedPullList(slug, prNumber, resource, maxPages, ghOpts
 }
 
 async function fetchAllOpenPrs(slug, ghOpts, maxPages = 30) {
-  const items = [];
-  let reachedEnd = false;
-  for (let page = 1; page <= maxPages && !reachedEnd; page += 1) {
-    const res = await ghApiJson(`/repos/${slug}/pulls?state=open&per_page=100&page=${page}`, ghOpts);
-    if (res.status >= 400 || !Array.isArray(res.data)) {
-      const msg = typeof res.data === 'object' && res.data?.message ? res.data.message : `HTTP ${res.status || 500}`;
-      throw new Error(`Failed to list open PRs for ${slug}: ${msg}`);
-    }
-    for (const pr of res.data) {
-      items.push({
-        ...pr,
-        state: String(pr?.state || '').toUpperCase() || 'OPEN',
-        headRefName: pr?.head?.ref || pr?.headRefName || '',
-        baseRefName: pr?.base?.ref || pr?.baseRefName || '',
-        url: pr?.html_url || pr?.url || '',
-      });
-    }
-    if (res.data.length < 100) reachedEnd = true;
-  }
-  return { items, truncated: !reachedEnd && items.length > 0 };
+  const res = await fetchPaginatedApi((p) => `/repos/${slug}/pulls?state=open&per_page=100&page=${p}`, maxPages, `Failed to list open PRs for ${slug}`, ghOpts);
+  return {
+    items: res.items.map((pr) => ({
+      ...pr, state: String(pr?.state || '').toUpperCase() || 'OPEN',
+      headRefName: pr?.head?.ref || pr?.headRefName || '', baseRefName: pr?.base?.ref || pr?.baseRefName || '', url: pr?.html_url || pr?.url || '',
+    })),
+    truncated: res.truncated,
+  };
 }
 
 async function execGit(runner, gitBin, cwd, args, env, { trim = true } = {}) {
@@ -517,7 +499,7 @@ function resolveNotificationTarget(db, { controlSub, scopeKey, slug, issueNumber
   return { canNotify: false, reason: 'no_anchored_thread' };
 }
 
-async function evaluateAllPreMergeGates({ cfg, slug, issueNumber, ghOpts, knownSecrets }) {
+async function evaluateAllPreMergeGates({ cfg, slug, scopeKey = '', repoConfig = null, issueNumber, ghOpts, knownSecrets }) {
   let prNumber = null;
   let fullPr = null;
   let judgeGate = null;
@@ -565,11 +547,9 @@ async function evaluateAllPreMergeGates({ cfg, slug, issueNumber, ghOpts, knownS
       'number,title,body,state,isDraft,mergeable,mergeStateStatus,headRefOid,headRefName,baseRefName,author,statusCheckRollup,mergeCommit,url,labels',
     ], ghOpts);
     fullPr = JSON.parse(stdout || '{}');
-    reviewsRes = await fetchPaginatedPullList(slug, prNumber, 'reviews', 10, ghOpts);
-    if (reviewsRes.truncated) {
-      return gateFail('PR_REVIEWS_TRUNCATED', `PR #${prNumber} reviews exceeded pagination ceiling`);
-    }
-    filesRes = await fetchPaginatedPullList(slug, prNumber, 'files', 30, ghOpts);
+    reviewsRes = await fetchPaginatedApi((p) => `/repos/${slug}/pulls/${prNumber}/reviews?per_page=100&page=${p}`, 10, `Failed to fetch PR #${prNumber} reviews`, ghOpts);
+    if (reviewsRes.truncated) return gateFail('PR_REVIEWS_TRUNCATED', `PR #${prNumber} reviews exceeded pagination ceiling`);
+    filesRes = await fetchPaginatedApi((p) => `/repos/${slug}/pulls/${prNumber}/files?per_page=100&page=${p}`, 30, `Failed to fetch PR #${prNumber} files`, ghOpts);
   } catch (err) {
     return gateFail('PR_INSPECT_FAILED', err);
   }
@@ -590,7 +570,14 @@ async function evaluateAllPreMergeGates({ cfg, slug, issueNumber, ghOpts, knownS
   const ciGate = evaluateCiChecks(fullPr.statusCheckRollup);
   if (!ciGate.ok) return gateFail(ciGate.code, ciGate.error, ciGate);
 
-  const { expectedJudgeLogins, multiAccountRequired } = collectExpectedJudgeLogins(cfg, slug);
+  const activeRepoConfig = repoConfig || (Array.isArray(cfg?.repos) ? cfg.repos : []).find((r) =>
+    r && (scopeKey
+      ? String(r.scopeKey || '').trim() === scopeKey
+      : normalizeRepoSlug(r.repo || '').toLowerCase() === slug.toLowerCase())
+  ) || null;
+  const approvalPolicy = resolveRepoApprovalPolicy(activeRepoConfig);
+
+  const { expectedJudgeLogins, multiAccountRequired } = collectExpectedJudgeLogins(cfg, slug, scopeKey);
   judgeGate = evaluateJudgeVerdict({
     reviews: reviewsRes.items,
     headRefOid: fullPr.headRefOid,
@@ -601,10 +588,21 @@ async function evaluateAllPreMergeGates({ cfg, slug, issueNumber, ghOpts, knownS
   });
   if (!judgeGate.ok) return gateFail(judgeGate.code, judgeGate.error, judgeGate);
 
+  if (approvalPolicy.requireHumanApprovedMarker) {
+    let commentsRes;
+    try {
+      commentsRes = await fetchPaginatedApi((p) => `/repos/${slug}/issues/${issueNumber}/comments?per_page=100&page=${p}`, 30, `Failed to fetch issue #${issueNumber} comments`, ghOpts);
+    } catch (err) {
+      return gateFail('ISSUE_COMMENTS_FETCH_FAILED', err);
+    }
+    const strictGate = evaluateStrictApprovalForMerge({ issue, comments: commentsRes.items, reviews: reviewsRes.items, commentsTruncated: commentsRes.truncated });
+    if (!strictGate.ok) return gateFail(strictGate.code, strictGate.error, strictGate);
+  }
+
   const specGate = evaluateSpecRevParity({ issueBody: issue.body, prBody: fullPr.body });
   if (!specGate.ok) return gateFail(specGate.code, specGate.error, specGate);
 
-  const filesGate = evaluateHighRiskFiles({ files: filesRes.items, truncated: filesRes.truncated });
+  const filesGate = evaluateHighRiskFiles({ files: filesRes.items, truncated: filesRes.truncated, approvalMode: approvalPolicy.mode });
   if (!filesGate.ok) return gateFail(filesGate.code, filesGate.error, filesGate);
 
   return { ok: true, issue, prNumber, fullPr, judgeGate, specGate };
@@ -673,7 +671,7 @@ export async function runMergeQueueCliCommand({
     if (!localMain.ok) return failResult(localMain.code, localMain.error, {}, knownSecrets);
   }
 
-  const gates = await evaluateAllPreMergeGates({ cfg, slug, issueNumber, ghOpts, knownSecrets });
+  const gates = await evaluateAllPreMergeGates({ cfg, slug, scopeKey, repoConfig: resolvedScope?.repoConfig || null, issueNumber, ghOpts, knownSecrets });
   if (!gates.ok) return gates.res;
   const { issue, prNumber, fullPr, judgeGate, specGate } = gates;
   const prMeta = { prNumber, headRefOid: String(fullPr.headRefOid || ''), singleAccountMode: Boolean(judgeGate.singleAccountMode) };
@@ -703,7 +701,7 @@ export async function runMergeQueueCliCommand({
   }
 
   if (blockSingleAccount === true && prMeta.singleAccountMode) {
-    return failResult('AUTO_MERGE_SINGLE_ACCOUNT_BLOCKED', `PR #${prNumber} requires multi-account Judge approval for auto-merge`, prMeta, knownSecrets);
+    return failResult('AUTO_MERGE_SINGLE_ACCOUNT_BLOCKED', buildSingleAccountBlockedMessage(prNumber), prMeta, knownSecrets);
   }
   if (typeof onBeforeMerge === 'function') {
     const pre = await onBeforeMerge({ issueNumber, ...prMeta });
