@@ -14,13 +14,6 @@ export const PIPELINE_STAGE_RANK = Object.freeze({
   'stage:done': 7,
 });
 
-const ROLE_STAGE_FALLBACK = Object.freeze({
-  planner: 1,
-  sensor: 2,
-  worker: 3,
-  judge: 4,
-});
-
 /**
  * @param {unknown} value
  * @returns {value is Record<string, any>}
@@ -226,39 +219,42 @@ function rankForStage(stage, stageRankFn) {
 }
 
 /**
+ * Resolve proven [minRank, maxRank] stage bounds solely from explicit subscription label rules.
+ * Returns null whenever rules allow matching without a ranked stage (e.g. non-stage labels in
+ * anyLabels or matchAllOpen) so role names or unmatched optional labels never prove stage order.
+ *
  * @param {Record<string, any>} sub
- * @param {Record<string, any> | null} item
  * @param {((stage: string) => number | null | undefined) | null} stageRankFn
- * @returns {number | null}
+ * @returns {{ minRank: number, maxRank: number } | null}
  */
-function resolveSubStageRank(sub, item = null, stageRankFn = null) {
+function resolveSubStageBounds(sub, stageRankFn = null) {
   const allLabels = Array.isArray(sub?.rules?.allLabels) ? sub.rules.allLabels : [];
+  let allRank = null;
   for (const lbl of allLabels) {
     const rank = rankForStage(trimNonEmptyString(lbl), stageRankFn);
-    if (rank !== null) return rank;
+    if (rank !== null && (allRank === null || rank > allRank)) {
+      allRank = rank;
+    }
   }
+  if (allRank !== null) {
+    return { minRank: allRank, maxRank: allRank };
+  }
+
   const anyLabels = Array.isArray(sub?.rules?.anyLabels) ? sub.rules.anyLabels : [];
-  const rankedStages = [];
+  let minRank = null;
+  let maxRank = null;
   for (const lbl of anyLabels) {
-    const stage = trimNonEmptyString(lbl);
-    if (rankForStage(stage, stageRankFn) !== null && !rankedStages.includes(stage)) {
-      rankedStages.push(stage);
+    const label = trimNonEmptyString(lbl);
+    if (!label) continue;
+    const rank = rankForStage(label, stageRankFn);
+    if (rank === null) {
+      return null;
     }
+    if (minRank === null || rank < minRank) minRank = rank;
+    if (maxRank === null || rank > maxRank) maxRank = rank;
   }
-  if (rankedStages.length === 1) {
-    return rankForStage(rankedStages[0], stageRankFn);
-  }
-  if (rankedStages.length > 1 && item) {
-    const itemStage = resolveItemStageName(item);
-    if (itemStage && rankedStages.includes(itemStage)) {
-      return rankForStage(itemStage, stageRankFn);
-    }
-  }
-  if (sub?.rules?.matchAllOpen !== true) {
-    const role = trimNonEmptyString(sub?.role).toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(ROLE_STAGE_FALLBACK, role)) {
-      return ROLE_STAGE_FALLBACK[role];
-    }
+  if (minRank !== null && maxRank !== null) {
+    return { minRank, maxRank };
   }
   return null;
 }
@@ -294,8 +290,8 @@ export function shouldSkipPendingDueToActiveLease(
   const rawLeases = item.active_leases;
   if (!isPlainObject(rawLeases)) return false;
 
-  const subRank = resolveSubStageRank(sub, item, stageRankFn);
-  if (subRank === null) return false;
+  const subBounds = resolveSubStageBounds(sub, stageRankFn);
+  if (!subBounds) return false;
 
   const rawUpdated = Number(item.updated_at_ms);
   const itemUpdatedAtMs =
@@ -305,14 +301,14 @@ export function shouldSkipPendingDueToActiveLease(
 
   for (const lease of Object.values(rawLeases)) {
     if (!isLeaseRecordActive(lease, nowMs)) continue;
-    const leaseAcquiredMs = parseLivenessTimestampMs(lease.acquiredAt || lease.createdAt);
+    const leaseAcquiredMs = parseLivenessTimestampMs(lease.acquiredAt);
     if (leaseAcquiredMs <= 0 || leaseAcquiredMs < itemUpdatedAtMs) continue;
 
     const target = resolveLeaseTarget(lease, allRepoSubs, item, matchItemFn);
     if (!target?.subscription || target.subscription.id === sub.id) continue;
 
-    const holderRank = resolveSubStageRank(target.subscription, null, stageRankFn);
-    if (holderRank !== null && subRank < holderRank) {
+    const holderBounds = resolveSubStageBounds(target.subscription, stageRankFn);
+    if (holderBounds && subBounds.maxRank < holderBounds.minRank) {
       return true;
     }
   }
