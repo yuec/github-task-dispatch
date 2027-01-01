@@ -10,7 +10,7 @@ import { executeDispatchTarget } from './dispatcher.mjs';
 import { extractItemSignals, normalizeLabels } from './factory-protocol.mjs';
 import { runGh } from './github-sync.mjs';
 import { parseGhApiHttpOutput } from './github-sync-helpers.mjs';
-import { BLOCKING_ISSUE_LABELS } from './merge-queue-gates.mjs';
+import { BLOCKING_ISSUE_LABELS, evaluateHighRiskFiles } from './merge-queue-gates.mjs';
 import { runImmediateKvTx } from './pending-rebinds-store.mjs';
 import { selectDispatchTargets } from './pool-scheduler.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
@@ -560,11 +560,19 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
         ...(preGate.repoConfig.localPath ? { 'local-path': preGate.repoConfig.localPath } : {}),
       },
       env, execFn, secretsPath, blockSingleAccount: !resolveRepoApprovalPolicy(preGate.repoConfig).allowSingleAccount,
-      onBeforeMerge: ({ prNumber, headRefOid, singleAccountMode }) => {
+      onBeforeMerge: ({ prNumber, headRefOid, singleAccountMode, approvalPolicy, files, filesTruncated }) => {
         const liveGate = checkRuntimeEligible();
         if (!liveGate.ok) return { ok: false, code: liveGate.code, error: 'Auto-merge runtime eligibility lost' };
-        if (!resolveRepoApprovalPolicy(liveGate.repoConfig).allowSingleAccount && singleAccountMode) {
+        const livePolicy = resolveRepoApprovalPolicy(liveGate.repoConfig);
+        if (!livePolicy.allowSingleAccount && singleAccountMode) {
           return { ok: false, code: 'AUTO_MERGE_SINGLE_ACCOUNT_BLOCKED', error: buildSingleAccountBlockedMessage(prNumber) };
+        }
+        if (approvalPolicy?.mode !== livePolicy.mode) {
+          if (livePolicy.requireHumanApprovedMarker || (!Array.isArray(files) && approvalPolicy?.autoMergeNonFloorControlled && !livePolicy.autoMergeNonFloorControlled)) {
+            return { ok: false, code: 'AUTO_MERGE_DISABLED', error: 'Auto-merge approval policy tightened mid-run' };
+          }
+          const filesRecheck = evaluateHighRiskFiles({ files, truncated: filesTruncated, approvalMode: livePolicy.mode });
+          if (!filesRecheck.ok) return filesRecheck;
         }
         return updateStateTx(db, { nowMs, staleMs, protectedKeys: [makeStateKey(scopeKey, issueNumber, headRefOid)] }, (state) => {
           const entries = findIssueEntries(state, scopeKey, issueNumber);

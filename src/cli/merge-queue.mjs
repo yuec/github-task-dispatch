@@ -605,7 +605,7 @@ async function evaluateAllPreMergeGates({ cfg, slug, scopeKey = '', repoConfig =
   const filesGate = evaluateHighRiskFiles({ files: filesRes.items, truncated: filesRes.truncated, approvalMode: approvalPolicy.mode });
   if (!filesGate.ok) return gateFail(filesGate.code, filesGate.error, filesGate);
 
-  return { ok: true, issue, prNumber, fullPr, judgeGate, specGate };
+  return { ok: true, issue, prNumber, fullPr, judgeGate, specGate, approvalPolicy, files: filesRes.items, filesTruncated: filesRes.truncated };
 }
 
 export async function runMergeQueueCliCommand({
@@ -704,8 +704,13 @@ export async function runMergeQueueCliCommand({
     return failResult('AUTO_MERGE_SINGLE_ACCOUNT_BLOCKED', buildSingleAccountBlockedMessage(prNumber), prMeta, knownSecrets);
   }
   if (typeof onBeforeMerge === 'function') {
-    const pre = await onBeforeMerge({ issueNumber, ...prMeta });
-    if (pre && pre.ok === false) return failResult(pre.code || 'AUTO_MERGE_SKIPPED', pre.error || 'Auto-merge skipped', prMeta, knownSecrets);
+    const pre = await onBeforeMerge({
+      issueNumber, ...prMeta, approvalPolicy: gates.approvalPolicy, files: gates.files, filesTruncated: gates.filesTruncated,
+    });
+    if (pre && pre.ok === false) {
+      const extra = pre.matchedFiles ? { ...prMeta, matchedFiles: pre.matchedFiles } : prMeta;
+      return failResult(pre.code || 'AUTO_MERGE_SKIPPED', pre.error || 'Auto-merge skipped', extra, knownSecrets);
+    }
   }
 
   try {

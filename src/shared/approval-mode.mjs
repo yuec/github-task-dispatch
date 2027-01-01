@@ -108,11 +108,11 @@ function normalizeLogin(raw = '') {
 function normalizeRepoPath(rawPath) {
   const normalized = String(rawPath || '').trim().replaceAll('\\', '/');
   if (!normalized) return { empty: true, hasDotDot: false, lower: '' };
-  let rel = normalized.replace(/^\/+/, '');
-  while (rel.startsWith('./')) {
-    rel = rel.slice(2);
-  }
-  const hasDotDot = rel.split('/').includes('..');
+  const rawSegments = normalized.split('/');
+  const hasDotDot = rawSegments.includes('..');
+  const cleanSegments = rawSegments.filter((seg) => seg !== '' && seg !== '.');
+  if (cleanSegments.length === 0) return { empty: true, hasDotDot, lower: '' };
+  const rel = `${cleanSegments.join('/')}${normalized.endsWith('/') ? '/' : ''}`;
   return { empty: false, hasDotDot, lower: rel.toLowerCase() };
 }
 
@@ -185,10 +185,10 @@ export function evaluateHighRiskFilesForMode({ files, truncated, approvalMode = 
   const matchedFiles = [];
   for (let i = 0; i < files.length; i += 1) {
     const entry = files[i];
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.filename !== 'string' || !entry.filename.trim()) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.filename !== 'string' || normalizeRepoPath(entry.filename).empty) {
       return fail('INVALID_PR_FILES', `Invalid PR file entry at index ${i}: missing valid filename`);
     }
-    if (entry.previous_filename != null && (typeof entry.previous_filename !== 'string' || !entry.previous_filename.trim())) {
+    if (entry.previous_filename != null && (typeof entry.previous_filename !== 'string' || normalizeRepoPath(entry.previous_filename).empty)) {
       return fail('INVALID_PR_FILES', `Invalid PR previous_filename at index ${i}`);
     }
     for (const filePath of [entry.filename, entry.previous_filename].filter(Boolean)) {
@@ -276,11 +276,7 @@ export function resolveRepoAccountIsolation(cfg, { repoSlug = '', scopeKey = '' 
     const subScopeKey = String(sub.scopeKey || '').trim();
     const subRepoLower = (normalizeRepoSlug(sub.repo || '') || String(sub.repo || '').trim()).toLowerCase();
     if (cleanScopeKey) {
-      if (subScopeKey) {
-        if (subScopeKey !== cleanScopeKey) continue;
-      } else if (cleanRepo && subRepoLower !== cleanRepo) {
-        continue;
-      }
+      if (!subScopeKey || subScopeKey !== cleanScopeKey) continue;
     } else if (cleanRepo && subRepoLower !== cleanRepo) {
       continue;
     }

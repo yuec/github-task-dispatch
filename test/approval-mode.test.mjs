@@ -393,6 +393,20 @@ test('two-tier controlled paths: full-auto opens non-floor prefixes while perman
   assert.equal(evaluateHighRiskFilesForMode({ files: ceiling, truncated: false, approvalMode: 'full-auto' }).code, 'PR_FILES_TRUNCATED');
   assert.equal(evaluateHighRiskFilesForMode({ files: [{}], truncated: false, approvalMode: 'full-auto' }).code, 'INVALID_PR_FILES');
   assert.equal(evaluateHighRiskFilesForMode({ files: [{ filename: 'docs/a.md', previous_filename: '' }], truncated: false, approvalMode: 'full-auto' }).code, 'INVALID_PR_FILES');
+  for (const emptyEntry of [
+    { filename: './' },
+    { filename: '/' },
+    { filename: '/./' },
+    { filename: '.' },
+    { filename: 'docs/x.md', previous_filename: '/' },
+    { filename: 'docs/x.md', previous_filename: './' },
+  ]) {
+    assert.equal(evaluateHighRiskFilesForMode({ files: [emptyEntry], truncated: false, approvalMode: 'full-auto' }).code, 'INVALID_PR_FILES', `empty path=${JSON.stringify(emptyEntry)}`);
+  }
+  assert.equal(evaluateHighRiskFilesForMode({ files: [{ filename: 'src/./control/tls-pin.mjs' }], truncated: false, approvalMode: 'full-auto' }).code, 'HIGH_RISK_FILES_DETECTED');
+  assert.equal(evaluateHighRiskFilesForMode({ files: [{ filename: 'src//server//mcp-server.mjs' }], truncated: false, approvalMode: 'full-auto' }).code, 'HIGH_RISK_FILES_DETECTED');
+  assert.equal(evaluateHighRiskFilesForMode({ files: [{ filename: 'docs/x.md', previous_filename: 'src/shared/hosts/index.mjs' }], truncated: false, approvalMode: 'risk-only' }).code, 'HIGH_RISK_FILES_DETECTED');
+  assert.equal(evaluateHighRiskFilesForMode({ files: [{ filename: 'docs/x.md', previous_filename: 'src/shared/hosts/index.mjs' }], truncated: false, approvalMode: 'full-auto' }).ok, true);
 });
 
 test('account isolation & projection: scopeKey isolation, disabled account deadlock fix, reason priority, and single-source state view', async () => {
@@ -428,6 +442,26 @@ test('account isolation & projection: scopeKey isolation, disabled account deadl
   assert.equal(iso2.multiAccountRequired, true);
   assert.equal(iso2.singleAccountReason, '');
   assert.deepEqual(iso2.expectedJudgeLogins, ['bot-b']);
+
+  const unscopedJudgeCfg = {
+    ...dualScopeCfg,
+    subscriptions: [...dualScopeCfg.subscriptions, { id: 'unscoped-j', repo: 'acme/alpha', role: 'judge', enabled: true, githubAccountId: 'ghacct:acct_b' }],
+  };
+  const isoUnscopedJ = mod.resolveRepoAccountIsolation(unscopedJudgeCfg, { repoSlug: 'acme/alpha', scopeKey: scope1 });
+  assert.equal(isoUnscopedJ.isSingleAccountRepo, true);
+  assert.equal(isoUnscopedJ.multiAccountRequired, false);
+  assert.equal(isoUnscopedJ.singleAccountReason, 'shared_worker_judge_account');
+  assert.deepEqual(isoUnscopedJ.expectedJudgeLogins, ['bot-a']);
+
+  const unscopedWorkerCfg = {
+    ...dualScopeCfg,
+    subscriptions: [...dualScopeCfg.subscriptions, { id: 'unscoped-w', repo: 'acme/alpha', role: 'worker', enabled: true, githubAccountId: 'ghacct:acct_b' }],
+  };
+  const isoUnscopedW = mod.resolveRepoAccountIsolation(unscopedWorkerCfg, { repoSlug: 'acme/alpha', scopeKey: scope1 });
+  assert.equal(isoUnscopedW.isSingleAccountRepo, true);
+  assert.equal(isoUnscopedW.multiAccountRequired, false);
+  assert.equal(isoUnscopedW.singleAccountReason, 'shared_worker_judge_account');
+  assert.deepEqual(isoUnscopedW.workerLogins, ['bot-a']);
 
   const oneEnabledCfg = {
     githubAccounts: [{ id: 'ghacct:a', login: 'judge-a', enabled: true }, { id: 'ghacct:b', login: 'judge-b', enabled: false }],
@@ -652,6 +686,34 @@ test('merge-queue CLI & auto-merge engine: strict gate, full-auto boundary, shar
       execFn: ghRisk.execFn, secretsPath: env.secretsPath,
     });
     assert.equal(riskRes.ok, true);
+  }
+
+  {
+    const env = makeTempEnv(t, 'gtd-am-downgrade-');
+    const setupFull = buildScenario({ secretsPath: env.secretsPath, approvalMode: 'full-auto' });
+    const setupRisk = buildScenario({ secretsPath: env.secretsPath, approvalMode: 'risk-only' });
+    const item = seedCachedIssue(env.db, setupFull.scopeKey, 'acme/alpha', makeOpenIssue({ number: 53 }));
+    const gh = makeFakeExec({
+      issues: { 53: makeOpenIssue({ number: 53 }) },
+      prs: [makeOpenPr({ number: 203, issueNumber: 53, files: [{ filename: 'src/shared/hosts/index.mjs' }] })],
+    });
+    let downgraded = false;
+    const wrappedExec = async (bin, args = []) => {
+      const out = await gh.execFn(bin, args);
+      if (args[0] === 'api' && args.some((a) => String(a).includes('/pulls/203/files'))) downgraded = true;
+      return out;
+    };
+    const res = await evaluateAutoMergeQueueForRepo(env.db, setupFull.cfg, setupFull.repoConfig, {
+      allRepoItems: [item], execFn: wrappedExec, fetchFn: async () => new Response('{"ok":true}'), secretsPath: env.secretsPath, nowMs: NOW_BASE,
+      getRuntimeConfigFn: () => (downgraded ? setupRisk.cfg : setupFull.cfg),
+    });
+    assert.equal(res.merged, 0);
+    assert.equal(res.blocked, 1);
+    assert.equal(gh.calls.some((c) => c.op === 'pr_merge'), false);
+    assert.equal(gh.calls.some((c) => c.op === 'issue_edit'), false);
+    const state = env.db.getKv('auto_merge_queue_state', {});
+    assert.equal(Object.values(state).some((v) => v?.status === 'in_flight'), false);
+    assert.equal(Object.values(state).find((v) => v?.issueNumber === 53)?.code, 'HIGH_RISK_FILES_DETECTED');
   }
 });
 
