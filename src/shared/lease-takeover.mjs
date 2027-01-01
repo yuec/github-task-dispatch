@@ -257,12 +257,18 @@ export function canCrossStageTakeOver(current, candidate, takeoverCtx, nowMs = u
 }
 
 /**
- * Filter out released or expired lease claims that never recorded takeoverNonce evidence
- * so a failed/aborted takeover retry does not hide the underlying prior holder.
+ * Filter out released or expired lease claims that never confirmed taking over their
+ * active predecessor so a failed/aborted takeover retry does not hide the underlying holder.
  */
-export function selectEffectivePriorEvents(events = [], parseLeaseRecordsFn, nowMs = Date.now()) {
+export function selectEffectivePriorEvents(
+  events = [],
+  parseLeaseRecordsFn,
+  nowMs = Date.now(),
+  getActiveLeasesFn = null,
+  takeoverOpts = null
+) {
   if (!Array.isArray(events) || typeof parseLeaseRecordsFn !== 'function') return [];
-  const confirmed = new Set();
+  const takeoverNoncesByKey = new Map();
   const closed = new Set();
   const parsed = events.map((ev) => ({ ev, recs: parseLeaseRecordsFn([ev]) }));
   for (const { recs } of parsed) {
@@ -271,16 +277,50 @@ export function selectEffectivePriorEvents(events = [], parseLeaseRecordsFn, now
       const key = `${r.slot}\0${r.nonce}`;
       if (r.status === 'released' || r.status === 'expired') closed.add(key);
       else if (r.status === 'active') {
-        if (r.takeoverNonce) confirmed.add(key);
+        if (r.takeoverNonce) {
+          let set = takeoverNoncesByKey.get(key);
+          if (!set) {
+            set = new Set();
+            takeoverNoncesByKey.set(key, set);
+          }
+          set.add(String(r.takeoverNonce).trim());
+        }
         const expMs = Date.parse(r.expiresAt || '');
         if (Number.isFinite(expMs) && expMs > nowMs) closed.delete(key);
         else closed.add(key);
       }
     }
   }
-  return parsed
-    .filter(({ recs }) =>
-      recs.every((r) => !r.nonce || confirmed.has(`${r.slot}\0${r.nonce}`) || !closed.has(`${r.slot}\0${r.nonce}`))
-    )
-    .map(({ ev }) => ev);
+  if (typeof getActiveLeasesFn !== 'function') {
+    return parsed
+      .filter(({ recs }) =>
+        recs.every(
+          (r) =>
+            !r.nonce ||
+            takeoverNoncesByKey.has(`${r.slot}\0${r.nonce}`) ||
+            !closed.has(`${r.slot}\0${r.nonce}`)
+        )
+      )
+      .map(({ ev }) => ev);
+  }
+  const keyDecisions = new Map();
+  const kept = [];
+  for (const { ev, recs } of parsed) {
+    let keepEv = true;
+    for (const r of recs) {
+      if (!r.nonce) continue;
+      const key = `${r.slot}\0${r.nonce}`;
+      if (!closed.has(key)) continue;
+      if (!keyDecisions.has(key)) {
+        const prior = getActiveLeasesFn(kept, nowMs, takeoverOpts)?.[r.slot] || null;
+        keyDecisions.set(key, !prior?.nonce || Boolean(takeoverNoncesByKey.get(key)?.has(prior.nonce)));
+      }
+      if (!keyDecisions.get(key)) {
+        keepEv = false;
+        break;
+      }
+    }
+    if (keepEv) kept.push(ev);
+  }
+  return kept;
 }

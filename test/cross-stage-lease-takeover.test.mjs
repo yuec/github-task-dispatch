@@ -1738,9 +1738,39 @@ test('lease-claim: readback takeover, Path 1 missing local A1, release, bounce, 
         },
       ],
     },
+    {
+      num: 410,
+      priorNonce: 'W2-410',
+      localEvents: [
+        makeLeaseEvent(makeLeasePayload({ issue: 410, unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'A1-410', stage: 'stage:work', expiresAtMs: T0 + 60 * 60_000 }), { id: 4311, login: 'worker-bot', createdAtMs: T0 - 90_000 }),
+      ],
+      initialComments: [
+        {
+          id: 4311,
+          body: makeLeaseEvent(makeLeasePayload({ issue: 410, unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'A1-410', stage: 'stage:work', expiresAtMs: T0 + 60 * 60_000 }), { id: 4311, login: 'worker-bot', createdAtMs: T0 - 90_000 }).body,
+          user: { login: 'worker-bot' },
+          created_at: new Date(T0 - 90_000).toISOString(),
+        },
+        {
+          id: 4312,
+          body: makeLeaseEvent(makeLeasePayload({ issue: 410, unit: 'Judge', subscriptionId: judgeSub.id, instanceId: 'inst-j1', nonce: 'J1-410', stage: 'stage:judge', takeoverNonce: 'A1-410', expiresAtMs: T0 + 60 * 60_000 }), { id: 4312, login: 'judge-bot', createdAtMs: T0 - 60_000 }).body,
+          user: { login: 'judge-bot' },
+          created_at: new Date(T0 - 60_000).toISOString(),
+        },
+        {
+          id: 4313,
+          body: makeLeaseEvent(makeLeasePayload({ issue: 410, unit: 'Worker-B', subscriptionId: workerSub.id, instanceId: 'inst-w2', nonce: 'W2-410', stage: 'stage:work', takeoverNonce: 'J1-410', expiresAtMs: T0 + 60 * 60_000 }), { id: 4313, login: 'worker-bot', createdAtMs: T0 - 30_000 }).body,
+          user: { login: 'worker-bot' },
+          created_at: new Date(T0 - 30_000).toISOString(),
+        },
+      ],
+    },
   ]) {
     const itemFail = makeItem({ number: scenario.num, labels: ['stage:judge', 'P2'], updatedAtMs: T0 + 20_000 });
     db.upsertRepoItem(itemFail, T0 + 20_000);
+    if (scenario.localEvents?.length) {
+      db.upsertRepoEvents(SCOPE_KEY, scenario.num, scenario.localEvents);
+    }
     const rawFailJudge = { ...rawJudgeNoScope, number: scenario.num };
     const ghFail = makeMockGhCommentTracker({
       rawIssue: rawFailJudge,

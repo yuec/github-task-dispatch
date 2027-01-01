@@ -330,7 +330,11 @@ function evaluateClaimReadback(
   );
   const priorWinner =
     ownIdx > 0
-      ? getActiveLeasesBySlot(selectEffectivePriorEvents(readbackEvents.slice(0, ownIdx), parseLeaseRecords, nowMs), nowMs, takeoverOpts)[slot] || null
+      ? getActiveLeasesBySlot(
+          selectEffectivePriorEvents(readbackEvents.slice(0, ownIdx), parseLeaseRecords, nowMs, getActiveLeasesBySlot, takeoverOpts),
+          nowMs,
+          takeoverOpts
+        )[slot] || null
       : null;
   const winner = activeLeases[slot] || null;
   const isOwnWinner = Boolean(
@@ -576,7 +580,13 @@ export async function claimAndVerifyLeaseWithReadback(
   let takeoverNonce = '';
   if (db && claimStage) {
     const localScope = preScopedItem.scope_key || preScopedItem.scopeKey ? preScopedItem : preScopedItem.repo;
-    const localEvents = selectEffectivePriorEvents(db.listRepoEvents(localScope, item.number, { limit: null }), parseLeaseRecords, nowMs);
+    const localEvents = selectEffectivePriorEvents(
+      db.listRepoEvents(localScope, item.number, { limit: null }),
+      parseLeaseRecords,
+      nowMs,
+      getActiveLeasesBySlot,
+      preTakeoverOpts
+    );
     const localActive = getActiveLeasesBySlot(localEvents, nowMs, preTakeoverOpts);
     const currentSlotLease = localActive[slot] || null;
     if (
