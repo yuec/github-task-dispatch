@@ -214,6 +214,7 @@ function makeLeaseComment({
   number = 454,
   slot = 'default',
   unit = 'Worker-A',
+  subscriptionId = '',
   model = 'gemini',
   nonce = 'n-stale-1',
   status = 'active',
@@ -225,6 +226,7 @@ function makeLeaseComment({
     issue: number,
     slot,
     unit,
+    ...(subscriptionId ? { subscriptionId } : {}),
     model,
     ...(nonce !== undefined ? { nonce } : {}),
     status,
@@ -899,4 +901,150 @@ test('boundary: file line-count budgets hold for stale-lease-guard, dispatcher, 
     `orchestrator.mjs (${orchLines}) must stay within +${ORCH_MAX_NET_INCREASE} net lines over ${ORCH_BASE_LINES_AFTER_PR_452}`
   );
   assert.ok(countFileLines(path.join(PROJECT_ROOT, 'src/cli/run-cli.mjs')) <= 1533, 'run-cli.mjs must be <= 1533 lines');
+});
+
+test('routeMode ownership: pool only matches enabled poolMembers, per-role/ephemeral only match sub.unit across CLI dry-run, dispatch, and 2m Slack alerts', async (t) => {
+  const { classifyLeaseForSubscription } = await loadStaleLeaseGuard();
+  const baseWorkerMembers = makeWorkerPoolSub().poolMembers;
+
+  // 1. Helper-level routeMode ownership checks
+  const poolWorker = makeWorkerPoolSub(); // routeMode='pool', unit='Worker', poolMembers=[Worker-A, Worker-B]
+  const perRoleWithStaleMembers = {
+    ...makeWorkerPoolSub({ id: 'sub:acme__lease-app:worker-pr' }),
+    routeMode: 'per-role',
+    conversationId: 'conv-worker-pr',
+    poolMembers: baseWorkerMembers,
+  };
+  const ephemWithStaleMembers = {
+    ...makeWorkerPoolSub({ id: 'sub:acme__lease-app:worker-ephem' }),
+    routeMode: 'ephemeral',
+    poolMembers: baseWorkerMembers,
+  };
+  const judgeSub = makeJudgeSub();
+  const judgeItem = makeItem({ number: 120, labels: ['stage:judge', 'P1'] });
+
+  // Pool sub must NOT fall back to pool unit ('Worker') when unverified against poolMembers
+  assert.equal(
+    classifyLeaseForSubscription({ slot: 'default', unit: 'Worker', nonce: 'n-p1', status: 'active' }, judgeSub, judgeItem, [poolWorker, judgeSub], matchesLabelCompoundRule),
+    'owning'
+  );
+  assert.equal(
+    classifyLeaseForSubscription({ slot: 'default', unit: 'Worker', subscriptionId: poolWorker.id, nonce: 'n-p2', status: 'active' }, judgeSub, judgeItem, [poolWorker, judgeSub], matchesLabelCompoundRule),
+    'owning'
+  );
+  // Non-pool subs (per-role / ephemeral) with retained old poolMembers must NOT match member units ('Worker-A')
+  for (const nonPoolWorker of [perRoleWithStaleMembers, ephemWithStaleMembers]) {
+    assert.equal(
+      classifyLeaseForSubscription({ slot: 'default', unit: 'Worker-A', nonce: 'n-np1', status: 'active' }, judgeSub, judgeItem, [nonPoolWorker, judgeSub], matchesLabelCompoundRule),
+      'owning'
+    );
+    assert.equal(
+      classifyLeaseForSubscription({ slot: 'default', unit: 'Worker-A', subscriptionId: nonPoolWorker.id, nonce: 'n-np2', status: 'active' }, judgeSub, judgeItem, [nonPoolWorker, judgeSub], matchesLabelCompoundRule),
+      'owning'
+    );
+    // Non-pool subs match their own subscription unit ('Worker')
+    assert.equal(
+      classifyLeaseForSubscription({ slot: 'default', unit: 'Worker', nonce: 'n-np3', status: 'active' }, judgeSub, judgeItem, [nonPoolWorker, judgeSub], matchesLabelCompoundRule),
+      'stale_cross_stage'
+    );
+    assert.equal(
+      classifyLeaseForSubscription({ slot: 'default', unit: 'Worker', subscriptionId: nonPoolWorker.id, nonce: 'n-np4', status: 'active' }, judgeSub, judgeItem, [nonPoolWorker, judgeSub], matchesLabelCompoundRule),
+      'stale_cross_stage'
+    );
+  }
+
+  // 2. End-to-end matrix: normalizeConfig + DispatchDb + CLI dry-run + evaluateAndDispatchRepo + 120s Slack alert + KV
+  const scenarios = [
+    { name: 'pool + member Worker-A + subId -> ready/sent/1', workerMode: 'pool', keepStaleMembers: true, leaseUnit: 'Worker-A', withSubId: true, expectPass: true },
+    { name: 'pool + unknown Manual -> skipped_leased/skipped_leased/0', workerMode: 'pool', keepStaleMembers: true, leaseUnit: 'Manual', withSubId: false, expectPass: false },
+    { name: 'pool + pool unit Worker (no subId) -> skipped_leased/skipped_leased/0', workerMode: 'pool', keepStaleMembers: true, leaseUnit: 'Worker', withSubId: false, expectPass: false },
+    { name: 'pool + pool unit Worker (with subId) -> skipped_leased/skipped_leased/0', workerMode: 'pool', keepStaleMembers: true, leaseUnit: 'Worker', withSubId: true, expectPass: false },
+    { name: 'per-role + stale poolMembers + Worker-A (no subId) -> skipped_leased/skipped_leased/0', workerMode: 'per-role', keepStaleMembers: true, leaseUnit: 'Worker-A', withSubId: false, expectPass: false },
+    { name: 'per-role + stale poolMembers + Worker-A (with subId) -> skipped_leased/skipped_leased/0', workerMode: 'per-role', keepStaleMembers: true, leaseUnit: 'Worker-A', withSubId: true, expectPass: false },
+    { name: 'ephemeral + stale poolMembers + Worker-A (no subId) -> skipped_leased/skipped_leased/0', workerMode: 'ephemeral', keepStaleMembers: true, leaseUnit: 'Worker-A', withSubId: false, expectPass: false },
+    { name: 'ephemeral + stale poolMembers + Worker-A (with subId) -> skipped_leased/skipped_leased/0', workerMode: 'ephemeral', keepStaleMembers: true, leaseUnit: 'Worker-A', withSubId: true, expectPass: false },
+    { name: 'per-role + sub unit Worker (with subId) -> ready/sent/1', workerMode: 'per-role', keepStaleMembers: false, leaseUnit: 'Worker', withSubId: true, expectPass: true },
+    { name: 'ephemeral + sub unit Worker (no subId) -> ready/sent/1', workerMode: 'ephemeral', keepStaleMembers: false, leaseUnit: 'Worker', withSubId: false, expectPass: true },
+  ];
+
+  for (let idx = 0; idx < scenarios.length; idx += 1) {
+    const sc = scenarios[idx];
+    closeSharedDb();
+    const { dir, configPath, secretsPath, db } = makeTempEnv(t, `gtd-route-own-${idx}-`);
+    process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dir;
+    const workerRaw = makeWorkerPoolSub();
+    workerRaw.routeMode = sc.workerMode;
+    if (sc.workerMode === 'per-role') workerRaw.conversationId = 'conv-worker-pr';
+    if (!sc.keepStaleMembers) workerRaw.poolMembers = [];
+
+    const controlSub = makeControlSub();
+    const cfg = normalizeConfig({
+      dispatchEnabled: true,
+      notifyDesktop: false,
+      repos: [{ scopeKey: SCOPE_KEY, repo: REPO, enabled: true }],
+      subscriptions: [workerRaw, judgeSub, controlSub],
+    });
+    fs.writeFileSync(configPath, JSON.stringify(cfg, null, 2));
+    setChannelSecret('acct-ctrl-454', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+    const issueNum = 200 + idx;
+    const nonce = `n-route-${idx}`;
+    seedIssue(db, { number: issueNum, labels: ['stage:judge', 'P1'], updatedAtMs: T0 });
+    db.upsertRepoEvents(SCOPE_KEY, issueNum, [
+      makeLeaseComment({
+        eventUid: `c-route-${idx}`,
+        number: issueNum,
+        slot: 'default',
+        unit: sc.leaseUnit,
+        subscriptionId: sc.withSubId ? workerRaw.id : '',
+        nonce,
+        expiresAtMs: T0 + 45 * 60_000,
+      }),
+    ]);
+
+    const cliEnv = { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: dir };
+    const dryRes = await runCli(
+      ['task', 'trigger', '--repo', REPO, '--number', String(issueNum), '--sub', judgeSub.id, '--dry-run'],
+      { env: cliEnv, configPath }
+    );
+    closeSharedDb();
+
+    const slackPosts = [];
+    const execFn = async () => ({ stdout: JSON.stringify({ conversationId: `conv-j-${issueNum}` }), stderr: '' });
+    const hostAdapter = createMockHostAdapter({ execFn });
+    const fetchFn = async (url, init = {}) => {
+      const body = typeof init.body === 'string' ? JSON.parse(init.body) : {};
+      if (String(url).endsWith('/chat.postMessage')) {
+        slackPosts.push(body);
+        return { ok: true, status: 200, json: async () => ({ ok: true, channel: body.channel || 'C_CTRL_454', ts: `2200.0${slackPosts.length}` }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+
+    const tick1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0, execFn, fetchFn, secretsPath, hostAdapter });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 120_000, execFn, fetchFn, secretsPath, hostAdapter });
+
+    const disp = tick1.dispatched.find((d) => d.number === issueNum);
+    const kv = db.getKv(ALERT_KV_KEY, {});
+    const kvKey = `${SCOPE_KEY}#${issueNum}:default:${nonce}`;
+    const staleSlackCount = slackPosts.filter((p) => String(p.text || '').includes(nonce)).length;
+
+    if (sc.expectPass) {
+      assert.equal(dryRes.data.status, 'ready', `${sc.name}: expected CLI dry-run ready`);
+      assert.equal(dryRes.data.ignoredStaleLeases?.length, 1, `${sc.name}: expected ignoredStaleLeases on CLI dry-run`);
+      assert.equal(disp?.status, 'sent', `${sc.name}: expected main dispatch sent`);
+      assert.equal(disp?.ignoredStaleLeases?.length, 1, `${sc.name}: expected ignoredStaleLeases on dispatch`);
+      assert.equal(staleSlackCount, 1, `${sc.name}: expected 1 Slack alert at 120s`);
+      assert.ok(Object.hasOwn(kv, kvKey), `${sc.name}: expected alert KV entry`);
+    } else {
+      assert.equal(dryRes.data.status, 'skipped_leased', `${sc.name}: expected CLI dry-run skipped_leased`);
+      assert.equal(dryRes.data.reason, `leased_on_github:${sc.leaseUnit}`, `${sc.name}: expected leased_on_github reason on CLI dry-run`);
+      assert.equal(dryRes.data.ignoredStaleLeases, undefined, `${sc.name}: expected no ignoredStaleLeases on CLI dry-run`);
+      assert.equal(disp?.status, 'skipped_leased', `${sc.name}: expected main dispatch skipped_leased`);
+      assert.equal(disp?.reason, `leased_on_github:${sc.leaseUnit}`, `${sc.name}: expected leased_on_github reason on dispatch`);
+      assert.equal(disp?.ignoredStaleLeases, undefined, `${sc.name}: expected no ignoredStaleLeases on dispatch`);
+      assert.equal(staleSlackCount, 0, `${sc.name}: expected 0 Slack alerts`);
+      assert.equal(Object.hasOwn(kv, kvKey), false, `${sc.name}: expected no alert KV entry`);
+    }
+  }
 });

@@ -30,22 +30,24 @@ function isSameScopeSub(sub, item, targetSub) {
 
 function findUnitOwnership(sub, unitLower) {
   if (!sub || !unitLower) return null;
-  const members = Array.isArray(sub.poolMembers) ? sub.poolMembers : [];
-  if (members.length > 0) {
+  const routeMode = String(sub.routeMode || 'per-role').trim() || 'per-role';
+  if (routeMode === 'pool') {
+    const members = Array.isArray(sub.poolMembers) ? sub.poolMembers : [];
     const matchingMembers = members.filter(
       (m) => String(m?.unit || '').trim().toLowerCase() === unitLower
     );
-    if (matchingMembers.length > 0) {
-      const anyDisabled = matchingMembers.some((m) => m?.enabled === false);
-      const anyEnabled = matchingMembers.some((m) => m?.enabled !== false);
-      return {
-        sub,
-        memberDisabled: !anyEnabled || (anyDisabled && matchingMembers.length > 1),
-      };
-    }
+    if (matchingMembers.length === 0) return null;
+    const anyDisabled = matchingMembers.some((m) => m?.enabled === false);
+    const anyEnabled = matchingMembers.some((m) => m?.enabled !== false);
+    return {
+      sub,
+      memberDisabled: !anyEnabled || (anyDisabled && matchingMembers.length > 1),
+    };
   }
-  if (String(sub.unit || '').trim().toLowerCase() === unitLower) {
-    return { sub, memberDisabled: false };
+  if (routeMode === 'per-role' || routeMode === 'ephemeral') {
+    if (String(sub.unit || '').trim().toLowerCase() === unitLower) {
+      return { sub, memberDisabled: false };
+    }
   }
   return null;
 }
