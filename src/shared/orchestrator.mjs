@@ -1978,24 +1978,40 @@ export async function evaluateAndDispatchRepo(
         }
       }
 
+      const effectiveStage = String(signals.stage || item.stage || '').trim();
+      const suppressControlMergeQueue =
+        repoConfig?.autoMergeQueue === true &&
+        String(subForEval.role || '').trim().toLowerCase() === 'control' &&
+        effectiveStage === 'stage:merge-queue';
+
       if (transition.triggered) {
-        candidates.push({
-          subscription: subForEval,
-          item,
-          signals,
-          triggerReason: transition.reason,
-          baseEventKey: transition.eventKey,
-          isLabelTransition: true,
-          transitionEpoch: transition.epoch,
-          summary:
-            transition.reason === 'stage_enter' || transition.reason === 'stage_reentry'
-              ? ''
-              : `${signals.stage || 'rule'} matched (${transition.reason})`,
-        });
+        if (!suppressControlMergeQueue) {
+          candidates.push({
+            subscription: subForEval,
+            item,
+            signals,
+            triggerReason: transition.reason,
+            baseEventKey: transition.eventKey,
+            isLabelTransition: true,
+            transitionEpoch: transition.epoch,
+            summary:
+              transition.reason === 'stage_enter' || transition.reason === 'stage_reentry'
+                ? ''
+                : `${signals.stage || 'rule'} matched (${transition.reason})`,
+          });
+        }
       } else if (matchesLabelCompoundRule(item, subForEval.rules)) {
         if (queuedByNumber.has(item.number)) {
           // Re-attempt previously queued_busy slots when workers free up
           for (const ql of queuedByNumber.get(item.number)) {
+            const qlReason = String(ql.rule_reason || '');
+            if (
+              suppressControlMergeQueue &&
+              !qlReason.startsWith('wake:') &&
+              !qlReason.startsWith('mention:')
+            ) {
+              continue;
+            }
             candidates.push({
               subscription: subForEval,
               item,
@@ -2095,7 +2111,7 @@ export async function evaluateAndDispatchRepo(
         wakeMinCreatedAtMs: wakeWatermarkMs,
       });
       for (const trig of evTriggers) {
-        if (transition.triggered && trig.kind === 'wake_marker') {
+        if (transition.triggered && !suppressControlMergeQueue && trig.kind === 'wake_marker') {
           continue;
         }
         if (db.hasProcessedDispatchForPrefix(trig.eventKey)) {
@@ -2738,6 +2754,19 @@ export async function processDueRetries(
       continue;
     }
     const subRole = String(sub.role || '').trim().toLowerCase();
+    const rowRepoCfg = (cfg.repos || []).find((r) => (r.scopeKey ? r.scopeKey === rowScopeKey : r.repo === row.repo));
+    const retryReason = String(row.rule_reason || '');
+    if (
+      subRole === 'control' &&
+      rowRepoCfg?.autoMergeQueue === true &&
+      item.stage === 'stage:merge-queue' &&
+      !retryReason.startsWith('wake:') &&
+      !retryReason.startsWith('mention:') &&
+      retryReason !== 'auto_merge_queue_blocked'
+    ) {
+      db.updateDispatchStatus(row.event_key, 'skipped', { detail: 'Retry skipped (suppressed by autoMergeQueue)', nextRetryAt: 0 }, nowMs);
+      continue;
+    }
     const repoMismatches = mismatchStore[rowScopeKey] && typeof mismatchStore[rowScopeKey] === 'object'
       ? Object.values(mismatchStore[rowScopeKey])
       : [];

@@ -686,3 +686,67 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
 
   return { processed, merged, blocked, silent };
 }
+
+/**
+ * Execute one non-blocking auto-merge queue pass across all enabled autoMergeQueue repos.
+ */
+export async function runAutoMergeQueueTick(
+  db,
+  cfg,
+  {
+    nowMs = Date.now(),
+    maxPerTick = 1,
+    staleInFlightMs = DEFAULT_STALE_IN_FLIGHT_MS,
+    secretsPath = '',
+    fetchFn = globalThis.fetch,
+    execFn = null,
+    env = process.env,
+    hostAdapter = null,
+    hostRegistry = undefined,
+    notifyFn = null,
+    shouldAbortFn = null,
+  } = {}
+) {
+  if (!db || !cfg) return [];
+  const results = [];
+  for (const repoConfig of Array.isArray(cfg.repos) ? cfg.repos : []) {
+    if (typeof shouldAbortFn === 'function' && shouldAbortFn()) break;
+    if (!repoConfig || repoConfig.enabled === false || repoConfig.autoMergeQueue !== true) continue;
+    const scope = resolveScopeComponents(repoConfig);
+    if (!scope?.scopeKey) continue;
+    const allRepoItems =
+      typeof db.listRepoItems === 'function'
+        ? db.listRepoItems({ scopeKey: scope.scopeKey, limit: 300 })
+        : [];
+    try {
+      const res = await evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
+        allRepoItems,
+        maxPerTick,
+        staleInFlightMs,
+        noSync: true,
+        secretsPath,
+        fetchFn,
+        execFn,
+        env,
+        nowMs,
+        hostAdapter,
+        hostRegistry,
+        notifyFn,
+      });
+      results.push({ repo: scope.repo, scopeKey: scope.scopeKey, ...res });
+    } catch (err) {
+      const msg = String(err?.message || err || 'auto-merge queue repo failed');
+      console.error(`[auto-merge-queue] ${scope.repo || scope.scopeKey} failed:`, msg);
+      results.push({
+        repo: scope.repo,
+        scopeKey: scope.scopeKey,
+        processed: 0,
+        merged: 0,
+        blocked: 0,
+        silent: 0,
+        error: msg,
+      });
+    }
+  }
+  return results;
+}

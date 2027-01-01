@@ -271,6 +271,11 @@ export async function pushControlEscalationsForRepo(
     return [];
   }
   const prsByScopeCache = new Map();
+  const autoMergedKeys = new Set(
+    Object.values((typeof db.getKv === 'function' && db.getKv('auto_merge_queue_state', null)) || {})
+      .filter((v) => v?.status === 'merged' && Number(v.notifiedAt || 0) > 0 && v.scopeKey && Number(v.issueNumber) > 0)
+      .map((v) => `${v.scopeKey}#${Number(v.issueNumber)}`)
+  );
 
   const itemsByRepoNum = new Map();
   for (const item of items) {
@@ -331,7 +336,7 @@ export async function pushControlEscalationsForRepo(
           if (gateState.action === 'skip') continue;
           nextEpoch = gateState.nextEpoch;
           escalationEvents = gateState.events;
-        } else if (prev.is_active) {
+        } else if (prev.is_active || (s === 'stage:done' && autoMergedKeys.has(`${itemScopeKey}#${num}`))) {
           continue;
         }
 
@@ -815,7 +820,7 @@ export async function syncControlProgressCardsForRepo(
           });
           if (
             threadMsgs.length > 0 &&
-            threadMsgs.every((m) => m.is_bot && m.raw?.source === 'escalation_push')
+            threadMsgs.every((m) => m.is_bot && (m.raw?.source === 'escalation_push' || m.raw?.source === 'auto_merge_receipt'))
           ) {
             continue;
           }

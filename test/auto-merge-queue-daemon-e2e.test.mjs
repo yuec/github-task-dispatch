@@ -132,12 +132,14 @@ function seedCachedIssue(db, scopeKey, repo, issue, updatedAtMs = NOW_BASE) {
   return db.getRepoItem(scopeKey, issue.number);
 }
 
-function buildConfig({
-  secretsPath, repo = 'acme/alpha', localPath = '', autoMergeQueue = true,
-  autoMergeAllowSingleAccount = false, singleAccount = false,
-  dispatchEnabled = true, pollIntervalSec = 10, controlAnyLabels = null,
-  extraRepo = null, thinClient = false, withSlack = true,
-} = {}) {
+function buildConfig(opts = {}) {
+  const {
+    secretsPath, repo = 'acme/alpha', localPath = '',
+    autoMergeAllowSingleAccount = false, singleAccount = false,
+    dispatchEnabled = true, pollIntervalSec = 10, controlAnyLabels = null,
+    extraRepo = null, thinClient = false, withSlack = true,
+  } = opts;
+  const autoMergeQueue = Object.prototype.hasOwnProperty.call(opts, 'autoMergeQueue') ? opts.autoMergeQueue : true;
   const judgeAccountId = singleAccount ? 'ghacct:solo0001' : 'ghacct:judg0001';
   const judgeLogin = singleAccount ? 'solo-dev' : 'judge-bot';
   const workerAccountId = singleAccount ? 'ghacct:solo0001' : 'ghacct:work0001';
@@ -443,7 +445,8 @@ test('orchestrator: autoMergeQueue suppresses Control stage:merge-queue transiti
   const { cfg, scopeKey, repoConfig } = buildConfig({ secretsPath: envOn.secretsPath, autoMergeQueue: true, withSlack: false });
   const ctrlSub = cfg.subscriptions.find((s) => s.role === 'control');
   ctrlSub.maxConcurrent = 10;
-  ctrlSub.rules.mentionHandles = ['judge-bot'];
+  ctrlSub.rules.wakeAgentIds = ['control'];
+  ctrlSub.rules.watchMentions = ['judge-bot'];
   const judgeSub = cfg.subscriptions.find((s) => s.role === 'judge');
   judgeSub.rules = { itemKinds: ['issue'], allLabels: ['stage:merge-queue'], anyLabels: [], excludeLabels: [] };
 
