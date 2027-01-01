@@ -422,75 +422,15 @@ test('dual-end isomorphic repoApprovalStates projection (directory, scope, local
     },
   ];
   cfg.repos = [
-    {
-      id: `repo:${alphaScope}`,
-      scopeKey: alphaScope,
-      gitHost: 'github.com',
-      accountId: 'acct_a',
-      githubAccountId: 'acct_a',
-      repo: 'acme/alpha',
-      localPath: alphaPath,
-      approvalMode: 'full-auto',
-      autoMergeAllowSingleAccount: true,
-      enabled: true,
-    },
-    {
-      id: `repo:${betaScope}`,
-      scopeKey: betaScope,
-      gitHost: 'github.com',
-      accountId: 'acct_b',
-      githubAccountId: 'acct_b',
-      repo: 'acme/beta',
-      localPath: betaPath,
-      approvalMode: 'strict',
-      enabled: true,
-    },
-    {
-      id: `repo:${gammaScope}`,
-      scopeKey: gammaScope,
-      gitHost: 'github.com',
-      accountId: 'default',
-      repo: 'acme/gamma',
-      enabled: true,
-    },
+    { id: `repo:${alphaScope}`, scopeKey: alphaScope, gitHost: 'github.com', accountId: 'acct_a', githubAccountId: 'acct_a', repo: 'acme/alpha', localPath: alphaPath, approvalMode: 'full-auto', autoMergeAllowSingleAccount: true, enabled: true },
+    { id: `repo:${betaScope}`, scopeKey: betaScope, gitHost: 'github.com', accountId: 'acct_b', githubAccountId: 'acct_b', repo: 'acme/beta', localPath: betaPath, approvalMode: 'strict', enabled: true },
+    { id: `repo:${gammaScope}`, scopeKey: gammaScope, gitHost: 'github.com', accountId: 'default', repo: 'acme/gamma', enabled: true },
   ];
   cfg.subscriptions = [
-    {
-      id: 'sub:alpha:worker',
-      scopeKey: alphaScope,
-      repo: 'acme/alpha',
-      unit: 'Worker',
-      role: 'worker',
-      githubAccountId: 'acct_a',
-      enabled: true,
-    },
-    {
-      id: 'sub:alpha:judge',
-      scopeKey: alphaScope,
-      repo: 'acme/alpha',
-      unit: 'Judge',
-      role: 'judge',
-      githubAccountId: 'acct_a',
-      enabled: true,
-    },
-    {
-      id: 'sub:beta:worker',
-      scopeKey: betaScope,
-      repo: 'acme/beta',
-      unit: 'Worker',
-      role: 'worker',
-      githubAccountId: 'acct_a',
-      enabled: true,
-    },
-    {
-      id: 'sub:beta:judge',
-      scopeKey: betaScope,
-      repo: 'acme/beta',
-      unit: 'Judge',
-      role: 'judge',
-      githubAccountId: 'acct_b',
-      enabled: true,
-    },
+    { id: 'sub:alpha:worker', scopeKey: alphaScope, repo: 'acme/alpha', unit: 'Worker', role: 'worker', githubAccountId: 'acct_a', enabled: true },
+    { id: 'sub:alpha:judge', scopeKey: alphaScope, repo: 'acme/alpha', unit: 'Judge', role: 'judge', githubAccountId: 'acct_a', enabled: true },
+    { id: 'sub:beta:worker', scopeKey: betaScope, repo: 'acme/beta', unit: 'Worker', role: 'worker', githubAccountId: 'acct_a', enabled: true },
+    { id: 'sub:beta:judge', scopeKey: betaScope, repo: 'acme/beta', unit: 'Judge', role: 'judge', githubAccountId: 'acct_b', enabled: true },
   ];
   saveConfig(cfg, cfgPath);
 
@@ -594,6 +534,50 @@ test('dual-end isomorphic repoApprovalStates projection (directory, scope, local
     {}
   );
 
+  // Negative: Thin Client strips extra/secret keys & validates types across scope, clientState, and snapshot
+  const polluted = {
+    [alphaScope]: {
+      approvalMode: 'strict',
+      allowSingleAccount: false,
+      isSingleAccountRepo: true,
+      singleAccountReason: 'no_judge_account',
+      hardFloorItems: ['safe-item', 42, { botToken: FAKE_SECRET_SENTINEL }],
+      localPath: alphaPath,
+      botToken: FAKE_SECRET_SENTINEL,
+      downloadUrl: DOWNLOAD_URL_SENTINEL,
+    },
+    [betaScope]: {
+      approvalMode: 123,
+      allowSingleAccount: 'true',
+      isSingleAccountRepo: 'false',
+      singleAccountReason: { leaked: FAKE_SECRET_SENTINEL },
+      hardFloorItems: 'not-an-array',
+      localPath: betaPath,
+      botToken: FAKE_SECRET_SENTINEL,
+      downloadUrl: DOWNLOAD_URL_SENTINEL,
+    },
+  };
+  for (const [srcLabel, clientStateInput] of [
+    ['scope', { connectionState: 'online', scope: { scopeKey: alphaScope, repoApprovalStates: polluted }, repoApprovalStates: { stale: expectedAll[betaScope] }, snapshot: { repoApprovalStates: { snap: expectedAll[gammaScope] } } }],
+    ['clientState', { connectionState: 'online', scope: {}, repoApprovalStates: polluted, snapshot: { repoApprovalStates: { snap: expectedAll[gammaScope] } } }],
+    ['snapshot', { connectionState: 'control_offline', scope: {}, snapshot: { repoApprovalStates: polluted } }],
+  ]) {
+    const out = buildClientUiState({ clientState: clientStateInput, cfg: {} }).repoApprovalStates;
+    assert.deepEqual(Object.keys(out).sort(), [alphaScope, betaScope].sort(), `${srcLabel}: must select only active source`);
+    assert.deepEqual(Object.keys(out[alphaScope]).sort(), EXPECTED_VIEW_KEYS, `${srcLabel}: alpha must expose only 5 keys`);
+    assert.deepEqual(Object.keys(out[betaScope]).sort(), EXPECTED_VIEW_KEYS, `${srcLabel}: beta must expose only 5 keys`);
+    assert.deepEqual(out[alphaScope].hardFloorItems, ['safe-item']);
+    assert.equal(out[betaScope].approvalMode, 'risk-only');
+    assert.equal(out[betaScope].allowSingleAccount, false);
+    assert.equal(out[betaScope].isSingleAccountRepo, false);
+    assert.equal(out[betaScope].singleAccountReason, '');
+    assert.deepEqual(out[betaScope].hardFloorItems, []);
+    const s = JSON.stringify(out);
+    for (const bad of ['localPath', 'botToken', 'downloadUrl', alphaPath, betaPath, FAKE_SECRET_SENTINEL, DOWNLOAD_URL_SENTINEL]) {
+      assert.equal(s.includes(bad), false, `${srcLabel}: must strip ${bad}`);
+    }
+  }
+
   // Zero sensitive data in repoApprovalStates on all 3 projections
   for (const [label, map] of [
     ['state-projection', scopeProj.repoApprovalStates],
@@ -616,6 +600,50 @@ test('dual-end isomorphic repoApprovalStates projection (directory, scope, local
     ]) {
       assert.equal(serialized.includes(forbidden), false, `${label}.repoApprovalStates must not leak ${forbidden}`);
     }
+  }
+});
+
+test('Center vs Local parity on implicit subscription scopeKey, execution override, and same-slug isolation', (t) => {
+  const { cfgPath, dbPath } = makeTempEnv(t, 'gtd-amode-parity-');
+  const scopeAlpha = 'github.com|acct_a|acme/alpha';
+  const scopeSame = 'github.com|acct_a|acme/same';
+  const scopeSharedA = 'github.com|acct_a|acme/shared';
+  const scopeSharedB = 'github.com|acct_b|acme/shared';
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    version: 1,
+    githubAccounts: [
+      { id: 'acct_a', label: 'A', source: 'gh-cli', host: 'github.com', login: 'alice-a' },
+      { id: 'acct_b', label: 'B', source: 'gh-cli', host: 'github.com', login: 'bob-b' },
+    ],
+    repos: [
+      { repo: 'acme/alpha', githubAccountId: 'acct_a', approvalMode: 'risk-only', enabled: true },
+      { repo: 'acme/same', githubAccountId: 'acct_a', approvalMode: 'risk-only', enabled: true },
+      { repo: 'acme/shared', githubAccountId: 'acct_a', approvalMode: 'risk-only', enabled: true },
+      { repo: 'acme/shared', githubAccountId: 'acct_b', approvalMode: 'risk-only', enabled: true },
+    ],
+    subscriptions: [
+      { id: 'sub:alpha:judge', repo: 'acme/alpha', unit: 'Judge', role: 'judge', githubAccountId: 'acct_a', enabled: true },
+      { id: 'sub:alpha:worker', scopeKey: scopeAlpha, repo: 'acme/alpha', unit: 'Worker', role: 'worker', githubAccountId: 'acct_b', enabled: true },
+      { id: 'sub:same:judge', repo: 'acme/same', unit: 'Judge', role: 'judge', githubAccountId: 'acct_a', enabled: true },
+      { id: 'sub:same:worker', repo: 'acme/same', unit: 'Worker', role: 'worker', githubAccountId: 'acct_a', enabled: true },
+      { id: 'sub:shared-a:worker', repo: 'acme/shared', unit: 'Worker', role: 'worker', githubAccountId: 'acct_a', enabled: true },
+      { id: 'sub:shared-b:judge', repo: 'acme/shared', unit: 'Judge', role: 'judge', githubAccountId: 'acct_b', enabled: true },
+    ],
+  }, null, 2));
+  const db = new DispatchDb(dbPath, { configPath: cfgPath });
+  t.after(() => db.close());
+  const localStates = makeTestStateRuntime().buildUiState(db, loadConfig(cfgPath), {}).repoApprovalStates;
+  for (const [scopeKey, expectedSingle, expectedReason] of [
+    [scopeAlpha, false, ''],
+    [scopeSame, true, 'shared_worker_judge_account'],
+    [scopeSharedA, true, 'no_judge_account'],
+    [scopeSharedB, false, ''],
+  ]) {
+    const scopeProj = buildSanitizedScopeProjection(db, cfgPath, scopeKey, Date.now());
+    const clientStates = buildClientUiState({ clientState: { connectionState: 'online', scope: scopeProj }, cfg: {} }).repoApprovalStates;
+    assert.deepEqual(clientStates[scopeKey], localStates[scopeKey], `${scopeKey}: Thin Client must match Local`);
+    assert.equal(clientStates[scopeKey].isSingleAccountRepo, expectedSingle, `${scopeKey}: isSingleAccountRepo`);
+    assert.equal(clientStates[scopeKey].singleAccountReason, expectedReason, `${scopeKey}: singleAccountReason`);
   }
 });
 

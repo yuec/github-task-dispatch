@@ -48,14 +48,12 @@ function isProcessAliveSafe(pid) {
 
 function resolveSubscriptionScope(sub) {
   if (!isPlainObject(sub)) return '';
-  if (typeof sub.scopeKey === 'string' && sub.scopeKey.trim()) {
-    return parseScopeKey(sub.scopeKey.trim())?.scopeKey || '';
-  }
-  try {
-    return resolveScopeComponents(sub, { allowSubscriptionOverride: true })?.scopeKey || '';
-  } catch {
-    return '';
-  }
+  if (typeof sub.scopeKey === 'string' && sub.scopeKey.trim()) return parseScopeKey(sub.scopeKey.trim())?.scopeKey || '';
+  try { return resolveScopeComponents(sub, { allowSubscriptionOverride: true })?.scopeKey || ''; } catch { return ''; }
+}
+function resolveSubscriptionGithubAccountId(sub) {
+  try { return resolveScopeComponents(sub, { allowSubscriptionOverride: true })?.githubAccountId ?? ''; }
+  catch { return String(sub?.githubAccountId || '').trim(); }
 }
 
 /**
@@ -432,7 +430,7 @@ function buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effecti
       maxConcurrent: Math.max(1, Math.min(20, Number(sub.maxConcurrent) || 1)), model: String(sub.model || 'inherit').trim() || 'inherit',
       fallbackModels: Array.isArray(sub.fallbackModels) ? sub.fallbackModels.map(String) : [],
       cooldownSec: Math.max(0, Math.min(3600, Number(sub.cooldownSec ?? 20))), rules: normalizeSubscriptionRules(sub.rules),
-      githubAccountId: String(sub.githubAccountId || '').trim(), poolMembers, ...(hc ? { humanChannel: hc } : {}), ...(isEphemeralSpecialist(sub) ? { lifecycle: 'ephemeral', specialist: projectSpecialistConfig(sub.specialist) } : {}), _ownerNode: ownerNode,
+      githubAccountId: resolveSubscriptionGithubAccountId(sub), poolMembers, ...(hc ? { humanChannel: hc } : {}), ...(isEphemeralSpecialist(sub) ? { lifecycle: 'ephemeral', specialist: projectSpecialistConfig(sub.specialist) } : {}), _ownerNode: ownerNode,
     });
   }
   const resolveOwner = (entry, subIdOverride = '', fallback = effectiveCenterNodeId) => {
@@ -793,6 +791,7 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
     channelCursors: ch.channelCursors, channelRuntimeStatus: ch.channelRuntimeStatus,
     channelPreview: buildChannelPreview(conn, rawSubs, cleanScopeKey, parsedScope.repo, extraPrefixes),
     taskChannelThreads: ch.taskChannelThreads, pendingQuickReplyThreads: ch.pendingQuickReplyThreads,
-    channelInboxItems: ch.channelInboxItems, channelInboxSummary: ch.channelInboxSummary, factoryConfigDrift, repoApprovalStates: projectRepoApprovalStatesMap(rawCfg, cleanScopeKey),
+    channelInboxItems: ch.channelInboxItems, channelInboxSummary: ch.channelInboxSummary, factoryConfigDrift,
+    repoApprovalStates: projectRepoApprovalStatesMap({ ...(rawCfg || {}), repos: scopedRawRepo ? [buildSanitizedRepoEntry(scopedRawRepo, extraPrefixes)] : [], subscriptions: rawSubs }, cleanScopeKey),
   }, { db: dbFacade, cfg: rawCfg, scopeKey: cleanScopeKey, centerHostId: effectiveCenterHostId, extraPrefixes, nowMs });
 }
