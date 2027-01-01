@@ -86,11 +86,18 @@ import { buildDispatchPrompt } from './prompt-builder.mjs';
 import {
   DEFAULT_LEASE_MAX_RETRIES,
   DEFAULT_MAX_TOTAL_WATCHDOG_RETRIES,
+  acquireWatchdogBudgetLock,
   buildWatchdogDedupKey,
+  buildWatchdogExhaustedAlert,
+  buildWatchdogHandoffRelease,
+  buildWatchdogInFlightEntry,
   buildWatchdogRecoverySummary,
   classifyWatchdogDispatchOutcome,
+  clearWatchdogDispatchOrigin,
   commitWatchdogRetryOutcome,
   getWatchdogRetryCount,
+  prepareWatchdogAttempt,
+  recordWatchdogDispatchOrigin,
   resolveLeaseMaxRetries,
   resolveLeaseNonce,
   resolveMaxTotalWatchdogRetries,
@@ -442,6 +449,27 @@ async function handleWatchdogRecovery(
   if (db.hasLeaseWatchdogHandled(dedupKey)) {
     return;
   }
+  const evKey = `watchdog:${sub.id}:${scopeKey}#${item.number}:${slot}:${nonce}:retry`;
+  const budgetLock = acquireWatchdogBudgetLock(
+    db,
+    { scopeKey, repo, number: item.number, subscriptionId: sub.id, nonce },
+    nowMs
+  );
+  if (!budgetLock.acquired) {
+    const inFlightEntry = buildWatchdogInFlightEntry(db, {
+      sub, itemScope, repo, number: item.number, slot, reason, evKey, maxRetries, maxTotalWatchdogRetries,
+    });
+    if (inFlightEntry) {
+      dispatched.push(inFlightEntry);
+      watchdogResults.push(inFlightEntry);
+    }
+    return;
+  }
+
+  try {
+    if (db.hasLeaseWatchdogHandled(dedupKey)) {
+      return;
+    }
 
   const priorRetries = db.countActiveLeaseWatchdogRetries({
     scopeKey,
@@ -452,9 +480,17 @@ async function handleWatchdogRecovery(
   const totalWatchdogRetries = getWatchdogRetryCount(db, sub.id, itemScope, item.number);
   const visitExhausted = priorRetries >= maxRetries;
   const totalExhausted = totalWatchdogRetries >= maxTotalWatchdogRetries;
+  const attemptCtx = prepareWatchdogAttempt(db, {
+    subscriptionId: sub.id,
+    scope: itemScope,
+    number: item.number,
+    slot,
+    nonce,
+    evKey,
+  });
 
-  if (!visitExhausted && !totalExhausted) {
-    if (cfg.dispatchEnabled !== true) {
+  if (attemptCtx.isRecoveryPending || (!visitExhausted && !totalExhausted)) {
+    if (!attemptCtx.isRecoveryPending && cfg.dispatchEnabled !== true) {
       db.upsertSubscriptionItem(
         sub.id,
         itemScope,
@@ -469,173 +505,126 @@ async function handleWatchdogRecovery(
     }
 
     const attempt = priorRetries + 1;
-    db.releaseOccupancy({
-      subscriptionId: sub.id,
-      scopeKey,
-      number: item.number,
-      slot,
-    });
-
-    const prevEpochRow = db.getLabelEpoch(sub.id, itemScope, item.number, 'stage_rule');
-    const prevEpoch = Number(prevEpochRow?.epoch || 0);
-    const prevActive = Boolean(prevEpochRow?.is_active);
-    const reworkBaseRow = db.getLabelEpoch(
-      sub.id,
-      itemScope,
-      item.number,
-      'stage_rule_rework_base'
-    );
-    const expectedBaseEpoch = Number(reworkBaseRow?.epoch || 0);
-    const expectedBaseAt = Number(reworkBaseRow?.last_transition_at || 0);
+    const { isRecoveryPending, originRuleKey, prevEpoch, prevActive, expectedBaseEpoch, expectedBaseAt, dispatchTimestampMs, recoveryResult } = attemptCtx;
     const nextEpoch = Math.max(1, prevEpoch) + 1;
-    const evKey = `watchdog:${sub.id}:${scopeKey}#${item.number}:${slot}:${nonce}:retry`;
     const triggerReason = reason === 'session_dead' ? 'session_dead_retry' : 'lease_expired_retry';
-    const summary = buildWatchdogRecoverySummary({
-      reason,
-      lease,
-      conv,
-      unit,
-      slot,
-      nonce,
-      attempt,
-      maxRetries,
-    });
+    const summary = buildWatchdogRecoverySummary({ reason, lease, conv, unit, slot, nonce, attempt, maxRetries });
 
-    const signalsForRecovery = {
-      ...signals,
-      activeLeases: { ...(signals?.activeLeases || {}) },
-    };
-    delete signalsForRecovery.activeLeases[slot];
+    let res = recoveryResult;
+    let target = null;
+    if (!isRecoveryPending) {
+      db.releaseOccupancy({
+        subscriptionId: sub.id,
+        scopeKey,
+        number: item.number,
+        slot,
+      });
+      recordWatchdogDispatchOrigin(db, {
+        subscriptionId: sub.id,
+        scope: itemScope,
+        number: item.number,
+        originRuleKey,
+        prevEpoch,
+        prevActive,
+        expectedBaseAt,
+      });
 
-    const { targets } = selectDispatchTargets(db, sub, item, signalsForRecovery, {
-      nowMs,
-      slotOverride: slot,
-      repoSubs: subs,
-    });
-    const target = targets[0];
-    if (!target) return;
+      const signalsForRecovery = {
+        ...signals,
+        activeLeases: { ...(signals?.activeLeases || {}) },
+      };
+      delete signalsForRecovery.activeLeases[slot];
 
-    const promptOverride = buildPromptWithWatchdogNotice(sub, item, signalsForRecovery, {
-      slot: target.slot || slot,
-      unit: target.unit || unit,
-      triggerReason,
-      eventKey: evKey,
-      summary,
-      cfg,
-    });
+      const { targets } = selectDispatchTargets(db, sub, item, signalsForRecovery, {
+        nowMs,
+        slotOverride: slot,
+        repoSubs: subs,
+      });
+      target = targets[0];
+      if (!target) {
+        clearWatchdogDispatchOrigin(db, { subscriptionId: sub.id, scope: itemScope, number: item.number, originRuleKey });
+        return;
+      }
 
-    const useReadback = shouldUseClaimReadback(sub, target);
-    const res = await executeDispatchTarget(db, cfg, {
-      subscription: sub,
-      target,
-      item,
-      signals: signalsForRecovery,
-      triggerReason,
-      eventKey: evKey,
-      summary,
-      promptOverride,
-      ignoreCooldown: true,
-      secretsPath,
-      beforeDispatch: async ({ subscription: subArg, target: targetArg }) => {
-        const scopedAuth = await verifyTargetScopedGithubAuth(db, cfg, {
-          repo,
-          subscription: subArg,
-          target: targetArg,
-          secretsPath,
-          execFn,
-          nowMs,
-        });
-        if (!scopedAuth.ok) {
-          return scopedAuth;
-        }
-        if (useReadback) {
-          return {
-            ok: true,
-            accountId: scopedAuth.accountId,
-            expectedLogin: scopedAuth.expectedLogin,
-          };
-        }
-        return { ok: true };
-      },
-      nowMs,
-      execFn,
-      notifyFn,
-      env,
-      hostAdapter,
-      ...(hostRegistry ? { hostRegistry } : {}),
-    });
+      const promptOverride = buildPromptWithWatchdogNotice(sub, item, signalsForRecovery, {
+        slot: target.slot || slot,
+        unit: target.unit || unit,
+        triggerReason,
+        eventKey: evKey,
+        summary,
+        cfg,
+      });
+
+      const useReadback = shouldUseClaimReadback(sub, target);
+      res = await executeDispatchTarget(db, cfg, {
+        subscription: sub,
+        target,
+        item,
+        signals: signalsForRecovery,
+        triggerReason,
+        eventKey: evKey,
+        summary,
+        promptOverride,
+        ignoreCooldown: true,
+        secretsPath,
+        beforeDispatch: async ({ subscription: subArg, target: targetArg }) => {
+          const scopedAuth = await verifyTargetScopedGithubAuth(db, cfg, {
+            repo,
+            subscription: subArg,
+            target: targetArg,
+            secretsPath,
+            execFn,
+            nowMs,
+          });
+          if (!scopedAuth.ok) {
+            return scopedAuth;
+          }
+          if (useReadback) {
+            return {
+              ok: true,
+              accountId: scopedAuth.accountId,
+              expectedLogin: scopedAuth.expectedLogin,
+            };
+          }
+          return { ok: true };
+        },
+        nowMs,
+        execFn,
+        notifyFn,
+        env,
+        hostAdapter,
+        ...(hostRegistry ? { hostRegistry } : {}),
+      });
+    }
 
     const { postLog, inFlightClaimed, handled } = classifyWatchdogDispatchOutcome(db, evKey, res);
 
     let recordedTotalWatchdogRetries = totalWatchdogRetries;
     let retryCommitted = false;
     if (handled) {
-      const leaseUnit = String(lease?.unit || '').trim();
-      const dispatchedUnit = String(res?.unit || target.unit || '').trim();
-      const handedOffToOtherUnit =
-        reason === 'session_dead' &&
-        (res.dispatched === true ||
-          res.status === 'sent' ||
-          res.status === 'notified' ||
-          res.status === 'pending_pane') &&
-        leaseUnit &&
-        dispatchedUnit &&
-        leaseUnit.toLowerCase() !== dispatchedUnit.toLowerCase();
-
-      if (handedOffToOtherUnit) {
-        const releasePayload = {
-          issue: Number(item.number),
-          slot,
-          unit: leaseUnit,
-          nonce,
-          status: 'released',
-        };
-        const releaseBody = `<!-- factory:lease ${JSON.stringify(releasePayload)} -->\n【${leaseUnit}】释放租约 (slot=${slot})：watchdog session_dead handoff to ${dispatchedUnit}`;
+      const handoff = buildWatchdogHandoffRelease({ reason, res, target, lease, number: item.number, slot, nonce, nowMs });
+      if (handoff) {
         let commentRes = null;
         try {
-          commentRes = await postGitHubComment(repo, item.number, releaseBody, {
-            cfg,
-            subscription: sub,
-            member: leaseUnit,
-            secretsPath,
-            ...(execFn ? { execFn } : {}),
+          commentRes = await postGitHubComment(repo, item.number, handoff.body, {
+            cfg, subscription: sub, member: handoff.leaseUnit, secretsPath, ...(execFn ? { execFn } : {}),
           });
         } catch (err) {
           // Best-effort GitHub release: local occupancy & watchdog retry must still proceed
           console.warn(
-            `[watchdog] failed to release GitHub lease on ${repo}#${item.number} (unit=${leaseUnit}, slot=${slot}, nonce=${nonce}):`,
+            `[watchdog] failed to release GitHub lease on ${repo}#${item.number} (unit=${handoff.leaseUnit}, slot=${slot}, nonce=${nonce}):`,
             err?.message || String(err || 'unknown error')
           );
         }
         if (commentRes) {
-          const releaseEvent = {
-            event_uid: commentRes?.id
-              ? `comment:${commentRes.id}`
-              : `watchdog-release:${repo}#${item.number}:${slot}:${nonce}:${nowMs}`,
-            event_type: 'comment',
-            author_login: commentRes?.user?.login || 'watchdog',
-            body: releaseBody,
-            created_at_iso: commentRes?.created_at || new Date(nowMs).toISOString(),
-            created_at_ms: Math.max(nowMs, Date.parse(commentRes?.created_at || '') || 0),
-          };
-          db.upsertRepoEvents(itemScope, item.number, [releaseEvent]);
+          db.upsertRepoEvents(itemScope, item.number, [handoff.buildEvent(commentRes, repo)]);
           const allSubs = (cfg?.subscriptions || subs || []).filter((s) => s && (s.scopeKey ? s.scopeKey === scopeKey : s.repo === repo));
-          const refreshedEvents = db.listRepoEvents(itemScope, item.number, { limit: null });
-          const refreshedSignals = extractItemSignals(item, refreshedEvents, nowMs, buildOrchTakeoverOpts(item, allSubs, nowMs));
-          db.upsertRepoItem(
-            {
-              ...item,
-              scopeKey,
-              gitHost: itemScope.gitHost,
-              accountId: itemScope.accountId,
-              active_leases: refreshedSignals.activeLeases,
-              has_human_override: refreshedSignals.hasHumanOverride,
-            },
-            nowMs
-          );
+          const refreshedSignals = extractItemSignals(item, db.listRepoEvents(itemScope, item.number, { limit: null }), nowMs, buildOrchTakeoverOpts(item, allSubs, nowMs));
+          db.upsertRepoItem({ ...item, scopeKey, gitHost: itemScope.gitHost, accountId: itemScope.accountId, active_leases: refreshedSignals.activeLeases, has_human_override: refreshedSignals.hasHumanOverride }, nowMs);
         }
       }
 
+      const effectiveDispatchTs = dispatchTimestampMs || Number(postLog?.updated_at || postLog?.created_at || 0);
       const commitOutcome = commitWatchdogRetryOutcome(db, {
         subscriptionId: sub.id,
         scope: itemScope,
@@ -645,6 +634,8 @@ async function handleWatchdogRecovery(
         prevActive,
         expectedBaseEpoch,
         expectedBaseAt,
+        dispatchTimestampMs: effectiveDispatchTs,
+        originRuleKey,
         watchdogEntry: {
           dedupKey,
           scopeKey,
@@ -666,6 +657,8 @@ async function handleWatchdogRecovery(
       });
       recordedTotalWatchdogRetries = commitOutcome.totalWatchdogRetries;
       retryCommitted = commitOutcome.committed;
+    } else if (!inFlightClaimed) {
+      clearWatchdogDispatchOrigin(db, { subscriptionId: sub.id, scope: itemScope, number: item.number, originRuleKey });
     }
 
     const entry = {
@@ -694,28 +687,10 @@ async function handleWatchdogRecovery(
     slot,
   });
 
-  const reasonLabel = reason === 'session_dead' ? '会话疑似异常退出' : '租约过期未释放';
-  const limitParts = [];
-  if (visitExhausted) limitParts.push('单轮重派上限');
-  if (totalExhausted) limitParts.push('跨轮累计重派上限');
-  const limitDesc = limitParts.join('与') || '看门狗重派上限';
-  const branchHint =
-    sub.role === 'sensor'
-      ? `sensor/issue-${item.number}`
-      : `work/issue-${item.number}${slot !== 'default' ? `-${slot}` : ''}`;
-  const kindLabel = item.kind === 'pr' ? 'PR' : 'Issue';
-  const alertTitle = `[租约看门狗熔断] ${repo} #${item.number}`;
-  const alertLines = [
-    `[租约看门狗熔断告警] ${kindLabel} ${repo} #${item.number}`,
-    `标题: ${item.title || `#${item.number}`}`,
-    `角色/槽位: ${unit} (slot=${slot}, nonce=${nonce})`,
-    `原因: ${reasonLabel}，触发${limitDesc}（visit=${priorRetries}/${maxRetries}, total=${totalWatchdogRetries}/${maxTotalWatchdogRetries}），已停止自动重派。`,
-    `建议: 推荐先检查遗留 worktree / 分支（${branchHint}）后释放槽位重新派发；也可暂缓由人工接管排查或重置至 stage:plan 重新评估。`,
-  ];
-  if (item.html_url) {
-    alertLines.push(`链接: ${item.html_url}`);
-  }
-  const alertText = alertLines.join('\n');
+  const { reasonLabel, limitDesc, branchHint, alertTitle, alertText } = buildWatchdogExhaustedAlert({
+    sub, item, repo, unit, slot, nonce, reason, visitExhausted, totalExhausted,
+    priorRetries, maxRetries, totalWatchdogRetries, maxTotalWatchdogRetries,
+  });
 
   const recordedEsc = db.recordLeaseWatchdog(
     {
@@ -997,6 +972,9 @@ async function handleWatchdogRecovery(
     terminalDispatchEventKey: exhaustedEventKey,
     status: escEntry.status,
   });
+  } finally {
+    budgetLock.release();
+  }
 }
 
 const PRIORITY_BARRIER_EXEMPT_ROLES = new Set(['control', 'planner', 'sensor', 'judge']);

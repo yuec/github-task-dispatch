@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { requireScopeParts } from './db/coordination.mjs';
@@ -10,8 +11,38 @@ export const DEFAULT_MAX_TOTAL_WATCHDOG_RETRIES = 6;
 
 const CONFIG_WARN_THROTTLE_MS = 60_000;
 const CONFIG_WARN_MAX_KEYS = 200;
+const DEFAULT_WATCHDOG_BUDGET_LOCK_TTL_MS = 300_000;
+const ORIGIN_RULE_KEY_PREFIX = 'stage_rule_watchdog_origin:';
+const COMPLETED_DISPATCH_STATUSES = new Set([
+  'sent',
+  'notified',
+  'pending_pane',
+  'pane_claimed',
+  'queued',
+  'started',
+  'unconfirmed',
+  'queued_busy',
+  'unconfigured',
+]);
+const REOPENABLE_DISPATCH_STATUSES = new Set([
+  'failed',
+  'queued_busy',
+  'unconfigured',
+  'claim_backoff',
+]);
 const configReadWarnLastAt = new Map();
 let savepointSeq = 0;
+
+function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
 
 function sanitizeConfigErrorDetail(err, resolvedRoot, localFile, factoryRel) {
   let raw = String(err?.message || err || 'unknown error').replace(/\s+/g, ' ').trim();
@@ -242,46 +273,219 @@ function insertWatchdogLogInTx(conn, scopeParts, subscriptionId, number, entry, 
     );
 }
 
+function getLabelEpochRowInConn(conn, subscriptionId, scopeKey, number, ruleKey) {
+  return (
+    conn
+      .prepare(
+        `SELECT * FROM label_epochs WHERE subscription_id = ? AND scope_key = ? AND number = ? AND rule_key = ?`
+      )
+      .get(subscriptionId, scopeKey, Number(number), ruleKey) || null
+  );
+}
+
+function deleteLabelEpochInConn(conn, subscriptionId, scopeKey, number, ruleKey) {
+  if (!ruleKey) return;
+  conn
+    .prepare(
+      `DELETE FROM label_epochs WHERE subscription_id = ? AND scope_key = ? AND number = ? AND rule_key = ?`
+    )
+    .run(subscriptionId, scopeKey, Number(number), ruleKey);
+}
+
+function hasWatchdogLogInConn(conn, dedupKey) {
+  return Boolean(
+    conn.prepare('SELECT dedup_key FROM lease_watchdog_log WHERE dedup_key = ?').get(dedupKey)
+  );
+}
+
+export function buildWatchdogBudgetLockKey({ scopeKey = '', repo = '', number, subscriptionId }) {
+  const keyScope = scopeKey || resolveScopeComponents({ repo })?.scopeKey || repo;
+  return `watchdog-budget:${String(subscriptionId || '').trim()}:${keyScope}#${Number(number)}`;
+}
+
+export function acquireWatchdogBudgetLock(db, opts, nowMs = Date.now()) {
+  if (typeof db?.tryAcquireLock !== 'function' || typeof db?.releaseLock !== 'function') {
+    return { acquired: true, lockKey: '', ownerId: '', release: () => {} };
+  }
+  const lockKey = buildWatchdogBudgetLockKey(opts);
+  const ownerId = `${process.pid}:${String(opts?.nonce || 'no-nonce')}:${crypto.randomUUID().slice(0, 8)}`;
+  let acquired = db.tryAcquireLock(lockKey, ownerId, DEFAULT_WATCHDOG_BUDGET_LOCK_TTL_MS, nowMs);
+  if (!acquired && typeof db.releaseDeadOwnerLock === 'function') {
+    if (db.releaseDeadOwnerLock(lockKey, isPidAlive)) {
+      acquired = db.tryAcquireLock(lockKey, ownerId, DEFAULT_WATCHDOG_BUDGET_LOCK_TTL_MS, nowMs);
+    }
+  }
+  if (!acquired) {
+    return { acquired: false, lockKey, ownerId: '', release: () => {} };
+  }
+  let released = false;
+  return {
+    acquired: true,
+    lockKey,
+    ownerId,
+    release: () => {
+      if (released) return;
+      released = true;
+      db.releaseLock(lockKey, ownerId);
+    },
+  };
+}
+
+export function buildWatchdogOriginRuleKey(slot, nonce) {
+  const cleanSlot = String(slot || 'default').trim() || 'default';
+  const cleanNonce = String(nonce || 'no-nonce').trim() || 'no-nonce';
+  return `${ORIGIN_RULE_KEY_PREFIX}${cleanSlot}:${cleanNonce}`;
+}
+
+export function recordWatchdogDispatchOrigin(
+  db,
+  { subscriptionId, scope, number, originRuleKey, prevEpoch, prevActive, expectedBaseAt }
+) {
+  if (!originRuleKey || typeof db?.setLabelEpoch !== 'function') return;
+  db.setLabelEpoch(
+    subscriptionId,
+    scope,
+    number,
+    originRuleKey,
+    { isActive: Boolean(prevActive), epoch: Number(prevEpoch || 0) },
+    Number(expectedBaseAt || 0)
+  );
+}
+
+export function clearWatchdogDispatchOrigin(
+  db,
+  { subscriptionId, scope, number, originRuleKey }
+) {
+  if (!originRuleKey) return;
+  if (typeof db?.conn?.prepare === 'function') {
+    const scopeParts = requireScopeParts(scope, 'clearWatchdogDispatchOrigin');
+    deleteLabelEpochInConn(db.conn, subscriptionId, scopeParts.scopeKey, number, originRuleKey);
+    return;
+  }
+  if (typeof db?.setLabelEpoch === 'function') {
+    db.setLabelEpoch(subscriptionId, scope, number, originRuleKey, { isActive: false, epoch: 0 }, 0);
+  }
+}
+
+export function resolveWatchdogOriginSnapshot(
+  db,
+  { subscriptionId, scope, number, originRuleKey, postLog = null }
+) {
+  let originRow = null;
+  if (originRuleKey && typeof db?.conn?.prepare === 'function') {
+    const scopeParts = requireScopeParts(scope, 'resolveWatchdogOriginSnapshot');
+    originRow = getLabelEpochRowInConn(
+      db.conn,
+      subscriptionId,
+      scopeParts.scopeKey,
+      number,
+      originRuleKey
+    );
+  } else if (originRuleKey && typeof db?.getLabelEpoch === 'function') {
+    const row = db.getLabelEpoch(subscriptionId, scope, number, originRuleKey);
+    if (row && (Number(row.epoch || 0) > 0 || row.is_active || Number(row.last_transition_at || 0) > 0)) {
+      originRow = row;
+    }
+  }
+  const dispatchTimestampMs = Number(postLog?.updated_at || postLog?.created_at || 0);
+  if (originRow) {
+    return {
+      hasOriginRow: true,
+      prevEpoch: Number(originRow.epoch || 0),
+      prevActive: Boolean(originRow.is_active),
+      expectedBaseEpoch: undefined,
+      expectedBaseAt: Number(originRow.last_transition_at || 0),
+      dispatchTimestampMs,
+    };
+  }
+  const curStageRule = db.getLabelEpoch(subscriptionId, scope, number, 'stage_rule');
+  const curBaseRow = db.getLabelEpoch(subscriptionId, scope, number, 'stage_rule_rework_base');
+  return {
+    hasOriginRow: false,
+    prevEpoch: Number(curStageRule?.epoch || 0),
+    prevActive: Boolean(curStageRule?.is_active),
+    expectedBaseEpoch: Number(curBaseRow?.epoch || 0),
+    expectedBaseAt: Number(curBaseRow?.last_transition_at || 0),
+    dispatchTimestampMs,
+  };
+}
+
+export function prepareWatchdogAttempt(
+  db,
+  { subscriptionId, scope, number, slot, nonce, evKey }
+) {
+  const existingDispatch =
+    typeof db?.getDispatchByEventKey === 'function' ? db.getDispatchByEventKey(evKey) : null;
+  const isRecoveryPending = Boolean(
+    existingDispatch && !REOPENABLE_DISPATCH_STATUSES.has(String(existingDispatch.status || ''))
+  );
+  const originRuleKey = buildWatchdogOriginRuleKey(slot, nonce);
+  if (isRecoveryPending) {
+    const snap = resolveWatchdogOriginSnapshot(db, {
+      subscriptionId,
+      scope,
+      number,
+      originRuleKey,
+      postLog: existingDispatch,
+    });
+    return {
+      isRecoveryPending: true,
+      existingDispatch,
+      originRuleKey,
+      ...snap,
+      recoveryResult: {
+        dispatched: false,
+        status: 'already_processed',
+        previousStatus: existingDispatch.status,
+        detail: existingDispatch.detail || '',
+        deliveryId: existingDispatch.delivery_id || '',
+        conversationId: existingDispatch.target_conversation_id || '',
+        eventKey: evKey,
+      },
+    };
+  }
+  const prevEpochRow = db.getLabelEpoch(subscriptionId, scope, number, 'stage_rule');
+  const reworkBaseRow = db.getLabelEpoch(subscriptionId, scope, number, 'stage_rule_rework_base');
+  return {
+    isRecoveryPending: false,
+    existingDispatch,
+    originRuleKey,
+    prevEpoch: Number(prevEpochRow?.epoch || 0),
+    prevActive: Boolean(prevEpochRow?.is_active),
+    expectedBaseEpoch: Number(reworkBaseRow?.epoch || 0),
+    expectedBaseAt: Number(reworkBaseRow?.last_transition_at || 0),
+    dispatchTimestampMs: 0,
+    recoveryResult: null,
+  };
+}
+
 /**
  * Atomically guard against duplicate/late/stale watchdog recovery and commit both
  * epoch counters and `lease_watchdog_log` in one SQLite transaction.
  */
 export function classifyWatchdogDispatchOutcome(db, evKey, res) {
+  const isAlreadyProcessed = res?.status === 'already_processed';
   const postLog =
-    res.status === 'already_processed' && typeof db.getDispatchByEventKey === 'function'
+    isAlreadyProcessed && typeof db?.getDispatchByEventKey === 'function'
       ? db.getDispatchByEventKey(evKey)
       : null;
-  const inFlightClaimed =
-    res.status === 'already_processed' &&
-    (postLog
-      ? postLog.status === 'claimed'
-      : /\(claimed\)|claim race lost/i.test(String(res.reason || '')));
+  const structuredStatus = String(postLog?.status || res?.previousStatus || '').trim();
+  const inFlightClaimed = isAlreadyProcessed && structuredStatus === 'claimed';
   const completedRecovery =
-    res.status === 'already_processed' &&
+    isAlreadyProcessed &&
     !inFlightClaimed &&
-    (!postLog ||
-      [
-        'sent',
-        'notified',
-        'pending_pane',
-        'pane_claimed',
-        'queued',
-        'started',
-        'unconfirmed',
-        'queued_busy',
-        'unconfigured',
-      ].includes(String(postLog.status || '')));
+    COMPLETED_DISPATCH_STATUSES.has(structuredStatus);
   const handled =
-    res.dispatched === true ||
-    Boolean(res.deliveryId) ||
-    res.status === 'sent' ||
-    res.status === 'notified' ||
-    res.status === 'pending_pane' ||
-    res.status === 'queued_busy' ||
-    res.status === 'unconfigured' ||
-    res.status === 'unconfirmed' ||
+    res?.dispatched === true ||
+    Boolean(res?.deliveryId) ||
+    res?.status === 'sent' ||
+    res?.status === 'notified' ||
+    res?.status === 'pending_pane' ||
+    res?.status === 'queued_busy' ||
+    res?.status === 'unconfigured' ||
+    res?.status === 'unconfirmed' ||
     completedRecovery ||
-    (res.status === 'failed' && Number(res.nextRetryAt || 0) > 0);
+    (res?.status === 'failed' && Number(res?.nextRetryAt || 0) > 0);
   return { postLog, inFlightClaimed, handled };
 }
 
@@ -291,6 +495,103 @@ export function buildWatchdogRecoverySummary({ reason, lease, conv, unit, slot, 
       ? `会话疑似异常退出 (conversation=${conv?.id || ''}, runState=${conv?.runState || ''})`
       : `租约已过期 (expiresAt=${lease?.expiresAt || ''})`;
   return `上次租约超时/中断，先检查遗留 worktree 与未提交改动 (${detail}, unit=${unit}, slot=${slot}, nonce=${nonce}, retry=${attempt}/${maxRetries})`;
+}
+
+export function buildWatchdogExhaustedAlert({
+  sub,
+  item,
+  repo,
+  unit,
+  slot,
+  nonce,
+  reason,
+  visitExhausted,
+  totalExhausted,
+  priorRetries,
+  maxRetries,
+  totalWatchdogRetries,
+  maxTotalWatchdogRetries,
+}) {
+  const reasonLabel = reason === 'session_dead' ? '会话疑似异常退出' : '租约过期未释放';
+  const limitParts = [];
+  if (visitExhausted) limitParts.push('单轮重派上限');
+  if (totalExhausted) limitParts.push('跨轮累计重派上限');
+  const limitDesc = limitParts.join('与') || '看门狗重派上限';
+  const branchHint =
+    sub?.role === 'sensor'
+      ? `sensor/issue-${item.number}`
+      : `work/issue-${item.number}${slot !== 'default' ? `-${slot}` : ''}`;
+  const kindLabel = item.kind === 'pr' ? 'PR' : 'Issue';
+  const alertTitle = `[租约看门狗熔断] ${repo} #${item.number}`;
+  const alertLines = [
+    `[租约看门狗熔断告警] ${kindLabel} ${repo} #${item.number}`,
+    `标题: ${item.title || `#${item.number}`}`,
+    `角色/槽位: ${unit} (slot=${slot}, nonce=${nonce})`,
+    `原因: ${reasonLabel}，触发${limitDesc}（visit=${priorRetries}/${maxRetries}, total=${totalWatchdogRetries}/${maxTotalWatchdogRetries}），已停止自动重派。`,
+    `建议: 推荐先检查遗留 worktree / 分支（${branchHint}）后释放槽位重新派发；也可暂缓由人工接管排查或重置至 stage:plan 重新评估。`,
+  ];
+  if (item.html_url) {
+    alertLines.push(`链接: ${item.html_url}`);
+  }
+  return { reasonLabel, limitDesc, branchHint, alertTitle, alertText: alertLines.join('\n') };
+}
+
+export function buildWatchdogInFlightEntry(
+  db,
+  { sub, itemScope, repo, number, slot, reason, evKey, maxRetries, maxTotalWatchdogRetries }
+) {
+  const inFlightLog =
+    typeof db?.getDispatchByEventKey === 'function' ? db.getDispatchByEventKey(evKey) : null;
+  if (inFlightLog?.status !== 'claimed') return null;
+  const priorRetries = db.countActiveLeaseWatchdogRetries({
+    scopeKey: itemScope.scopeKey,
+    number,
+    subscriptionId: sub.id,
+    slot,
+  });
+  const totalWatchdogRetries = getWatchdogRetryCount(db, sub.id, itemScope, number);
+  return {
+    subscriptionId: sub.id,
+    scopeKey: itemScope.scopeKey,
+    repo,
+    number,
+    watchdogReason: reason,
+    watchdogAction: 'already_processed',
+    retryAttempt: priorRetries + 1,
+    maxRetries,
+    totalWatchdogRetries,
+    maxTotalWatchdogRetries,
+    dispatched: false,
+    status: 'already_processed',
+    reason: 'event already processed (claimed)',
+    eventKey: evKey,
+  };
+}
+
+export function buildWatchdogHandoffRelease({ reason, res, target, lease, number, slot, nonce, nowMs, commentRes = null }) {
+  const leaseUnit = String(lease?.unit || '').trim();
+  const dispatchedUnit = String(res?.unit || target?.unit || '').trim();
+  const handedOff =
+    reason === 'session_dead' &&
+    (res.dispatched === true ||
+      res.status === 'sent' ||
+      res.status === 'notified' ||
+      res.status === 'pending_pane') &&
+    Boolean(leaseUnit) &&
+    Boolean(dispatchedUnit) &&
+    leaseUnit.toLowerCase() !== dispatchedUnit.toLowerCase();
+  if (!handedOff) return null;
+  const payload = { issue: Number(number), slot, unit: leaseUnit, nonce, status: 'released' };
+  const body = `<!-- factory:lease ${JSON.stringify(payload)} -->\n【${leaseUnit}】释放租约 (slot=${slot})：watchdog session_dead handoff to ${dispatchedUnit}`;
+  const buildEvent = (cr, repo) => ({
+    event_uid: cr?.id ? `comment:${cr.id}` : `watchdog-release:${repo}#${number}:${slot}:${nonce}:${nowMs}`,
+    event_type: 'comment',
+    author_login: cr?.user?.login || 'watchdog',
+    body,
+    created_at_iso: cr?.created_at || new Date(nowMs).toISOString(),
+    created_at_ms: Math.max(nowMs, Date.parse(cr?.created_at || '') || 0),
+  });
+  return { leaseUnit, body, buildEvent };
 }
 
 export function commitWatchdogRetryOutcome(
@@ -304,6 +605,8 @@ export function commitWatchdogRetryOutcome(
     prevActive = true,
     expectedBaseEpoch = 0,
     expectedBaseAt = 0,
+    dispatchTimestampMs = 0,
+    originRuleKey = '',
     watchdogEntry,
     nowMs = Date.now(),
   }
@@ -316,15 +619,33 @@ export function commitWatchdogRetryOutcome(
     const curStageRule = db.getLabelEpoch(subscriptionId, scope, num, 'stage_rule');
     const curEpoch = Number(curStageRule?.epoch || 0);
     const curActive = Boolean(curStageRule?.is_active);
+    const curEnterRow = db.getLabelEpoch(subscriptionId, scope, num, 'stage_rule_enter');
     const curBaseRow = db.getLabelEpoch(subscriptionId, scope, num, 'stage_rule_rework_base');
     const curBaseEpoch = Number(curBaseRow?.epoch || 0);
     const curBaseAt = Number(curBaseRow?.last_transition_at || 0);
     const stageExited = Boolean(prevActive) && !curActive;
     const epochMoved = curEpoch !== Number(prevEpoch || 0);
-    const baseChanged =
-      curBaseEpoch !== Number(expectedBaseEpoch || 0) ||
-      curBaseAt !== Number(expectedBaseAt || 0);
-    return stageExited || epochMoved || baseChanged;
+    const baseEpochChanged =
+      expectedBaseEpoch !== undefined &&
+      expectedBaseEpoch !== null &&
+      curBaseEpoch !== Number(expectedBaseEpoch);
+    const baseAtChanged =
+      expectedBaseAt !== undefined &&
+      expectedBaseAt !== null &&
+      curBaseAt !== Number(expectedBaseAt);
+    const dispatchTs = Number(dispatchTimestampMs || 0);
+    const transitionedAfterDispatch =
+      dispatchTs > 0 &&
+      (Number(curStageRule?.last_transition_at || 0) > dispatchTs ||
+        Number(curEnterRow?.last_transition_at || 0) > dispatchTs ||
+        curBaseAt > dispatchTs);
+    return (
+      stageExited ||
+      epochMoved ||
+      baseEpochChanged ||
+      baseAtChanged ||
+      transitionedAfterDispatch
+    );
   };
 
   if (typeof db?.conn?.exec === 'function' && typeof db?.conn?.prepare === 'function') {
@@ -343,23 +664,20 @@ export function commitWatchdogRetryOutcome(
     };
 
     try {
-      if (cleanKey) {
-        const existing = db.conn
-          .prepare('SELECT dedup_key FROM lease_watchdog_log WHERE dedup_key = ?')
-          .get(cleanKey);
-        if (existing) {
-          commitTx();
-          return {
-            committed: false,
-            superseded: false,
-            alreadyHandled: true,
-            totalWatchdogRetries: getWatchdogRetryCount(db, subscriptionId, scope, num),
-          };
-        }
+      if (cleanKey && hasWatchdogLogInConn(db.conn, cleanKey)) {
+        deleteLabelEpochInConn(db.conn, subscriptionId, scopeParts.scopeKey, num, originRuleKey);
+        commitTx();
+        return {
+          committed: false,
+          superseded: false,
+          alreadyHandled: true,
+          totalWatchdogRetries: getWatchdogRetryCount(db, subscriptionId, scope, num),
+        };
       }
 
       if (isStaleStageState()) {
         insertWatchdogLogInTx(db.conn, scopeParts, subscriptionId, num, watchdogEntry, true, ts);
+        deleteLabelEpochInConn(db.conn, subscriptionId, scopeParts.scopeKey, num, originRuleKey);
         commitTx();
         return {
           committed: false,
@@ -378,6 +696,7 @@ export function commitWatchdogRetryOutcome(
         nowMs: ts,
       });
       insertWatchdogLogInTx(db.conn, scopeParts, subscriptionId, num, watchdogEntry, false, ts);
+      deleteLabelEpochInConn(db.conn, subscriptionId, scopeParts.scopeKey, num, originRuleKey);
       commitTx();
       return {
         committed: true,
@@ -400,6 +719,7 @@ export function commitWatchdogRetryOutcome(
   }
 
   if (cleanKey && db.hasLeaseWatchdogHandled?.(cleanKey)) {
+    clearWatchdogDispatchOrigin(db, { subscriptionId, scope, number: num, originRuleKey });
     return {
       committed: false,
       superseded: false,
@@ -408,6 +728,7 @@ export function commitWatchdogRetryOutcome(
     };
   }
   if (isStaleStageState()) {
+    clearWatchdogDispatchOrigin(db, { subscriptionId, scope, number: num, originRuleKey });
     return {
       committed: false,
       superseded: true,
@@ -424,6 +745,7 @@ export function commitWatchdogRetryOutcome(
     nowMs: ts,
   });
   db.recordLeaseWatchdog?.(watchdogEntry, ts);
+  clearWatchdogDispatchOrigin(db, { subscriptionId, scope, number: num, originRuleKey });
   return {
     committed: true,
     superseded: false,
