@@ -112,21 +112,25 @@ export function hasActiveLease(activeLeases, nowMs = Date.now()) {
 }
 
 /**
- * Resolve an active lease's unit to an enabled subscription or pool member within the same repo.
- * Never falls back to another role when only disabled matches or no exact matches exist.
+ * Collect enabled matching holder candidates for a lease in the same repository.
+ * When lease.subscriptionId (or lease.memberId) is set, narrows strictly to exact matches.
  *
  * @param {Record<string, any> | null | undefined} lease
  * @param {Array<Record<string, any>>} allRepoSubs
- * @param {Record<string, any> | null} [item]
- * @param {((item: Record<string, any>, sub: Record<string, any>) => boolean) | null} [matchItemFn]
- * @returns {{ subscription: Record<string, any>, member: Record<string, any> | null, memberId: string, unit: string, stageMatched: boolean } | null}
+ * @returns {{ poolMatches: Array<{ subscription: Record<string, any>, member: Record<string, any> | null, memberId: string, unit: string }>, nonPoolMatches: Array<{ subscription: Record<string, any>, member: Record<string, any> | null, memberId: string, unit: string }>, exactMatches: Array<{ subscription: Record<string, any>, member: Record<string, any> | null, memberId: string, unit: string }>, hasExplicitOwner: boolean }}
  */
-export function resolveLeaseTarget(lease, allRepoSubs, item = null, matchItemFn = null) {
-  if (!isPlainObject(lease)) return null;
+function collectLeaseCandidates(lease, allRepoSubs) {
+  if (!isPlainObject(lease)) {
+    return { poolMatches: [], nonPoolMatches: [], exactMatches: [], hasExplicitOwner: false };
+  }
   const unitLower = trimNonEmptyString(lease.unit).toLowerCase();
   if (!unitLower || !Array.isArray(allRepoSubs) || allRepoSubs.length === 0) {
-    return null;
+    return { poolMatches: [], nonPoolMatches: [], exactMatches: [], hasExplicitOwner: false };
   }
+
+  const leaseSubId = trimNonEmptyString(lease.subscriptionId);
+  const leaseMemberId = trimNonEmptyString(lease.memberId);
+  const hasExplicitOwner = Boolean(leaseSubId || leaseMemberId);
 
   /** @type {Array<{ subscription: Record<string, any>, member: Record<string, any> | null, memberId: string, unit: string }>} */
   const poolMatches = [];
@@ -164,7 +168,38 @@ export function resolveLeaseTarget(lease, allRepoSubs, item = null, matchItemFn 
     }
   }
 
-  const candidates = poolMatches.length > 0 ? poolMatches : nonPoolMatches;
+  if (!hasExplicitOwner) {
+    return { poolMatches, nonPoolMatches, exactMatches: [], hasExplicitOwner: false };
+  }
+
+  const exactMatches = [...poolMatches, ...nonPoolMatches].filter((c) => {
+    if (leaseSubId && trimNonEmptyString(c.subscription?.id) !== leaseSubId) return false;
+    if (leaseMemberId && c.memberId !== leaseMemberId) return false;
+    return true;
+  });
+  return { poolMatches, nonPoolMatches, exactMatches, hasExplicitOwner: true };
+}
+
+/**
+ * Resolve an active lease's unit to an enabled subscription or pool member within the same repo.
+ * Never falls back to another role when only disabled matches or no exact matches exist.
+ *
+ * @param {Record<string, any> | null | undefined} lease
+ * @param {Array<Record<string, any>>} allRepoSubs
+ * @param {Record<string, any> | null} [item]
+ * @param {((item: Record<string, any>, sub: Record<string, any>) => boolean) | null} [matchItemFn]
+ * @returns {{ subscription: Record<string, any>, member: Record<string, any> | null, memberId: string, unit: string, stageMatched: boolean } | null}
+ */
+export function resolveLeaseTarget(lease, allRepoSubs, item = null, matchItemFn = null) {
+  const { poolMatches, nonPoolMatches, exactMatches, hasExplicitOwner } = collectLeaseCandidates(
+    lease,
+    allRepoSubs
+  );
+  const candidates = hasExplicitOwner
+    ? exactMatches
+    : poolMatches.length > 0
+      ? poolMatches
+      : nonPoolMatches;
   if (candidates.length === 0) return null;
 
   if (item && typeof matchItemFn === 'function') {
@@ -304,11 +339,23 @@ export function shouldSkipPendingDueToActiveLease(
     const leaseAcquiredMs = parseLivenessTimestampMs(lease.acquiredAt);
     if (leaseAcquiredMs <= 0 || leaseAcquiredMs < itemUpdatedAtMs) continue;
 
-    const target = resolveLeaseTarget(lease, allRepoSubs, item, matchItemFn);
-    if (!target?.subscription || target.subscription.id === sub.id) continue;
+    const { poolMatches, nonPoolMatches, exactMatches, hasExplicitOwner } = collectLeaseCandidates(
+      lease,
+      allRepoSubs
+    );
+    const possibleHolders = hasExplicitOwner
+      ? exactMatches
+      : [...poolMatches, ...nonPoolMatches];
+    if (possibleHolders.length === 0) continue;
 
-    const holderBounds = resolveSubStageBounds(target.subscription, stageRankFn);
-    if (holderBounds && subBounds.maxRank < holderBounds.minRank) {
+    // Require every verified/possible holder to prove a strictly later stage so subscription
+    // ordering never hides work when ownership is ambiguous or belongs to an earlier stage.
+    const allHoldersStrictlyLater = possibleHolders.every((holder) => {
+      if (!holder?.subscription || holder.subscription.id === sub.id) return false;
+      const holderBounds = resolveSubStageBounds(holder.subscription, stageRankFn);
+      return Boolean(holderBounds && subBounds.maxRank < holderBounds.minRank);
+    });
+    if (allHoldersStrictlyLater) {
       return true;
     }
   }

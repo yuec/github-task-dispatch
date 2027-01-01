@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { buildSanitizedScopeProjection } from '../src/control/state-projection.mjs';
+import { normalizeConfig, saveConfig } from '../src/shared/config.mjs';
+import { DispatchDb } from '../src/shared/db.mjs';
 import { buildPresetSubscriptions } from '../src/shared/factory-init.mjs';
 import { getActiveLeasesBySlot } from '../src/shared/factory-protocol.mjs';
 import { createUiTestHarness } from './helpers/ui-harness.mjs';
@@ -1273,6 +1277,171 @@ test('shouldSkipPendingDueToActiveLease filters only strict earlier stage with p
   );
 });
 
+test('resolveLeaseTarget and shouldSkipPendingDueToActiveLease stay order-independent for shared unit names (#455)', async () => {
+  const { resolveLeaseTarget, shouldSkipPendingDueToActiveLease } = await loadLeaseModule();
+  const repo = 'acme/shared-unit-unit';
+  const scopeKey = `github.com|default|${repo}`;
+  const nowMs = Date.parse('2027-01-01T08:00:00.000Z');
+  const updatedIso = '2027-01-01T07:59:40.000Z';
+  const acquiredIso = '2027-01-01T07:59:50.000Z';
+
+  const preset = buildPresetSubscriptions(repo, 'factory-v3', { scopeKey });
+  const workerSub = preset.find((s) => s.role === 'worker');
+  const plannerBase = preset.find((s) => s.role === 'planner');
+  const judgeBase = preset.find((s) => s.role === 'judge');
+  const plannerReviewer = {
+    ...plannerBase,
+    unit: 'Reviewer',
+    name: 'Reviewer',
+    routeMode: 'ephemeral',
+    rules: { itemKinds: ['issue'], allLabels: ['stage:plan'] },
+  };
+  const judgeReviewer = {
+    ...judgeBase,
+    unit: 'Reviewer',
+    name: 'Reviewer',
+    routeMode: 'ephemeral',
+    rules: { itemKinds: ['issue'], allLabels: ['stage:judge'] },
+  };
+  const mergeReviewer = {
+    id: `sub:${repo.replace('/', '__')}:merge-reviewer`,
+    scopeKey,
+    repo,
+    unit: 'Reviewer',
+    name: 'Reviewer',
+    role: 'custom',
+    enabled: true,
+    routeMode: 'ephemeral',
+    rules: { itemKinds: ['issue'], allLabels: ['stage:merge-queue'] },
+    poolMembers: [],
+  };
+  const matchByAllLabels = (it, sub) =>
+    (sub.rules?.allLabels || []).every((lbl) => (it.labels || []).includes(lbl));
+
+  const workItemBase = makeTask(repo, scopeKey, 465, {
+    stage: 'stage:work',
+    labels: ['stage:work', 'P1', 'track:full'],
+    updated_at_ms: Date.parse(updatedIso),
+    updated_at_iso: updatedIso,
+  });
+
+  for (const [orderName, orderedSubs] of [
+    ['Judge-first', [workerSub, judgeReviewer, plannerReviewer]],
+    ['Planner-first', [workerSub, plannerReviewer, judgeReviewer]],
+  ]) {
+    const plannerLeaseItem = {
+      ...workItemBase,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 465,
+          unit: 'Reviewer',
+          subscriptionId: plannerReviewer.id,
+          acquiredAt: acquiredIso,
+        }),
+      },
+    };
+    const judgeLeaseItem = {
+      ...workItemBase,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 465,
+          unit: 'Reviewer',
+          subscriptionId: judgeReviewer.id,
+          acquiredAt: acquiredIso,
+        }),
+      },
+    };
+    const noIdLeaseItem = {
+      ...workItemBase,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 465,
+          unit: 'Reviewer',
+          acquiredAt: acquiredIso,
+        }),
+      },
+    };
+    const missingSubLeaseItem = {
+      ...workItemBase,
+      active_leases: {
+        default: makeActiveLease(nowMs, {
+          issue: 465,
+          unit: 'Reviewer',
+          subscriptionId: 'sub:acme__shared-unit-unit:disabled-or-missing',
+          acquiredAt: acquiredIso,
+        }),
+      },
+    };
+
+    const resolvedPlanner = resolveLeaseTarget(plannerLeaseItem.active_leases.default, orderedSubs, plannerLeaseItem, matchByAllLabels);
+    assert.equal(resolvedPlanner?.subscription?.id, plannerReviewer.id, `${orderName}: explicit Planner ID resolves to Planner`);
+    assert.equal(resolvedPlanner?.stageMatched, false);
+
+    const resolvedJudge = resolveLeaseTarget(judgeLeaseItem.active_leases.default, orderedSubs, judgeLeaseItem, matchByAllLabels);
+    assert.equal(resolvedJudge?.subscription?.id, judgeReviewer.id, `${orderName}: explicit Judge ID resolves to Judge`);
+    assert.equal(resolvedJudge?.stageMatched, false);
+
+    const expectedFallbackId = orderedSubs[1].id;
+    const resolvedNoId = resolveLeaseTarget(noIdLeaseItem.active_leases.default, orderedSubs, noIdLeaseItem, matchByAllLabels);
+    assert.equal(resolvedNoId?.subscription?.id, expectedFallbackId, `${orderName}: no-ID fallback preserves candidates[0]`);
+    assert.equal(resolvedNoId?.stageMatched, false);
+
+    assert.equal(
+      resolveLeaseTarget(missingSubLeaseItem.active_leases.default, orderedSubs, missingSubLeaseItem, matchByAllLabels),
+      null,
+      `${orderName}: explicit unknown/disabled subscriptionId must not fall back to another role`
+    );
+
+    assert.equal(
+      shouldSkipPendingDueToActiveLease(plannerLeaseItem, workerSub, orderedSubs, matchByAllLabels, nowMs),
+      false,
+      `${orderName}: explicit Planner lease must never hide Worker pending`
+    );
+    assert.equal(
+      shouldSkipPendingDueToActiveLease(judgeLeaseItem, workerSub, orderedSubs, matchByAllLabels, nowMs),
+      true,
+      `${orderName}: explicit Judge lease with positive lag hides Worker pending`
+    );
+    assert.equal(
+      shouldSkipPendingDueToActiveLease(noIdLeaseItem, workerSub, orderedSubs, matchByAllLabels, nowMs),
+      false,
+      `${orderName}: ambiguous no-ID Reviewer lease spanning plan/judge must not hide Worker pending`
+    );
+    assert.equal(
+      shouldSkipPendingDueToActiveLease(missingSubLeaseItem, workerSub, orderedSubs, matchByAllLabels, nowMs),
+      false,
+      `${orderName}: unverified subscriptionId must not hide Worker pending`
+    );
+  }
+
+  // Ambiguous no-ID candidates ALL strictly later than Worker (stage:judge & stage:merge-queue) still skip
+  for (const subsAllLater of [
+    [workerSub, judgeReviewer, mergeReviewer],
+    [workerSub, mergeReviewer, judgeReviewer],
+  ]) {
+    assert.equal(
+      shouldSkipPendingDueToActiveLease(
+        {
+          ...workItemBase,
+          active_leases: {
+            default: makeActiveLease(nowMs, {
+              issue: 465,
+              unit: 'Reviewer',
+              acquiredAt: acquiredIso,
+            }),
+          },
+        },
+        workerSub,
+        subsAllLater,
+        matchByAllLabels,
+        nowMs
+      ),
+      true,
+      'No-ID lease may skip only when ALL matching holders prove a strictly later stage'
+    );
+  }
+});
+
 test('agent-state.mjs and status.ts mirror stale cross-stage lease flags, sync lag skip, and rework protection (#455)', async (t) => {
   const { buildAgentStatesForRepo } = await import('../src/shared/agent-state.mjs');
   const { ui } = await loadSharedUiBundle(t);
@@ -1632,6 +1801,180 @@ test('dual-end regression: renewal missing acquiredAt never suppresses rework an
         false,
         `${label} (${ruleName}): positive Sensor sync lag #464 must still be skipped`
       );
+    }
+  }
+});
+
+test('three-path regression: subscription order never alters Worker pending count for shared Reviewer unit across Planner, Judge, and no-ID leases (#455)', async (t) => {
+  const { buildAgentStatesForRepo } = await import('../src/shared/agent-state.mjs');
+  const { ui } = await loadSharedUiBundle(t);
+  const repo = 'acme/reviewer-order-regression';
+  const scopeKey = `github.com|default|${repo}`;
+  const nowMs = Date.parse('2027-01-01T08:00:00.000Z');
+  const updatedIso = '2027-01-01T07:59:40.000Z';
+  const acquiredIso = '2027-01-01T07:59:50.000Z';
+  const expiresIso = '2027-01-01T08:45:00.000Z';
+
+  const preset = buildPresetSubscriptions(repo, 'factory-v3', { scopeKey });
+  const workerSub = preset.find((s) => s.role === 'worker');
+  const plannerBase = preset.find((s) => s.role === 'planner');
+  const judgeBase = preset.find((s) => s.role === 'judge');
+  const restSubs = preset.filter((s) => s.role !== 'planner' && s.role !== 'judge');
+
+  const plannerReviewer = {
+    ...plannerBase,
+    unit: 'Reviewer',
+    name: 'Reviewer',
+    routeMode: 'ephemeral',
+    rules: { itemKinds: ['issue'], allLabels: ['stage:plan'], anyLabels: [], excludeLabels: [] },
+  };
+  const judgeReviewer = {
+    ...judgeBase,
+    unit: 'Reviewer',
+    name: 'Reviewer',
+    routeMode: 'ephemeral',
+    rules: { itemKinds: ['issue'], allLabels: ['stage:judge'], anyLabels: [], excludeLabels: [] },
+  };
+
+  const permutations = [
+    ['Judge-first', [judgeReviewer, plannerReviewer, ...restSubs]],
+    ['Planner-first', [plannerReviewer, judgeReviewer, ...restSubs]],
+  ];
+  const scenarios = [
+    { name: 'Planner-held', leaseSubId: plannerReviewer.id, expectedPending: 1, expectedHolderId: plannerReviewer.id },
+    { name: 'Judge-held', leaseSubId: judgeReviewer.id, expectedPending: 0, expectedHolderId: judgeReviewer.id },
+    { name: 'No-subscriptionId', leaseSubId: '', expectedPending: 1, expectedHolderId: '' },
+  ];
+
+  for (const [orderLabel, rawSubs] of permutations) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-reviewer-order-'));
+    try {
+      const cfgPath = path.join(tmpDir, 'config.json');
+      const dbPath = path.join(tmpDir, 'dispatch.db');
+      const cfg = normalizeConfig({
+        repos: [{ repo, alias: 'reviewer-order', enabled: true }],
+        subscriptions: rawSubs,
+      });
+      saveConfig(cfg, cfgPath);
+
+      const subs = cfg.subscriptions;
+      for (const scenario of scenarios) {
+        const leasePayload = {
+          issue: 465,
+          slot: 'default',
+          unit: 'Reviewer',
+          nonce: `nonce-${scenario.name}`,
+          acquiredAt: acquiredIso,
+          expiresAt: expiresIso,
+          status: 'active',
+          ...(scenario.leaseSubId ? { subscriptionId: scenario.leaseSubId } : {}),
+        };
+        const activeLeases = getActiveLeasesBySlot(
+          [
+            {
+              id: 1,
+              created_at_iso: acquiredIso,
+              author_login: 'octocat',
+              body: `<!-- factory:lease ${JSON.stringify(leasePayload)} -->`,
+            },
+          ],
+          nowMs
+        );
+        assert.equal(
+          activeLeases.default?.subscriptionId || '',
+          scenario.leaseSubId,
+          `${orderLabel}/${scenario.name}: getActiveLeasesBySlot must preserve subscriptionId`
+        );
+
+        const db = new DispatchDb(dbPath);
+        try {
+          db.upsertRepoItem(
+            {
+              scopeKey,
+              repo,
+              number: 465,
+              kind: 'issue',
+              title: 'Shared Reviewer ordering regression',
+              state: 'open',
+              html_url: `https://github.com/${repo}/issues/465`,
+              labels: ['stage:work', 'P1', 'track:full'],
+              stage: 'stage:work',
+              priority: 'P1',
+              priority_rank: 1,
+              track: 'track:full',
+              active_leases: activeLeases,
+              updated_at_iso: updatedIso,
+              updated_at_ms: Date.parse(updatedIso),
+            },
+            nowMs
+          );
+
+          const storedItem = db.getRepoItem(scopeKey, 465);
+          assert.equal(
+            storedItem.active_leases?.default?.subscriptionId || '',
+            scenario.leaseSubId,
+            `${orderLabel}/${scenario.name}: DispatchDb readback must preserve subscriptionId`
+          );
+
+          const nodeAgents = buildAgentStatesForRepo({
+            repo,
+            scopeKey,
+            subscriptions: subs,
+            tasks: [storedItem],
+            occupancies: [],
+            nowMs,
+          }).agents;
+          const uiAgents = ui.resolveRepoAgentStates({
+            repo,
+            scopeKey,
+            subscriptions: subs,
+            tasks: [storedItem],
+            occupancies: [],
+            nowMs,
+          });
+          const proj = buildSanitizedScopeProjection(db, cfgPath, scopeKey, nowMs, {
+            rawCfg: cfg,
+            livenessProbe: 'none',
+          });
+          const projAgents = proj.agentStates[scopeKey] || [];
+
+          const expectedDisplaySubId =
+            scenario.expectedHolderId || subs.find((s) => s.unit === 'Reviewer').id;
+
+          for (const [pathLabel, agents] of [
+            ['buildAgentStatesForRepo', nodeAgents],
+            ['resolveRepoAgentStates', uiAgents],
+            ['buildSanitizedScopeProjection', projAgents],
+          ]) {
+            const worker = agents.find((a) => a.role === 'worker');
+            assert.equal(
+              worker.pendingTasks.length,
+              scenario.expectedPending,
+              `${orderLabel}/${scenario.name}/${pathLabel}: Worker pendingTasks count mismatch`
+            );
+            assert.equal(
+              worker.pendingTasks.some((pt) => pt.number === 465),
+              scenario.expectedPending === 1,
+              `${orderLabel}/${scenario.name}/${pathLabel}: Worker #465 presence mismatch`
+            );
+            const displaySub = agents.find((a) => a.subscriptionId === expectedDisplaySubId);
+            const leaseEntry = displaySub?.activeTasks?.find((at) => at.number === 465);
+            assert.ok(
+              leaseEntry,
+              `${orderLabel}/${scenario.name}/${pathLabel}: expected stale cross-stage lease visible on ${expectedDisplaySubId}`
+            );
+            assert.equal(
+              leaseEntry.isStaleCrossStageLease,
+              true,
+              `${orderLabel}/${scenario.name}/${pathLabel}: expected isStaleCrossStageLease: true`
+            );
+          }
+        } finally {
+          db.close();
+        }
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }
 });
