@@ -140,6 +140,10 @@ function makeSlackSpy(state = {}) {
     const body = typeof init.body === 'string' && init.body ? JSON.parse(init.body) : {};
     if (method === 'chat.postMessage') {
       attempts.push(body);
+      const override = typeof state.onPostMessage === 'function' ? await state.onPostMessage(body, attempts.length) : null;
+      if (override) {
+        return new Response(JSON.stringify(override), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
       if (state.failSlackNext) {
         if (state.failSlackOnce) state.failSlackNext = false;
         return new Response(JSON.stringify({ ok: false, error: 'internal_error' }), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -221,11 +225,13 @@ function makeExec(state) {
     if (args[0] === 'pr' && args[1] === 'merge') {
       const num = Number(args[2]);
       calls.push({ op: 'pr_merge', number: num });
+      if (typeof state.onPrMerge === 'function') await state.onPrMerge(num, args);
       const pr = state.prs.find((p) => p.number === num);
       if (state.failPrMergeRace) {
         if (pr) { pr.state = 'MERGED'; pr.mergeCommit = { oid: SQUASH_SHA }; }
         throw new Error('Pull request was already merged');
       }
+      if (state.failPrMergeError) throw new Error(state.failPrMergeError);
       if (pr) { pr.state = 'MERGED'; pr.mergeCommit = { oid: SQUASH_SHA }; }
       return { stdout: '', stderr: '' };
     }
@@ -529,4 +535,218 @@ test('rework 6: UNKNOWN mergeable combined with BLOCKED or BEHIND alerts Control
       assert.equal(spy.sendCalls.length, 0);
     }
   }
+});
+
+test('rework 7: unmerged OPEN PR with closed or stage:done Issue and contradictory MERGED without SHA never record merged', async (t) => {
+  // 7a: PR_MERGE_FAILED while Issue is independently closed, PR stays OPEN with no mergeCommit
+  const envA = makeTempEnv(t);
+  const setupA = buildConfig({ secretsPath: envA.secretsPath });
+  const itemA = seedIssue(envA.db, setupA.scopeKey, 'acme/alpha', makeIssue(42));
+  const slackA = makeSlackSpy();
+  const spyA = makeSpyAdapter();
+  const stateA = {
+    issues: { 42: makeIssue(42) }, prs: [makePr(101, 42)], failPrMergeError: 'merge blocked',
+    onPrMerge: () => { stateA.issues[42].state = 'closed'; },
+  };
+  const resA = await evaluateAutoMergeQueueForRepo(envA.db, setupA.cfg, setupA.repoConfig, {
+    allRepoItems: [itemA], execFn: makeExec(stateA).execFn, fetchFn: slackA.fetchFn, hostAdapter: spyA.adapter, secretsPath: envA.secretsPath, nowMs: NOW_BASE,
+  });
+  assert.equal(resA.merged, 0, 'OPEN PR with closed Issue must not count as merged');
+  assert.equal(resA.blocked, 1);
+  const entryA = envA.db.getKv(AUTO_MERGE_QUEUE_STATE_KV, {})[`${setupA.scopeKey}|#42|${SHA_1}`];
+  assert.equal(entryA?.status, 'blocked');
+  assert.equal(entryA?.code, 'PR_MERGE_FAILED');
+  assert.equal(entryA?.mergedSha, '');
+  assert.equal(slackA.successes.some((m) => (m.text || '').includes('已自动合入 main')), false);
+
+  // 7b: stale in_flight where Issue is stage:done while PR is still OPEN with no mergeCommit
+  const envB = makeTempEnv(t);
+  const setupB = buildConfig({ secretsPath: envB.secretsPath });
+  const itemB = seedIssue(envB.db, setupB.scopeKey, 'acme/alpha', makeIssue(95));
+  envB.db.setKv(AUTO_MERGE_QUEUE_STATE_KV, {
+    [`${setupB.scopeKey}|#95|${SHA_1}`]: {
+      scopeKey: setupB.scopeKey, issueNumber: 95, prNumber: 601, headRefOid: SHA_1,
+      status: 'in_flight', ownerToken: 'stale-95', startedAt: NOW_BASE - 120_000, updatedAt: NOW_BASE - 120_000,
+    },
+  }, NOW_BASE - 120_000);
+  const slackB = makeSlackSpy();
+  const ghB = makeExec({ issues: { 95: makeIssue(95, ['stage:done', 'P2']) }, prs: [makePr(601, 95)] });
+  const resB = await evaluateAutoMergeQueueForRepo(envB.db, setupB.cfg, setupB.repoConfig, {
+    allRepoItems: [itemB], staleInFlightMs: 60_000, execFn: ghB.execFn, fetchFn: slackB.fetchFn, secretsPath: envB.secretsPath, nowMs: NOW_BASE,
+  });
+  assert.equal(resB.merged, 0, 'stale in_flight with OPEN PR and stage:done Issue must not mark merged');
+  assert.equal(ghB.calls.some((c) => c.op === 'pr_merge'), false);
+  assert.equal(Object.values(envB.db.getKv(AUTO_MERGE_QUEUE_STATE_KV, {})).some((v) => v.status === 'merged'), false);
+  assert.equal(slackB.successes.some((m) => (m.text || '').includes('已自动合入 main')), false);
+
+  // 7c: contradictory PR state MERGED with missing mergeCommit.oid must not record merged
+  const envC = makeTempEnv(t);
+  const setupC = buildConfig({ secretsPath: envC.secretsPath });
+  const itemC = seedIssue(envC.db, setupC.scopeKey, 'acme/alpha', makeIssue(46));
+  const stateC = {
+    issues: { 46: makeIssue(46) }, prs: [makePr(146, 46)], failPrMergeError: 'race',
+    onPrMerge: () => { stateC.prs[0].state = 'MERGED'; stateC.prs[0].mergeCommit = null; },
+  };
+  const resC = await evaluateAutoMergeQueueForRepo(envC.db, setupC.cfg, setupC.repoConfig, {
+    allRepoItems: [itemC], execFn: makeExec(stateC).execFn, fetchFn: makeSlackSpy().fetchFn, secretsPath: envC.secretsPath, nowMs: NOW_BASE,
+  });
+  assert.equal(resC.merged, 0, 'MERGED PR without 40-char mergeCommit.oid must not be treated as merged');
+  assert.equal(envC.db.getKv(AUTO_MERGE_QUEUE_STATE_KV, {})[`${setupC.scopeKey}|#46|${SHA_1}`]?.status, 'blocked');
+});
+
+test('rework 8: concurrent receipt send uses atomic claim with ownership guard and stale recovery', async (t) => {
+  const env = makeTempEnv(t);
+  const { cfg, scopeKey, repoConfig } = buildConfig({ secretsPath: env.secretsPath });
+  const item = seedIssue(env.db, scopeKey, 'acme/alpha', makeIssue(42));
+  let releaseFirst;
+  const firstGate = new Promise((r) => { releaseFirst = r; });
+  const slackState = {
+    onPostMessage: async (_body, count) => {
+      if (count === 1) {
+        await firstGate;
+        return { ok: false, error: 'delayed_timeout' };
+      }
+      return null;
+    },
+  };
+  const slack = makeSlackSpy(slackState);
+  const gh = makeExec({ issues: { 42: makeIssue(42) }, prs: [makePr(101, 42)] });
+
+  const tick1 = evaluateAutoMergeQueueForRepo(env.db, cfg, repoConfig, {
+    allRepoItems: [item], execFn: gh.execFn, fetchFn: slack.fetchFn, secretsPath: env.secretsPath, nowMs: NOW_BASE,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(env.db.getKv(AUTO_MERGE_QUEUE_STATE_KV, {})[`${scopeKey}|#42|${SHA_1}`]?.status, 'merged');
+
+  // Tick 2 while Tick 1's Slack call is still paused must NOT send a duplicate receipt
+  await evaluateAutoMergeQueueForRepo(env.db, cfg, repoConfig, {
+    allRepoItems: [item], execFn: gh.execFn, fetchFn: slack.fetchFn, secretsPath: env.secretsPath, nowMs: NOW_BASE + 1000,
+  });
+  assert.equal(slack.attempts.length, 1, 'concurrent tick must respect active receipt claim');
+
+  // Stale takeover: advance past staleInFlightMs so Tick 3 reclaims and delivers; Tick 1 delayed failure must not clobber Tick 4
+  slackState.failSlackNext = true;
+  slackState.failSlackOnce = true;
+  await evaluateAutoMergeQueueForRepo(env.db, cfg, repoConfig, {
+    allRepoItems: [item], execFn: gh.execFn, fetchFn: slack.fetchFn, secretsPath: env.secretsPath, staleInFlightMs: 60_000, nowMs: NOW_BASE + 61_000,
+  });
+  await evaluateAutoMergeQueueForRepo(env.db, cfg, repoConfig, {
+    allRepoItems: [item], execFn: gh.execFn, fetchFn: slack.fetchFn, secretsPath: env.secretsPath, staleInFlightMs: 60_000, nowMs: NOW_BASE + 62_000,
+  });
+  const sentAtAfterTick4 = env.db.getKv(AUTO_MERGE_QUEUE_STATE_KV, {})[`${scopeKey}|#42|${SHA_1}`]?.receiptSentAt;
+  assert.ok(sentAtAfterTick4 > 0);
+  assert.equal(slack.successes.length, 1);
+
+  releaseFirst();
+  await tick1;
+  const finalEntry = env.db.getKv(AUTO_MERGE_QUEUE_STATE_KV, {})[`${scopeKey}|#42|${SHA_1}`];
+  assert.equal(slack.successes.length, 1, 'only 1 successful receipt total after stale claim + delayed resolution');
+  assert.equal(finalEntry.receiptSentAt, sentAtAfterTick4, 'delayed old result must not overwrite newer receiptSentAt');
+  assert.equal(finalEntry.receiptError, '', 'delayed old failure must not overwrite newer receiptError');
+  assert.equal(finalEntry.receiptClaimToken, '');
+
+  // Simple concurrent non-stale overlap: Tick 1 completes after Tick 2 finishes -> still exactly 1 receipt
+  const envB = makeTempEnv(t);
+  const setupB = buildConfig({ secretsPath: envB.secretsPath });
+  const itemB = seedIssue(envB.db, setupB.scopeKey, 'acme/alpha', makeIssue(43));
+  let releaseB;
+  const gateB = new Promise((r) => { releaseB = r; });
+  const slackB = makeSlackSpy({ onPostMessage: async (_b, n) => { if (n === 1) await gateB; } });
+  const ghB = makeExec({ issues: { 43: makeIssue(43) }, prs: [makePr(102, 43)] });
+  const runB1 = evaluateAutoMergeQueueForRepo(envB.db, setupB.cfg, setupB.repoConfig, {
+    allRepoItems: [itemB], execFn: ghB.execFn, fetchFn: slackB.fetchFn, secretsPath: envB.secretsPath, nowMs: NOW_BASE,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  await evaluateAutoMergeQueueForRepo(envB.db, setupB.cfg, setupB.repoConfig, {
+    allRepoItems: [itemB], execFn: ghB.execFn, fetchFn: slackB.fetchFn, secretsPath: envB.secretsPath, nowMs: NOW_BASE + 500,
+  });
+  releaseB();
+  await runB1;
+  assert.equal(slackB.successes.length, 1, '1 merge must produce exactly 1 Slack receipt under concurrency');
+});
+
+test('rework 9: failed receipt or partial notify recovers even after issue moves to stage:done or leaves candidates', async (t) => {
+  // 9a: merged receipt fails on tick 1 -> issue refreshes to stage:done on tick 2, disappears on tick 3
+  const envA = makeTempEnv(t);
+  const setupA = buildConfig({ secretsPath: envA.secretsPath });
+  const openItemA = seedIssue(envA.db, setupA.scopeKey, 'acme/alpha', makeIssue(42));
+  const slackStateA = { failSlackNext: true, failSlackOnce: true };
+  const slackA = makeSlackSpy(slackStateA);
+  const ghA = makeExec({ issues: { 42: makeIssue(42) }, prs: [makePr(101, 42)] });
+
+  await evaluateAutoMergeQueueForRepo(envA.db, setupA.cfg, setupA.repoConfig, {
+    allRepoItems: [openItemA], execFn: ghA.execFn, fetchFn: slackA.fetchFn, secretsPath: envA.secretsPath, nowMs: NOW_BASE,
+  });
+  assert.equal(slackA.successes.length, 0);
+  assert.equal(envA.db.getKv(AUTO_MERGE_QUEUE_STATE_KV, {})[`${setupA.scopeKey}|#42|${SHA_1}`].receiptSentAt, 0);
+
+  const doneItemA = seedIssue(envA.db, setupA.scopeKey, 'acme/alpha', makeIssue(42, ['stage:done', 'P2']), 20_000);
+  await evaluateAutoMergeQueueForRepo(envA.db, setupA.cfg, setupA.repoConfig, {
+    allRepoItems: [doneItemA], execFn: ghA.execFn, fetchFn: slackA.fetchFn, secretsPath: envA.secretsPath, nowMs: NOW_BASE + 10_000,
+  });
+  assert.equal(slackA.successes.length, 1, 'receipt must recover when refreshed issue has stage:done');
+  assert.ok(envA.db.getKv(AUTO_MERGE_QUEUE_STATE_KV, {})[`${setupA.scopeKey}|#42|${SHA_1}`].receiptSentAt > 0);
+  assert.equal(ghA.calls.filter((c) => c.op === 'pr_merge').length, 1);
+
+  await evaluateAutoMergeQueueForRepo(envA.db, setupA.cfg, setupA.repoConfig, {
+    allRepoItems: [], execFn: ghA.execFn, fetchFn: slackA.fetchFn, secretsPath: envA.secretsPath, nowMs: NOW_BASE + 20_000,
+  });
+  assert.equal(slackA.successes.length, 1, 'already-sent receipt must not resend when absent from allRepoItems');
+
+  // 9b: partial:true Slack failure recovers when allRepoItems is empty without re-merge or duplicate Control wake
+  const envB = makeTempEnv(t);
+  const setupB = buildConfig({ secretsPath: envB.secretsPath });
+  const itemB = seedIssue(envB.db, setupB.scopeKey, 'acme/alpha', makeIssue(44));
+  const slackB = makeSlackSpy({ failSlackNext: true, failSlackOnce: true });
+  const spyB = makeSpyAdapter();
+  const ghB = makeExec({ issues: { 44: makeIssue(44) }, prs: [makePr(103, 44)], failIssueEdit: true });
+  await evaluateAutoMergeQueueForRepo(envB.db, setupB.cfg, setupB.repoConfig, {
+    allRepoItems: [itemB], execFn: ghB.execFn, fetchFn: slackB.fetchFn, hostAdapter: spyB.adapter, secretsPath: envB.secretsPath, nowMs: NOW_BASE,
+  });
+  assert.equal(slackB.successes.length, 0);
+  assert.equal(spyB.sendCalls.length, 1);
+
+  await evaluateAutoMergeQueueForRepo(envB.db, setupB.cfg, setupB.repoConfig, {
+    allRepoItems: [], execFn: ghB.execFn, fetchFn: slackB.fetchFn, hostAdapter: spyB.adapter, secretsPath: envB.secretsPath, nowMs: NOW_BASE + 10_000,
+  });
+  assert.equal(slackB.successes.length, 1, 'partial:true Slack alert must recover when off-queue');
+  assert.equal(spyB.sendCalls.length, 1, 'Control must not be woken again');
+  assert.equal(ghB.calls.filter((c) => c.op === 'pr_merge').length, 1);
+});
+
+test('rework 10: full capacity with 200 active in_flight occupancies defers new claim without eviction or remote merge', async (t) => {
+  const env = makeTempEnv(t);
+  const { cfg, scopeKey, repoConfig } = buildConfig({ secretsPath: env.secretsPath });
+  const activeMap = {};
+  for (let i = 1; i <= 200; i += 1) {
+    activeMap[`${scopeKey}|#${1000 + i}|${SHA_1}`] = {
+      scopeKey, issueNumber: 1000 + i, prNumber: 2000 + i, headRefOid: SHA_1,
+      status: 'in_flight', ownerToken: `tok-${i}`, startedAt: NOW_BASE - 500, updatedAt: NOW_BASE - 500,
+    };
+  }
+  env.db.setKv(AUTO_MERGE_QUEUE_STATE_KV, activeMap, NOW_BASE - 500);
+
+  const i201 = seedIssue(env.db, scopeKey, 'acme/alpha', makeIssue(201));
+  const slack = makeSlackSpy();
+  const spy = makeSpyAdapter();
+  const gh = makeExec({ issues: { 201: makeIssue(201) }, prs: [makePr(3201, 201)] });
+  const res = await evaluateAutoMergeQueueForRepo(env.db, cfg, repoConfig, {
+    allRepoItems: [i201], execFn: gh.execFn, fetchFn: slack.fetchFn, hostAdapter: spy.adapter, secretsPath: env.secretsPath, nowMs: NOW_BASE,
+  });
+
+  assert.equal(res.merged, 0);
+  assert.equal(res.blocked, 0);
+  assert.equal(res.silent, 1, 'full active capacity must defer silently');
+  assert.equal(gh.calls.some((c) => c.op === 'pr_merge'), false, 'must not call pr_merge when capacity is full');
+  assert.equal(slack.successes.length, 0);
+  assert.equal(spy.sendCalls.length, 0);
+
+  const mapAfter = env.db.getKv(AUTO_MERGE_QUEUE_STATE_KV, {});
+  assert.equal(Object.keys(mapAfter).length, 200);
+  for (let i = 1; i <= 200; i += 1) {
+    const entry = mapAfter[`${scopeKey}|#${1000 + i}|${SHA_1}`];
+    assert.equal(entry?.status, 'in_flight', `entry #${1000 + i} must remain intact`);
+    assert.equal(entry?.ownerToken, `tok-${i}`, `ownerToken tok-${i} must remain intact`);
+  }
+  assert.equal(mapAfter[`${scopeKey}|#201|${SHA_1}`], undefined, 'candidate #201 must not be written');
 });

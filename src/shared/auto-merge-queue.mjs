@@ -42,6 +42,18 @@ function isFreshInFlight(entry, nowMs, staleMs) {
   return Boolean(entry && entry.status === 'in_flight' && (nowMs - Number(entry.startedAt || entry.updatedAt || 0)) < staleMs);
 }
 
+function hasActiveReceiptClaim(entry, nowMs, staleMs) {
+  return Boolean(
+    entry && entry.status === 'merged' && !entry.partial && !entry.skipReceipt &&
+    !(Number(entry.receiptSentAt || 0) > 0) && entry.receiptClaimToken &&
+    (nowMs - Number(entry.receiptClaimedAt || 0)) < staleMs
+  );
+}
+
+function hasActiveOccupancy(entry, nowMs, staleMs) {
+  return isFreshInFlight(entry, nowMs, staleMs) || hasActiveReceiptClaim(entry, nowMs, staleMs);
+}
+
 function readStateMap(db) {
   const raw = typeof db?.getKv === 'function' ? db.getKv(AUTO_MERGE_QUEUE_STATE_KV, {}) : {};
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
@@ -51,12 +63,12 @@ function pruneStateMap(map, { nowMs = Date.now(), staleMs = DEFAULT_STALE_IN_FLI
   const entries = Object.entries(map || {}).filter(([, val]) => val && typeof val === 'object');
   if (entries.length <= MAX_STATE_ENTRIES) return Object.fromEntries(entries);
   const protectedSet = new Set((Array.isArray(protectedKeys) ? protectedKeys : []).filter(Boolean));
-  const keptProtected = entries.filter(([k]) => protectedSet.has(k));
-  const activeInFlight = entries.filter(([k, val]) => !protectedSet.has(k) && isFreshInFlight(val, nowMs, staleMs));
   const byUpdatedDesc = (a, b) => Number(b[1].updatedAt || 0) - Number(a[1].updatedAt || 0);
-  const terminal = entries.filter(([k, val]) => !protectedSet.has(k) && val.status !== 'in_flight').sort(byUpdatedDesc);
+  const active = entries.filter(([, val]) => hasActiveOccupancy(val, nowMs, staleMs));
+  const keptProtected = entries.filter(([k, val]) => protectedSet.has(k) && !hasActiveOccupancy(val, nowMs, staleMs));
+  const terminal = entries.filter(([k, val]) => !protectedSet.has(k) && !hasActiveOccupancy(val, nowMs, staleMs) && val.status !== 'in_flight').sort(byUpdatedDesc);
   const expired = entries.filter(([k, val]) => !protectedSet.has(k) && val.status === 'in_flight' && !isFreshInFlight(val, nowMs, staleMs)).sort(byUpdatedDesc);
-  return Object.fromEntries([...keptProtected, ...activeInFlight, ...terminal, ...expired].slice(0, MAX_STATE_ENTRIES));
+  return Object.fromEntries([...active, ...keptProtected, ...terminal, ...expired].slice(0, MAX_STATE_ENTRIES));
 }
 
 function updateStateTx(db, { nowMs, staleMs = DEFAULT_STALE_IN_FLIGHT_MS, protectedKeys = [] }, mutator) {
@@ -111,7 +123,9 @@ function inspectIssueLocalState(stateMap, scopeKey, issueNumber, nowMs, staleMs,
       return (plan.needSlack || plan.needControl) ? { action: 'retry_partial_notify', key, entry, ...plan } : { action: 'skip', reason: 'already_merged' };
     }
     if (reqs.slackCanReceipt && !entry.skipReceipt && !(Number(entry.receiptSentAt || 0) > 0)) {
-      return { action: 'retry_merged_receipt', key, entry };
+      return hasActiveReceiptClaim(entry, nowMs, staleMs)
+        ? { action: 'skip', reason: 'receipt_in_flight' }
+        : { action: 'retry_merged_receipt', key, entry };
     }
     return { action: 'skip', reason: 'already_merged' };
   }
@@ -283,7 +297,7 @@ async function wakeControlOnBlocked(db, cfg, {
 
 async function recheckPrAndIssueState({ cfg, repoConfig, scope, slug, issueNumber, prNumber, secretsPath, execFn }) {
   const ghOpts = { cfg, accountId: repoConfig.githubAccountId || scope.accountId || '', secretsPath, execFn };
-  let prMerged = false;
+  let prState = '';
   let mergedSha = '';
   let headRefOid = '';
   let prError = '';
@@ -293,10 +307,12 @@ async function recheckPrAndIssueState({ cfg, repoConfig, scope, slug, issueNumbe
       const parsed = JSON.parse(stdout || '{}');
       mergedSha = String(parsed?.mergeCommit?.oid || '').trim();
       headRefOid = String(parsed?.headRefOid || '').trim();
-      prMerged = String(parsed?.state || '').toUpperCase() === 'MERGED';
+      prState = String(parsed?.state || '').trim().toUpperCase();
     } catch (err) {
       prError = String(err?.message || err || '');
     }
+  } else {
+    prError = 'missing_pr_number';
   }
 
   let issueDone = false;
@@ -308,6 +324,8 @@ async function recheckPrAndIssueState({ cfg, repoConfig, scope, slug, issueNumbe
       if (res.status < 400 && res.data && typeof res.data === 'object') {
         const labels = normalizeLabels(res.data.labels || []);
         issueDone = String(res.data.state || '').toLowerCase() === 'closed' || labels.includes('stage:done');
+      } else {
+        issueError = `issue_http_${res.status}`;
       }
     } catch (err) {
       issueError = String(err?.message || err || '');
@@ -315,13 +333,16 @@ async function recheckPrAndIssueState({ cfg, repoConfig, scope, slug, issueNumbe
   }
 
   const validSha = SHA_40_RE.test(mergedSha) ? mergedSha : '';
+  const prMerged = !prError && prState === 'MERGED' && Boolean(validSha);
+  const contradictory = !prError && prState === 'MERGED' && !validSha;
+  const error = prError || (contradictory ? 'PR reported MERGED without valid 40-char mergeCommit.oid' : '') || issueError;
   return {
-    merged: prMerged || issueDone,
-    mergedSha: validSha,
+    merged: prMerged,
+    mergedSha: prMerged ? validSha : '',
     headRefOid,
     issueDone,
     prMerged,
-    ...(prError || issueError ? { error: prError || issueError } : {}),
+    ...(error ? { error } : {}),
   };
 }
 
@@ -418,16 +439,34 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
   let silent = 0;
 
   const deliverAndPersistReceipt = async (key, item, entry) => {
+    const claimToken = `${nowMs}:${Math.random().toString(36).slice(2, 10)}`;
+    const claimed = updateStateTx(db, { nowMs, staleMs, protectedKeys: [key] }, (state, protect) => {
+      const cur = state[key];
+      if (!cur || cur.status !== 'merged' || cur.partial || cur.skipReceipt) return false;
+      if (Number(cur.receiptSentAt || 0) > 0 || hasActiveReceiptClaim(cur, nowMs, staleMs)) return false;
+      protect(key);
+      state[key] = { ...cur, receiptClaimToken: claimToken, receiptClaimedAt: nowMs, updatedAt: nowMs };
+      return true;
+    });
+    if (!claimed) return;
+
     const text = buildMergedReceiptText({
       slug, issueNumber: entry.issueNumber, prNumber: entry.prNumber, mergedSha: entry.mergedSha, specRev: entry.specRev || '', isPluginRepo,
     });
-    const sent = await sendMergedSlackReceipt(db, cfg, { controlSub, scopeKey, slug, issueNumber: entry.issueNumber, item, text, nowMs, fetchFn, secretsPath });
-    updateStateTx(db, { nowMs, staleMs, protectedKeys: [key] }, (state) => {
+    let sent = { ok: false, error: 'receipt_failed' };
+    try {
+      sent = await sendMergedSlackReceipt(db, cfg, { controlSub, scopeKey, slug, issueNumber: entry.issueNumber, item, text, nowMs, fetchFn, secretsPath });
+    } catch (err) {
+      sent = { ok: false, error: String(err?.message || err || 'receipt_failed') };
+    }
+    updateStateTx(db, { nowMs, staleMs, protectedKeys: [key] }, (state, protect) => {
       const cur = state[key];
       if (!cur || cur.status !== 'merged' || cur.partial) return;
+      if (cur.receiptClaimToken !== claimToken || Number(cur.receiptSentAt || 0) > 0) return;
+      protect(key);
       state[key] = sent.ok
-        ? { ...cur, receiptSentAt: nowMs, receiptError: '', notifiedAt: nowMs, updatedAt: nowMs }
-        : { ...cur, receiptError: sent.error || 'receipt_failed', updatedAt: nowMs };
+        ? { ...cur, receiptSentAt: nowMs, receiptError: '', receiptClaimToken: '', receiptClaimedAt: 0, notifiedAt: Number(cur.notifiedAt || 0) || nowMs, updatedAt: nowMs }
+        : { ...cur, receiptError: sent.error || 'receipt_failed', receiptClaimToken: '', receiptClaimedAt: 0, updatedAt: nowMs };
     });
   };
 
@@ -505,6 +544,12 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
           if (entries.some(([, v]) => isFreshInFlight(v, nowMs, staleMs))) return { ok: false, code: 'AUTO_MERGE_IN_FLIGHT' };
           const key = makeStateKey(scopeKey, issueNumber, headRefOid);
           cleanupIssueInFlight(state, scopeKey, issueNumber, { keepKey: key, nowMs, staleMs });
+          if (!Object.prototype.hasOwnProperty.call(state, key)) {
+            const activeCount = Object.values(state).filter((v) => hasActiveOccupancy(v, nowMs, staleMs)).length;
+            if (activeCount >= MAX_STATE_ENTRIES) {
+              return { ok: false, code: 'AUTO_MERGE_IN_FLIGHT', error: 'Auto-merge state capacity full of active occupancies; deferring claim' };
+            }
+          }
           const prev = state[key] && typeof state[key] === 'object' ? state[key] : {};
           startedAt = nowMs;
           claimedByThisRun = true;
@@ -585,6 +630,10 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
       );
       if (conflict) return { applied: false };
       cleanupIssueInFlight(state, scopeKey, issueNumber, { keepKey: stateKey, nowMs, staleMs, all: claimedByThisRun });
+      if (!Object.prototype.hasOwnProperty.call(state, stateKey)) {
+        const activeCount = Object.values(state).filter((v) => hasActiveOccupancy(v, nowMs, staleMs)).length;
+        if (activeCount >= MAX_STATE_ENTRIES) return { applied: false };
+      }
       const prev = state[stateKey] && typeof state[stateKey] === 'object' ? state[stateKey] : {};
       const plan = computeDeliveryPlan(prev.status === 'blocked' && String(prev.code || '') === code ? prev : null, code, reqs);
       const entry = {
@@ -602,6 +651,36 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
       await deliverAndPersistBlocked(stateKey, item, txRes.entry, {
         expectedStatus: 'blocked', expectedCode: code, needSlack: txRes.needSlack, needControl: txRes.needControl,
       });
+    }
+  }
+
+  const candidateIssueNums = new Set(candidates.map((c) => Number(c.number)));
+  const offQueueItemsByNum = new Map();
+  for (const it of Array.isArray(allRepoItems) ? allRepoItems : []) {
+    if (it && it.kind === 'issue' && Number(it.number) > 0) offQueueItemsByNum.set(Number(it.number), it);
+  }
+  const resolveOffQueueItem = (issueNum, specRev = '') =>
+    offQueueItemsByNum.get(issueNum) ||
+    (typeof db?.getRepoItem === 'function' ? db.getRepoItem(scopeKey, issueNum) : null) || {
+      scope_key: scopeKey, repo: slug, number: issueNum, kind: 'issue',
+      title: `Issue #${issueNum}`, body: specRev ? `Spec-Rev: ${specRev}` : '', labels: [],
+    };
+  const offQueueEntries = Object.entries(readStateMap(db))
+    .filter(([, e]) => e && typeof e === 'object' && e.scopeKey === scopeKey && e.status === 'merged' && !candidateIssueNums.has(Number(e.issueNumber)))
+    .sort((a, b) => Number(a[1].issueNumber) - Number(b[1].issueNumber));
+  for (const [key, entry] of offQueueEntries) {
+    const issueNum = Number(entry.issueNumber);
+    if (!Number.isFinite(issueNum) || issueNum <= 0) continue;
+    if (entry.partial === true) {
+      const plan = computeDeliveryPlan(entry, entry.code, reqs);
+      if (!plan.needSlack && !plan.needControl) continue;
+      processed += 1;
+      await deliverAndPersistBlocked(key, resolveOffQueueItem(issueNum, entry.specRev), entry, {
+        expectedStatus: 'merged', expectedCode: entry.code, needSlack: plan.needSlack, needControl: plan.needControl,
+      });
+    } else if (reqs.slackCanReceipt && !entry.skipReceipt && !(Number(entry.receiptSentAt || 0) > 0) && !hasActiveReceiptClaim(entry, nowMs, staleMs)) {
+      processed += 1;
+      await deliverAndPersistReceipt(key, resolveOffQueueItem(issueNum, entry.specRev), entry);
     }
   }
 
