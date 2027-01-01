@@ -257,6 +257,76 @@ export function canCrossStageTakeOver(current, candidate, takeoverCtx, nowMs = u
 }
 
 /**
+ * Propagate valid same-identity takeover confirmations (`takeoverNonce`) back to
+ * the lease's initial unclosed active record so CAS replay preserves first-claim order
+ * across stage bounces while leaving unconfirmed or aborted claims untouched.
+ */
+export function promoteConfirmedTakeoverRecords(records = [], takeoverCtx = null) {
+  if (!takeoverCtx || !Array.isArray(records) || records.length < 2) {
+    return records;
+  }
+  const out = records.slice();
+  const firstByKey = new Map();
+  const keysBySlotNonce = new Map();
+
+  const clearSlotNonce = (snKey) => {
+    const keys = keysBySlotNonce.get(snKey);
+    if (!keys) return;
+    for (const k of keys) firstByKey.delete(k);
+    keysBySlotNonce.delete(snKey);
+  };
+
+  for (let i = 0; i < out.length; i += 1) {
+    const r = out[i];
+    if (!r || typeof r !== 'object') continue;
+    const slot = String(r.slot || 'default');
+    const nonce = String(r.nonce || '').trim();
+    if (!nonce) continue;
+    const snKey = `${slot}\0${nonce}`;
+
+    if (r.status === 'released' || r.status === 'expired') {
+      clearSlotNonce(snKey);
+      continue;
+    }
+    if (r.status !== 'active') continue;
+
+    const subId = String(r.subscriptionId || '').trim();
+    const unit = String(r.unit || '').trim();
+    const stage = String(r.stage || '').trim();
+    if (!subId || !unit || !stage) continue;
+
+    const instanceId = String(r.instanceId || '').trim();
+    const idKey = `${snKey}\0${subId}\0${unit}\0${instanceId}\0${stage}`;
+    const firstIdx = firstByKey.get(idKey);
+    if (firstIdx === undefined) {
+      firstByKey.set(idKey, i);
+      let keys = keysBySlotNonce.get(snKey);
+      if (!keys) {
+        keys = new Set();
+        keysBySlotNonce.set(snKey, keys);
+      }
+      keys.add(idKey);
+      continue;
+    }
+
+    const takeoverNonce = String(r.takeoverNonce || '').trim();
+    if (!takeoverNonce || takeoverNonce === nonce) continue;
+    const firstRec = out[firstIdx];
+    const firstUser = String(firstRec.githubUser || '').trim().toLowerCase();
+    const confirmUser = String(r.githubUser || '').trim().toLowerCase();
+    if (firstUser && confirmUser && firstUser !== confirmUser) continue;
+    const firstExp = Date.parse(firstRec.expiresAt || '');
+    const confirmRef = Date.parse(r.acquiredAt || r.createdAt || '');
+    if (!Number.isFinite(firstExp) || (Number.isFinite(confirmRef) && firstExp <= confirmRef)) {
+      continue;
+    }
+    out[firstIdx] = { ...firstRec, takeoverNonce };
+  }
+
+  return out;
+}
+
+/**
  * Filter out released or expired lease claims that never confirmed taking over their
  * active predecessor so a failed/aborted takeover retry does not hide the underlying holder.
  */

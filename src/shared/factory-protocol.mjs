@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { normalizeHandleArray, normalizeRepoSlug, ROLES } from './config.mjs';
 import { stripMarkdownCodeRegions } from './factory-protocol-markdown.mjs';
-import { canCrossStageTakeOver } from './lease-takeover.mjs';
+import { canCrossStageTakeOver, promoteConfirmedTakeoverRecords } from './lease-takeover.mjs';
 import { buildScopeId, parseScopeKey, resolveSubscriptionScopeKey } from './scope-key.mjs';
 import {
   assertEphemeralSpecialistTransition,
@@ -291,7 +291,7 @@ export function getActiveLeasesBySlot(events = [], nowMs = Date.now(), opts = nu
   const bySlot = {};
   const supersededNonces = new Set();
   const takeoverCtx = opts?.takeoverCtx || null;
-  const records = parseLeaseRecords(events);
+  const records = promoteConfirmedTakeoverRecords(parseLeaseRecords(events), takeoverCtx);
 
   for (const r of records) {
     const slot = r.slot || 'default';

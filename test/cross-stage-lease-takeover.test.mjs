@@ -837,6 +837,137 @@ test('factory-protocol: getActiveLeasesBySlot and extractItemSignals support tak
   );
   assert.equal(multiSlotRes['candidate-a']?.nonce, 'J1-CA');
   assert.equal(multiSlotRes['candidate-b']?.nonce, 'SHARED-A1');
+
+  // Confirmed first-claim order preservation across stage bounces, release orders, identity isolation, and unconfirmed fallback
+  const evBaseA1 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 11,
+      unit: 'Worker-A',
+      subscriptionId: workerSub.id,
+      instanceId: 'inst-w1',
+      nonce: 'A1-ORD',
+      stage: 'stage:work',
+      expiresAtMs: T0 + 60 * 60_000,
+    }),
+    { id: 201, login: 'worker-bot', createdAtMs: T0 - 90_000 }
+  );
+  const evJ1NoHint = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 11,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j1',
+      nonce: 'J1-ORD',
+      stage: 'stage:judge',
+      expiresAtMs: T0 + 60 * 60_000,
+    }),
+    { id: 202, login: 'judge-bot', createdAtMs: T0 + 1_000 }
+  );
+  const evJ2Hint = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 11,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j2',
+      nonce: 'J2-ORD',
+      stage: 'stage:judge',
+      takeoverNonce: 'A1-ORD',
+      expiresAtMs: T0 + 60 * 60_000,
+    }),
+    { id: 203, login: 'judge-bot', createdAtMs: T0 + 2_000 }
+  );
+  const evJ1Confirm = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 11,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j1',
+      nonce: 'J1-ORD',
+      stage: 'stage:judge',
+      takeoverNonce: 'A1-ORD',
+      expiresAtMs: T0 + 60 * 60_000,
+    }),
+    { id: 204, login: 'judge-bot', createdAtMs: T0 + 3_000 }
+  );
+  const evJ2Rel = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 11,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j2',
+      nonce: 'J2-ORD',
+      status: 'released',
+    }),
+    { id: 205, login: 'judge-bot', createdAtMs: T0 + 4_000 }
+  );
+  const evJ1Rel = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 11,
+      unit: 'Judge',
+      subscriptionId: judgeSub.id,
+      instanceId: 'inst-j1',
+      nonce: 'J1-ORD',
+      status: 'released',
+    }),
+    { id: 206, login: 'judge-bot', createdAtMs: T0 + 5_000 }
+  );
+  const bounceWorkCtx = makeTakeoverCtx(mod, makeItem({ number: 11, labels: ['stage:work', 'P2'] }), [workerSub, judgeSub], T0 + 10_000);
+  const bounceJudgeCtx = makeTakeoverCtx(mod, makeItem({ number: 11, labels: ['stage:judge', 'P2'] }), [workerSub, judgeSub], T0 + 10_000);
+
+  // Interleaved [A1, J1(no hint), J2(hint), J1_confirm(hint), J2_released] keeps J1 on stage:work bounce
+  assert.equal(
+    getActiveLeasesBySlot([evBaseA1, evJ1NoHint, evJ2Hint, evJ1Confirm, evJ2Rel], T0 + 10_000, { takeoverCtx: bounceWorkCtx }).default?.nonce,
+    'J1-ORD'
+  );
+  // Swapped last two comments [A1, J1, J2, J2_released, J1_confirm] also keeps J1
+  assert.equal(
+    getActiveLeasesBySlot([evBaseA1, evJ1NoHint, evJ2Hint, evJ2Rel, evJ1Confirm], T0 + 10_000, { takeoverCtx: bounceWorkCtx }).default?.nonce,
+    'J1-ORD'
+  );
+  // Without takeoverCtx, legacy FCFS semantics remain unchanged
+  assert.equal(
+    getActiveLeasesBySlot([evBaseA1, evJ1NoHint, evJ2Hint, evJ1Confirm, evJ2Rel], T0 + 10_000).default?.nonce,
+    'A1-ORD'
+  );
+  // Both release orders clear to {} on both stage:work and stage:judge without resurrecting A1 or J2
+  for (const relOrder of [
+    [evBaseA1, evJ1NoHint, evJ2Hint, evJ1Confirm, evJ2Rel, evJ1Rel],
+    [evBaseA1, evJ1NoHint, evJ2Hint, evJ1Confirm, evJ1Rel, evJ2Rel],
+  ]) {
+    assert.deepEqual(getActiveLeasesBySlot(relOrder, T0 + 10_000, { takeoverCtx: bounceWorkCtx }), {});
+    assert.deepEqual(getActiveLeasesBySlot(relOrder, T0 + 10_000, { takeoverCtx: bounceJudgeCtx }), {});
+  }
+
+  // Identity isolation: confirm with mismatched instanceId / stage / subscriptionId / githubUser MUST NOT promote J1
+  for (const spoofedConfirm of [
+    makeLeaseEvent(makeLeasePayload({ issue: 11, unit: 'Judge', subscriptionId: judgeSub.id, instanceId: 'inst-j2', nonce: 'J1-ORD', stage: 'stage:judge', takeoverNonce: 'A1-ORD', expiresAtMs: T0 + 60 * 60_000 }), { id: 207, login: 'judge-bot', createdAtMs: T0 + 3_000 }),
+    makeLeaseEvent(makeLeasePayload({ issue: 11, unit: 'Judge', subscriptionId: judgeSub.id, instanceId: 'inst-j1', nonce: 'J1-ORD', stage: 'stage:plan', takeoverNonce: 'A1-ORD', expiresAtMs: T0 + 60 * 60_000 }), { id: 208, login: 'judge-bot', createdAtMs: T0 + 3_000 }),
+    makeLeaseEvent(makeLeasePayload({ issue: 11, unit: 'Judge', subscriptionId: 'sub:other', instanceId: 'inst-j1', nonce: 'J1-ORD', stage: 'stage:judge', takeoverNonce: 'A1-ORD', expiresAtMs: T0 + 60 * 60_000 }), { id: 209, login: 'judge-bot', createdAtMs: T0 + 3_000 }),
+    makeLeaseEvent(makeLeasePayload({ issue: 11, unit: 'Judge', subscriptionId: judgeSub.id, instanceId: 'inst-j1', nonce: 'J1-ORD', stage: 'stage:judge', takeoverNonce: 'A1-ORD', expiresAtMs: T0 + 60 * 60_000 }), { id: 210, login: 'spoof-bot', createdAtMs: T0 + 3_000 }),
+  ]) {
+    assert.equal(
+      getActiveLeasesBySlot([evBaseA1, evJ1NoHint, evJ2Hint, spoofedConfirm], T0 + 10_000, { takeoverCtx: bounceWorkCtx }).default?.nonce,
+      'J2-ORD'
+    );
+  }
+  // Aborted J1 (released before late confirm) MUST NOT promote initial J1 over J2
+  assert.equal(
+    getActiveLeasesBySlot([evBaseA1, evJ1NoHint, evJ2Hint, evJ1Rel, evJ1Confirm], T0 + 10_000, { takeoverCtx: bounceWorkCtx }).default?.nonce,
+    'J2-ORD'
+  );
+  // Same-stage mutex preserved even with takeoverNonce + confirmation
+  const evW1Same = makeLeaseEvent(
+    makeLeasePayload({ issue: 11, unit: 'Worker-A', subscriptionId: workerSub.id, instanceId: 'inst-w1', nonce: 'W1-SAME', stage: 'stage:work', expiresAtMs: T0 + 60 * 60_000 }),
+    { id: 211, login: 'worker-bot', createdAtMs: T0 + 1_000 }
+  );
+  const evW2Same = makeLeaseEvent(
+    makeLeasePayload({ issue: 11, unit: 'Worker-B', subscriptionId: workerSub.id, instanceId: 'inst-w2', nonce: 'W2-SAME', stage: 'stage:work', takeoverNonce: 'W1-SAME', expiresAtMs: T0 + 60 * 60_000 }),
+    { id: 212, login: 'worker-bot', createdAtMs: T0 + 2_000 }
+  );
+  assert.equal(
+    getActiveLeasesBySlot([evW1Same, evW2Same], T0 + 10_000, { takeoverCtx: bounceWorkCtx }).default?.nonce,
+    'W1-SAME'
+  );
 });
 
 test('lease-claim: readback takeover, Path 1 missing local A1, release, bounce, concurrent J1/J2, dual-stage guard, and never releasing A1', async (t) => {
@@ -1885,6 +2016,329 @@ test('lease-claim: readback takeover, Path 1 missing local A1, release, bounce, 
   assert.deepEqual(localErrDb.getRepoItem(SCOPE_KEY, 42)?.active_leases, {});
   await syncItemDetails(localErrDb, cfg.repos[0], raw42Work, { cfg, nowMs: T0 + 31_000, execFn: gh42.execFn });
   assert.deepEqual(localErrDb.getRepoItem(SCOPE_KEY, 42)?.active_leases, {});
+});
+
+test('lease-claim: interleaved dual-instance Judge takeover (J1 blind, J2 hinted) preserves J1 across bounce, W2 takeover, both release orders, and controls', async (t) => {
+  const workerSub = makeWorkerSub();
+  const judgeSub = makeJudgeSub({ claimReadback: true });
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    repos: [{ scopeKey: SCOPE_KEY, repo: REPO, enabled: true }],
+    subscriptions: [workerSub, judgeSub],
+  });
+  const rawJudgeBase = {
+    number: 43,
+    title: 'Dual-instance interleaved takeover #43',
+    body: 'Spec-Rev: r3',
+    state: 'open',
+    labels: [{ name: 'stage:judge' }, { name: 'P2' }],
+    assignees: [],
+    updated_at: new Date(T0 + 20_000).toISOString(),
+  };
+
+  async function runDualJudgeInterleave({
+    issueNum,
+    j1HasLocalA1,
+    j2HasLocalA1,
+    swapConfirmAndRelease = false,
+    releaseOrder = 'j2-first',
+    failJ1Confirm = false,
+  }) {
+    const { db: db1 } = makeTempEnv(t);
+    const { db: db2 } = makeTempEnv(t);
+    const { db: freshDb } = makeTempEnv(t);
+    const itemJudge = makeItem({ number: issueNum, labels: ['stage:judge', 'P2'], updatedAtMs: T0 + 20_000 });
+    const itemWork = makeItem({ number: issueNum, labels: ['stage:work', 'P2'], updatedAtMs: T0 + 25_000 });
+    const evA1 = makeLeaseEvent(
+      makeLeasePayload({
+        issue: issueNum,
+        unit: 'Worker-A',
+        subscriptionId: workerSub.id,
+        instanceId: 'inst-w1',
+        nonce: `A1-${issueNum}`,
+        stage: 'stage:work',
+        expiresAtMs: T0 + 60 * 60_000,
+      }),
+      { id: 4500 + issueNum * 10, login: 'worker-bot', createdAtMs: T0 - 90_000 }
+    );
+    db1.upsertRepoItem(itemJudge, T0 + 20_000);
+    db2.upsertRepoItem(itemJudge, T0 + 20_000);
+    freshDb.upsertRepoItem(itemJudge, T0 + 20_000);
+    if (j1HasLocalA1) db1.upsertRepoEvents(SCOPE_KEY, issueNum, [evA1]);
+    if (j2HasLocalA1) db2.upsertRepoEvents(SCOPE_KEY, issueNum, [evA1]);
+
+    const rawIssue = { ...rawJudgeBase, number: issueNum, title: `Dual-instance #${issueNum}` };
+    const gh = makeMockGhCommentTracker({
+      rawIssue,
+      initialComments: [
+        { id: 4500 + issueNum * 10, body: evA1.body, user: { login: 'worker-bot' }, created_at: evA1.created_at_iso },
+      ],
+      login: 'judge-bot',
+      nowMs: T0 + 20_000,
+    });
+
+    // Coordinate barrier: J1 posts initial claim, then J2 posts initial claim, then J1 reads back & confirms, then J2 reads back & releases
+    let j1PostedNotify;
+    let j2PostedNotify;
+    let j1ConfirmReadyNotify;
+    let j2ReleasedNotify;
+    let j1ReadbackDoneNotify;
+    const j1Posted = new Promise((r) => { j1PostedNotify = r; });
+    const j2Posted = new Promise((r) => { j2PostedNotify = r; });
+    const j1ConfirmReady = new Promise((r) => { j1ConfirmReadyNotify = r; });
+    const j2ReleasedDone = new Promise((r) => { j2ReleasedNotify = r; });
+    const j1ReadbackDone = new Promise((r) => { j1ReadbackDoneNotify = r; });
+    let j1ClaimCount = 0;
+    let j2ClaimCount = 0;
+    let heldJ2Release = null;
+
+    const j1Exec = async (bin, args) => {
+      const isPost = args.includes('-X') && args[args.indexOf('-X') + 1] === 'POST';
+      const bodyStr = String(args.find((a) => typeof a === 'string' && a.startsWith('body=')) || '');
+      if (isPost) {
+        j1ClaimCount += 1;
+        if (j1ClaimCount === 1) {
+          const res = await gh.execFn(bin, args);
+          j1PostedNotify();
+          await j2Posted;
+          return res;
+        }
+        if (failJ1Confirm && bodyStr.includes(`"takeoverNonce":"A1-${issueNum}"`)) {
+          throw new Error('502 Bad Gateway during J1 confirm');
+        }
+        if (swapConfirmAndRelease && bodyStr.includes(`"takeoverNonce":"A1-${issueNum}"`)) {
+          j1ConfirmReadyNotify();
+          await j2ReleasedDone;
+        }
+      }
+      const res = await gh.execFn(bin, args);
+      if (isPost && j1ClaimCount >= 2) {
+        j1ReadbackDoneNotify();
+      }
+      return res;
+    };
+
+    const j2Exec = async (bin, args) => {
+      const isPost = args.includes('-X') && args[args.indexOf('-X') + 1] === 'POST';
+      const bodyStr = String(args.find((a) => typeof a === 'string' && a.startsWith('body=')) || '');
+      if (isPost) {
+        j2ClaimCount += 1;
+        if (j2ClaimCount === 1) {
+          await j1Posted;
+          const res = await gh.execFn(bin, args);
+          j2PostedNotify();
+          await (swapConfirmAndRelease ? j1ConfirmReady : j1ReadbackDone);
+          return res;
+        }
+        if (bodyStr.includes('"status":"released"')) {
+          if (releaseOrder === 'j1-first') {
+            heldJ2Release = { bin, args };
+            return {
+              stdout: JSON.stringify({
+                id: 99900 + issueNum,
+                body: bodyStr.slice('body='.length),
+                user: { login: 'judge-bot' },
+                created_at: new Date(T0 + 29_000).toISOString(),
+              }),
+              stderr: '',
+            };
+          }
+          const res = await gh.execFn(bin, args);
+          j2ReleasedNotify();
+          return res;
+        }
+      }
+      return gh.execFn(bin, args);
+    };
+
+    const pJ1 = claimAndVerifyLeaseWithReadback(db1, {
+      subscription: judgeSub,
+      target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+      item: itemJudge,
+      cfg,
+      instanceId: 'inst-j1',
+      nowMs: T0 + 20_000,
+      execFn: j1Exec,
+    }).then((res) => {
+      j1ReadbackDoneNotify();
+      return res;
+    });
+
+    const pJ2 = claimAndVerifyLeaseWithReadback(db2, {
+      subscription: judgeSub,
+      target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+      item: itemJudge,
+      cfg,
+      instanceId: 'inst-j2',
+      nowMs: T0 + 20_000,
+      execFn: j2Exec,
+    });
+
+    const [resJ1, resJ2] = await Promise.all([pJ1, pJ2]);
+    return { db1, db2, freshDb, gh, resJ1, resJ2, itemWork, rawIssue, heldJ2Release };
+  }
+
+  // Main reproduction: J1 blind (no A1), J2 hinted (has A1) -> comment order: A1, J1, J2(A1), J1_confirm(A1), J2_released
+  const mainRun = await runDualJudgeInterleave({
+    issueNum: 43,
+    j1HasLocalA1: false,
+    j2HasLocalA1: true,
+  });
+  assert.equal(mainRun.resJ1.ok, true, mainRun.resJ1.reason);
+  assert.equal(mainRun.resJ2.ok, false);
+  assert.equal(mainRun.resJ2.status, 'claim_backoff');
+  assert.equal(mainRun.gh.postedBodies.some((b) => parseLeasePayloadFromBody(b)?.nonce === 'A1-43' && parseLeasePayloadFromBody(b)?.status === 'released'), false);
+  assert.deepEqual(
+    mainRun.gh.comments.slice(1).map((c) => {
+      const p = parseLeasePayloadFromBody(c.body);
+      return [p?.nonce, p?.status, p?.takeoverNonce || null];
+    }),
+    [
+      [mainRun.resJ1.claimNonce, 'active', null],
+      [mainRun.resJ2.claimNonce, 'active', 'A1-43'],
+      [mainRun.resJ1.claimNonce, 'active', 'A1-43'],
+      [mainRun.resJ2.claimNonce, 'released', null],
+    ]
+  );
+
+  // Fresh DB sync on stage:judge -> J1
+  await syncItemDetails(mainRun.freshDb, cfg.repos[0], mainRun.rawIssue, { cfg, nowMs: T0 + 22_000, execFn: mainRun.gh.execFn });
+  assert.equal(mainRun.freshDb.getRepoItem(SCOPE_KEY, 43)?.active_leases?.default?.nonce, mainRun.resJ1.claimNonce);
+
+  // Bounce back to stage:work within TTL -> MUST retain J1 (not empty!)
+  const rawWork43 = { ...mainRun.rawIssue, labels: [{ name: 'stage:work' }, { name: 'P2' }] };
+  await syncItemDetails(mainRun.freshDb, cfg.repos[0], rawWork43, { cfg, nowMs: T0 + 24_000, execFn: mainRun.gh.execFn });
+  assert.equal(mainRun.freshDb.getRepoItem(SCOPE_KEY, 43)?.active_leases?.default?.nonce, mainRun.resJ1.claimNonce);
+
+  // Worker-B (W2) claims on stage:work -> explicitly carries takeoverNonce = J1
+  const ghWork43 = makeMockGhCommentTracker({
+    rawIssue: rawWork43,
+    initialComments: mainRun.gh.comments,
+    login: 'worker-bot',
+    nowMs: T0 + 25_000,
+  });
+  const resW2 = await claimAndVerifyLeaseWithReadback(mainRun.freshDb, {
+    subscription: { ...workerSub, rules: { ...workerSub.rules, claimReadback: true } },
+    target: { status: 'ready', slot: 'default', unit: 'Worker-B', model: 'claude-sonnet' },
+    item: mainRun.freshDb.getRepoItem(SCOPE_KEY, 43),
+    cfg,
+    instanceId: 'inst-w2',
+    nowMs: T0 + 25_000,
+    execFn: ghWork43.execFn,
+  });
+  assert.equal(resW2.ok, true, resW2.reason);
+  assert.equal(resW2.claimPayload.takeoverNonce, mainRun.resJ1.claimNonce);
+
+  // Bounce back to stage:judge -> MUST keep W2 (never revert to J1)
+  await syncItemDetails(mainRun.freshDb, cfg.repos[0], mainRun.rawIssue, { cfg, nowMs: T0 + 27_000, execFn: ghWork43.execFn });
+  assert.equal(mainRun.freshDb.getRepoItem(SCOPE_KEY, 43)?.active_leases?.default?.nonce, resW2.claimNonce);
+
+  // Release order 1 (J2_released before J1_released) clears to {} on both stage:judge and stage:work
+  const { db: relDb1 } = makeTempEnv(t);
+  await releaseClaimedLeaseOnAbort(mainRun.db1, mainRun.resJ1, { reason: 'done_43', nowMs: T0 + 28_000, execFn: mainRun.gh.execFn });
+  relDb1.upsertRepoItem(mainRun.itemWork, T0 + 28_000);
+  await syncItemDetails(relDb1, cfg.repos[0], rawWork43, { cfg, nowMs: T0 + 29_000, execFn: mainRun.gh.execFn });
+  assert.deepEqual(relDb1.getRepoItem(SCOPE_KEY, 43)?.active_leases, {});
+  await syncItemDetails(relDb1, cfg.repos[0], mainRun.rawIssue, { cfg, nowMs: T0 + 29_500, execFn: mainRun.gh.execFn });
+  assert.deepEqual(relDb1.getRepoItem(SCOPE_KEY, 43)?.active_leases, {});
+
+  // Release order 2 (J1_released before J2_released) also clears to {} on both stage:work and stage:judge
+  const relOrder2 = await runDualJudgeInterleave({
+    issueNum: 44,
+    j1HasLocalA1: false,
+    j2HasLocalA1: true,
+    releaseOrder: 'j1-first',
+  });
+  assert.equal(relOrder2.resJ1.ok, true);
+  assert.equal(relOrder2.resJ2.ok, false);
+  await releaseClaimedLeaseOnAbort(relOrder2.db1, relOrder2.resJ1, { reason: 'done_44', nowMs: T0 + 28_000, execFn: relOrder2.gh.execFn });
+  assert.ok(relOrder2.heldJ2Release, 'J2 release must be captured to replay after J1 release');
+  await relOrder2.gh.execFn(relOrder2.heldJ2Release.bin, relOrder2.heldJ2Release.args);
+  await syncItemDetails(relOrder2.freshDb, cfg.repos[0], { ...relOrder2.rawIssue, labels: [{ name: 'stage:work' }, { name: 'P2' }] }, { cfg, nowMs: T0 + 30_000, execFn: relOrder2.gh.execFn });
+  assert.deepEqual(relOrder2.freshDb.getRepoItem(SCOPE_KEY, 44)?.active_leases, {});
+  await syncItemDetails(relOrder2.freshDb, cfg.repos[0], relOrder2.rawIssue, { cfg, nowMs: T0 + 31_000, execFn: relOrder2.gh.execFn });
+  assert.deepEqual(relOrder2.freshDb.getRepoItem(SCOPE_KEY, 44)?.active_leases, {});
+
+  // Control groups: swapped last two comments, both hinted, neither hinted, only J1 hinted
+  for (const ctrl of [
+    { issueNum: 45, j1HasLocalA1: false, j2HasLocalA1: true, swapConfirmAndRelease: true },
+    { issueNum: 46, j1HasLocalA1: true, j2HasLocalA1: true },
+    { issueNum: 47, j1HasLocalA1: false, j2HasLocalA1: false },
+    { issueNum: 48, j1HasLocalA1: true, j2HasLocalA1: false },
+  ]) {
+    const run = await runDualJudgeInterleave(ctrl);
+    assert.equal(run.resJ1.ok, true, `ctrl #${ctrl.issueNum}: ${run.resJ1.reason}`);
+    assert.equal(run.resJ2.ok, false, `ctrl #${ctrl.issueNum}: J2 must back off`);
+    if (ctrl.swapConfirmAndRelease) {
+      assert.deepEqual(
+        run.gh.comments.slice(1).map((c) => {
+          const p = parseLeasePayloadFromBody(c.body);
+          return [p?.nonce, p?.status, p?.takeoverNonce || null];
+        }),
+        [
+          [run.resJ1.claimNonce, 'active', null],
+          [run.resJ2.claimNonce, 'active', 'A1-45'],
+          [run.resJ2.claimNonce, 'released', null],
+          [run.resJ1.claimNonce, 'active', 'A1-45'],
+        ]
+      );
+    }
+    const rawWorkCtrl = { ...run.rawIssue, labels: [{ name: 'stage:work' }, { name: 'P2' }] };
+    await syncItemDetails(run.freshDb, cfg.repos[0], rawWorkCtrl, { cfg, nowMs: T0 + 24_000, execFn: run.gh.execFn });
+    assert.equal(run.freshDb.getRepoItem(SCOPE_KEY, ctrl.issueNum)?.active_leases?.default?.nonce, run.resJ1.claimNonce);
+    const ghWorkCtrl = makeMockGhCommentTracker({
+      rawIssue: rawWorkCtrl,
+      initialComments: run.gh.comments,
+      login: 'worker-bot',
+      nowMs: T0 + 25_000,
+    });
+    const resW2Ctrl = await claimAndVerifyLeaseWithReadback(run.freshDb, {
+      subscription: { ...workerSub, rules: { ...workerSub.rules, claimReadback: true } },
+      target: { status: 'ready', slot: 'default', unit: 'Worker-B', model: 'claude-sonnet' },
+      item: run.freshDb.getRepoItem(SCOPE_KEY, ctrl.issueNum),
+      cfg,
+      instanceId: 'inst-w2-ctrl',
+      nowMs: T0 + 25_000,
+      execFn: ghWorkCtrl.execFn,
+    });
+    assert.equal(resW2Ctrl.ok, true, resW2Ctrl.reason);
+    assert.equal(resW2Ctrl.claimPayload.takeoverNonce, run.resJ1.claimNonce);
+    await syncItemDetails(run.freshDb, cfg.repos[0], run.rawIssue, { cfg, nowMs: T0 + 27_000, execFn: ghWorkCtrl.execFn });
+    assert.equal(run.freshDb.getRepoItem(SCOPE_KEY, ctrl.issueNum)?.active_leases?.default?.nonce, resW2Ctrl.claimNonce);
+  }
+
+  // Unconfirmed J1 (confirm POST fails) backs off & releases ONLY J1, never resurrects A1, and allows clean recovery retry
+  const unconfirmedRun = await runDualJudgeInterleave({
+    issueNum: 49,
+    j1HasLocalA1: false,
+    j2HasLocalA1: true,
+    failJ1Confirm: true,
+  });
+  assert.equal(unconfirmedRun.resJ1.ok, false);
+  assert.equal(unconfirmedRun.resJ1.status, 'claim_backoff');
+  assert.equal(unconfirmedRun.resJ2.ok, false);
+  assert.equal(unconfirmedRun.resJ2.status, 'claim_backoff');
+  assert.equal(
+    unconfirmedRun.gh.postedBodies.some((b) => parseLeasePayloadFromBody(b)?.nonce === 'A1-49' && parseLeasePayloadFromBody(b)?.status === 'released'),
+    false
+  );
+  const rawWork49 = { ...unconfirmedRun.rawIssue, labels: [{ name: 'stage:work' }, { name: 'P2' }] };
+  await syncItemDetails(unconfirmedRun.freshDb, cfg.repos[0], rawWork49, { cfg, nowMs: T0 + 24_000, execFn: unconfirmedRun.gh.execFn });
+  assert.deepEqual(unconfirmedRun.freshDb.getRepoItem(SCOPE_KEY, 49)?.active_leases, {});
+
+  // Recovery retry J3 after unconfirmed J1 + J2 backoff cleanly claims on stage:judge and survives bounce
+  const resJ3 = await claimAndVerifyLeaseWithReadback(unconfirmedRun.freshDb, {
+    subscription: judgeSub,
+    target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+    item: { ...makeItem({ number: 49, labels: ['stage:judge', 'P2'], updatedAtMs: T0 + 25_000 }) },
+    cfg,
+    instanceId: 'inst-j3-recover',
+    nowMs: T0 + 25_000,
+    execFn: unconfirmedRun.gh.execFn,
+  });
+  assert.equal(resJ3.ok, true, resJ3.reason);
+  await syncItemDetails(unconfirmedRun.freshDb, cfg.repos[0], rawWork49, { cfg, nowMs: T0 + 26_000, execFn: unconfirmedRun.gh.execFn });
+  assert.equal(unconfirmedRun.freshDb.getRepoItem(SCOPE_KEY, 49)?.active_leases?.default?.nonce, resJ3.claimNonce);
 });
 
 test('github-sync: syncRepo (update & 304), syncItemDetails, and syncSingleTask preserve J1 with cfg or repoSubs-only and honor disabled sub guard', async (t) => {
