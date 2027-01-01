@@ -1,5 +1,4 @@
 import { extractLinkedIssueNumbers } from './channels/engine/anchoring.mjs';
-import { EXPIRED_OCCUPANCY_ALERTS_KV } from './db/occupancy-alerts.mjs';
 import { matchesLabelCompoundRule } from './rule-engine.mjs';
 
 export const DEFAULT_NO_PROGRESS_ALERT_MS = 30 * 60_000;
@@ -68,18 +67,7 @@ function buildLinkedPrUpdatedMap(db, scopeKey, items = []) {
 }
 
 function resolveMaxEventMs(db, scopeKey, number, eventsByNumber) {
-  let maxMs = 0;
-  // Query SQLite MAX(created_at_ms) via DispatchDb so issues with >200 events are never truncated.
-  if (typeof db?.getMaxRepoEventCreatedAtMs === 'function') {
-    const dbMax = Number(db.getMaxRepoEventCreatedAtMs(scopeKey, number) || 0);
-    if (dbMax > maxMs) maxMs = dbMax;
-  } else if (typeof db?.listRepoEvents === 'function') {
-    const allEvents = db.listRepoEvents(scopeKey, number, { limit: null });
-    for (const ev of Array.isArray(allEvents) ? allEvents : []) {
-      const evMs = Number(ev?.created_at_ms || 0);
-      if (evMs > maxMs) maxMs = evMs;
-    }
-  }
+  let maxMs = Number(db.getMaxRepoEventCreatedAtMs(scopeKey, number) || 0);
   if (eventsByNumber instanceof Map && eventsByNumber.has(number)) {
     for (const ev of eventsByNumber.get(number) || []) {
       const evMs = Number(ev?.created_at_ms || 0);
@@ -146,55 +134,25 @@ export async function evaluateStallAndOccupancyAlerts({
   const expiredAlerts = [];
   const noProgressAlerts = [];
 
-  let pendingExpired = [];
-  let usedPeekAck = false;
-  if (typeof db.peekExpiredOccupancyAlerts === 'function' && typeof db.ackExpiredOccupancyAlerts === 'function') {
-    pendingExpired = db.peekExpiredOccupancyAlerts(scopeKey);
-    usedPeekAck = true;
-  } else if (typeof db.drainExpiredOccupancyAlerts === 'function') {
-    pendingExpired = db.drainExpiredOccupancyAlerts(scopeKey, ts);
-  }
-
+  const pendingExpired = db.peekExpiredOccupancyAlerts(scopeKey);
   if (pendingExpired.length > 0) {
-    const ackedKeys = [];
-    const requeueEntries = [];
+    const deliveredKeys = [];
     try {
-      for (let i = 0; i < pendingExpired.length; i += 1) {
-        const occ = pendingExpired[i];
+      for (const occ of pendingExpired) {
         const payload = buildExpiredOccupancyPayload(occ, scopeKey, repo, ts);
         let alertOk = true;
         if (typeof onAlert === 'function') {
-          try {
-            const alertRes = await onAlert(payload);
-            alertOk = isAlertSendSucceeded(alertRes);
-          } catch (err) {
-            if (!usedPeekAck) {
-              for (let j = i; j < pendingExpired.length; j += 1) {
-                requeueEntries.push(pendingExpired[j]);
-              }
-            }
-            throw err;
-          }
+          const alertRes = await onAlert(payload);
+          alertOk = isAlertSendSucceeded(alertRes);
         }
         if (alertOk) {
-          if (occ.key) ackedKeys.push(occ.key);
+          if (occ.key) deliveredKeys.push(occ.key);
           expiredAlerts.push(payload);
-        } else if (!usedPeekAck) {
-          requeueEntries.push(occ);
         }
       }
     } finally {
-      if (usedPeekAck && ackedKeys.length > 0) {
-        if (typeof db.ackExpiredOccupancyAlerts === 'function') {
-          db.ackExpiredOccupancyAlerts(scopeKey, ackedKeys, ts);
-        }
-      } else if (!usedPeekAck && requeueEntries.length > 0 && typeof db.setKv === 'function') {
-        const cur = typeof db.getKv === 'function' ? db.getKv(EXPIRED_OCCUPANCY_ALERTS_KV, {}) : {};
-        const next = cur && typeof cur === 'object' && !Array.isArray(cur) ? { ...cur } : {};
-        for (const entry of requeueEntries) {
-          if (entry?.key) next[entry.key] = entry;
-        }
-        db.setKv(EXPIRED_OCCUPANCY_ALERTS_KV, next, ts);
+      if (deliveredKeys.length > 0) {
+        db.drainExpiredOccupancyAlerts(scopeKey, ts, { keys: deliveredKeys });
       }
     }
   }

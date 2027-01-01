@@ -123,11 +123,21 @@ export function reapExpiredOccupancyWithAlerts(conn, nowMs = Date.now()) {
 
 /**
  * Atomically extract and delete expired occupancy alerts matching scopeKey inside a SAVEPOINT.
+ * When options.keys is provided, only those delivered keys are drained; an empty key set is a no-op.
  */
-export function drainExpiredOccupancyAlerts(conn, scopeInput, nowMs = Date.now()) {
+export function drainExpiredOccupancyAlerts(conn, scopeInput, nowMsOrOpts = Date.now(), maybeOpts = undefined) {
   const scopeKey = normalizeScopeKey(scopeInput);
   if (!scopeKey) return [];
-  const ts = Number(nowMs) || Date.now();
+  const isOptsObj = Boolean(nowMsOrOpts && typeof nowMsOrOpts === 'object' && !(nowMsOrOpts instanceof Date));
+  const opts = isOptsObj ? nowMsOrOpts : maybeOpts && typeof maybeOpts === 'object' ? maybeOpts : {};
+  const rawNow = isOptsObj ? opts.nowMs : nowMsOrOpts;
+  const ts = Number(rawNow) || Date.now();
+  const hasKeyFilter = opts.keys !== undefined && opts.keys !== null;
+  const keySet = hasKeyFilter
+    ? new Set(Array.from(opts.keys, (k) => String(k || '').trim()).filter(Boolean))
+    : null;
+  if (hasKeyFilter && keySet.size === 0) return [];
+
   return runInSavepoint(conn, 'gtd_drain_expired_occ', () => {
     const rawStore = getKv(conn, EXPIRED_OCCUPANCY_ALERTS_KV, {});
     if (!rawStore || typeof rawStore !== 'object' || Array.isArray(rawStore)) {
@@ -136,7 +146,7 @@ export function drainExpiredOccupancyAlerts(conn, scopeInput, nowMs = Date.now()
     const drained = [];
     const remaining = {};
     for (const [key, entry] of Object.entries(rawStore)) {
-      if (entryBelongsToScope(key, entry, scopeKey)) {
+      if (entryBelongsToScope(key, entry, scopeKey) && (!hasKeyFilter || keySet.has(key))) {
         drained.push({ ...(entry && typeof entry === 'object' ? entry : {}), key });
       } else {
         remaining[key] = entry;
@@ -166,35 +176,6 @@ export function peekExpiredOccupancyAlerts(conn, scopeInput) {
     }
   }
   return sortAlertEntries(matched);
-}
-
-/**
- * Atomically remove only acknowledged expired occupancy alert keys for scopeKey inside a SAVEPOINT.
- */
-export function ackExpiredOccupancyAlerts(conn, scopeInput, keys = [], nowMs = Date.now()) {
-  const scopeKey = normalizeScopeKey(scopeInput);
-  const ackSet = new Set((Array.isArray(keys) ? keys : []).map((k) => String(k || '').trim()).filter(Boolean));
-  if (!scopeKey || ackSet.size === 0) return 0;
-  const ts = Number(nowMs) || Date.now();
-  return runInSavepoint(conn, 'gtd_ack_expired_occ', () => {
-    const rawStore = getKv(conn, EXPIRED_OCCUPANCY_ALERTS_KV, {});
-    if (!rawStore || typeof rawStore !== 'object' || Array.isArray(rawStore)) {
-      return 0;
-    }
-    let removed = 0;
-    const remaining = {};
-    for (const [key, entry] of Object.entries(rawStore)) {
-      if (ackSet.has(key) && entryBelongsToScope(key, entry, scopeKey)) {
-        removed += 1;
-      } else {
-        remaining[key] = entry;
-      }
-    }
-    if (removed > 0) {
-      setKv(conn, EXPIRED_OCCUPANCY_ALERTS_KV, remaining, ts);
-    }
-    return removed;
-  });
 }
 
 /**

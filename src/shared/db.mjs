@@ -65,7 +65,6 @@ import {
   upsertSubscriptionItem,
 } from './db/layer2-subscriptions.mjs';
 import {
-  ackExpiredOccupancyAlerts,
   drainExpiredOccupancyAlerts,
   getMaxRepoEventCreatedAtMs,
   peekExpiredOccupancyAlerts,
@@ -355,16 +354,12 @@ export class DispatchDb {
     return reapExpiredOccupancy(this.conn, nowMs);
   }
 
-  drainExpiredOccupancyAlerts(scopeKey, nowMs = Date.now()) {
-    return drainExpiredOccupancyAlerts(this.conn, scopeKey, nowMs);
+  drainExpiredOccupancyAlerts(scopeKey, nowMsOrOpts = Date.now(), opts = undefined) {
+    return drainExpiredOccupancyAlerts(this.conn, scopeKey, nowMsOrOpts, opts);
   }
 
   peekExpiredOccupancyAlerts(scopeKey) {
     return peekExpiredOccupancyAlerts(this.conn, scopeKey);
-  }
-
-  ackExpiredOccupancyAlerts(scopeKey, keys = [], nowMs = Date.now()) {
-    return ackExpiredOccupancyAlerts(this.conn, scopeKey, keys, nowMs);
   }
 
   listActiveOccupancy(opts = {}) {
