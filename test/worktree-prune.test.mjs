@@ -823,6 +823,7 @@ test('negative: 3-tier merge proof fail-closed, missing origin/main, verify-fail
   const squash42 = sb.createSquashCommitOnOriginMain('base42.txt', 's42\n', 'squash 42');
 
   const wtCherrySensor = sb.addWorktree({ dir: 'sensor-issue-43/sample-repo', branch: 'sensor/issue-43', commitFile: 's43.test.mjs' });
+  const w43CherryHead = gitSync(sb.primaryDir, ['commit-tree', `${wtCherrySensor.headOid}^{tree}`, '-p', sb.baseSha, '-m', 'cherry-pick 43']);
   const squash43 = sb.createSquashCommitOnOriginMain('w43.txt', 'w43\n', 'squash 43');
 
   const wtMultiSensor = sb.addWorktree({ dir: 'sensor-issue-44/sample-repo', branch: 'sensor/issue-44', commitFile: 's44.test.mjs' });
@@ -858,7 +859,7 @@ test('negative: 3-tier merge proof fail-closed, missing origin/main, verify-fail
     failCommentsNumbers: [47],
     closedPrs: [
       { number: 242, state: 'closed', merged_at: '2026-12-20T00:00:00Z', merge_commit_sha: squash42, base: { ref: 'main' }, head: { ref: 'work/issue-42', sha: pr42Sha }, body: 'Closes #42' },
-      { number: 243, state: 'closed', merged_at: '2026-12-20T00:00:00Z', merge_commit_sha: squash43, base: { ref: 'main' }, head: { ref: 'work/issue-43', sha: '1'.repeat(40) }, body: 'Closes #43' },
+      { number: 243, state: 'closed', merged_at: '2026-12-20T00:00:00Z', merge_commit_sha: squash43, base: { ref: 'main' }, head: { ref: 'work/issue-43', sha: w43CherryHead }, body: 'Closes #43' },
       { number: 244, state: 'closed', merged_at: '2026-12-20T00:00:00Z', merge_commit_sha: squash44, base: { ref: 'main' }, head: { ref: 'work/issue-44', sha: work44Head }, body: 'Closes #44 and #45' },
     ],
   };
@@ -1411,4 +1412,223 @@ test('regression (Judge-6): missing local merge_commit_sha returns skip-verify-f
   assert.equal(findItemByPath(res.data.items, wtWorkMissing.path)?.reasonDetail, 'missing_merge_commit');
   assert.equal(findItemByPath(res.data.items, wtSensorMissing.path)?.reason, 'skip-verify-failed');
   assert.equal(findItemByPath(res.data.items, wtSensorMissing.path)?.reasonDetail, 'missing_merge_commit');
+});
+
+test('regression (Judge Round 2 - 1): --delete-branches protects branch switched during symbolic-ref or update-ref in primary or detached worktree', async (t) => {
+  // Subcase A: switch primary during symbolic-ref; Subcase B: switch detached worktree during symbolic-ref;
+  // Subcase C: switch detached worktree right before update-ref -d (post-verify + CAS restore);
+  // Controls: normal delete succeeds, OID move preserved by CAS.
+  const sb = makeSandbox(t);
+  const wtPrimaryRace = sb.addWorktree({ dir: 'work-issue-101/sample-repo', branch: 'work/issue-101', commitFile: 'f101.txt' });
+  sb.mergeIntoOriginMain('work/issue-101');
+  const wtDetachedRace = sb.addWorktree({ dir: 'work-issue-102/sample-repo', branch: 'work/issue-102', commitFile: 'f102.txt' });
+  sb.mergeIntoOriginMain('work/issue-102');
+  const wtUpdateRefRace = sb.addWorktree({ dir: 'work-issue-103/sample-repo', branch: 'work/issue-103', commitFile: 'f103.txt' });
+  sb.mergeIntoOriginMain('work/issue-103');
+  const wtNormalDel = sb.addWorktree({ dir: 'work-issue-104/sample-repo', branch: 'work/issue-104', commitFile: 'f104.txt' });
+  sb.mergeIntoOriginMain('work/issue-104');
+  const wtOidMove = sb.addWorktree({ dir: 'work-issue-105/sample-repo', branch: 'work/issue-105', commitFile: 'f105.txt' });
+  sb.mergeIntoOriginMain('work/issue-105');
+
+  const detachedA = path.join(sb.baseDir, 'detached-a');
+  gitSync(sb.primaryDir, ['worktree', 'add', '--detach', detachedA, sb.baseSha]);
+  const detachedB = path.join(sb.baseDir, 'detached-b');
+  gitSync(sb.primaryDir, ['worktree', 'add', '--detach', detachedB, sb.baseSha]);
+
+  seedV8Db(sb.dbPath, { items: [101, 102, 103, 104, 105].map((n) => ({ number: n, state: 'closed' })) });
+
+  let symCalls = 0;
+  let moved105 = false;
+  let switched103 = false;
+  const { execFn } = sb.createFakeExec(
+    {
+      closedIssues: [101, 102, 103, 104, 105].map((n) => ({ number: n, state: 'closed' })),
+      issueByNumber: Object.fromEntries([101, 102, 103, 104, 105].map((n) => [n, { number: n, state: 'closed' }])),
+    },
+    {
+      gitOverride: async (args, opts) => {
+        if (args[0] === 'symbolic-ref' && args.includes('--quiet') && args.includes('HEAD')) {
+          const out = await execFileAsync(REAL_GIT, args, opts);
+          symCalls += 1;
+          if (symCalls === 1) {
+            gitSync(sb.primaryDir, ['switch', 'work/issue-101']);
+          } else if (symCalls === 2) {
+            gitSync(detachedA, ['switch', 'work/issue-102']);
+          }
+          return out;
+        }
+        if (args[0] === 'update-ref' && args[1] === '-d' && args[2] === 'refs/heads/work/issue-103' && !switched103) {
+          switched103 = true;
+          gitSync(detachedB, ['switch', 'work/issue-103']);
+        }
+        if (args[0] === 'update-ref' && args[1] === '-d' && args[2] === 'refs/heads/work/issue-105' && !moved105) {
+          moved105 = true;
+          gitSync(sb.primaryDir, ['update-ref', 'refs/heads/work/issue-105', sb.baseSha]);
+        }
+        return undefined;
+      },
+    }
+  );
+
+  const res = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sb.makeEnv(), cwd: sb.baseDir, execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+  });
+  assert.equal(res.exitCode, 0);
+  assert.equal(res.data.removed.length, 5);
+  assert.deepEqual(res.data.deletedBranches.map((b) => b.branch), ['work/issue-104']);
+  assert.equal(findItemByPath(res.data.items, wtPrimaryRace.path)?.branchDeleteSkipped, 'checked_out_in_worktree');
+  assert.equal(findItemByPath(res.data.items, wtDetachedRace.path)?.branchDeleteSkipped, 'checked_out_in_worktree');
+  assert.equal(findItemByPath(res.data.items, wtUpdateRefRace.path)?.branchDeleteSkipped, 'checked_out_in_worktree');
+  assert.equal(Boolean(findItemByPath(res.data.items, wtOidMove.path)?.branchDeleteSkipped), true);
+  assert.equal(gitSync(sb.primaryDir, ['rev-parse', '--verify', 'HEAD']), wtPrimaryRace.headOid);
+  assert.equal(gitSync(detachedA, ['rev-parse', '--verify', 'HEAD']), wtDetachedRace.headOid);
+  assert.equal(gitSync(detachedB, ['rev-parse', '--verify', 'HEAD']), wtUpdateRefRace.headOid);
+  assert.equal(gitSync(sb.primaryDir, ['rev-parse', '--verify', 'refs/heads/work/issue-105']), sb.baseSha);
+});
+
+test('regression (Judge Round 2 - 2): global prune re-enumerates prunable entries and re-verifies protections before pruning or deleting branches', async (t) => {
+  // Scenario A: open issue #208 dir disappears mid-run (during #207 comments fetch) -> skips global prune as prunable_protected & preserves #208 gitDir.
+  const sbA = makeSandbox(t);
+  const wt207 = sbA.addWorktree({ dir: 'work-issue-207/sample-repo', branch: 'work/issue-207', commitFile: 'f207.txt' });
+  sbA.mergeIntoOriginMain('work/issue-207');
+  const wt208 = sbA.addWorktree({ dir: 'work-issue-208/sample-repo', branch: 'work/issue-208', commitFile: 'f208.txt' });
+  seedV8Db(sbA.dbPath, { items: [{ number: 207, state: 'closed' }, { number: 208, state: 'open' }] });
+
+  let moved208 = false;
+  const movedTarget = path.join(sbA.baseDir, 'moved-208');
+  const { execFn: execFnA } = sbA.createFakeExec(
+    {
+      openIssues: [{ number: 208, state: 'open' }],
+      closedIssues: [{ number: 207, state: 'closed' }],
+      issueByNumber: { 207: { number: 207, state: 'closed' }, 208: { number: 208, state: 'open' } },
+    },
+    {
+      onCommentsFetched: (num) => {
+        if (num === 207 && !moved208) {
+          moved208 = true;
+          fs.renameSync(wt208.path, movedTarget);
+        }
+      },
+    }
+  );
+  const resA = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply'], {
+    env: sbA.makeEnv(), cwd: sbA.baseDir, execFn: execFnA, configPath: sbA.configPath, secretsPath: sbA.secretsPath,
+  });
+  assert.equal(resA.exitCode, 0);
+  assert.equal(resA.data.stalePruned, false);
+  assert.equal(resA.data.stalePruneSkippedReason, 'prunable_protected');
+  assert.equal(resA.data.reasonCounts['skip-issue-open'], 1);
+  assert.equal(fs.existsSync(wt208.gitDir), true, 'newly-prunable open #208 gitDir must be preserved');
+
+  // Control: --issue 207 also preserves #208 gitDir and reports filtered_by_issue.
+  const sbCtrl = makeSandbox(t);
+  sbCtrl.addWorktree({ dir: 'work-issue-207/sample-repo', branch: 'work/issue-207', commitFile: 'f207.txt' });
+  sbCtrl.mergeIntoOriginMain('work/issue-207');
+  const wt208Ctrl = sbCtrl.addWorktree({ dir: 'work-issue-208/sample-repo', branch: 'work/issue-208', commitFile: 'f208.txt' });
+  fs.rmSync(wt208Ctrl.path, { recursive: true, force: true });
+  seedV8Db(sbCtrl.dbPath, { items: [{ number: 207, state: 'closed' }, { number: 208, state: 'open' }] });
+  const resCtrl = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--issue', '207'], {
+    env: sbCtrl.makeEnv(), cwd: sbCtrl.baseDir,
+    execFn: sbCtrl.createFakeExec({
+      openIssues: [{ number: 208, state: 'open' }],
+      closedIssues: [{ number: 207, state: 'closed' }],
+      issueByNumber: { 207: { number: 207, state: 'closed' }, 208: { number: 208, state: 'open' } },
+    }).execFn,
+    configPath: sbCtrl.configPath, secretsPath: sbCtrl.secretsPath,
+  });
+  assert.equal(resCtrl.data.stalePruned, false);
+  assert.equal(resCtrl.data.stalePruneSkippedReason, 'filtered_by_issue');
+  assert.equal(fs.existsSync(wt208Ctrl.gitDir), true);
+
+  // Scenario B: initial prunable merged #207 gets active worker_occupancy while #208 comments are fetched -> skips global prune, keeps #207 gitDir & branch!
+  const sbB = makeSandbox(t);
+  const wtB207 = sbB.addWorktree({ dir: 'work-issue-207/sample-repo', branch: 'work/issue-207', commitFile: 'f207.txt' });
+  sbB.mergeIntoOriginMain('work/issue-207');
+  fs.rmSync(wtB207.path, { recursive: true, force: true });
+  const wtB208 = sbB.addWorktree({ dir: 'work-issue-208/sample-repo', branch: 'work/issue-208', commitFile: 'f208.txt' });
+  sbB.mergeIntoOriginMain('work/issue-208');
+  seedV8Db(sbB.dbPath, { items: [{ number: 207, state: 'closed' }, { number: 208, state: 'closed' }] });
+
+  let occInjected = false;
+  const { execFn: execFnB } = sbB.createFakeExec(
+    {
+      closedIssues: [{ number: 207, state: 'closed' }, { number: 208, state: 'closed' }],
+      issueByNumber: { 207: { number: 207, state: 'closed' }, 208: { number: 208, state: 'closed' } },
+    },
+    {
+      onCommentsFetched: (num) => {
+        if (num === 208 && !occInjected) {
+          occInjected = true;
+          const occConn = new DatabaseSync(sbB.dbPath);
+          try {
+            occConn.prepare(`
+              INSERT INTO worker_occupancy (
+                member_id, subscription_id, scope_key, git_host, account_id, repo, number,
+                slot, unit, acquired_at, expires_at, status
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run('Worker-A', 'sub:acme__sample-repo:worker', SCOPE_KEY, 'github.com', 'default', REPO_SLUG, 207, 'default', 'Worker-A', FIXED_NOW, FIXED_NOW + 600_000, 'busy');
+          } finally {
+            occConn.close();
+          }
+        }
+      },
+    }
+  );
+  const resB = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sbB.makeEnv(), cwd: sbB.baseDir, execFn: execFnB, configPath: sbB.configPath, secretsPath: sbB.secretsPath,
+  });
+  assert.equal(resB.exitCode, 0);
+  assert.equal(resB.data.stalePruned, false);
+  assert.equal(resB.data.stalePruneSkippedReason, 'prunable_protected');
+  assert.equal(findItemByBranch(resB.data.items, 'work/issue-207')?.reason, 'skip-occupancy-active');
+  assert.equal(fs.existsSync(wtB207.gitDir), true, 'occupied prunable #207 gitDir must be preserved');
+  assert.equal(gitSync(sbB.primaryDir, ['rev-parse', '--verify', 'refs/heads/work/issue-207']), wtB207.headOid);
+  assert.equal(resB.data.deletedBranches.some((b) => b.branch === 'work/issue-207'), false);
+  assert.equal(resB.data.removed.some((r) => r.issueNumber === 208), true);
+  assert.equal(resB.data.deletedBranches.some((b) => b.branch === 'work/issue-208'), true);
+});
+
+test('regression (Judge Round 2 - 3): Tier 3 classifies missing local pr.head.sha as skip-verify-failed while passing valid fallback proof', async (t) => {
+  const sb = makeSandbox(t);
+  const wtMissingHead = sb.addWorktree({ dir: 'sensor-issue-103/sample-repo', branch: 'sensor/issue-103', commitFile: 's103.txt' });
+  const squash103 = sb.createSquashCommitOnOriginMain('w103.txt', 'ok\n', 'squash 103');
+  const missingHeadSha = 'b'.repeat(40);
+
+  const wtFallbackPass = sb.addWorktree({ dir: 'sensor-issue-104/sample-repo', branch: 'sensor/issue-104', commitFile: 's104.txt' });
+  const w104ValidHead = gitSync(sb.primaryDir, ['commit-tree', `${wtFallbackPass.headOid}^{tree}`, '-p', wtFallbackPass.headOid, '-m', 'work 104']);
+  const squash104 = sb.createSquashCommitOnOriginMain('w104.txt', 'ok\n', 'squash 104');
+
+  const wtNonAncestor = sb.addWorktree({ dir: 'sensor-issue-105/sample-repo', branch: 'sensor/issue-105', commitFile: 's105.txt' });
+  const unrelatedWork105 = gitSync(sb.primaryDir, ['commit-tree', `${sb.baseSha}^{tree}`, '-p', sb.baseSha, '-m', 'unrelated 105']);
+  const squash105 = sb.createSquashCommitOnOriginMain('w105.txt', 'ok\n', 'squash 105');
+
+  seedV8Db(sb.dbPath, { items: [103, 104, 105].map((n) => ({ number: n, state: 'closed' })) });
+  const ghState = {
+    closedIssues: [103, 104, 105].map((n) => ({ number: n, state: 'closed' })),
+    issueByNumber: Object.fromEntries([103, 104, 105].map((n) => [n, { number: n, state: 'closed' }])),
+    closedPrs: [
+      { number: 801, state: 'closed', merged_at: '2026-12-20T00:00:00Z', merge_commit_sha: squash103, base: { ref: 'main' }, head: { ref: 'work/issue-103', sha: missingHeadSha }, body: 'Closes #103' },
+      { number: 802, state: 'closed', merged_at: '2026-12-20T00:00:00Z', merge_commit_sha: squash104, base: { ref: 'main' }, head: { ref: 'work/issue-104-a', sha: missingHeadSha }, body: 'Closes #104' },
+      { number: 803, state: 'closed', merged_at: '2026-12-20T00:00:00Z', merge_commit_sha: squash104, base: { ref: 'main' }, head: { ref: 'work/issue-104-b', sha: w104ValidHead }, body: 'Closes #104' },
+      { number: 804, state: 'closed', merged_at: '2026-12-20T00:00:00Z', merge_commit_sha: squash105, base: { ref: 'main' }, head: { ref: 'work/issue-105', sha: unrelatedWork105 }, body: 'Closes #105' },
+    ],
+  };
+
+  const resMissing = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--dry-run'], {
+    env: sb.makeEnv(), cwd: sb.baseDir, execFn: sb.createFakeExec(ghState).execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+  });
+  assert.equal(resMissing.exitCode, 0);
+  assert.equal(findItemByPath(resMissing.data.items, wtMissingHead.path)?.reason, 'skip-verify-failed');
+  assert.equal(findItemByPath(resMissing.data.items, wtMissingHead.path)?.reasonDetail, 'missing_pr_head_commit');
+  assert.equal(findItemByPath(resMissing.data.items, wtFallbackPass.path)?.reason, 'prune-ready');
+  assert.equal(findItemByPath(resMissing.data.items, wtNonAncestor.path)?.reason, 'skip-unmerged');
+
+  // Same fixture with existing matching head SHA for #103 -> prune-ready.
+  const w103ValidHead = gitSync(sb.primaryDir, ['commit-tree', `${wtMissingHead.headOid}^{tree}`, '-p', wtMissingHead.headOid, '-m', 'work 103']);
+  ghState.closedPrs[0].head.sha = w103ValidHead;
+  const resValid = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--dry-run'], {
+    env: sb.makeEnv(), cwd: sb.baseDir, execFn: sb.createFakeExec(ghState).execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+  });
+  assert.equal(resValid.exitCode, 0);
+  assert.equal(findItemByPath(resValid.data.items, wtMissingHead.path)?.reason, 'prune-ready');
 });

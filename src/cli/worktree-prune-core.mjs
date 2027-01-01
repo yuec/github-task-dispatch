@@ -693,6 +693,7 @@ export async function evaluateThreeTierMergeProofs({
   for (const item of sensorCandidates) {
     const targetShas = new Set(verifiedWorkHeadsByIssue.get(item.issueNumber) || []);
     let missingMergeCommit = Boolean(item._tier2MissingMergeCommit);
+    let missingPrHead = false;
     delete item._tier2MissingMergeCommit;
     for (const pr of mergedMainPrs) {
       const linked = extractStrictPrIssueRefs(pr, canonicalSlug);
@@ -703,8 +704,11 @@ export async function evaluateThreeTierMergeProofs({
         missingMergeCommit = true;
         continue;
       }
-      if (!(await commitExists(headSha))) continue;
       if (await isAncestor(mergeSha, 'refs/remotes/origin/main')) {
+        if (!(await commitExists(headSha))) {
+          missingPrHead = true;
+          continue;
+        }
         targetShas.add(headSha);
       }
     }
@@ -720,6 +724,8 @@ export async function evaluateThreeTierMergeProofs({
       item.mergeProofTier = 3;
     } else if (missingMergeCommit) {
       finalizeSkippedItem(item, 'skip-verify-failed', 'missing_merge_commit');
+    } else if (missingPrHead) {
+      finalizeSkippedItem(item, 'skip-verify-failed', 'missing_pr_head_commit');
     } else {
       finalizeSkippedItem(item, 'skip-unmerged', closedPrsTruncated ? 'pr_history_truncated' : 'unmerged');
     }
