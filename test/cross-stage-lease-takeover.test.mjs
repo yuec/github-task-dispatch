@@ -1499,6 +1499,86 @@ test('lease-claim: readback takeover, Path 1 missing local A1, release, bounce, 
   assert.equal(gh36.postedBodies.length, 1, 'empty slot after released takeover must not post redundant confirmation');
   assert.equal(parseLeasePayloadFromBody(gh36.postedBodies[0])?.takeoverNonce, undefined);
   assert.equal(db.getRepoItem(SCOPE_KEY, 36)?.active_leases?.default?.nonce, claimJ2_36.claimNonce);
+
+  // 13. Concurrent [A1, J1, J2] without local A1 hint: J1 wins over later J2 (from another Judge sub),
+  //     priorWinner must slice strictly before J1 to get A1 (NOT J2), so confirm writes takeoverNonce='A1-37'
+  //     and subsequent bounce to stage:work does NOT resurrect A1-37
+  const judgeSub2 = makeJudgeSub({ id: 'sub:acme__takeover-app:judge-peer', unit: 'Judge-Peer' });
+  const cfgWithPeerJudge = normalizeConfig({
+    dispatchEnabled: true,
+    repos: [{ scopeKey: SCOPE_KEY, repo: REPO, enabled: true }],
+    subscriptions: [workerSub, judgeSub, judgeSub2],
+  });
+  const item37 = makeItem({ number: 37, labels: ['stage:judge', 'P2'], updatedAtMs: T0 + 20_000 });
+  const evA1_37 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 37,
+      unit: 'Worker-A',
+      subscriptionId: workerSub.id,
+      nonce: 'A1-37',
+      stage: 'stage:work',
+      expiresAtMs: T0 + 60 * 60_000,
+    }),
+    { id: 398, login: 'worker-bot', createdAtMs: T0 - 90_000 }
+  );
+  const evJ2_37 = makeLeaseEvent(
+    makeLeasePayload({
+      issue: 37,
+      unit: 'Judge-Peer',
+      subscriptionId: judgeSub2.id,
+      instanceId: 'inst-j2-peer',
+      nonce: 'J2-37',
+      stage: 'stage:judge',
+      expiresAtMs: T0 + 60 * 60_000,
+    }),
+    { id: 6000, login: 'judge-bot', createdAtMs: T0 + 21_500 }
+  );
+  db.upsertRepoItem(item37, T0 + 20_000);
+  const raw37Judge = { ...rawJudgeNoScope, number: 37 };
+  const gh37 = makeMockGhCommentTracker({
+    rawIssue: raw37Judge,
+    initialComments: [
+      { id: 398, body: evA1_37.body, user: { login: 'worker-bot' }, created_at: evA1_37.created_at_iso },
+    ],
+    login: 'judge-bot',
+    nowMs: T0 + 20_000,
+  });
+  let injectedJ2_37 = false;
+  const execFn37 = async (bin, args) => {
+    const res = await gh37.execFn(bin, args);
+    const isPost = args.includes('-X') && args[args.indexOf('-X') + 1] === 'POST';
+    if (isPost && !injectedJ2_37) {
+      injectedJ2_37 = true;
+      gh37.comments.push({
+        id: 6000,
+        body: evJ2_37.body,
+        user: { login: 'judge-bot' },
+        created_at: evJ2_37.created_at_iso,
+      });
+    }
+    return res;
+  };
+  const claimJ1_37 = await claimAndVerifyLeaseWithReadback(db, {
+    subscription: judgeSub,
+    target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+    item: item37,
+    cfg: cfgWithPeerJudge,
+    instanceId: 'inst-j1',
+    nowMs: T0 + 20_000,
+    execFn: execFn37,
+  });
+  assert.equal(claimJ1_37.ok, true, claimJ1_37.reason);
+  const posted37 = gh37.postedBodies.map(parseLeasePayloadFromBody);
+  assert.equal(posted37.length, 2, 'must post initial claim and takeover confirmation');
+  assert.equal(posted37[1]?.takeoverNonce, 'A1-37', 'must supersede A1-37, never later concurrent J2-37');
+  assert.notEqual(posted37[1]?.takeoverNonce, 'J2-37');
+  const raw37Work = { ...raw37Judge, labels: [{ name: 'stage:work' }, { name: 'P2' }] };
+  await syncItemDetails(db, cfgWithPeerJudge.repos[0], raw37Work, {
+    cfg: cfgWithPeerJudge,
+    nowMs: T0 + 25_000,
+    execFn: execFn37,
+  });
+  assert.equal(db.getRepoItem(SCOPE_KEY, 37)?.active_leases?.default?.nonce, claimJ1_37.claimNonce);
 });
 
 test('github-sync: syncRepo (update & 304), syncItemDetails, and syncSingleTask preserve J1 with cfg or repoSubs-only and honor disabled sub guard', async (t) => {

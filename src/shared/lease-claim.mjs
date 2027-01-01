@@ -275,10 +275,11 @@ function evaluateClaimReadback(
   }
   const takeoverOpts = buildClaimTakeoverOpts(normalizedItem, repoSubs, nowMs);
   const activeLeases = getActiveLeasesBySlot(readbackEvents, nowMs, takeoverOpts);
-  const priorEvents = readbackEvents.filter(
-    (ev) => !parseLeaseRecords([ev]).some((r) => r.nonce === nonce && r.subscriptionId === subscription.id)
+  const ownIdx = readbackEvents.findIndex((ev) =>
+    parseLeaseRecords([ev]).some((r) => r.nonce === nonce && r.subscriptionId === subscription.id)
   );
-  const priorWinner = getActiveLeasesBySlot(priorEvents, nowMs, takeoverOpts)[slot] || null;
+  const priorWinner =
+    ownIdx > 0 ? getActiveLeasesBySlot(readbackEvents.slice(0, ownIdx), nowMs, takeoverOpts)[slot] || null : null;
   const winner = activeLeases[slot] || null;
   const isOwnWinner = Boolean(
     winner &&
