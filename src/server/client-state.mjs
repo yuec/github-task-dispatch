@@ -7,6 +7,7 @@ import {
 } from './thin-client-sidecar-stop.mjs';
 import { hasControlClientPairing, isThinClientConfig, normalizeScopeMappingEntry } from '../shared/cluster/discovery-config.mjs';
 import { parseScopeKey, resolveScopeComponents } from '../shared/scope-key.mjs';
+import { resolveApprovalMode } from '../shared/approval-mode.mjs';
 import { applyGlobalConfigPatch, loadConfig, resolveEphemeralSessionCleanup, saveConfig, withConfigLock } from '../shared/config.mjs';
 import { listChannelProviders } from '../shared/channels/index.mjs';
 import { CLUSTER_ROLES, VALID_CLUSTER_ROLES, sanitizeConflictText } from '../shared/cluster/epoch-guard.mjs';
@@ -31,6 +32,26 @@ function pickArray(...candidates) {
     if (Array.isArray(c)) return c;
   }
   return null;
+}
+
+function sanitizeRepoApprovalStatesMap(rawMap) {
+  if (!isPlainObject(rawMap)) return {};
+  const out = {};
+  for (const [scopeKey, entry] of Object.entries(rawMap)) {
+    const cleanKey = String(scopeKey || '').trim();
+    if (!cleanKey || cleanKey === '__proto__' || cleanKey === 'constructor' || cleanKey === 'prototype') continue;
+    if (!isPlainObject(entry)) continue;
+    out[cleanKey] = {
+      approvalMode: resolveApprovalMode(entry.approvalMode),
+      allowSingleAccount: entry.allowSingleAccount === true,
+      isSingleAccountRepo: entry.isSingleAccountRepo === true,
+      singleAccountReason: typeof entry.singleAccountReason === 'string' ? entry.singleAccountReason : '',
+      hardFloorItems: Array.isArray(entry.hardFloorItems)
+        ? entry.hardFloorItems.filter((item) => typeof item === 'string')
+        : [],
+    };
+  }
+  return out;
 }
 
 function sanitizeLocalScopeMappings(raw) {
@@ -435,6 +456,9 @@ export function buildClientUiState({
     ephemeralSpecialists,
     ephemeralReceipts,
     dependencySummary,
+    repoApprovalStates: sanitizeRepoApprovalStatesMap(
+      pickPlainObject(scope.repoApprovalStates, cs.repoApprovalStates, snapshot.repoApprovalStates)
+    ),
     controlServer: localControlServer,
     controlRuntime: pickPlainObject(cs.controlRuntime, snapshot.controlRuntime),
     pairedPeersCount: Number(directory.pairedPeersCount ?? cs.pairedPeersCount ?? snapshot.pairedPeersCount ?? 0),

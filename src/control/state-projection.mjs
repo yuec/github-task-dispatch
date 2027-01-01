@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildAgentStatesForRepo } from '../shared/agent-state.mjs';
+import { normalizeRepoApprovalFields, projectRepoApprovalStatesMap } from '../shared/approval-mode.mjs';
 import { computeSlackScopeGap, listChannelProviders, normalizeQuickReplies, projectScopedSlackUserAuth, readCachedAvatarDataUrl, resolveTaskThreadAnchor } from '../shared/channels/index.mjs';
-import { GLOBAL_CONFIG_LIMITS, normalizeConversationId, normalizeGithubAccountConfig, normalizeHumanChannelConfig, normalizeRepoGithubProject, normalizeSubscriptionRules, resolveEphemeralSessionCleanup } from '../shared/config.mjs';
+import { GLOBAL_CONFIG_LIMITS, ROLES, normalizeConversationId, normalizeGithubAccountConfig, normalizeHumanChannelConfig, normalizeRepoGithubProject, normalizeSubscriptionRules, resolveEphemeralSessionCleanup } from '../shared/config.mjs';
 import { attachDependencyStateToTasks, evaluateRepoDagFromDb, resolveStrictPriorityBarrier } from '../shared/dag.mjs';
 import { listChannelInboxItems } from '../shared/db/channel-inbox.mjs';
 import { listChannelCursors, listChannelMessages, listPendingQuickReplyThreads } from '../shared/db/channels.mjs';
@@ -47,14 +48,12 @@ function isProcessAliveSafe(pid) {
 
 function resolveSubscriptionScope(sub) {
   if (!isPlainObject(sub)) return '';
-  if (typeof sub.scopeKey === 'string' && sub.scopeKey.trim()) {
-    return parseScopeKey(sub.scopeKey.trim())?.scopeKey || '';
-  }
-  try {
-    return resolveScopeComponents(sub, { allowSubscriptionOverride: true })?.scopeKey || '';
-  } catch {
-    return '';
-  }
+  if (typeof sub.scopeKey === 'string' && sub.scopeKey.trim()) return parseScopeKey(sub.scopeKey.trim())?.scopeKey || '';
+  try { return resolveScopeComponents(sub, { allowSubscriptionOverride: true })?.scopeKey || ''; } catch { return ''; }
+}
+function resolveSubscriptionGithubAccountId(sub) {
+  try { return resolveScopeComponents(sub, { allowSubscriptionOverride: true })?.githubAccountId ?? ''; }
+  catch { return String(sub?.githubAccountId || '').trim(); }
 }
 
 /**
@@ -141,7 +140,7 @@ function buildSanitizedRepoEntry(r, extraPrefixes = []) {
     gitHost: scope.gitHost, accountId: scope.accountId, repo: scope.repo,
     alias: sanitizeProjectionText(String(r.alias || scope.repo.split('/')[1] || scope.repo).trim(), { extraPrefixes }),
     enabled: r.enabled !== false, allowSelfWakeMarkers: r.allowSelfWakeMarkers !== false,
-    ...(typeof r.strictPriorityBarrier === 'boolean' ? { strictPriorityBarrier: r.strictPriorityBarrier } : {}),
+    ...(typeof r.strictPriorityBarrier === 'boolean' ? { strictPriorityBarrier: r.strictPriorityBarrier } : {}), ...normalizeRepoApprovalFields(r),
     githubAccountId: scope.githubAccountId, hostProjectId: String(r.hostProjectId || '').trim(),
     githubProject: { ...gp, title: sanitizeProjectionText(gp.title, { extraPrefixes }) },
   };
@@ -387,6 +386,8 @@ function buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effecti
     const subNodeId = String(sub.nodeId || '').trim();
     const subHostId = String(sub.hostId || '').trim();
     const routeMode = String(sub.routeMode || 'per-role').trim();
+    const roleRaw = String(sub.role || 'custom').trim().toLowerCase();
+    const role = ROLES.includes(roleRaw) ? roleRaw : 'custom';
     const poolMembers = (Array.isArray(sub.poolMembers) ? sub.poolMembers : []).map((m, idx) => {
       const unit = String(m?.unit || m?.id || `Worker-${idx + 1}`).trim();
       const memberId = String(m?.memberId || unit.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')).trim();
@@ -426,12 +427,12 @@ function buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effecti
       id: subId, scopeKey: cleanScopeKey, gitHost: parsedScope.gitHost, accountId: parsedScope.accountId, repo: String(sub.repo || parsedScope.repo),
       name: sanitizeProjectionText(String(sub.name || sub.unit || ''), { extraPrefixes }),
       description: sanitizeProjectionText(String(sub.description || ''), { extraPrefixes }),
-      unit: String(sub.unit || ''), role: String(sub.role || ''), enabled: sub.enabled !== false, routeMode,
+      unit: String(sub.unit || ''), role, enabled: sub.enabled !== false, routeMode,
       conversationId: subConvId, windowBound, boundNodeId, boundHostId, nodeId: subNodeId, hostId: subHostId,
       maxConcurrent: Math.max(1, Math.min(20, Number(sub.maxConcurrent) || 1)), model: String(sub.model || 'inherit').trim() || 'inherit',
       fallbackModels: Array.isArray(sub.fallbackModels) ? sub.fallbackModels.map(String) : [],
       cooldownSec: Math.max(0, Math.min(3600, Number(sub.cooldownSec ?? 20))), rules: normalizeSubscriptionRules(sub.rules),
-      githubAccountId: String(sub.githubAccountId || '').trim(), poolMembers, ...(hc ? { humanChannel: hc } : {}), ...(isEphemeralSpecialist(sub) ? { lifecycle: 'ephemeral', specialist: projectSpecialistConfig(sub.specialist) } : {}), _ownerNode: ownerNode,
+      githubAccountId: resolveSubscriptionGithubAccountId(sub), poolMembers, ...(hc ? { humanChannel: hc } : {}), ...(isEphemeralSpecialist(sub) ? { lifecycle: 'ephemeral', specialist: projectSpecialistConfig(sub.specialist) } : {}), _ownerNode: ownerNode,
     });
   }
   const resolveOwner = (entry, subIdOverride = '', fallback = effectiveCenterNodeId) => {
@@ -793,5 +794,6 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
     channelPreview: buildChannelPreview(conn, rawSubs, cleanScopeKey, parsedScope.repo, extraPrefixes),
     taskChannelThreads: ch.taskChannelThreads, pendingQuickReplyThreads: ch.pendingQuickReplyThreads,
     channelInboxItems: ch.channelInboxItems, channelInboxSummary: ch.channelInboxSummary, factoryConfigDrift,
+    repoApprovalStates: projectRepoApprovalStatesMap({ ...(rawCfg || {}), repos: scopedRawRepo ? [buildSanitizedRepoEntry(scopedRawRepo, extraPrefixes)] : [], subscriptions: rawSubs }, cleanScopeKey),
   }, { db: dbFacade, cfg: rawCfg, scopeKey: cleanScopeKey, centerHostId: effectiveCenterHostId, extraPrefixes, nowMs });
 }

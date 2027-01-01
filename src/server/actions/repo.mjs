@@ -21,10 +21,14 @@ import {
   clearConversationRepoBinding,
   setConversationRepoBinding,
 } from '../../shared/operations.mjs';
-import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
+import {
+  prepareValidatedRepoUpsertInput,
+  resolveConfiguredRepoScope,
+} from '../../shared/operations/repos.mjs';
 import {
   assertValidScopeKey,
   parseGitRemoteUrl,
+  resolveScopeComponents,
   resolveSubscriptionScopeKey,
 } from '../../shared/scope-key.mjs';
 import {
@@ -224,6 +228,9 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
         allowSelfWakeMarkers: z.boolean().optional(),
         strictPriorityBarrier: z.boolean().optional(),
         githubAccountId: z.string().optional(),
+        approvalMode: z.enum(['strict', 'balanced', 'risk-only', 'full-auto']).optional(),
+        autoMergeAllowSingleAccount: z.boolean().optional(),
+        confirmFullAuto: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -248,26 +255,33 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
           throw new Error(`Repo "${args.repo}" conflicts with scopeKey "${rawScopeKey}"`);
         }
       }
+      const { confirmFullAuto, ...cleanArgs } = args;
       const { saved, savedRepo } = await withConfigLock(async () => {
         const cfg = loadConfig();
         const existingByScope = normalizedScopeKey
-          ? (cfg.repos || []).find((r) => r.scopeKey === normalizedScopeKey) || null
+          ? (cfg.repos || []).find(
+              (r) => (r.scopeKey || resolveScopeComponents(r)?.scopeKey) === normalizedScopeKey
+            ) || null
           : null;
         const isRescoping =
           Boolean(existingByScope) &&
-          (args.githubAccountId !== undefined || args.gitHost !== undefined);
-        const upsertInput = isRescoping
+          (cleanArgs.githubAccountId !== undefined || cleanArgs.gitHost !== undefined);
+        const rawUpsertInput = isRescoping
           ? {
-              ...args,
+              ...cleanArgs,
               id: existingByScope.id,
               scopeKey: undefined,
               ...localPathPatch,
             }
           : {
-              ...args,
+              ...cleanArgs,
               ...(normalizedScopeKey ? { scopeKey: normalizedScopeKey } : {}),
               ...localPathPatch,
             };
+        const upsertInput = prepareValidatedRepoUpsertInput(cfg, {
+          ...rawUpsertInput,
+          confirmFullAuto,
+        });
         const { config: nextCfg, repo } = upsertRepo(cfg, upsertInput);
         if (repo.githubAccountId) {
           resolveScopedGithubAccountStrict(nextCfg, { repo });

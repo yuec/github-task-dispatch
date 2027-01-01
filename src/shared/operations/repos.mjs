@@ -1,5 +1,11 @@
 import fs from 'node:fs';
 import {
+  DEFAULT_APPROVAL_MODE,
+  assertFullAutoTransitionConfirmed,
+  isValidApprovalMode,
+  resolveApprovalMode,
+} from '../approval-mode.mjs';
+import {
   applyGlobalConfigPatch,
   loadConfig,
   normalizeConversationId,
@@ -13,6 +19,7 @@ import {
 } from '../config.mjs';
 import {
   normalizeScopeGitHost,
+  parseGitRemoteUrl,
   parseScopeKey,
   resolveScopeComponents,
   resolveSubscriptionScopeKey,
@@ -336,8 +343,89 @@ export async function opListRepos(
   };
 }
 
+/**
+ * Locate the existing repository config entry matching `repoInput` using `upsertRepoInNormalizedConfig` semantics.
+ */
+export function findExistingRepoForUpsert(cfg, repoInput = {}) {
+  const scope = resolveScopeComponents(repoInput);
+  if (!scope) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const repos = Array.isArray(cfg?.repos) ? cfg.repos : [];
+  const explicitId = String(repoInput?.id || '').trim();
+  const hasExplicitId = Boolean(explicitId);
+  const hasRemoteUrlHost = Boolean(
+    parseGitRemoteUrl(String(repoInput?.repo || repoInput?.slug || '').trim())
+  );
+  const hasExplicitScope =
+    hasRemoteUrlHost ||
+    repoInput?.scopeKey !== undefined ||
+    repoInput?.gitHost !== undefined ||
+    repoInput?.githubAccountId !== undefined ||
+    repoInput?.accountId !== undefined;
+
+  let matched = hasExplicitId
+    ? repos.find(
+        (r) =>
+          r &&
+          String(r.id || `repo:${resolveScopeComponents(r)?.scopeKey || ''}`).trim() === explicitId
+      ) || null
+    : null;
+  if (!matched) {
+    matched =
+      repos.find(
+        (r) =>
+          r &&
+          (String(r.scopeKey || '').trim() || resolveScopeComponents(r)?.scopeKey || '') ===
+            scope.scopeKey
+      ) || null;
+  }
+  if (!matched && !hasExplicitId && !hasExplicitScope) {
+    const repoLower = scope.repo.toLowerCase();
+    const matches = repos.filter(
+      (r) =>
+        r &&
+        String(normalizeRepoSlug(r.repo || '') || r.repo || '')
+          .trim()
+          .toLowerCase() === repoLower
+    );
+    if (matches.length === 1) {
+      matched = matches[0];
+    } else if (matches.length >= 2) {
+      throw new Error(
+        `Ambiguous repository "${scope.repo}" matches ${matches.length} scopes; specify scopeKey, id, or githubAccountId`
+      );
+    }
+  }
+  return matched;
+}
+
+/**
+ * Validate `approvalMode` and enforce `confirmFullAuto` before `upsertRepo`, returning clean input without `confirmFullAuto`.
+ */
+export function prepareValidatedRepoUpsertInput(cfg, rawInput = {}) {
+  if (rawInput.approvalMode !== undefined && !isValidApprovalMode(rawInput.approvalMode)) {
+    const err = new Error(`Invalid approvalMode: ${String(rawInput.approvalMode)}`);
+    err.code = 'INVALID_APPROVAL_MODE';
+    throw err;
+  }
+  const { confirmFullAuto, ...cleanInput } = rawInput;
+  const existingRepo = findExistingRepoForUpsert(cfg, cleanInput);
+  const prevMode = existingRepo
+    ? resolveApprovalMode(existingRepo.approvalMode)
+    : DEFAULT_APPROVAL_MODE;
+  const nextMode = cleanInput.approvalMode !== undefined ? cleanInput.approvalMode : prevMode;
+  assertFullAutoTransitionConfirmed({ prevMode, nextMode, confirmFullAuto });
+  return cleanInput;
+}
+
 export function opUpsertRepo(cfg, args, { db = null, configPath = '' } = {}) {
   const input = { ...(args || {}) };
+  if (input.approvalMode !== undefined && !isValidApprovalMode(input.approvalMode)) {
+    const err = new Error(`Invalid approvalMode: ${String(input.approvalMode)}`);
+    err.code = 'INVALID_APPROVAL_MODE';
+    throw err;
+  }
   if (input.localPath !== undefined) {
     const trimmed = String(input.localPath).trim();
     if (trimmed) {
@@ -357,7 +445,8 @@ export function opUpsertRepo(cfg, args, { db = null, configPath = '' } = {}) {
   const { saved, repo } = withConfigLockSync(
     () => {
       const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
-      const { config: nextCfg, repo: nextRepo } = upsertRepo(currentCfg, input);
+      const cleanInput = prepareValidatedRepoUpsertInput(currentCfg, input);
+      const { config: nextCfg, repo: nextRepo } = upsertRepo(currentCfg, cleanInput);
       if (nextRepo.githubAccountId) {
         resolveScopedGithubAccountStrict(nextCfg, { repo: nextRepo });
       }

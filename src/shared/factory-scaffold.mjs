@@ -83,6 +83,15 @@ export function buildDefaultFactoryConfigJson(repo, { authLogin = '' } = {}) {
   };
 }
 
+function renderApprovalModeGuidanceSection() {
+  return `## 审批模式策略（approvalMode）
+
+- **默认模式 \`risk-only\`**：4 档审批模式为 \`strict\` / \`balanced\` / \`risk-only\`（默认）/ \`full-auto\`。
+- **\`strict\`**：禁止自动合入；\`merge-queue\` 硬校验未撤销的 \`<!-- gtd:approved -->\` 人类留痕，常规任务仍走人工审批。
+- **\`balanced\` / \`risk-only\`**：\`balanced\` 禁止自动合入；\`risk-only\` 仅允许低风险 PR 自动合入；两者均免对定稿纯 UI、文档或测试切片硬打 \`stage:human-gate\`。
+- **\`full-auto\`**：允许低风险与非底线受控路径自动合入，但**仍受永久硬底线拦截**（DB/迁移、凭证脱敏/鉴权/集群配对/TLS、合并门禁与配置、守卫文件、依赖与宿主安装脚本、规则/技能、\`..\` 路径遍历与截断等，且讨论示例时严禁将 \`<!-- gtd:approved -->\` 放到反引号外）。`;
+}
+
 export function renderControlPlaybook(repo, cliCommand) {
   return `# Control 总控角色手册 (${repo})
 
@@ -112,6 +121,8 @@ export function renderControlPlaybook(repo, cliCommand) {
 
 - **唯一载体规则**：任务生命周期标签（\`stage:*\` / \`rc:*\`）与 \`<!-- wake:worker:... -->\` / \`<!-- wake:planner:... -->\` 等上游返工标记，**一律以关联 Issue 为唯一真相源**；PR 仅承载评审正文、CI 检查与合并状态，严禁仅在 PR 上打回 \`stage:work\`。
 - **PR 错贴告警处置**：若收到引擎发出的 PR 错贴 \`stage:work\` / \`wake:worker\` 告警（\`pr_misplaced_work\`），须将 \`stage:work\` 与返工标记移至关联 Issue，并移除 PR 上的 \`stage:work\`。
+
+${renderApprovalModeGuidanceSection()}
 
 ## 标准动作
 
@@ -250,6 +261,8 @@ export function renderJudgePlaybook(repo) {
 ## 状态机单一实体契约
 
 - **唯一载体规则**：任务生命周期标签（\`stage:*\` / \`rc:*\`）与 \`<!-- wake:worker:... -->\` / \`<!-- wake:planner:... -->\` 等上游返工标记，**一律以关联 Issue 为唯一真相源**（先从 PR 正文 \`Closes/Fixes/Resolves #N\` 或标题 \`(#N)\` 定位关联 Issue）；PR 仅承载评审正文、CI 检查与合并状态，**严禁仅在 PR 上打回 \`stage:work\`，也禁止在 PR 正文/评审/评论中粘贴或用反引号引用任何 \`wake:*\` 注释字面量（统一使用「返工标记」文字说明）**。
+
+${renderApprovalModeGuidanceSection()}
 
 ## 核验清单
 

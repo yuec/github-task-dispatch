@@ -1,3 +1,4 @@
+import { isValidApprovalMode } from './approval-mode.mjs';
 import { normalizeGithubAccountId, resolveScopedGithubAccount } from './config.mjs';
 
 function sanitizeHeaderValue(value, { stripPipes = false } = {}) {
@@ -137,6 +138,14 @@ function buildTaskFrontmatter({
   return lines;
 }
 
+function formatApprovalModeHint(approvalMode) {
+  if (!isValidApprovalMode(approvalMode)) return '';
+  if (approvalMode === 'strict') {
+    return '审批模式 (strict)：合并门禁硬校验未撤销 <!-- gtd:approved --> 留痕，非高危需求仍走人工审批。';
+  }
+  return `审批模式 (${approvalMode})：定稿纯 UI、文档或测试切片不打 stage:human-gate。`;
+}
+
 export function buildDispatchPrompt({
   subscription,
   item,
@@ -149,6 +158,7 @@ export function buildDispatchPrompt({
   cfg = null,
   githubAccountId = '',
   forRemote = false,
+  approvalMode = '',
 }) {
   const effectiveUnit = unit || subscription?.unit || 'Agent';
   const role = subscription?.role || 'custom';
@@ -161,6 +171,7 @@ export function buildDispatchPrompt({
   const playbookPath = String(subscription?.playbookPath || '').trim();
   const humanOverrideBlock = formatHumanOverrideBlock(signals.humanOverrides);
   const cleanSummary = isBoilerplateTriggerSummary(summary, triggerReason) ? '' : String(summary || '').trim();
+  const approvalModeHint = formatApprovalModeHint(approvalMode);
   const ghAccountId = forRemote
     ? ''
     : resolvePromptGithubAccountId({
@@ -204,6 +215,7 @@ export function buildDispatchPrompt({
     summary: cleanSummary,
     eventKey,
     humanOverrideBlock,
+    approvalModeHint,
   };
 
   if (subscription?.promptTemplate && subscription.promptTemplate.trim()) {
@@ -234,6 +246,9 @@ export function buildDispatchPrompt({
   }
   if (cleanSummary) {
     bodyLines.push(cleanSummary);
+  }
+  if (approvalModeHint) {
+    bodyLines.push(approvalModeHint);
   }
   const cleanTitle = sanitizeHeaderValue(item.title || '');
   if (cleanTitle) {
