@@ -243,6 +243,11 @@ test('evaluatePrReadiness requires OPEN, non-draft, MERGEABLE, and CLEAN', async
   for (const pr of rejected) {
     assert.equal(evaluatePrReadiness(pr).ok, false, `Expected readiness rejection for ${JSON.stringify(pr)}`);
   }
+  assert.equal(evaluatePrReadiness({ state: 'OPEN', isDraft: false, mergeable: 'UNKNOWN', mergeStateStatus: 'BLOCKED' }).readinessReason, 'BLOCKED');
+  assert.equal(evaluatePrReadiness({ state: 'OPEN', isDraft: false, mergeable: 'UNKNOWN', mergeStateStatus: 'BEHIND' }).readinessReason, 'BEHIND');
+  assert.equal(evaluatePrReadiness({ state: 'OPEN', isDraft: false, mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' }).readinessReason, 'UNKNOWN');
+  assert.equal(evaluatePrReadiness({ state: 'OPEN', isDraft: false, mergeable: 'UNKNOWN', mergeStateStatus: 'CLEAN' }).readinessReason, 'UNKNOWN');
+  assert.equal(evaluatePrReadiness({ state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'UNKNOWN' }).readinessReason, 'UNKNOWN');
 });
 
 test('evaluateCiChecks fails closed on empty/truncated/failing/in-progress/all-skipped and takes latest run per check name', async () => {

@@ -690,6 +690,7 @@ test('Slice 1 line budgets, CLI count, and static hygiene hold', () => {
     ['src/shared/auto-merge-queue.mjs', 800],
     ['test/merge-queue-gates.test.mjs', 800],
     ['test/auto-merge-queue.test.mjs', 800],
+    ['test/auto-merge-queue-rework.test.mjs', 800],
   ];
   for (const [relPath, maxLines] of budgets) {
     const absPath = path.join(PROJECT_ROOT, relPath);
