@@ -1,0 +1,937 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { setChannelSecret } from '../src/shared/channels/secret-store.mjs';
+import { normalizeConfig } from '../src/shared/config.mjs';
+import { DispatchDb } from '../src/shared/db.mjs';
+import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
+import { evaluateLabelTransition, resetReworkCounter } from '../src/shared/rule-engine.mjs';
+import { countFileLines } from '../scripts/static-hygiene.mjs';
+import { installHostEnvIsolationHooks } from './helpers/env-isolation.mjs';
+
+installHostEnvIsolationHooks(test);
+
+const __filename = fileURLToPath(import.meta.url);
+const PROJECT_ROOT = path.resolve(path.dirname(__filename), '..');
+const MOCK_SLACK_BOT_TOKEN = 'xoxb-mock-rework-watchdog-token';
+const GRACE_STEP_MS = 15 * 60_000;
+
+const loadReworkWatchdog = () => import('../src/shared/rework-watchdog.mjs');
+
+function makeTempEnv(t, prefix = 'gtd-rw-wd-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dbPath = path.join(dir, 'dispatch.db');
+  const secretsPath = path.join(dir, 'channel-secrets.json');
+  const db = new DispatchDb(dbPath);
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dir;
+  t.after(() => {
+    db.close();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { dir, db, secretsPath };
+}
+
+function makeWorkerControlCfg(repo, { localPath, maxRework = 3, slackAccountId = 'chacct:slack:rw1' } = {}) {
+  return normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    defaultOccupancyTtlMin: 45,
+    repos: [
+      {
+        repo,
+        localPath,
+        enabled: true,
+      },
+    ],
+    channelAccounts: [
+      {
+        id: slackAccountId,
+        provider: 'slack',
+        label: 'Test Slack',
+        workspaceId: 'T_TEST',
+        accountId: 'U_BOT',
+        botId: 'B_BOT',
+      },
+    ],
+    subscriptions: [
+      {
+        id: `sub:${repo.replace('/', '__')}:worker`,
+        repo,
+        name: 'Worker',
+        unit: 'Worker-A',
+        role: 'worker',
+        enabled: true,
+        routeMode: 'ephemeral',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue'],
+          allLabels: ['stage:work'],
+          anyLabels: [],
+          excludeLabels: ['stage:blocked', '叫停'],
+          wakeAgentIds: ['worker'],
+          allowSelfWakeMarkers: true,
+          respectLeases: true,
+          maxRework,
+        },
+      },
+      {
+        id: `sub:${repo.replace('/', '__')}:control`,
+        repo,
+        name: 'Control',
+        unit: 'Control',
+        role: 'control',
+        enabled: true,
+        routeMode: 'per-role',
+        conversationId: 'conv-control-1',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue', 'pr'],
+          allLabels: [],
+          anyLabels: ['stage:spec', 'stage:human-gate', 'stage:blocked', 'stage:merge-queue'],
+          excludeLabels: ['叫停'],
+          respectLeases: false,
+        },
+        humanChannel: {
+          enabled: true,
+          provider: 'slack',
+          accountId: slackAccountId,
+          channelId: 'C_CTRL',
+          channelName: 'ctrl-test',
+          triggerMode: 'all',
+          notifyOnEscalation: true,
+        },
+      },
+    ],
+  });
+}
+
+function makeHarness({ dir, secretsPath, slackAccountId = 'chacct:slack:rw1', repo }) {
+  setChannelSecret(slackAccountId, { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const slackPosts = [];
+  const ghCalls = [];
+  const dispatchPrompts = [];
+  const notifyCalls = [];
+  let convSeq = 0;
+  let lastConvId = '';
+  let commentSeq = 500;
+
+  const execFn = async (bin, args) => {
+    const binName = path.basename(String(bin || ''));
+    if (binName === 'gh' || String(bin).endsWith('/gh')) {
+      ghCalls.push(args);
+      if (args.includes('/user') || args.includes('user')) {
+        return { stdout: JSON.stringify({ login: 'bot-worker', name: 'Bot Worker' }), stderr: '' };
+      }
+      return {
+        stdout: JSON.stringify({ id: ++commentSeq, user: { login: 'bot-worker' } }),
+        stderr: '',
+      };
+    }
+    dispatchPrompts.push(args.at(-1) || '');
+    if (args.includes('new-conversation') || args[0] === 'new-conversation') {
+      convSeq += 1;
+      lastConvId = `conv-worker-${convSeq}`;
+      return { stdout: JSON.stringify({ conversationId: lastConvId }), stderr: '' };
+    }
+    return { stdout: 'ok', stderr: '' };
+  };
+
+  const fetchFn = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(String(init.body)) : {};
+    if (String(url).includes('chat.postMessage')) {
+      slackPosts.push(body);
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          channel: body.channel || 'C_CTRL',
+          ts: `1700.${slackPosts.length}`,
+        }),
+      };
+    }
+    return {
+      ok: true,
+      json: async () => ({ ok: true, messages: [] }),
+    };
+  };
+
+  const notifyFn = async (title, body) => {
+    notifyCalls.push({ title, body });
+  };
+
+  return {
+    repo,
+    dir,
+    slackPosts,
+    ghCalls,
+    dispatchPrompts,
+    notifyCalls,
+    execFn,
+    fetchFn,
+    notifyFn,
+    getLastConvId: () => lastConvId,
+    getConvSeq: () => convSeq,
+  };
+}
+
+function makeLeaseEvent({ issue, nonce, unit = 'Worker-A', slot = 'default', status = 'active', acquiredAtMs, expiresAtMs, eventId }) {
+  const payload = {
+    issue,
+    slot,
+    unit,
+    nonce,
+    status,
+    ...(acquiredAtMs ? { acquiredAt: new Date(acquiredAtMs).toISOString() } : {}),
+    ...(expiresAtMs ? { expiresAt: new Date(expiresAtMs).toISOString() } : {}),
+  };
+  const ts = status === 'released' ? (expiresAtMs || acquiredAtMs || Date.now()) : (acquiredAtMs || Date.now());
+  return {
+    event_uid: `comment:${eventId}`,
+    event_type: 'comment',
+    author_login: 'bot-worker',
+    body: `<!-- factory:lease ${JSON.stringify(payload)} -->\n【${unit}】lease ${status} (${nonce})`,
+    created_at_iso: new Date(ts).toISOString(),
+    created_at_ms: ts,
+  };
+}
+
+function upsertIssue(db, { scopeKey, repo, number, labels, ts, title = `Issue #${number}` }) {
+  const stage = labels.find((l) => l.startsWith('stage:')) || '';
+  db.upsertRepoItem(
+    {
+      scopeKey,
+      repo,
+      number,
+      kind: 'issue',
+      title,
+      state: 'open',
+      labels,
+      stage,
+      html_url: `https://github.com/${repo}/issues/${number}`,
+      updated_at_ms: ts,
+    },
+    ts
+  );
+}
+
+test('rework-watchdog helper exports constants, moved helpers, and validates maxTotalWatchdogRetries without clamping negatives', async (t) => {
+  const mod = await loadReworkWatchdog();
+  assert.equal(mod.WATCHDOG_RETRY_EPOCH_KEY, 'stage_rule_watchdog_retries');
+  assert.equal(mod.DEFAULT_MAX_TOTAL_WATCHDOG_RETRIES, 6);
+
+  assert.equal(typeof mod.resolveLeaseMaxRetries, 'function');
+  assert.equal(typeof mod.buildWatchdogDedupKey, 'function');
+  assert.equal(typeof mod.resolveLeaseNonce, 'function');
+  assert.equal(typeof mod.resolveMaxTotalWatchdogRetries, 'function');
+  assert.equal(typeof mod.getWatchdogRetryCount, 'function');
+  assert.equal(typeof mod.computeEffectiveReworkCount, 'function');
+  assert.equal(typeof mod.recordWatchdogRetryEpochs, 'function');
+
+  // Verify moved helper behavior
+  assert.equal(mod.resolveLeaseNonce({ nonce: 'n-abc', commentId: 9 }), 'n-abc');
+  assert.equal(mod.resolveLeaseNonce({ commentId: 42 }), '42');
+  assert.equal(mod.resolveLeaseNonce({}), 'no-nonce');
+  assert.equal(
+    mod.buildWatchdogDedupKey({
+      scopeKey: 'github.com|default|acme/demo',
+      repo: 'acme/demo',
+      number: 7,
+      subscriptionId: 'sub:w',
+      unit: 'Worker-A',
+      nonce: 'n1',
+    }),
+    'watchdog:github.com|default|acme/demo#7:sub:w:Worker-A:n1'
+  );
+
+  // Invalid maxTotalWatchdogRetries values MUST fall back to 6 (never clamped to 0)
+  for (const invalid of [-1, -99, 'abc', '3', NaN, Infinity, -Infinity, 1.5, null, undefined, true, false]) {
+    assert.equal(
+      mod.resolveMaxTotalWatchdogRetries({}, {}, invalid),
+      6,
+      `explicit invalid value ${String(invalid)} must fall back to 6`
+    );
+    assert.equal(
+      mod.resolveMaxTotalWatchdogRetries({ leases: { maxTotalWatchdogRetries: invalid } }, {}, undefined),
+      6,
+      `cfg.leases invalid value ${String(invalid)} must fall back to 6`
+    );
+  }
+
+  // Valid non-negative integers including 0 are accepted
+  assert.equal(mod.resolveMaxTotalWatchdogRetries({}, {}, 0), 0);
+  assert.equal(mod.resolveMaxTotalWatchdogRetries({}, {}, 9), 9);
+
+  // Precedence order: explicitMax -> cfg.leases -> cfg.maxTotalWatchdogRetries -> repoConfig.leases -> factory/config.json -> default(6)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-rw-cfg-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(tmpDir, 'factory'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpDir, 'factory', 'config.json'),
+    JSON.stringify({ leases: { maxTotalWatchdogRetries: 5 } }),
+    'utf8'
+  );
+
+  const repoCfg = { localPath: tmpDir, leases: { maxTotalWatchdogRetries: 4 } };
+  const repoOnlyCfg = { localPath: tmpDir };
+  assert.equal(
+    mod.resolveMaxTotalWatchdogRetries(
+      { leases: { maxTotalWatchdogRetries: 2 }, maxTotalWatchdogRetries: 3 },
+      repoCfg,
+      1
+    ),
+    1
+  );
+  assert.equal(
+    mod.resolveMaxTotalWatchdogRetries(
+      { leases: { maxTotalWatchdogRetries: 2 }, maxTotalWatchdogRetries: 3 },
+      repoCfg,
+      undefined
+    ),
+    2
+  );
+  assert.equal(
+    mod.resolveMaxTotalWatchdogRetries({ maxTotalWatchdogRetries: 3 }, repoCfg, undefined),
+    3
+  );
+  assert.equal(mod.resolveMaxTotalWatchdogRetries({}, repoCfg, undefined), 4);
+  assert.equal(mod.resolveMaxTotalWatchdogRetries({}, repoOnlyCfg, undefined), 5);
+  assert.equal(mod.resolveMaxTotalWatchdogRetries({}, {}, undefined), 6);
+
+  // Negative value in factory/config.json also falls back to 6
+  fs.writeFileSync(
+    path.join(tmpDir, 'factory', 'config.json'),
+    JSON.stringify({ leases: { maxTotalWatchdogRetries: -3 } }),
+    'utf8'
+  );
+  assert.equal(mod.resolveMaxTotalWatchdogRetries({}, repoOnlyCfg, undefined), 6);
+});
+
+test('computeEffectiveReworkCount clamps floor to (1, 0) and ignores negative watchdogRetries', async () => {
+  const { computeEffectiveReworkCount } = await loadReworkWatchdog();
+
+  assert.deepEqual(
+    computeEffectiveReworkCount({ nextEpoch: 7, baseEpoch: 0, watchdogRetries: 3 }),
+    { effectiveRunEpoch: 4, reworkCount: 3 }
+  );
+  assert.deepEqual(
+    computeEffectiveReworkCount({ nextEpoch: 8, baseEpoch: 0, watchdogRetries: 3 }),
+    { effectiveRunEpoch: 5, reworkCount: 4 }
+  );
+  // Boundary: baseEpoch + watchdogRetries >= nextEpoch clamps to (1, 0)
+  assert.deepEqual(
+    computeEffectiveReworkCount({ nextEpoch: 3, baseEpoch: 2, watchdogRetries: 5 }),
+    { effectiveRunEpoch: 1, reworkCount: 0 }
+  );
+  assert.deepEqual(
+    computeEffectiveReworkCount({ nextEpoch: 4, baseEpoch: 4, watchdogRetries: 0 }),
+    { effectiveRunEpoch: 1, reworkCount: 0 }
+  );
+  // Negative watchdogRetries cannot inflate reworkCount
+  assert.deepEqual(
+    computeEffectiveReworkCount({ nextEpoch: 4, baseEpoch: 0, watchdogRetries: -2 }),
+    { effectiveRunEpoch: 4, reworkCount: 3 }
+  );
+});
+
+test('recordWatchdogRetryEpochs uses atomic SAVEPOINT, prevents 0->2 drift, rolls back+releases on error, and supports mock db', async (t) => {
+  const {
+    WATCHDOG_RETRY_EPOCH_KEY,
+    computeEffectiveReworkCount,
+    getWatchdogRetryCount,
+    recordWatchdogRetryEpochs,
+  } = await loadReworkWatchdog();
+
+  const env = makeTempEnv(t, 'gtd-rw-sp-');
+  const scope = { gitHost: 'github.com', accountId: 'default', repo: 'acme/sp-demo', scopeKey: 'github.com|default|acme/sp-demo' };
+  const subId = 'sub:acme__sp-demo:worker';
+
+  // 1. prevEpoch === 0 jumping directly to nextEpoch === 2 must record delta=2 (no +1 drift)
+  assert.equal(getWatchdogRetryCount(env.db, subId, scope, 10), 0);
+  const afterJump = recordWatchdogRetryEpochs(env.db, {
+    subscriptionId: subId,
+    scope,
+    number: 10,
+    prevEpoch: 0,
+    nextEpoch: 2,
+    nowMs: 1000,
+  });
+  assert.equal(afterJump, 2);
+  assert.equal(env.db.getLabelEpoch(subId, scope, 10, 'stage_rule').epoch, 2);
+  assert.equal(env.db.getLabelEpoch(subId, scope, 10, 'stage_rule_enter').epoch, 2);
+  assert.equal(env.db.getLabelEpoch(subId, scope, 10, WATCHDOG_RETRY_EPOCH_KEY).epoch, 2);
+  assert.deepEqual(
+    computeEffectiveReworkCount({ nextEpoch: 3, baseEpoch: 0, watchdogRetries: afterJump }),
+    { effectiveRunEpoch: 1, reworkCount: 0 }
+  );
+
+  // 2. Atomic SAVEPOINT rollback + paired RELEASE when 3rd write throws
+  env.db.setLabelEpoch(subId, scope, 11, 'stage_rule', { isActive: true, epoch: 1 }, 2000);
+  env.db.setLabelEpoch(subId, scope, 11, 'stage_rule_enter', { isActive: true, epoch: 1 }, 2000);
+  env.db.setLabelEpoch(subId, scope, 11, WATCHDOG_RETRY_EPOCH_KEY, { isActive: true, epoch: 1 }, 2000);
+
+  const sqlCalls = [];
+  const origExec = env.db.conn.exec.bind(env.db.conn);
+  const origSetEpoch = env.db.setLabelEpoch.bind(env.db);
+  env.db.conn.exec = (sql) => {
+    sqlCalls.push(String(sql).trim());
+    return origExec(sql);
+  };
+  env.db.setLabelEpoch = (sId, sc, num, ruleKey, val, ts) => {
+    if (ruleKey === WATCHDOG_RETRY_EPOCH_KEY) {
+      throw new Error('simulated watchdog epoch write failure');
+    }
+    return origSetEpoch(sId, sc, num, ruleKey, val, ts);
+  };
+
+  try {
+    assert.throws(
+      () =>
+        recordWatchdogRetryEpochs(env.db, {
+          subscriptionId: subId,
+          scope,
+          number: 11,
+          prevEpoch: 1,
+          nextEpoch: 2,
+          nowMs: 3000,
+        }),
+      /simulated watchdog epoch write failure/
+    );
+  } finally {
+    env.db.conn.exec = origExec;
+    env.db.setLabelEpoch = origSetEpoch;
+  }
+
+  const spMatch = sqlCalls.find((s) => /^SAVEPOINT\s+\S+/i.test(s));
+  assert.ok(spMatch, `expected SAVEPOINT in SQL log, got: ${JSON.stringify(sqlCalls)}`);
+  const spName = spMatch.split(/\s+/)[1].replace(/;$/, '');
+  const rollbackIdx = sqlCalls.findIndex((s) => new RegExp(`^ROLLBACK\\s+TO\\s+(?:SAVEPOINT\\s+)?${spName}\\b`, 'i').test(s));
+  const releaseIdx = sqlCalls.findIndex((s) => new RegExp(`^RELEASE\\s+(?:SAVEPOINT\\s+)?${spName}\\b`, 'i').test(s));
+  assert.ok(rollbackIdx >= 0, `expected paired ROLLBACK TO ${spName}, got: ${JSON.stringify(sqlCalls)}`);
+  assert.ok(releaseIdx > rollbackIdx, `expected paired RELEASE ${spName} after ROLLBACK TO, got: ${JSON.stringify(sqlCalls)}`);
+
+  // No partial writes persisted and no dangling savepoint left open
+  assert.equal(env.db.getLabelEpoch(subId, scope, 11, 'stage_rule').epoch, 1);
+  assert.equal(env.db.getLabelEpoch(subId, scope, 11, 'stage_rule_enter').epoch, 1);
+  assert.equal(env.db.getLabelEpoch(subId, scope, 11, WATCHDOG_RETRY_EPOCH_KEY).epoch, 1);
+  env.db.conn.exec('SAVEPOINT verify_clean_sp');
+  env.db.conn.exec('RELEASE verify_clean_sp');
+
+  // 3. Mock db without conn falls back to sequential setLabelEpoch calls
+  const store = new Map();
+  const mockDb = {
+    getLabelEpoch(_subId, _scope, _num, ruleKey) {
+      return store.get(ruleKey) || { is_active: 0, epoch: 0 };
+    },
+    setLabelEpoch(_subId, _scope, _num, ruleKey, { isActive, epoch }) {
+      store.set(ruleKey, { is_active: isActive ? 1 : 0, epoch });
+    },
+  };
+  store.set(WATCHDOG_RETRY_EPOCH_KEY, { is_active: 1, epoch: 2 });
+  const mockTotal = recordWatchdogRetryEpochs(mockDb, {
+    subscriptionId: subId,
+    scope,
+    number: 12,
+    prevEpoch: 3,
+    nextEpoch: 4,
+    nowMs: 4000,
+  });
+  assert.equal(mockTotal, 3);
+  assert.equal(store.get('stage_rule')?.epoch, 4);
+  assert.equal(store.get('stage_rule_enter')?.epoch, 4);
+  assert.equal(store.get(WATCHDOG_RETRY_EPOCH_KEY)?.epoch, 3);
+});
+
+test('orchestrator #460 sequence decouples session_dead retries from maxRework so e7 dispatches and e8 triggers rework_limit_exceeded', async (t) => {
+  const env = makeTempEnv(t, 'gtd-rw-460-');
+  const repo = 'acme/rw-460-demo';
+  const scopeKey = `github.com|default|${repo}`;
+  const workerSubId = `sub:${repo.replace('/', '__')}:worker`;
+  const cfg = makeWorkerControlCfg(repo, { localPath: env.dir, maxRework: 3 });
+  const h = makeHarness({ dir: env.dir, secretsPath: env.secretsPath, repo });
+
+  let ts = 1_790_000_000_000;
+  let eventId = 100;
+  const issue = 460;
+
+  const evalTick = (localConversations = []) =>
+    evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], {
+      nowMs: ts,
+      execFn: h.execFn,
+      fetchFn: h.fetchFn,
+      notifyFn: h.notifyFn,
+      secretsPath: env.secretsPath,
+      localConversations,
+    });
+
+  const transitionTo = async (stageLabel) => {
+    ts += 10_000;
+    upsertIssue(env.db, { scopeKey, repo, number: issue, labels: [stageLabel, 'P2'], ts });
+    return evalTick([]);
+  };
+
+  const triggerSessionDead = async (nonce) => {
+    const convId = h.getLastConvId();
+    const acq = ts + 5_000;
+    env.db.upsertRepoEvents(scopeKey, issue, [
+      makeLeaseEvent({
+        issue,
+        nonce,
+        acquiredAtMs: acq,
+        expiresAtMs: acq + 90 * 60_000,
+        status: 'active',
+        eventId: ++eventId,
+      }),
+    ]);
+    ts = acq + GRACE_STEP_MS;
+    const res = await evalTick([
+      { id: convId, runState: 'RUN_STATE_ERROR', updateTime: new Date(acq + 60_000).toISOString() },
+    ]);
+    // Release previous dead nonce before next step
+    env.db.upsertRepoEvents(scopeKey, issue, [
+      makeLeaseEvent({
+        issue,
+        nonce,
+        status: 'released',
+        expiresAtMs: ts + 1000,
+        eventId: ++eventId,
+      }),
+    ]);
+    ts += 2_000;
+    return res;
+  };
+
+  // e1: initial dispatch
+  const r1 = await transitionTo('stage:work');
+  assert.equal(r1.dispatched.filter((d) => d.subscriptionId === workerSubId).length, 1);
+  assert.equal(r1.circuitBreaks.length, 0);
+  await transitionTo('stage:judge');
+
+  // e2: real rework #1 -> e3: session_dead retry
+  const r2 = await transitionTo('stage:work');
+  assert.equal(r2.dispatched.filter((d) => d.subscriptionId === workerSubId).length, 1);
+  const r3 = await triggerSessionDead('n-e3');
+  assert.equal(r3.dispatched.filter((d) => d.watchdogReason === 'session_dead' && d.watchdogAction === 'retry').length, 1);
+  assert.equal(r3.circuitBreaks.length, 0);
+  assert.match(h.dispatchPrompts.at(-1), /上次租约超时\/中断，先检查遗留 worktree 与未提交改动/);
+  await transitionTo('stage:judge');
+
+  // e4: real rework #2 -> e5: session_dead -> e6: session_dead
+  const r4 = await transitionTo('stage:work');
+  assert.equal(r4.dispatched.filter((d) => d.subscriptionId === workerSubId).length, 1);
+  const r5 = await triggerSessionDead('n-e5');
+  assert.equal(r5.dispatched.filter((d) => d.watchdogReason === 'session_dead' && d.watchdogAction === 'retry').length, 1);
+  const r6 = await triggerSessionDead('n-e6');
+  assert.equal(r6.dispatched.filter((d) => d.watchdogReason === 'session_dead' && d.watchdogAction === 'retry').length, 1);
+  await transitionTo('stage:judge');
+
+  // Verify epoch & decoupled watchdog retry counter before e7
+  assert.equal(env.db.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule').epoch, 6);
+  assert.equal(env.db.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_watchdog_retries').epoch, 3);
+
+  // e7: 3rd real rework -> reworkCount = 7 - 0 - 3 - 1 = 3 <= 3, MUST dispatch and NOT circuit break!
+  const r7 = await transitionTo('stage:work');
+  assert.equal(r7.circuitBreaks.length, 0, 'e7 (3rd real rework with 3 session_dead retries) must NOT trip maxRework');
+  assert.equal(r7.dispatched.filter((d) => d.subscriptionId === workerSubId).length, 1, 'e7 must dispatch Worker');
+  assert.equal(env.db.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule').epoch, 7);
+  await transitionTo('stage:judge');
+
+  // e8: 4th real rework -> reworkCount = 8 - 0 - 3 - 1 = 4 > 3, MUST trip rework_limit_exceeded!
+  const r8 = await transitionTo('stage:work');
+  assert.equal(r8.circuitBreaks.length, 1, 'e8 (4th real rework) must trip rework_limit_exceeded');
+  assert.equal(r8.circuitBreaks[0].reason, 'rework_limit_exceeded');
+  assert.equal(r8.circuitBreaks[0].epoch, 8);
+  assert.equal(r8.circuitBreaks[0].reworkCount, 4);
+  assert.equal(r8.circuitBreaks[0].maxRework, 3);
+  assert.equal(env.db.getRepoItem(scopeKey, issue).stage, 'stage:blocked');
+});
+
+test('orchestrator triggers independent lease_watchdog_exhausted at cumulative total=6 across Judge rounds with accurate visit/total alerts', async (t) => {
+  const env = makeTempEnv(t, 'gtd-rw-total6-');
+  const repo = 'acme/rw-total-demo';
+  const scopeKey = `github.com|default|${repo}`;
+  const workerSubId = `sub:${repo.replace('/', '__')}:worker`;
+  const cfg = makeWorkerControlCfg(repo, { localPath: env.dir, maxRework: 3 });
+  const h = makeHarness({ dir: env.dir, secretsPath: env.secretsPath, repo });
+
+  let ts = 1_791_000_000_000;
+  let eventId = 200;
+  const issue = 465;
+
+  const evalTick = (localConversations = []) =>
+    evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], {
+      nowMs: ts,
+      execFn: h.execFn,
+      fetchFn: h.fetchFn,
+      notifyFn: h.notifyFn,
+      secretsPath: env.secretsPath,
+      localConversations,
+    });
+
+  const enterStage = async (stageLabel) => {
+    ts += 10_000;
+    upsertIssue(env.db, { scopeKey, repo, number: issue, labels: [stageLabel, 'P2'], ts });
+    return evalTick([]);
+  };
+
+  const triggerSessionDead = async (nonce, { releaseAfter = true } = {}) => {
+    const convId = h.getLastConvId();
+    const acq = ts + 5_000;
+    env.db.upsertRepoEvents(scopeKey, issue, [
+      makeLeaseEvent({
+        issue,
+        nonce,
+        acquiredAtMs: acq,
+        expiresAtMs: acq + 90 * 60_000,
+        status: 'active',
+        eventId: ++eventId,
+      }),
+    ]);
+    ts = acq + GRACE_STEP_MS;
+    const res = await evalTick([
+      { id: convId, runState: 'RUN_STATE_ERROR', updateTime: new Date(acq + 60_000).toISOString() },
+    ]);
+    if (releaseAfter) {
+      env.db.upsertRepoEvents(scopeKey, issue, [
+        makeLeaseEvent({
+          issue,
+          nonce,
+          status: 'released',
+          expiresAtMs: ts + 1000,
+          eventId: ++eventId,
+        }),
+      ]);
+      ts += 2_000;
+    }
+    return res;
+  };
+
+  const triggerLeaseExpired = async (nonce, { releaseAfter = true } = {}) => {
+    const acq = ts + 5_000;
+    const exp = acq + 30_000;
+    env.db.upsertRepoEvents(scopeKey, issue, [
+      makeLeaseEvent({
+        issue,
+        nonce,
+        acquiredAtMs: acq,
+        expiresAtMs: exp,
+        status: 'active',
+        eventId: ++eventId,
+      }),
+    ]);
+    ts = exp + 60_000;
+    const res = await evalTick([]);
+    if (releaseAfter) {
+      env.db.upsertRepoEvents(scopeKey, issue, [
+        makeLeaseEvent({
+          issue,
+          nonce,
+          status: 'released',
+          expiresAtMs: ts + 1000,
+          eventId: ++eventId,
+        }),
+      ]);
+      ts += 2_000;
+    }
+    return res;
+  };
+
+  // Round 1: e1 enter, 2 session_dead retries (e2, e3) -> visit resets on exit, total=2
+  await enterStage('stage:work');
+  assert.equal((await triggerSessionDead('r1-n1')).dispatched.filter((d) => d.watchdogAction === 'retry').length, 1);
+  assert.equal((await triggerSessionDead('r1-n2')).dispatched.filter((d) => d.watchdogAction === 'retry').length, 1);
+  await enterStage('stage:judge');
+
+  // Round 2: e4 rework #1, lease_expired (e5) + session_dead (e6) -> total=4
+  assert.equal((await enterStage('stage:work')).dispatched.filter((d) => d.subscriptionId === workerSubId).length, 1);
+  assert.equal((await triggerLeaseExpired('r2-n1')).dispatched.filter((d) => d.watchdogReason === 'lease_expired' && d.watchdogAction === 'retry').length, 1);
+  assert.equal((await triggerSessionDead('r2-n2')).dispatched.filter((d) => d.watchdogReason === 'session_dead' && d.watchdogAction === 'retry').length, 1);
+  await enterStage('stage:judge');
+
+  // Round 3: e7 rework #2, session_dead (e8) + lease_expired (e9) -> total=6
+  assert.equal((await enterStage('stage:work')).dispatched.filter((d) => d.subscriptionId === workerSubId).length, 1);
+  assert.equal((await triggerSessionDead('r3-n1')).dispatched.filter((d) => d.watchdogAction === 'retry').length, 1);
+  assert.equal((await triggerLeaseExpired('r3-n2')).dispatched.filter((d) => d.watchdogAction === 'retry').length, 1);
+  await enterStage('stage:judge');
+
+  assert.equal(env.db.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_watchdog_retries').epoch, 6);
+
+  // Round 4: e10 rework #3 (reworkCount = 10 - 0 - 6 - 1 = 3 <= 3) -> dispatches Worker!
+  const r10 = await enterStage('stage:work');
+  assert.equal(r10.circuitBreaks.length, 0);
+  assert.equal(r10.dispatched.filter((d) => d.subscriptionId === workerSubId).length, 1);
+
+  // 7th watchdog event in Round 4 has visit=0/2, total=6/6 -> MUST trigger independent lease_watchdog_exhausted!
+  const exhaustTick = await triggerSessionDead('r4-n1', { releaseAfter: false });
+  assert.equal(exhaustTick.circuitBreaks.length, 0, 'total watchdog exhaustion must not trigger rework_limit_exceeded');
+  assert.equal(exhaustTick.escalations.filter((e) => e.kind === 'lease_watchdog_exhausted').length, 1);
+
+  const esc = exhaustTick.escalations.find((e) => e.kind === 'lease_watchdog_exhausted');
+  const wdEntry = exhaustTick.watchdog.find((w) => w.watchdogAction === 'escalated');
+  assert.ok(esc);
+  assert.ok(wdEntry);
+  assert.equal(esc.retries, 0);
+  assert.equal(esc.maxRetries, 2);
+  assert.equal(esc.totalWatchdogRetries, 6);
+  assert.equal(esc.maxTotalWatchdogRetries, 6);
+  assert.equal(wdEntry.totalWatchdogRetries, 6);
+  assert.equal(wdEntry.maxTotalWatchdogRetries, 6);
+
+  const terminalLog = env.db.getDispatchByEventKey(esc.terminalDispatchEventKey);
+  assert.ok(terminalLog);
+  assert.equal(terminalLog.status, 'failed');
+  assert.equal(terminalLog.rule_reason, 'session_dead_exhausted');
+  assert.match(terminalLog.detail, /visit=0\/2/);
+  assert.match(terminalLog.detail, /total=6\/6/);
+
+  const slackAlert = h.slackPosts.find((p) => /租约看门狗熔断告警/.test(p.text || ''));
+  assert.ok(slackAlert, 'Slack escalation alert must preserve 租约看门狗熔断告警 header');
+  assert.match(slackAlert.text, /visit=0\/2/);
+  assert.match(slackAlert.text, /total=6\/6/);
+  assert.doesNotMatch(slackAlert.text, /已重派 0 次仍未闭环（上限 2 次）/);
+  assert.match(slackAlert.text, /1\. \[推荐\] 检查 .* 后释放槽位重新派发/);
+});
+
+test('same-stage resetReworkCounter zeros watchdog retries, keeps epoch monotonic, supersedes stale logs, and allows re-escalation', async (t) => {
+  const env = makeTempEnv(t, 'gtd-rw-reset-');
+  const repo = 'acme/rw-reset-demo';
+  const scopeKey = `github.com|default|${repo}`;
+  const workerSubId = `sub:${repo.replace('/', '__')}:worker`;
+  const cfg = makeWorkerControlCfg(repo, { localPath: env.dir, maxRework: 3 });
+  const h = makeHarness({ dir: env.dir, secretsPath: env.secretsPath, repo });
+
+  // Optional chaining compatibility: mock db without supersedeLeaseWatchdog must not throw
+  const mockStore = new Map();
+  const mockDbNoSupersede = {
+    getLabelEpoch(_s, _sc, _n, key) {
+      return mockStore.get(key) || { is_active: 0, epoch: 0 };
+    },
+    setLabelEpoch(_s, _sc, _n, key, { isActive, epoch }) {
+      mockStore.set(key, { is_active: isActive ? 1 : 0, epoch });
+    },
+  };
+  mockStore.set('stage_rule', { is_active: 1, epoch: 4 });
+  mockStore.set('stage_rule_watchdog_retries', { is_active: 1, epoch: 2 });
+  const mockResetRes = resetReworkCounter(mockDbNoSupersede, {
+    subscriptionId: workerSubId,
+    scopeKey,
+    repo,
+    number: 99,
+    nowMs: 1000,
+  });
+  assert.deepEqual(mockResetRes, {
+    subscriptionId: workerSubId,
+    scopeKey,
+    repo,
+    number: 99,
+    resetBaselineEpoch: 4,
+  });
+  assert.equal(mockStore.get('stage_rule_watchdog_retries')?.epoch, 0);
+  assert.equal(mockStore.get('stage_rule_watchdog_retries')?.is_active, 0);
+
+  let ts = 1_792_000_000_000;
+  let eventId = 300;
+  const issue = 466;
+
+  const evalTick = (localConversations = []) =>
+    evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], {
+      nowMs: ts,
+      execFn: h.execFn,
+      fetchFn: h.fetchFn,
+      notifyFn: h.notifyFn,
+      secretsPath: env.secretsPath,
+      localConversations,
+    });
+
+  const triggerSessionDead = async (nonce, { releaseAfter = true } = {}) => {
+    const convId = h.getLastConvId();
+    const acq = ts + 5_000;
+    env.db.upsertRepoEvents(scopeKey, issue, [
+      makeLeaseEvent({
+        issue,
+        nonce,
+        acquiredAtMs: acq,
+        expiresAtMs: acq + 90 * 60_000,
+        status: 'active',
+        eventId: ++eventId,
+      }),
+    ]);
+    ts = acq + GRACE_STEP_MS;
+    const res = await evalTick([
+      { id: convId, runState: 'RUN_STATE_ERROR', updateTime: new Date(acq + 60_000).toISOString() },
+    ]);
+    if (releaseAfter) {
+      env.db.upsertRepoEvents(scopeKey, issue, [
+        makeLeaseEvent({
+          issue,
+          nonce,
+          status: 'released',
+          expiresAtMs: ts + 1000,
+          eventId: ++eventId,
+        }),
+      ]);
+      ts += 2_000;
+    }
+    return res;
+  };
+
+  // Enter stage:work (e1) -> 2 retries (e2, e3) -> 3rd session_dead escalates
+  upsertIssue(env.db, { scopeKey, repo, number: issue, labels: ['stage:work', 'P2'], ts });
+  await evalTick([]);
+  await triggerSessionDead('s1-n1');
+  await triggerSessionDead('s1-n2');
+  const firstEscTick = await triggerSessionDead('s1-n3', { releaseAfter: false });
+  assert.equal(firstEscTick.escalations.filter((e) => e.kind === 'lease_watchdog_exhausted').length, 1);
+  assert.equal(env.db.listActiveOccupancy({ scopeKey, number: issue, subscriptionId: workerSubId }).length, 0);
+
+  const epochBeforeReset = env.db.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule').epoch;
+  assert.equal(epochBeforeReset, 3);
+  assert.equal(env.db.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_watchdog_retries').epoch, 2);
+  const logsBeforeReset = env.db.listLeaseWatchdogLogs({ scopeKey, number: issue, subscriptionId: workerSubId });
+  assert.ok(logsBeforeReset.some((r) => r.action === 'escalated' && Number(r.superseded) === 0));
+
+  // Same-stage resetReworkCounter (idempotent on repeat calls)
+  ts += 10_000;
+  const reset1 = resetReworkCounter(env.db, { subscriptionId: workerSubId, scopeKey, repo, number: issue, nowMs: ts });
+  const reset2 = resetReworkCounter(env.db, { subscriptionId: workerSubId, scopeKey, repo, number: issue, nowMs: ts + 1000 });
+  assert.deepEqual(reset1, {
+    subscriptionId: workerSubId,
+    scopeKey,
+    repo,
+    number: issue,
+    resetBaselineEpoch: epochBeforeReset,
+  });
+  assert.deepEqual(reset2, reset1);
+  assert.equal(env.db.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule').epoch, epochBeforeReset);
+  assert.equal(env.db.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_rework_base').epoch, epochBeforeReset);
+  const wdAfterReset = env.db.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_watchdog_retries');
+  assert.equal(Number(wdAfterReset.is_active), 0);
+  assert.equal(Number(wdAfterReset.epoch), 0);
+
+  const logsAfterReset = env.db.listLeaseWatchdogLogs({ scopeKey, number: issue, subscriptionId: workerSubId });
+  assert.ok(
+    logsAfterReset.length >= 3 && logsAfterReset.every((r) => Number(r.superseded) === 1),
+    'resetReworkCounter must supersede prior lease_watchdog_log rows so same-stage re-escalation is not swallowed'
+  );
+
+  // Release old escalated lease comment and resume in same stage:work (e4)
+  env.db.upsertRepoEvents(scopeKey, issue, [
+    makeLeaseEvent({
+      issue,
+      nonce: 's1-n3',
+      status: 'released',
+      expiresAtMs: ts + 2000,
+      eventId: ++eventId,
+    }),
+  ]);
+  ts += 5_000;
+  const slackCountBefore = h.slackPosts.length;
+  const resumeTick = await evalTick([]);
+  assert.equal(resumeTick.dispatched.filter((d) => d.subscriptionId === workerSubId).length, 1);
+  assert.equal(env.db.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule').epoch, 4);
+
+  // Hit visit limit again in the same stage -> MUST fire a fresh escalation AND releaseOccupancy!
+  await triggerSessionDead('s2-n1');
+  await triggerSessionDead('s2-n2');
+  // Ensure an active occupancy row exists right before final escalation to prove releaseOccupancy ran
+  env.db.acquireOccupancy({
+    memberId: 'Worker-A',
+    subscriptionId: workerSubId,
+    scopeKey,
+    gitHost: 'github.com',
+    accountId: 'default',
+    repo,
+    number: issue,
+    slot: 'default',
+    conversationId: h.getLastConvId(),
+    unit: 'Worker-A',
+    ttlMs: 45 * 60_000,
+    nowMs: ts,
+  });
+  const secondEscTick = await triggerSessionDead('s2-n3', { releaseAfter: false });
+  assert.equal(
+    secondEscTick.escalations.filter((e) => e.kind === 'lease_watchdog_exhausted').length,
+    1,
+    'second exhaustion after same-stage resetReworkCounter must NOT be swallowed by alreadyEscalated'
+  );
+  assert.equal(
+    env.db.listActiveOccupancy({ scopeKey, number: issue, subscriptionId: workerSubId }).length,
+    0,
+    'second exhaustion must still call releaseOccupancy'
+  );
+  assert.ok(h.slackPosts.length > slackCountBefore, 'second exhaustion must post a fresh Slack alert');
+});
+
+test('negative control: 4 real Judge rejections without session_dead still trigger rework_limit_exceeded', async (t) => {
+  const env = makeTempEnv(t, 'gtd-rw-neg-');
+  const repo = 'acme/rw-neg-demo';
+  const scopeKey = `github.com|default|${repo}`;
+  const sub = {
+    id: `sub:${repo.replace('/', '__')}:worker`,
+    repo,
+    role: 'worker',
+    unit: 'Worker-A',
+    rules: {
+      itemKinds: ['issue'],
+      allLabels: ['stage:work'],
+      anyLabels: [],
+      excludeLabels: ['stage:blocked'],
+      maxRework: 3,
+    },
+  };
+  const item = { scopeKey, repo, number: 123, kind: 'issue', state: 'open' };
+
+  for (let epoch = 1; epoch <= 4; epoch += 1) {
+    const enter = evaluateLabelTransition(env.db, sub, { ...item, labels: ['stage:work'] }, epoch * 1000);
+    assert.equal(enter.triggered, true);
+    assert.equal(enter.circuitBroken, false);
+    assert.equal(enter.epoch, epoch);
+    const exit = evaluateLabelTransition(env.db, sub, { ...item, labels: ['stage:judge'] }, epoch * 1000 + 500);
+    assert.equal(exit.exited, true);
+  }
+
+  const fifth = evaluateLabelTransition(env.db, sub, { ...item, labels: ['stage:work'] }, 5000);
+  assert.equal(fifth.triggered, false);
+  assert.equal(fifth.circuitBroken, true);
+  assert.equal(fifth.reason, 'rework_limit_exceeded');
+  assert.equal(fifth.reworkCount, 4);
+  assert.equal(fifth.maxRework, 3);
+});
+
+test('structure and size caps: orchestrator <= 3510 (watchdog helpers extracted), rule-engine <= 800, rework-watchdog <= 800', () => {
+  const orchPath = path.join(PROJECT_ROOT, 'src/shared/orchestrator.mjs');
+  const ruleEnginePath = path.join(PROJECT_ROOT, 'src/shared/rule-engine.mjs');
+  const rwHelperPath = path.join(PROJECT_ROOT, 'src/shared/rework-watchdog.mjs');
+
+  const orchText = fs.readFileSync(orchPath, 'utf8');
+  const ruleEngineText = fs.readFileSync(ruleEnginePath, 'utf8');
+
+  assert.ok(countFileLines(orchText) <= 3510, `orchestrator.mjs must stay <= 3510 lines (got ${countFileLines(orchText)})`);
+  assert.ok(countFileLines(ruleEngineText) <= 800, `rule-engine.mjs must stay <= 800 lines (got ${countFileLines(ruleEngineText)})`);
+
+  assert.equal(
+    /^function\s+resolveLeaseMaxRetries\b/m.test(orchText),
+    false,
+    'resolveLeaseMaxRetries must be extracted out of orchestrator.mjs into rework-watchdog.mjs'
+  );
+  assert.equal(
+    /^function\s+buildWatchdogDedupKey\b/m.test(orchText),
+    false,
+    'buildWatchdogDedupKey must be extracted out of orchestrator.mjs into rework-watchdog.mjs'
+  );
+  assert.equal(
+    /^function\s+resolveLeaseNonce\b/m.test(orchText),
+    false,
+    'resolveLeaseNonce must be extracted out of orchestrator.mjs into rework-watchdog.mjs'
+  );
+
+  assert.equal(fs.existsSync(rwHelperPath), true, 'src/shared/rework-watchdog.mjs must exist');
+  const rwText = fs.readFileSync(rwHelperPath, 'utf8');
+  assert.ok(countFileLines(rwText) <= 800, `rework-watchdog.mjs must stay <= 800 lines (got ${countFileLines(rwText)})`);
+});
