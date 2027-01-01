@@ -14,22 +14,9 @@ const CONFIG_WARN_MAX_KEYS = 200;
 const DEFAULT_WATCHDOG_BUDGET_LOCK_TTL_MS = 300_000;
 const ORIGIN_RULE_KEY_PREFIX = 'stage_rule_watchdog_origin:';
 const COMPLETED_DISPATCH_STATUSES = new Set([
-  'sent',
-  'notified',
-  'pending_pane',
-  'pane_claimed',
-  'queued',
-  'started',
-  'unconfirmed',
-  'queued_busy',
-  'unconfigured',
+  'sent', 'notified', 'pending_pane', 'pane_claimed', 'queued', 'started', 'unconfirmed', 'queued_busy', 'unconfigured',
 ]);
-const REOPENABLE_DISPATCH_STATUSES = new Set([
-  'failed',
-  'queued_busy',
-  'unconfigured',
-  'claim_backoff',
-]);
+const REOPENABLE_DISPATCH_STATUSES = new Set(['failed', 'queued_busy', 'unconfigured', 'claim_backoff']);
 const configReadWarnLastAt = new Map();
 let savepointSeq = 0;
 
@@ -194,30 +181,9 @@ export function recordWatchdogRetryEpochs(
   const writeEpochs = () => {
     const prevWatchdog = getWatchdogRetryCount(db, subscriptionId, scope, number);
     const totalWatchdogRetries = prevWatchdog + delta;
-    db.setLabelEpoch(
-      subscriptionId,
-      scope,
-      number,
-      'stage_rule',
-      { isActive: true, epoch: nEpoch },
-      nowMs
-    );
-    db.setLabelEpoch(
-      subscriptionId,
-      scope,
-      number,
-      'stage_rule_enter',
-      { isActive: true, epoch: nEpoch },
-      nowMs
-    );
-    db.setLabelEpoch(
-      subscriptionId,
-      scope,
-      number,
-      WATCHDOG_RETRY_EPOCH_KEY,
-      { isActive: true, epoch: totalWatchdogRetries },
-      nowMs
-    );
+    db.setLabelEpoch(subscriptionId, scope, number, 'stage_rule', { isActive: true, epoch: nEpoch }, nowMs);
+    db.setLabelEpoch(subscriptionId, scope, number, 'stage_rule_enter', { isActive: true, epoch: nEpoch }, nowMs);
+    db.setLabelEpoch(subscriptionId, scope, number, WATCHDOG_RETRY_EPOCH_KEY, { isActive: true, epoch: totalWatchdogRetries }, nowMs);
     return totalWatchdogRetries;
   };
 
@@ -252,50 +218,71 @@ function insertWatchdogLogInTx(conn, scopeParts, subscriptionId, number, entry, 
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
-      cleanKey,
-      scopeParts.scopeKey,
-      scopeParts.gitHost,
-      scopeParts.accountId,
-      scopeParts.repo,
-      Number(number),
-      String(subscriptionId || '').trim(),
-      String(entry?.unit || '').trim(),
-      String(entry?.slot || 'default').trim() || 'default',
-      String(entry?.nonce || '').trim(),
-      String(entry?.reason || 'lease_expired').trim(),
-      String(entry?.action || 'retry').trim(),
-      Number(entry?.retryAttempt || 0),
-      String(entry?.conversationId || '').trim(),
-      String(entry?.detail || '').trim(),
-      superseded ? 1 : 0,
-      nowMs,
-      nowMs
+      cleanKey, scopeParts.scopeKey, scopeParts.gitHost, scopeParts.accountId, scopeParts.repo,
+      Number(number), String(subscriptionId || '').trim(), String(entry?.unit || '').trim(),
+      String(entry?.slot || 'default').trim() || 'default', String(entry?.nonce || '').trim(),
+      String(entry?.reason || 'lease_expired').trim(), String(entry?.action || 'retry').trim(),
+      Number(entry?.retryAttempt || 0), String(entry?.conversationId || '').trim(),
+      String(entry?.detail || '').trim(), superseded ? 1 : 0, nowMs, nowMs
     );
 }
 
 function getLabelEpochRowInConn(conn, subscriptionId, scopeKey, number, ruleKey) {
-  return (
-    conn
-      .prepare(
-        `SELECT * FROM label_epochs WHERE subscription_id = ? AND scope_key = ? AND number = ? AND rule_key = ?`
-      )
-      .get(subscriptionId, scopeKey, Number(number), ruleKey) || null
-  );
+  return conn.prepare(
+    'SELECT * FROM label_epochs WHERE subscription_id = ? AND scope_key = ? AND number = ? AND rule_key = ?'
+  ).get(subscriptionId, scopeKey, Number(number), ruleKey) || null;
 }
 
 function deleteLabelEpochInConn(conn, subscriptionId, scopeKey, number, ruleKey) {
   if (!ruleKey) return;
-  conn
-    .prepare(
-      `DELETE FROM label_epochs WHERE subscription_id = ? AND scope_key = ? AND number = ? AND rule_key = ?`
-    )
-    .run(subscriptionId, scopeKey, Number(number), ruleKey);
+  conn.prepare(
+    'DELETE FROM label_epochs WHERE subscription_id = ? AND scope_key = ? AND number = ? AND rule_key = ?'
+  ).run(subscriptionId, scopeKey, Number(number), ruleKey);
 }
 
 function hasWatchdogLogInConn(conn, dedupKey) {
+  return Boolean(conn.prepare('SELECT dedup_key FROM lease_watchdog_log WHERE dedup_key = ?').get(dedupKey));
+}
+
+function deleteWatchdogOriginInConn(conn, subscriptionId, scopeKey, number, originRuleKey) {
+  if (!originRuleKey) return;
+  deleteLabelEpochInConn(conn, subscriptionId, scopeKey, number, originRuleKey);
+  deleteLabelEpochInConn(conn, subscriptionId, scopeKey, number, `${originRuleKey}:base`);
+}
+
+function hasWatchdogLogForNonceInConn(conn, scopeKey, number, subscriptionId, slot, nonce) {
   return Boolean(
-    conn.prepare('SELECT dedup_key FROM lease_watchdog_log WHERE dedup_key = ?').get(dedupKey)
+    conn
+      .prepare(
+        `SELECT 1 AS found FROM lease_watchdog_log
+         WHERE scope_key = ? AND number = ? AND subscription_id = ? AND slot = ? AND nonce = ?
+         LIMIT 1`
+      )
+      .get(scopeKey, Number(number), subscriptionId, slot, nonce)
   );
+}
+
+function runConnTx(conn, spPrefix, fn) {
+  const useTx = !conn.isTransaction;
+  const spName = useTx ? '' : `${spPrefix}_${++savepointSeq}`;
+  if (useTx) conn.exec('BEGIN IMMEDIATE');
+  else conn.exec(`SAVEPOINT ${spName}`);
+  const commit = () => {
+    if (useTx) conn.exec('COMMIT');
+    else conn.exec(`RELEASE SAVEPOINT ${spName}`);
+  };
+  const rollback = () => {
+    if (useTx) {
+      conn.exec('ROLLBACK');
+    } else {
+      try {
+        conn.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+      } finally {
+        conn.exec(`RELEASE SAVEPOINT ${spName}`);
+      }
+    }
+  };
+  return fn({ commit, rollback });
 }
 
 export function buildWatchdogBudgetLockKey({ scopeKey = '', repo = '', number, subscriptionId }) {
@@ -309,10 +296,46 @@ export function acquireWatchdogBudgetLock(db, opts, nowMs = Date.now()) {
   }
   const lockKey = buildWatchdogBudgetLockKey(opts);
   const ownerId = `${process.pid}:${String(opts?.nonce || 'no-nonce')}:${crypto.randomUUID().slice(0, 8)}`;
-  let acquired = db.tryAcquireLock(lockKey, ownerId, DEFAULT_WATCHDOG_BUDGET_LOCK_TTL_MS, nowMs);
-  if (!acquired && typeof db.releaseDeadOwnerLock === 'function') {
-    if (db.releaseDeadOwnerLock(lockKey, isPidAlive)) {
-      acquired = db.tryAcquireLock(lockKey, ownerId, DEFAULT_WATCHDOG_BUDGET_LOCK_TTL_MS, nowMs);
+  const pidAliveFn = typeof opts?.isPidAliveFn === 'function' ? opts.isPidAliveFn : isPidAlive;
+  let acquired = false;
+  if (typeof db?.conn?.exec === 'function' && typeof db?.conn?.prepare === 'function') {
+    acquired = runConnTx(db.conn, 'sp_wd_lock', ({ commit, rollback }) => {
+      try {
+        const existing = db.conn
+          .prepare('SELECT owner_id, expires_at FROM distributed_locks WHERE lock_key = ?')
+          .get(lockKey);
+        if (existing && existing.owner_id !== ownerId) {
+          const match = /^(\d+):/.exec(String(existing.owner_id || ''));
+          const ownerAlive = match ? pidAliveFn(Number(match[1])) : false;
+          // Live process holders remain protected even past TTL; dead PIDs are reclaimed immediately.
+          if (ownerAlive || (!match && Number(existing.expires_at) > nowMs)) {
+            rollback();
+            return false;
+          }
+        }
+        db.conn
+          .prepare(
+            `INSERT INTO distributed_locks (lock_key, owner_id, expires_at, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(lock_key) DO UPDATE SET
+               owner_id = excluded.owner_id,
+               expires_at = excluded.expires_at,
+               updated_at = excluded.updated_at`
+          )
+          .run(lockKey, ownerId, nowMs + DEFAULT_WATCHDOG_BUDGET_LOCK_TTL_MS, nowMs);
+        commit();
+        return true;
+      } catch (err) {
+        rollback();
+        throw err;
+      }
+    });
+  } else {
+    acquired = db.tryAcquireLock(lockKey, ownerId, DEFAULT_WATCHDOG_BUDGET_LOCK_TTL_MS, nowMs);
+    if (!acquired && typeof db.releaseDeadOwnerLock === 'function') {
+      if (db.releaseDeadOwnerLock(lockKey, pidAliveFn)) {
+        acquired = db.tryAcquireLock(lockKey, ownerId, DEFAULT_WATCHDOG_BUDGET_LOCK_TTL_MS, nowMs);
+      }
     }
   }
   if (!acquired) {
@@ -339,61 +362,61 @@ export function buildWatchdogOriginRuleKey(slot, nonce) {
 
 export function recordWatchdogDispatchOrigin(
   db,
-  { subscriptionId, scope, number, originRuleKey, prevEpoch, prevActive, expectedBaseAt }
+  { subscriptionId, scope, number, originRuleKey, prevEpoch, prevActive, expectedBaseEpoch, expectedBaseAt }
 ) {
   if (!originRuleKey || typeof db?.setLabelEpoch !== 'function') return;
-  db.setLabelEpoch(
-    subscriptionId,
-    scope,
-    number,
-    originRuleKey,
-    { isActive: Boolean(prevActive), epoch: Number(prevEpoch || 0) },
-    Number(expectedBaseAt || 0)
-  );
+  const ts = Number(expectedBaseAt || 0);
+  db.setLabelEpoch(subscriptionId, scope, number, originRuleKey, { isActive: Boolean(prevActive), epoch: Number(prevEpoch || 0) }, ts);
+  if (expectedBaseEpoch !== undefined && expectedBaseEpoch !== null) {
+    db.setLabelEpoch(subscriptionId, scope, number, `${originRuleKey}:base`, { isActive: true, epoch: Number(expectedBaseEpoch) }, ts);
+  }
 }
 
-export function clearWatchdogDispatchOrigin(
-  db,
-  { subscriptionId, scope, number, originRuleKey }
-) {
+export function clearWatchdogDispatchOrigin(db, { subscriptionId, scope, number, originRuleKey }) {
   if (!originRuleKey) return;
   if (typeof db?.conn?.prepare === 'function') {
     const scopeParts = requireScopeParts(scope, 'clearWatchdogDispatchOrigin');
-    deleteLabelEpochInConn(db.conn, subscriptionId, scopeParts.scopeKey, number, originRuleKey);
+    deleteWatchdogOriginInConn(db.conn, subscriptionId, scopeParts.scopeKey, number, originRuleKey);
     return;
   }
   if (typeof db?.setLabelEpoch === 'function') {
     db.setLabelEpoch(subscriptionId, scope, number, originRuleKey, { isActive: false, epoch: 0 }, 0);
+    db.setLabelEpoch(subscriptionId, scope, number, `${originRuleKey}:base`, { isActive: false, epoch: 0 }, 0);
   }
+}
+
+function readOriginEpochRow(db, subscriptionId, scope, scopeKey, number, ruleKey) {
+  if (!ruleKey) return null;
+  if (typeof db?.conn?.prepare === 'function') {
+    return getLabelEpochRowInConn(db.conn, subscriptionId, scopeKey, number, ruleKey);
+  }
+  if (typeof db?.getLabelEpoch === 'function') {
+    const row = db.getLabelEpoch(subscriptionId, scope, number, ruleKey);
+    if (row && (Number(row.epoch || 0) > 0 || row.is_active || Number(row.last_transition_at || 0) > 0)) {
+      return row;
+    }
+  }
+  return null;
 }
 
 export function resolveWatchdogOriginSnapshot(
   db,
   { subscriptionId, scope, number, originRuleKey, postLog = null }
 ) {
-  let originRow = null;
-  if (originRuleKey && typeof db?.conn?.prepare === 'function') {
-    const scopeParts = requireScopeParts(scope, 'resolveWatchdogOriginSnapshot');
-    originRow = getLabelEpochRowInConn(
-      db.conn,
-      subscriptionId,
-      scopeParts.scopeKey,
-      number,
-      originRuleKey
-    );
-  } else if (originRuleKey && typeof db?.getLabelEpoch === 'function') {
-    const row = db.getLabelEpoch(subscriptionId, scope, number, originRuleKey);
-    if (row && (Number(row.epoch || 0) > 0 || row.is_active || Number(row.last_transition_at || 0) > 0)) {
-      originRow = row;
-    }
-  }
+  const scopeKey = typeof db?.conn?.prepare === 'function'
+    ? requireScopeParts(scope, 'resolveWatchdogOriginSnapshot').scopeKey
+    : '';
+  const originRow = readOriginEpochRow(db, subscriptionId, scope, scopeKey, number, originRuleKey);
+  const originBaseRow = originRow
+    ? readOriginEpochRow(db, subscriptionId, scope, scopeKey, number, `${originRuleKey}:base`)
+    : null;
   const dispatchTimestampMs = Number(postLog?.updated_at || postLog?.created_at || 0);
   if (originRow) {
     return {
       hasOriginRow: true,
       prevEpoch: Number(originRow.epoch || 0),
       prevActive: Boolean(originRow.is_active),
-      expectedBaseEpoch: undefined,
+      expectedBaseEpoch: originBaseRow ? Number(originBaseRow.epoch || 0) : undefined,
       expectedBaseAt: Number(originRow.last_transition_at || 0),
       dispatchTimestampMs,
     };
@@ -498,29 +521,17 @@ export function buildWatchdogRecoverySummary({ reason, lease, conv, unit, slot, 
 }
 
 export function buildWatchdogExhaustedAlert({
-  sub,
-  item,
-  repo,
-  unit,
-  slot,
-  nonce,
-  reason,
-  visitExhausted,
-  totalExhausted,
-  priorRetries,
-  maxRetries,
-  totalWatchdogRetries,
-  maxTotalWatchdogRetries,
+  sub, item, repo, unit, slot, nonce, reason, visitExhausted, totalExhausted,
+  priorRetries, maxRetries, totalWatchdogRetries, maxTotalWatchdogRetries,
 }) {
   const reasonLabel = reason === 'session_dead' ? '会话疑似异常退出' : '租约过期未释放';
   const limitParts = [];
   if (visitExhausted) limitParts.push('单轮重派上限');
   if (totalExhausted) limitParts.push('跨轮累计重派上限');
   const limitDesc = limitParts.join('与') || '看门狗重派上限';
-  const branchHint =
-    sub?.role === 'sensor'
-      ? `sensor/issue-${item.number}`
-      : `work/issue-${item.number}${slot !== 'default' ? `-${slot}` : ''}`;
+  const branchHint = sub?.role === 'sensor'
+    ? `sensor/issue-${item.number}`
+    : `work/issue-${item.number}${slot !== 'default' ? `-${slot}` : ''}`;
   const kindLabel = item.kind === 'pr' ? 'PR' : 'Issue';
   const alertTitle = `[租约看门狗熔断] ${repo} #${item.number}`;
   const alertLines = [
@@ -530,9 +541,7 @@ export function buildWatchdogExhaustedAlert({
     `原因: ${reasonLabel}，触发${limitDesc}（visit=${priorRetries}/${maxRetries}, total=${totalWatchdogRetries}/${maxTotalWatchdogRetries}），已停止自动重派。`,
     `建议: 推荐先检查遗留 worktree / 分支（${branchHint}）后释放槽位重新派发；也可暂缓由人工接管排查或重置至 stage:plan 重新评估。`,
   ];
-  if (item.html_url) {
-    alertLines.push(`链接: ${item.html_url}`);
-  }
+  if (item.html_url) alertLines.push(`链接: ${item.html_url}`);
   return { reasonLabel, limitDesc, branchHint, alertTitle, alertText: alertLines.join('\n') };
 }
 
@@ -540,45 +549,27 @@ export function buildWatchdogInFlightEntry(
   db,
   { sub, itemScope, repo, number, slot, reason, evKey, maxRetries, maxTotalWatchdogRetries }
 ) {
-  const inFlightLog =
-    typeof db?.getDispatchByEventKey === 'function' ? db.getDispatchByEventKey(evKey) : null;
+  const inFlightLog = typeof db?.getDispatchByEventKey === 'function' ? db.getDispatchByEventKey(evKey) : null;
   if (inFlightLog?.status !== 'claimed') return null;
   const priorRetries = db.countActiveLeaseWatchdogRetries({
-    scopeKey: itemScope.scopeKey,
-    number,
-    subscriptionId: sub.id,
-    slot,
+    scopeKey: itemScope.scopeKey, number, subscriptionId: sub.id, slot,
   });
   const totalWatchdogRetries = getWatchdogRetryCount(db, sub.id, itemScope, number);
   return {
-    subscriptionId: sub.id,
-    scopeKey: itemScope.scopeKey,
-    repo,
-    number,
-    watchdogReason: reason,
-    watchdogAction: 'already_processed',
-    retryAttempt: priorRetries + 1,
-    maxRetries,
-    totalWatchdogRetries,
-    maxTotalWatchdogRetries,
-    dispatched: false,
-    status: 'already_processed',
-    reason: 'event already processed (claimed)',
-    eventKey: evKey,
+    subscriptionId: sub.id, scopeKey: itemScope.scopeKey, repo, number,
+    watchdogReason: reason, watchdogAction: 'already_processed', retryAttempt: priorRetries + 1,
+    maxRetries, totalWatchdogRetries, maxTotalWatchdogRetries,
+    dispatched: false, status: 'already_processed', reason: 'event already processed (claimed)', eventKey: evKey,
   };
 }
 
-export function buildWatchdogHandoffRelease({ reason, res, target, lease, number, slot, nonce, nowMs, commentRes = null }) {
+export function buildWatchdogHandoffRelease({ reason, res, target, lease, number, slot, nonce, nowMs }) {
   const leaseUnit = String(lease?.unit || '').trim();
   const dispatchedUnit = String(res?.unit || target?.unit || '').trim();
   const handedOff =
     reason === 'session_dead' &&
-    (res.dispatched === true ||
-      res.status === 'sent' ||
-      res.status === 'notified' ||
-      res.status === 'pending_pane') &&
-    Boolean(leaseUnit) &&
-    Boolean(dispatchedUnit) &&
+    (res.dispatched === true || res.status === 'sent' || res.status === 'notified' || res.status === 'pending_pane') &&
+    Boolean(leaseUnit) && Boolean(dispatchedUnit) &&
     leaseUnit.toLowerCase() !== dispatchedUnit.toLowerCase();
   if (!handedOff) return null;
   const payload = { issue: Number(number), slot, unit: leaseUnit, nonce, status: 'released' };
@@ -594,162 +585,193 @@ export function buildWatchdogHandoffRelease({ reason, res, target, lease, number
   return { leaseUnit, body, buildEvent };
 }
 
+function isWatchdogOriginStale(
+  db,
+  { subscriptionId, scope, number, prevEpoch, prevActive = true, expectedBaseEpoch, expectedBaseAt, dispatchTimestampMs = 0 }
+) {
+  const num = Number(number);
+  const curStageRule = db.getLabelEpoch(subscriptionId, scope, num, 'stage_rule');
+  const curEpoch = Number(curStageRule?.epoch || 0);
+  const curActive = Boolean(curStageRule?.is_active);
+  const curEnterRow = db.getLabelEpoch(subscriptionId, scope, num, 'stage_rule_enter');
+  const curBaseRow = db.getLabelEpoch(subscriptionId, scope, num, 'stage_rule_rework_base');
+  const curBaseEpoch = Number(curBaseRow?.epoch || 0);
+  const curBaseAt = Number(curBaseRow?.last_transition_at || 0);
+  const stageExited = Boolean(prevActive) && !curActive;
+  const epochMoved = curEpoch !== Number(prevEpoch || 0);
+  const baseEpochChanged =
+    expectedBaseEpoch !== undefined && expectedBaseEpoch !== null && curBaseEpoch !== Number(expectedBaseEpoch);
+  const baseAtChanged =
+    expectedBaseAt !== undefined && expectedBaseAt !== null && curBaseAt !== Number(expectedBaseAt);
+  const dispatchTs = Number(dispatchTimestampMs || 0);
+  const transitionedAfterDispatch =
+    dispatchTs > 0 &&
+    (Number(curStageRule?.last_transition_at || 0) > dispatchTs ||
+      Number(curEnterRow?.last_transition_at || 0) > dispatchTs ||
+      curBaseAt > dispatchTs);
+  return stageExited || epochMoved || baseEpochChanged || baseAtChanged || transitionedAfterDispatch;
+}
+
+export function hasWatchdogHandled(db, { dedupKey, scopeKey, number, subscriptionId, slot = 'default', nonce = '' }) {
+  if (db.hasLeaseWatchdogHandled?.(dedupKey)) return true;
+  if (nonce && typeof db?.conn?.prepare === 'function') {
+    const cleanSlot = String(slot || 'default').trim() || 'default';
+    return hasWatchdogLogForNonceInConn(db.conn, scopeKey, number, subscriptionId, cleanSlot, nonce);
+  }
+  return false;
+}
+
+export function reconcilePendingWatchdogDispatches(
+  db,
+  { subscriptionId, scope, number, slot = 'default', currentEvKey = '', nowMs = Date.now() }
+) {
+  if (typeof db?.conn?.prepare !== 'function') {
+    return { inFlightSameSlot: 0, inFlightTotal: 0 };
+  }
+  const scopeParts = requireScopeParts(scope, 'reconcilePendingWatchdogDispatches');
+  const num = Number(number);
+  const cleanSlot = String(slot || 'default').trim() || 'default';
+  const rows = db.conn
+    .prepare(
+      `SELECT * FROM dispatch_log
+       WHERE subscription_id = ? AND scope_key = ? AND number = ?
+         AND event_key LIKE 'watchdog:%:retry'
+         AND rule_reason IN ('session_dead_retry', 'lease_expired_retry')
+       ORDER BY id ASC`
+    )
+    .all(subscriptionId, scopeParts.scopeKey, num);
+  let inFlightSameSlot = 0;
+  let inFlightTotal = 0;
+  for (const row of rows) {
+    if (row.event_key === currentEvKey) continue;
+    const rowSlot = String(row.slot || 'default').trim() || 'default';
+    const prefix = `watchdog:${subscriptionId}:${scopeParts.scopeKey}#${num}:${rowSlot}:`;
+    if (!String(row.event_key || '').startsWith(prefix) || !String(row.event_key || '').endsWith(':retry')) {
+      continue;
+    }
+    const rowNonce = String(row.event_key).slice(prefix.length, -':retry'.length);
+    if (!rowNonce || hasWatchdogLogForNonceInConn(db.conn, scopeParts.scopeKey, num, subscriptionId, rowSlot, rowNonce)) {
+      continue;
+    }
+    const originRuleKey = buildWatchdogOriginRuleKey(rowSlot, rowNonce);
+    const snap = resolveWatchdogOriginSnapshot(db, {
+      subscriptionId, scope: scopeParts, number: num, originRuleKey, postLog: row,
+    });
+    const rowStatus = String(row.status || '').trim();
+    if (rowStatus === 'claimed') {
+      if (isWatchdogOriginStale(db, { subscriptionId, scope: scopeParts, number: num, ...snap })) continue;
+      inFlightTotal += 1;
+      if (rowSlot === cleanSlot) inFlightSameSlot += 1;
+      continue;
+    }
+    const isCompleted =
+      COMPLETED_DISPATCH_STATUSES.has(rowStatus) ||
+      (rowStatus === 'failed' && Number(row.next_retry_at || 0) > 0);
+    if (!isCompleted) continue;
+    const rowUnit = String(row.unit || '').trim() || 'unknown';
+    const priorForSlot = db.countActiveLeaseWatchdogRetries({
+      scopeKey: scopeParts.scopeKey, number: num, subscriptionId, slot: rowSlot,
+    });
+      commitWatchdogRetryOutcome(db, {
+        subscriptionId, scope: scopeParts, number: num,
+        prevEpoch: snap.prevEpoch, nextEpoch: Math.max(1, snap.prevEpoch) + 1,
+        prevActive: snap.prevActive, expectedBaseEpoch: snap.expectedBaseEpoch,
+        expectedBaseAt: snap.expectedBaseAt, dispatchTimestampMs: snap.dispatchTimestampMs,
+        originRuleKey,
+        watchdogEntry: {
+          dedupKey: buildWatchdogDedupKey({
+            scopeKey: scopeParts.scopeKey, repo: scopeParts.repo, number: num, subscriptionId, unit: rowUnit, nonce: rowNonce,
+          }),
+          scopeKey: scopeParts.scopeKey, gitHost: scopeParts.gitHost, accountId: scopeParts.accountId,
+          repo: scopeParts.repo, number: num, subscriptionId, unit: rowUnit, slot: rowSlot, nonce: rowNonce,
+          reason: row.rule_reason === 'session_dead_retry' ? 'session_dead' : 'lease_expired',
+          action: 'retry', retryAttempt: priorForSlot + 1,
+          conversationId: row.target_conversation_id || '', detail: row.prompt_preview || '',
+        },
+        nowMs,
+      });
+  }
+  return { inFlightSameSlot, inFlightTotal };
+}
+
+export function resolveWatchdogBudgetState(
+  db,
+  { subscriptionId, scope, number, slot, nonce, dedupKey, evKey, maxRetries, maxTotalWatchdogRetries, nowMs }
+) {
+  const scopeKey = scope.scopeKey;
+  if (hasWatchdogHandled(db, { dedupKey, scopeKey, number, subscriptionId, slot, nonce })) {
+    return { alreadyHandled: true };
+  }
+  const { inFlightSameSlot, inFlightTotal } = reconcilePendingWatchdogDispatches(db, {
+    subscriptionId, scope, number, slot, currentEvKey: evKey, nowMs,
+  });
+  if (hasWatchdogHandled(db, { dedupKey, scopeKey, number, subscriptionId, slot, nonce })) {
+    return { alreadyHandled: true };
+  }
+  const priorRetries = db.countActiveLeaseWatchdogRetries({ scopeKey, number, subscriptionId, slot }) + inFlightSameSlot;
+  const totalWatchdogRetries = getWatchdogRetryCount(db, subscriptionId, scope, number) + inFlightTotal;
+  return {
+    alreadyHandled: false,
+    priorRetries,
+    totalWatchdogRetries,
+    visitExhausted: priorRetries >= maxRetries,
+    totalExhausted: totalWatchdogRetries >= maxTotalWatchdogRetries,
+    attemptCtx: prepareWatchdogAttempt(db, { subscriptionId, scope, number, slot, nonce, evKey }),
+  };
+}
+
 export function commitWatchdogRetryOutcome(
   db,
   {
-    subscriptionId,
-    scope,
-    number,
-    prevEpoch,
-    nextEpoch,
-    prevActive = true,
-    expectedBaseEpoch = 0,
-    expectedBaseAt = 0,
-    dispatchTimestampMs = 0,
-    originRuleKey = '',
-    watchdogEntry,
-    nowMs = Date.now(),
+    subscriptionId, scope, number, prevEpoch, nextEpoch, prevActive = true,
+    expectedBaseEpoch = undefined, expectedBaseAt = undefined, dispatchTimestampMs = 0,
+    originRuleKey = '', watchdogEntry, nowMs = Date.now(),
   }
 ) {
   const num = Number(number);
   const ts = Number(nowMs) || Date.now();
   const cleanKey = String(watchdogEntry?.dedupKey || '').trim();
-
-  const isStaleStageState = () => {
-    const curStageRule = db.getLabelEpoch(subscriptionId, scope, num, 'stage_rule');
-    const curEpoch = Number(curStageRule?.epoch || 0);
-    const curActive = Boolean(curStageRule?.is_active);
-    const curEnterRow = db.getLabelEpoch(subscriptionId, scope, num, 'stage_rule_enter');
-    const curBaseRow = db.getLabelEpoch(subscriptionId, scope, num, 'stage_rule_rework_base');
-    const curBaseEpoch = Number(curBaseRow?.epoch || 0);
-    const curBaseAt = Number(curBaseRow?.last_transition_at || 0);
-    const stageExited = Boolean(prevActive) && !curActive;
-    const epochMoved = curEpoch !== Number(prevEpoch || 0);
-    const baseEpochChanged =
-      expectedBaseEpoch !== undefined &&
-      expectedBaseEpoch !== null &&
-      curBaseEpoch !== Number(expectedBaseEpoch);
-    const baseAtChanged =
-      expectedBaseAt !== undefined &&
-      expectedBaseAt !== null &&
-      curBaseAt !== Number(expectedBaseAt);
-    const dispatchTs = Number(dispatchTimestampMs || 0);
-    const transitionedAfterDispatch =
-      dispatchTs > 0 &&
-      (Number(curStageRule?.last_transition_at || 0) > dispatchTs ||
-        Number(curEnterRow?.last_transition_at || 0) > dispatchTs ||
-        curBaseAt > dispatchTs);
-    return (
-      stageExited ||
-      epochMoved ||
-      baseEpochChanged ||
-      baseAtChanged ||
-      transitionedAfterDispatch
-    );
-  };
+  const staleCheck = () => isWatchdogOriginStale(db, {
+    subscriptionId, scope, number: num, prevEpoch, prevActive, expectedBaseEpoch, expectedBaseAt, dispatchTimestampMs,
+  });
 
   if (typeof db?.conn?.exec === 'function' && typeof db?.conn?.prepare === 'function') {
-    const scopeParts = requireScopeParts(
-      watchdogEntry?.scopeKey ? watchdogEntry : scope,
-      'commitWatchdogRetryOutcome'
-    );
-    const useTx = !db.conn.isTransaction;
-    const spName = useTx ? '' : `sp_watchdog_commit_${++savepointSeq}`;
-    if (useTx) db.conn.exec('BEGIN IMMEDIATE');
-    else db.conn.exec(`SAVEPOINT ${spName}`);
-
-    const commitTx = () => {
-      if (useTx) db.conn.exec('COMMIT');
-      else db.conn.exec(`RELEASE SAVEPOINT ${spName}`);
-    };
-
-    try {
-      if (cleanKey && hasWatchdogLogInConn(db.conn, cleanKey)) {
-        deleteLabelEpochInConn(db.conn, subscriptionId, scopeParts.scopeKey, num, originRuleKey);
-        commitTx();
-        return {
-          committed: false,
-          superseded: false,
-          alreadyHandled: true,
-          totalWatchdogRetries: getWatchdogRetryCount(db, subscriptionId, scope, num),
-        };
-      }
-
-      if (isStaleStageState()) {
-        insertWatchdogLogInTx(db.conn, scopeParts, subscriptionId, num, watchdogEntry, true, ts);
-        deleteLabelEpochInConn(db.conn, subscriptionId, scopeParts.scopeKey, num, originRuleKey);
-        commitTx();
-        return {
-          committed: false,
-          superseded: true,
-          alreadyHandled: false,
-          totalWatchdogRetries: getWatchdogRetryCount(db, subscriptionId, scope, num),
-        };
-      }
-
-      const totalWatchdogRetries = recordWatchdogRetryEpochs(db, {
-        subscriptionId,
-        scope,
-        number: num,
-        prevEpoch,
-        nextEpoch,
-        nowMs: ts,
-      });
-      insertWatchdogLogInTx(db.conn, scopeParts, subscriptionId, num, watchdogEntry, false, ts);
-      deleteLabelEpochInConn(db.conn, subscriptionId, scopeParts.scopeKey, num, originRuleKey);
-      commitTx();
-      return {
-        committed: true,
-        superseded: false,
-        alreadyHandled: false,
-        totalWatchdogRetries,
-      };
-    } catch (err) {
-      if (useTx) {
-        db.conn.exec('ROLLBACK');
-      } else {
-        try {
-          db.conn.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
-        } finally {
-          db.conn.exec(`RELEASE SAVEPOINT ${spName}`);
+    const scopeParts = requireScopeParts(watchdogEntry?.scopeKey ? watchdogEntry : scope, 'commitWatchdogRetryOutcome');
+    return runConnTx(db.conn, 'sp_watchdog_commit', ({ commit, rollback }) => {
+      try {
+        if (cleanKey && hasWatchdogLogInConn(db.conn, cleanKey)) {
+          deleteWatchdogOriginInConn(db.conn, subscriptionId, scopeParts.scopeKey, num, originRuleKey);
+          commit();
+          return { committed: false, superseded: false, alreadyHandled: true, totalWatchdogRetries: getWatchdogRetryCount(db, subscriptionId, scope, num) };
         }
+        if (staleCheck()) {
+          insertWatchdogLogInTx(db.conn, scopeParts, subscriptionId, num, watchdogEntry, true, ts);
+          deleteWatchdogOriginInConn(db.conn, subscriptionId, scopeParts.scopeKey, num, originRuleKey);
+          commit();
+          return { committed: false, superseded: true, alreadyHandled: false, totalWatchdogRetries: getWatchdogRetryCount(db, subscriptionId, scope, num) };
+        }
+        const totalWatchdogRetries = recordWatchdogRetryEpochs(db, { subscriptionId, scope, number: num, prevEpoch, nextEpoch, nowMs: ts });
+        insertWatchdogLogInTx(db.conn, scopeParts, subscriptionId, num, watchdogEntry, false, ts);
+        deleteWatchdogOriginInConn(db.conn, subscriptionId, scopeParts.scopeKey, num, originRuleKey);
+        commit();
+        return { committed: true, superseded: false, alreadyHandled: false, totalWatchdogRetries };
+      } catch (err) {
+        rollback();
+        throw err;
       }
-      throw err;
-    }
+    });
   }
 
   if (cleanKey && db.hasLeaseWatchdogHandled?.(cleanKey)) {
     clearWatchdogDispatchOrigin(db, { subscriptionId, scope, number: num, originRuleKey });
-    return {
-      committed: false,
-      superseded: false,
-      alreadyHandled: true,
-      totalWatchdogRetries: getWatchdogRetryCount(db, subscriptionId, scope, num),
-    };
+    return { committed: false, superseded: false, alreadyHandled: true, totalWatchdogRetries: getWatchdogRetryCount(db, subscriptionId, scope, num) };
   }
-  if (isStaleStageState()) {
+  if (staleCheck()) {
     clearWatchdogDispatchOrigin(db, { subscriptionId, scope, number: num, originRuleKey });
-    return {
-      committed: false,
-      superseded: true,
-      alreadyHandled: false,
-      totalWatchdogRetries: getWatchdogRetryCount(db, subscriptionId, scope, num),
-    };
+    return { committed: false, superseded: true, alreadyHandled: false, totalWatchdogRetries: getWatchdogRetryCount(db, subscriptionId, scope, num) };
   }
-  const totalWatchdogRetries = recordWatchdogRetryEpochs(db, {
-    subscriptionId,
-    scope,
-    number: num,
-    prevEpoch,
-    nextEpoch,
-    nowMs: ts,
-  });
+  const totalWatchdogRetries = recordWatchdogRetryEpochs(db, { subscriptionId, scope, number: num, prevEpoch, nextEpoch, nowMs: ts });
   db.recordLeaseWatchdog?.(watchdogEntry, ts);
   clearWatchdogDispatchOrigin(db, { subscriptionId, scope, number: num, originRuleKey });
-  return {
-    committed: true,
-    superseded: false,
-    alreadyHandled: false,
-    totalWatchdogRetries,
-  };
+  return { committed: true, superseded: false, alreadyHandled: false, totalWatchdogRetries };
 }

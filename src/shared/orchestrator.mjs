@@ -95,12 +95,12 @@ import {
   classifyWatchdogDispatchOutcome,
   clearWatchdogDispatchOrigin,
   commitWatchdogRetryOutcome,
-  getWatchdogRetryCount,
-  prepareWatchdogAttempt,
+  hasWatchdogHandled,
   recordWatchdogDispatchOrigin,
   resolveLeaseMaxRetries,
   resolveLeaseNonce,
   resolveMaxTotalWatchdogRetries,
+  resolveWatchdogBudgetState,
 } from './rework-watchdog.mjs';
 import {
   detectMisplacedPrWorkSignals,
@@ -341,7 +341,7 @@ function detectStalledActiveLeasesForItem(
       unit,
       nonce,
     });
-    if (db.hasLeaseWatchdogHandled(dedupKey)) continue;
+    if (hasWatchdogHandled(db, { dedupKey, scopeKey: itemScope.scopeKey, number: item.number, subscriptionId: sub.id, slot, nonce })) continue;
 
     const dispatchLog = findDispatchedEphemeralLog(
       db,
@@ -446,7 +446,7 @@ async function handleWatchdogRecovery(
     unit,
     nonce,
   });
-  if (db.hasLeaseWatchdogHandled(dedupKey)) {
+  if (hasWatchdogHandled(db, { dedupKey, scopeKey, number: item.number, subscriptionId: sub.id, slot, nonce })) {
     return;
   }
   const evKey = `watchdog:${sub.id}:${scopeKey}#${item.number}:${slot}:${nonce}:retry`;
@@ -467,27 +467,22 @@ async function handleWatchdogRecovery(
   }
 
   try {
-    if (db.hasLeaseWatchdogHandled(dedupKey)) {
+    const budgetState = resolveWatchdogBudgetState(db, {
+      subscriptionId: sub.id,
+      scope: itemScope,
+      number: item.number,
+      slot,
+      nonce,
+      dedupKey,
+      evKey,
+      maxRetries,
+      maxTotalWatchdogRetries,
+      nowMs,
+    });
+    if (budgetState.alreadyHandled) {
       return;
     }
-
-  const priorRetries = db.countActiveLeaseWatchdogRetries({
-    scopeKey,
-    number: item.number,
-    subscriptionId: sub.id,
-    slot,
-  });
-  const totalWatchdogRetries = getWatchdogRetryCount(db, sub.id, itemScope, item.number);
-  const visitExhausted = priorRetries >= maxRetries;
-  const totalExhausted = totalWatchdogRetries >= maxTotalWatchdogRetries;
-  const attemptCtx = prepareWatchdogAttempt(db, {
-    subscriptionId: sub.id,
-    scope: itemScope,
-    number: item.number,
-    slot,
-    nonce,
-    evKey,
-  });
+    const { priorRetries, totalWatchdogRetries, visitExhausted, totalExhausted, attemptCtx } = budgetState;
 
   if (attemptCtx.isRecoveryPending || (!visitExhausted && !totalExhausted)) {
     if (!attemptCtx.isRecoveryPending && cfg.dispatchEnabled !== true) {
@@ -526,6 +521,7 @@ async function handleWatchdogRecovery(
         originRuleKey,
         prevEpoch,
         prevActive,
+        expectedBaseEpoch,
         expectedBaseAt,
       });
 
