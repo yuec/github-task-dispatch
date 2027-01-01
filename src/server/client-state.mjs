@@ -11,6 +11,7 @@ import { applyGlobalConfigPatch, loadConfig, resolveEphemeralSessionCleanup, sav
 import { listChannelProviders } from '../shared/channels/index.mjs';
 import { CLUSTER_ROLES, VALID_CLUSTER_ROLES, sanitizeConflictText } from '../shared/cluster/epoch-guard.mjs';
 import { normalizeFencedAt, normalizeGuardConflict } from '../client/control-client-headers.mjs';
+import { projectClientEphemeralLists } from './client-ephemeral-projection.mjs';
 
 const ALLOWED_THIN_CLIENT_CONFIG_KEYS = new Set(['controlClient', 'controlServer']);
 
@@ -310,6 +311,13 @@ export function buildClientUiState({
 
   const rawPause = pickPlainObject(cs.sidecarPause, snapshot.sidecarPause);
   const activeScopeKey = String(scope.scopeKey || cs.activeScopeKey || cs.scopeKey || '');
+  const { ephemeralSpecialists, ephemeralReceipts } = projectClientEphemeralLists({
+    cs,
+    scope,
+    snapshot,
+    repos,
+    configuredScopeKeys,
+  });
   const controlEpoch = Number(cs.controlEpoch || snapshot.controlEpoch || 0);
   // In Thin Client mode, these 5 ClusterGuardState fields project remote Center's authoritative guard state (never reading local SQLite).
   const rawClusterRole = cs.clusterRole !== undefined ? cs.clusterRole : snapshot.clusterRole;
@@ -424,10 +432,8 @@ export function buildClientUiState({
     pendingPaneCount: Number(cs.pendingPaneCount ?? snapshot.pendingPaneCount ?? 0),
     agentStates: pickPlainObject(scope.agentStates, cs.agentStates, snapshot.agentStates) || {},
     syncSummary: pickPlainObject(scope.syncSummary, cs.syncSummary, snapshot.syncSummary) || {},
-    ephemeralSpecialists:
-      pickArray(scope.ephemeralSpecialists, cs.ephemeralSpecialists, snapshot.ephemeralSpecialists) || [],
-    ephemeralReceipts:
-      pickArray(scope.ephemeralReceipts, cs.ephemeralReceipts, snapshot.ephemeralReceipts) || [],
+    ephemeralSpecialists,
+    ephemeralReceipts,
     dependencySummary,
     controlServer: localControlServer,
     controlRuntime: pickPlainObject(cs.controlRuntime, snapshot.controlRuntime),

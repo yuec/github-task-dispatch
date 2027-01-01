@@ -16,6 +16,7 @@ import {
   extractScopePayload,
 } from '../src/client/control-client-state.mjs';
 import { projectEphemeralSpecialists } from '../src/shared/ephemeral-specialist-state.mjs';
+import { buildSanitizedScopeProjection } from '../src/control/state-projection.mjs';
 import { registerControlActions } from '../src/server/actions/control.mjs';
 import { createControlServer } from '../src/control/server.mjs';
 import { loadOrCreateNodeIdentity } from '../src/shared/cluster/identity.mjs';
@@ -2577,4 +2578,452 @@ test('Issue #440: buildClientUiState passes through ephemeralSpecialists and eph
   assert.equal(unreadyScopeC.activeScopeKey, SCOPE_C);
   assert.deepEqual(unreadyScopeC.ephemeralSpecialists, []);
   assert.deepEqual(unreadyScopeC.ephemeralReceipts, []);
+});
+
+test('Issue #440: buildClientUiState enforces scope isolation, account/missing-key disambiguation, explicit empty array priority, and projection whitelist across all sources', (t) => {
+  const adapter = getHostAdapter('codex');
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  const SCOPE_A_ALT = 'github.com|ghacct:work|acme/alpha';
+  const SCOPE_B = 'github.com|default|acme/beta';
+  const cfg = {
+    controlClient: {
+      discoveryMode: 'lan',
+      manualUrl: 'https://127.0.0.1:49443',
+      expectedPubKeyFp: 'a'.repeat(64),
+      registryUrl: '',
+    },
+    controlServer: { enabled: false, host: '127.0.0.1', port: 0, displayName: '' },
+  };
+
+  // Real temp SQLite DB + buildSanitizedScopeProjection for A, B, and same-repo alt account
+  const tmpDir = makeTmpDir(t, 'gtd-440-iso-');
+  const dbPath = path.join(tmpDir, 'dispatch.db');
+  const cfgPath = path.join(tmpDir, 'config.json');
+  const centerCfg = {
+    repos: [
+      { scopeKey: SCOPE_A, gitHost: 'github.com', repo: 'acme/alpha', enabled: true },
+      { scopeKey: SCOPE_A_ALT, gitHost: 'github.com', accountId: 'ghacct:work', githubAccountId: 'ghacct:work', repo: 'acme/alpha', enabled: true },
+      { scopeKey: SCOPE_B, gitHost: 'github.com', repo: 'acme/beta', enabled: true },
+    ],
+    subscriptions: [
+      {
+        id: 'sub:alpha:challenger',
+        scopeKey: SCOPE_A,
+        repo: 'acme/alpha',
+        unit: 'Challenger',
+        name: 'Challenger',
+        enabled: true,
+        lifecycle: 'ephemeral',
+        routeMode: 'ephemeral',
+        hostId: 'codex',
+        model: 'gpt-5',
+        specialist: { cleanupPolicy: 'archive', maxRounds: 2 },
+      },
+    ],
+  };
+  fs.writeFileSync(cfgPath, JSON.stringify(centerCfg, null, 2));
+  const db = new DispatchDb(dbPath);
+  t.after(() => db.close());
+
+  const nowMs = 1798700010000;
+  db.setKv('ephemeral_specialist_rounds', {
+    [`${SCOPE_A}#101`]: {
+      scopeKey: SCOPE_A,
+      issueNumber: 101,
+      subscriptionId: 'sub:alpha:challenger',
+      round: 1,
+      maxRounds: 2,
+      headSha: 'abc1234',
+      status: 'in_flight',
+      sessionId: 'conv-secret-db-alpha-101',
+      createdAtMs: nowMs - 10000,
+      deadlineMs: nowMs + 900000,
+    },
+  });
+  db.setKv('ephemeral_specialist_receipts', [
+    {
+      scopeKey: SCOPE_A,
+      repo: 'acme/alpha',
+      issueNumber: 100,
+      subscriptionId: 'sub:alpha:challenger',
+      unit: 'Challenger',
+      verdict: 'challenge',
+      round: 1,
+      maxRounds: 2,
+      headSha: 'def5678',
+      cleanupStatus: 'archived',
+      status: 'completed',
+      summary: 'A normal receipt',
+      createdAtMs: nowMs - 20000,
+    },
+    {
+      // Missing scopeKey but explicit repo: 'acme/alpha' (must NEVER leak to B or alt account)
+      scopeKey: '',
+      repo: 'acme/alpha',
+      issueNumber: 105,
+      subscriptionId: 'sub:alpha:challenger',
+      unit: 'Challenger',
+      verdict: 'challenge',
+      round: 1,
+      maxRounds: 2,
+      headSha: 'aaa1111',
+      cleanupStatus: 'archived',
+      status: 'completed',
+      summary: 'Legacy missing scopeKey receipt for alpha',
+      createdAtMs: nowMs - 15000,
+    },
+    {
+      scopeKey: SCOPE_B,
+      repo: 'acme/beta',
+      issueNumber: 202,
+      subscriptionId: 'sub:beta:challenger',
+      unit: 'Challenger',
+      verdict: 'pass',
+      round: 1,
+      maxRounds: 2,
+      headSha: '999aaaa',
+      cleanupStatus: 'archived',
+      status: 'completed',
+      summary: 'B normal receipt',
+      createdAtMs: nowMs - 5000,
+    },
+  ]);
+
+  const projA = buildSanitizedScopeProjection(db, cfgPath, SCOPE_A, nowMs, { rawCfg: centerCfg, centerHostId: 'antigravity' });
+  const projB = buildSanitizedScopeProjection(db, cfgPath, SCOPE_B, nowMs, { rawCfg: centerCfg, centerHostId: 'antigravity' });
+  const projAlt = buildSanitizedScopeProjection(db, cfgPath, SCOPE_A_ALT, nowMs, { rawCfg: centerCfg, centerHostId: 'antigravity' });
+
+  const extractedA = extractScopePayload({ scope: projA }, SCOPE_A);
+  const clientSnapA = buildClientSnapshotState({
+    state: { ...createInitialClientState('node:center'), connectionState: 'online', readonlySnapshot: false, lastSyncedAt: nowMs },
+    directory: { ...createInitialDirectoryState(), configuredScopeKeys: [SCOPE_A, SCOPE_A_ALT, SCOPE_B], repos: centerCfg.repos },
+    scope: extractedA,
+    activeScopeKey: SCOPE_A,
+  });
+
+  // 1. Offline B selected, scope: null, snapshot holds A's scopeKey & A's arrays -> must NOT leak A to B
+  const offlineBWithSnapA = buildClientUiState({
+    clientState: {
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      offlineReason: 'CONTROL_UNREACHABLE',
+      activeScopeKey: SCOPE_B,
+      scope: null,
+      snapshot: {
+        ...clientSnapA,
+        ephemeralSpecialists: projA.ephemeralSpecialists,
+        ephemeralReceipts: projA.ephemeralReceipts,
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(offlineBWithSnapA.activeScopeKey, SCOPE_B);
+  assert.deepEqual(offlineBWithSnapA.ephemeralSpecialists, []);
+  assert.deepEqual(offlineBWithSnapA.ephemeralReceipts, []);
+
+  // 2. Same repo, different account (SCOPE_A_ALT) selected, snapshot holds SCOPE_A -> must NOT leak A
+  const offlineAltWithSnapA = buildClientUiState({
+    clientState: {
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      activeScopeKey: SCOPE_A_ALT,
+      scope: null,
+      snapshot: {
+        ...clientSnapA,
+        ephemeralSpecialists: projA.ephemeralSpecialists,
+        ephemeralReceipts: projA.ephemeralReceipts,
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(offlineAltWithSnapA.activeScopeKey, SCOPE_A_ALT);
+  assert.deepEqual(offlineAltWithSnapA.ephemeralSpecialists, []);
+  assert.deepEqual(offlineAltWithSnapA.ephemeralReceipts, []);
+
+  // 3. Online B where scope omits the two fields while cs top-level still holds A's arrays -> must NOT leak A
+  const onlineBOmittedWithStaleCs = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      activeScopeKey: SCOPE_B,
+      scope: { scopeKey: SCOPE_B, subscriptions: [] },
+      ephemeralSpecialists: projA.ephemeralSpecialists,
+      ephemeralReceipts: projA.ephemeralReceipts,
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.deepEqual(onlineBOmittedWithStaleCs.ephemeralSpecialists, []);
+  assert.deepEqual(onlineBOmittedWithStaleCs.ephemeralReceipts, []);
+
+  // 4. Mixed array in B's scope containing both B and A items -> only B survives
+  const mixedScopeB = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      activeScopeKey: SCOPE_B,
+      scope: {
+        scopeKey: SCOPE_B,
+        ephemeralSpecialists: [...projB.ephemeralSpecialists, ...projA.ephemeralSpecialists],
+        ephemeralReceipts: [
+          ...projB.ephemeralReceipts.filter((r) => r.scopeKey === SCOPE_B),
+          ...projA.ephemeralReceipts,
+        ],
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(mixedScopeB.ephemeralSpecialists.length, 1);
+  assert.equal(mixedScopeB.ephemeralSpecialists[0].scopeKey, SCOPE_B);
+  assert.equal(mixedScopeB.ephemeralReceipts.length, 1);
+  assert.equal(mixedScopeB.ephemeralReceipts[0].scopeKey, SCOPE_B);
+  assert.equal(mixedScopeB.ephemeralReceipts[0].issueNumber, 202);
+
+  // 5. Real Center projection for B when DB has missing-scopeKey receipt with repo=A -> B must NOT receive A's receipt
+  const extractedBFromDb = extractScopePayload({ scope: projB }, SCOPE_B);
+  const clientSnapBFromDb = buildClientSnapshotState({
+    state: { ...createInitialClientState('node:center'), connectionState: 'online', readonlySnapshot: false, lastSyncedAt: nowMs },
+    directory: { ...createInitialDirectoryState(), configuredScopeKeys: [SCOPE_A, SCOPE_A_ALT, SCOPE_B], repos: centerCfg.repos },
+    scope: extractedBFromDb,
+    activeScopeKey: SCOPE_B,
+  });
+  const uiBFromDb = buildClientUiState({ clientState: clientSnapBFromDb, cfg, hostAdapter: adapter });
+  assert.equal(uiBFromDb.ephemeralReceipts.length, 1);
+  assert.equal(uiBFromDb.ephemeralReceipts[0].issueNumber, 202);
+  assert.equal(uiBFromDb.ephemeralReceipts.some((r) => r.issueNumber === 105), false);
+
+  // Same missing-scopeKey receipt with repo=A must also be rejected for SCOPE_A_ALT (account mismatch) and ambiguous multi-account SCOPE_A
+  const uiAltFromDb = buildClientUiState({
+    clientState: buildClientSnapshotState({
+      state: { ...createInitialClientState('node:center'), connectionState: 'online', readonlySnapshot: false, lastSyncedAt: nowMs },
+      directory: { ...createInitialDirectoryState(), configuredScopeKeys: [SCOPE_A, SCOPE_A_ALT, SCOPE_B], repos: centerCfg.repos },
+      scope: extractScopePayload({ scope: projAlt }, SCOPE_A_ALT),
+      activeScopeKey: SCOPE_A_ALT,
+    }),
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(uiAltFromDb.ephemeralReceipts.some((r) => r.issueNumber === 105), false);
+
+  const uiAWithAmbiguousRepo = buildClientUiState({ clientState: clientSnapA, cfg, hostAdapter: adapter });
+  assert.equal(uiAWithAmbiguousRepo.ephemeralReceipts.some((r) => r.issueNumber === 105), false);
+
+  // Unambiguous single-repo default scope preserves legacy receipt missing scopeKey when repo matches
+  const unambiguousSingleRepoUi = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      activeScopeKey: SCOPE_A,
+      directory: { repos: [{ scopeKey: SCOPE_A, repo: 'acme/alpha' }] },
+      scope: {
+        scopeKey: SCOPE_A,
+        ephemeralReceipts: [{ scopeKey: '', repo: 'acme/alpha', issueNumber: 106, summary: 'legacy single-repo receipt' }],
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.equal(unambiguousSingleRepoUi.ephemeralReceipts.length, 1);
+  assert.equal(unambiguousSingleRepoUi.ephemeralReceipts[0].issueNumber, 106);
+
+  // Missing both scopeKey and repo -> rejected
+  const unattributedOut = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      activeScopeKey: SCOPE_A,
+      scope: {
+        scopeKey: SCOPE_A,
+        ephemeralSpecialists: [{ subscriptionId: 'sub:missing-keys' }],
+        ephemeralReceipts: [{ issueNumber: 555, summary: 'no scopeKey or repo' }],
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.deepEqual(unattributedOut.ephemeralSpecialists, []);
+  assert.deepEqual(unattributedOut.ephemeralReceipts, []);
+
+  // 6. Conflicting cs.activeScopeKey (B) vs stale scope.scopeKey (A) -> must NOT leak A's arrays
+  const conflictScopeOut = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      activeScopeKey: SCOPE_B,
+      scope: {
+        scopeKey: SCOPE_A,
+        ephemeralSpecialists: projA.ephemeralSpecialists,
+        ephemeralReceipts: projA.ephemeralReceipts,
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.deepEqual(conflictScopeOut.ephemeralSpecialists, []);
+  assert.deepEqual(conflictScopeOut.ephemeralReceipts, []);
+
+  // 7. Explicit empty arrays on matching scope must block fallback to cs and snapshot
+  const explicitEmptyBlocksFallback = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      activeScopeKey: SCOPE_B,
+      scope: {
+        scopeKey: SCOPE_B,
+        ephemeralSpecialists: [],
+        ephemeralReceipts: [],
+      },
+      ephemeralSpecialists: projB.ephemeralSpecialists,
+      ephemeralReceipts: projB.ephemeralReceipts.filter((r) => r.scopeKey === SCOPE_B),
+      snapshot: {
+        scopeKey: SCOPE_B,
+        ephemeralSpecialists: projB.ephemeralSpecialists,
+        ephemeralReceipts: projB.ephemeralReceipts.filter((r) => r.scopeKey === SCOPE_B),
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.deepEqual(explicitEmptyBlocksFallback.ephemeralSpecialists, []);
+  assert.deepEqual(explicitEmptyBlocksFallback.ephemeralReceipts, []);
+
+  // Foreign-only array on matching scope also blocks fallback to snapshot
+  const foreignOnlyOnScopeBlocksFallback = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      activeScopeKey: SCOPE_B,
+      scope: {
+        scopeKey: SCOPE_B,
+        ephemeralSpecialists: projA.ephemeralSpecialists,
+        ephemeralReceipts: projA.ephemeralReceipts,
+      },
+      snapshot: {
+        scopeKey: SCOPE_B,
+        ephemeralSpecialists: projB.ephemeralSpecialists,
+        ephemeralReceipts: projB.ephemeralReceipts.filter((r) => r.scopeKey === SCOPE_B),
+      },
+    },
+    cfg,
+    hostAdapter: adapter,
+  });
+  assert.deepEqual(foreignOnlyOnScopeBlocksFallback.ephemeralSpecialists, []);
+  assert.deepEqual(foreignOnlyOnScopeBlocksFallback.ephemeralReceipts, []);
+
+  // 8. AC-3: Whitelist projection & secret stripping across scope, cs, and snapshot (including nested objects)
+  const forbiddenKeys = new Set([
+    'conversationId',
+    'sessionId',
+    'token',
+    'privatePath',
+    'targetConversationId',
+    'convId',
+  ]);
+  const assertNoForbiddenKeysDeep = (node, label) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      node.forEach((entry, idx) => assertNoForbiddenKeysDeep(entry, `${label}[${idx}]`));
+      return;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      assert.equal(forbiddenKeys.has(k), false, `${label} must strip key "${k}"`);
+      assertNoForbiddenKeysDeep(v, `${label}.${k}`);
+    }
+  };
+
+  const dirtySpecialist = {
+    ...projA.ephemeralSpecialists[0],
+    token: 'tok-leak-top',
+    privatePath: '/Users/dev/secret-top',
+    specialist: {
+      ...projA.ephemeralSpecialists[0].specialist,
+      token: 'tok-leak-spec',
+    },
+    heterogeneityWarning: {
+      sameHostModel: true,
+      matchedUnit: 'Worker-A',
+      hostId: 'codex',
+      model: 'gpt-5',
+      message: 'Warn with tok-leak-hw and /Users/dev/secret-hw',
+      token: 'tok-leak-hw',
+      privatePath: '/Users/dev/secret-hw',
+    },
+    activeGuest: {
+      ...projA.ephemeralSpecialists[0].activeGuest,
+      sessionId: 'sess-guest-secret-999',
+      conversationId: 'conv-guest-secret-999',
+      token: 'tok-guest-secret',
+    },
+  };
+  const dirtyReceipt = {
+    scopeKey: SCOPE_A,
+    repo: 'acme/alpha',
+    issueNumber: 109,
+    subscriptionId: 'sub:alpha:challenger',
+    unit: 'Challenger',
+    verdict: 'challenge',
+    round: 1,
+    maxRounds: 2,
+    headSha: 'abc9999',
+    cleanupStatus: 'archived',
+    status: 'completed',
+    errorCode: '',
+    summary: 'Saw conv-receipt-secret-109 and tok-receipt-secret at /Users/dev/secret-receipt and /Users/other/inline-path',
+    conversationId: 'conv-receipt-secret-109',
+    sessionId: 'sess-receipt-secret-109',
+    token: 'tok-receipt-secret',
+    privatePath: '/Users/dev/secret-receipt',
+    heterogeneityWarning: {
+      sameHostModel: false,
+      matchedUnit: '',
+      hostId: 'codex',
+      model: 'gpt-5',
+      message: 'Nested hw',
+      sessionId: 'sess-hw-secret',
+    },
+    createdAtMs: nowMs,
+  };
+
+  for (const [sourceLabel, makeClientState] of [
+    [
+      'scope',
+      () => ({
+        connectionState: 'online',
+        activeScopeKey: SCOPE_A,
+        scope: { scopeKey: SCOPE_A, ephemeralSpecialists: [dirtySpecialist], ephemeralReceipts: [dirtyReceipt] },
+      }),
+    ],
+    [
+      'cs',
+      () => ({
+        connectionState: 'online',
+        activeScopeKey: SCOPE_A,
+        scope: { scopeKey: SCOPE_A },
+        ephemeralSpecialists: [dirtySpecialist],
+        ephemeralReceipts: [dirtyReceipt],
+      }),
+    ],
+    [
+      'snapshot',
+      () => ({
+        connectionState: 'control_offline',
+        readonlySnapshot: true,
+        activeScopeKey: SCOPE_A,
+        scope: null,
+        snapshot: { scopeKey: SCOPE_A, ephemeralSpecialists: [dirtySpecialist], ephemeralReceipts: [dirtyReceipt] },
+      }),
+    ],
+  ]) {
+    const out = buildClientUiState({ clientState: makeClientState(), cfg, hostAdapter: adapter });
+    assert.equal(out.ephemeralSpecialists.length, 1, `${sourceLabel}: expected 1 specialist`);
+    assert.equal(out.ephemeralReceipts.length, 1, `${sourceLabel}: expected 1 receipt`);
+    assertNoForbiddenKeysDeep(out.ephemeralSpecialists, `${sourceLabel}.ephemeralSpecialists`);
+    assertNoForbiddenKeysDeep(out.ephemeralReceipts, `${sourceLabel}.ephemeralReceipts`);
+    assert.equal(out.ephemeralSpecialists[0].activeGuest?.issueNumber, 101);
+    assert.equal(out.ephemeralSpecialists[0].activeGuest?.status, 'in_flight');
+    assert.equal(out.ephemeralSpecialists[0].heterogeneityWarning?.message.includes('tok-leak-hw'), false);
+    assert.equal(out.ephemeralSpecialists[0].heterogeneityWarning?.message.includes('/Users/dev/secret-hw'), false);
+    assert.equal(out.ephemeralReceipts[0].summary.includes('conv-receipt-secret-109'), false);
+    assert.equal(out.ephemeralReceipts[0].summary.includes('tok-receipt-secret'), false);
+    assert.equal(out.ephemeralReceipts[0].summary.includes('/Users/dev/secret-receipt'), false);
+    assert.equal(out.ephemeralReceipts[0].summary.includes('/Users/other/inline-path'), false);
+    assert.equal(out.ephemeralReceipts[0].issueNumber, 109);
+    assert.equal(out.ephemeralReceipts[0].verdict, 'challenge');
+  }
 });
