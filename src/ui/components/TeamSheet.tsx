@@ -1,3 +1,4 @@
+import * as React from 'react';
 import { ChevronRight, MessageCircle, Plus, Users } from 'lucide-react';
 import type {
   BindingWaitState,
@@ -5,6 +6,7 @@ import type {
   ChannelAccountConfig,
   ChannelCursorInfo,
   ChannelRuntimeStatus,
+  EphemeralSpecialistProjection,
   GithubAccountAuthEntry,
   GithubAccountConfig,
   HostRuntimeItem,
@@ -31,6 +33,7 @@ import { describeRoleBindingDisplay, bindingWindowTitle } from '@/lib/role-bindi
 import { summarizePendingRebindsForRole } from '@/lib/binding-status';
 import { cn } from '@/lib/utils';
 import { RoleAvatar, type AvatarStatus } from '@/components/RoleAvatar';
+import { cleanupPolicyLabel, isEphemeralRole, mergeTeamSubscriptions, normalizeEphemeralSub } from '@/lib/ephemeral-specialist';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty';
@@ -57,6 +60,7 @@ interface TeamSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   subscriptions: SubscriptionConfig[];
+  ephemeralSpecialists?: EphemeralSpecialistProjection[];
   repoConfig?: RepoConfig | null;
   githubAccounts?: GithubAccountConfig[];
   githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
@@ -98,6 +102,7 @@ export function TeamSheet({
   open,
   onOpenChange,
   subscriptions,
+  ephemeralSpecialists = [],
   repoConfig = null,
   githubAccounts = [],
   githubAccountsAuth = {},
@@ -136,6 +141,11 @@ export function TeamSheet({
     thisWindowConvId: thisWindow.convId,
   };
 
+  const displaySubs = React.useMemo(
+    () => mergeTeamSubscriptions(subscriptions, ephemeralSpecialists, centerHostId),
+    [subscriptions, ephemeralSpecialists, centerHostId]
+  );
+
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent>
@@ -145,7 +155,7 @@ export function TeamSheet({
         </SheetHeader>
 
         <SheetBody>
-          {subscriptions.length === 0 ? (
+          {displaySubs.length === 0 ? (
             <EmptyState
               icon={<Users className="h-7 w-7" />}
               title="尚未配置协作角色"
@@ -153,7 +163,10 @@ export function TeamSheet({
             />
           ) : (
             <ItemGroup>
-              {subscriptions.map((sub) => {
+              {displaySubs.map((rawSub) => {
+                // Ephemeral roles sit in the same flat list; only their window state differs (新窗).
+                const ephemeral = isEphemeralRole(rawSub);
+                const sub = normalizeEphemeralSub(rawSub);
                 const readiness = getRoleReadiness(sub, bindingWait, hostRuntimes, targetCtx);
                 const display = describeRoleBindingDisplay({ sub, ...bindingContext });
                 const destination = sub.routeMode === 'per-role' && isRoleWindowBound(sub)
@@ -182,13 +195,15 @@ export function TeamSheet({
                     key={sub.id}
                     onClick={() => {
                       onOpenChange(false);
-                      onOpenRoleDetail(sub);
+                      onOpenRoleDetail(rawSub);
                     }}
+                    className="flex-wrap sm:flex-nowrap"
                   >
                     <ItemMedia>
                       <RoleAvatar
                         label={sub.name}
                         role={sub.role}
+                        lifecycle={sub.lifecycle}
                         size="sm"
                         status={toAvatarStatus(readiness.state)}
                         imageUrl={resolveRoleBotAvatar(sub, channelAccountAvatars)}
@@ -198,6 +213,7 @@ export function TeamSheet({
                     <ItemContent>
                       <ItemTitle className="flex-wrap">
                         <span className="truncate font-semibold">{sub.name}</span>
+                        {ephemeral && <Badge variant="info" className="shrink-0 text-[10px]">临时</Badge>}
                         <RoleReadinessBadge readiness={readiness} display={display} pool={sub.routeMode === 'pool'} />
                         {pendingSummary.label && (
                           <Badge
@@ -224,7 +240,7 @@ export function TeamSheet({
                         ) : null}
                       </ItemTitle>
 
-                      <ItemDescription className="flex items-center gap-1.5">
+                      <ItemDescription className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 whitespace-normal">
                         <RoleBindingBadge display={display} />
                         {chHealth?.enabled && (
                           <span
@@ -253,6 +269,7 @@ export function TeamSheet({
                           </span>
                         )}
                         {destination && <span className="truncate" title={destination}>{destination}</span>}
+                        {ephemeral && <span>{cleanupPolicyLabel(sub.specialist?.cleanupPolicy)}</span>}
                       </ItemDescription>
                     </ItemContent>
 
@@ -272,7 +289,7 @@ export function TeamSheet({
                           <span>{chHealth?.enabled ? '渠道' : '接 Slack'}</span>
                         </Button>
                       )}
-                      {readiness.state === 'needs_bind' ? (
+                      {readiness.state === 'needs_bind' && !ephemeral ? (
                         (() => {
                           const isDirectBindThisWindow =
                             sub.routeMode === 'per-role' && !thisWindowHasRole;

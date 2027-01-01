@@ -1,4 +1,4 @@
-import type { AgentRoleState, ChannelInboxItem, DispatchLogItem, OccupancyItem } from '@/types';
+import type { AgentRoleState, ChannelInboxItem, DispatchLogItem, EphemeralReceipt, OccupancyItem } from '@/types';
 import { ActivityView } from '@/components/ActivityView';
 import {
   Sheet,
@@ -17,6 +17,7 @@ interface ActivitySheetProps {
   occupancies: OccupancyItem[];
   agentStates?: AgentRoleState[];
   dispatchLogs: DispatchLogItem[];
+  ephemeralReceipts?: EphemeralReceipt[];
   readonly?: boolean;
   onReleaseSlot: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
   onRetryChannelInbox?: (args: {
@@ -37,6 +38,7 @@ export function ActivitySheet({
   occupancies,
   agentStates,
   dispatchLogs,
+  ephemeralReceipts,
   readonly = false,
   onReleaseSlot,
   onRetryChannelInbox,
@@ -62,6 +64,7 @@ export function ActivitySheet({
             occupancies={occupancies}
             agentStates={agentStates}
             dispatchLogs={dispatchLogs}
+            ephemeralReceipts={ephemeralReceipts}
             readonly={readonly}
             onReleaseSlot={onReleaseSlot}
             onRetryChannelInbox={onRetryChannelInbox}

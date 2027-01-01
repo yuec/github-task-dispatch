@@ -13,6 +13,7 @@ import type {
   SubscriptionConfig,
 } from '@/types';
 import { HostTargetSelect } from '@/components/HostTargetSelect';
+import { EphemeralRoleCleanupFields, EphemeralRoleNotice, RoleLifecycleField, applyLifecycleChoice } from '@/components/EphemeralRoleFields';
 import {
   applyExternalSubscriptionSync,
   buildRoleSubmitPayload,
@@ -69,6 +70,7 @@ interface RoleSettingsFormProps {
   identityMismatches?: Record<string, IdentityMismatchEntry>;
   hostInfo?: HostAdapterInfo;
   controlNodeId?: string;
+  centerHostId?: string;
   hostRuntimes?: HostRuntimeItem[];
   availableHostAdapters?: HostAdapterInfo[];
   readonly?: boolean;
@@ -90,6 +92,7 @@ export function RoleSettingsForm({
   identityMismatches = {},
   hostInfo,
   controlNodeId = '',
+  centerHostId = '',
   hostRuntimes = [],
   availableHostAdapters = [],
   readonly = false,
@@ -111,9 +114,10 @@ export function RoleSettingsForm({
   });
   const isPullOnlyHost = selectedTargetTransport === 'pull-only';
   const isRolePerRoleBoundLocked =
-    sub.routeMode === 'per-role' && isRoleWindowBound(sub);
+    sub.routeMode === 'per-role' && isRoleWindowBound(sub) && sub.lifecycle !== 'ephemeral';
   const isRoleRemoteBoundMasked =
     isRolePerRoleBoundLocked && !sub.conversationId;
+  const isEphemeral = form.lifecycle === 'ephemeral';
   const [fallbackModelsDraft, setFallbackModelsDraft] = React.useState(() =>
     (sub.fallbackModels || []).join(', ')
   );
@@ -443,6 +447,16 @@ export function RoleSettingsForm({
           </Alert>
         )}
         <fieldset disabled={Boolean(readonly)} className="min-w-0 space-y-3 disabled:opacity-75">
+        {!sub.id && <RoleLifecycleField value={isEphemeral ? 'ephemeral' : 'resident'} onChange={(next) => {
+          const updated = applyLifecycleChoice(form, next, sub);
+          setForm(updated);
+          setAllLabelsDraft((updated.rules?.allLabels || []).join(', '));
+          setAnyLabelsDraft((updated.rules?.anyLabels || []).join(', '));
+          setExcludeLabelsDraft((updated.rules?.excludeLabels || []).join(', '));
+          setWakeAgentIdsDraft((updated.rules?.wakeAgentIds || []).join(', '));
+          setAssigneesDraft((updated.rules?.assignees || []).join(', '));
+        }} />}
+        {isEphemeral && <EphemeralRoleNotice form={form} subs={effectiveRepoSubs} centerHostId={centerHostId} />}
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <div className="space-y-1">
             <Label>所属仓库</Label>
@@ -463,6 +477,7 @@ export function RoleSettingsForm({
             </Select>
           </div>
 
+          {!isEphemeral && (
           <div className="space-y-1">
             <Label>路由模式</Label>
             <Select
@@ -504,6 +519,7 @@ export function RoleSettingsForm({
               </p>
             )}
           </div>
+          )}
         </div>
 
         <HostTargetSelect
@@ -560,8 +576,11 @@ export function RoleSettingsForm({
             onCheckedChange={(checked) => setForm({ ...form, enabled: checked })}
           />
         </div>
+        {sub.isTemplate && !form.enabled && (
+          <p className="text-[11px] text-muted-foreground">当前为内置只读模板，开启「启用该角色订阅」并保存后才会持久化生效。</p>
+        )}
 
-        {form.routeMode === 'per-role' && (
+        {form.routeMode === 'per-role' && !isEphemeral && (
             <div className="space-y-1">
               <Label htmlFor={`${formId}-conversation-id`}>目标会话 UUID (Conversation ID)</Label>
               <Input
@@ -668,6 +687,7 @@ export function RoleSettingsForm({
           </div>
         </div>
 
+        {!isEphemeral && (<>
         <Separator />
 
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -955,6 +975,8 @@ export function RoleSettingsForm({
             <span>Best-of-2 双槽调度</span>
           </Label>
         </div>
+        </>)}
+        {isEphemeral && <EphemeralRoleCleanupFields form={form} formId={formId} onChange={setForm} />}
 
         {form.routeMode === 'pool' && (
           <div className="space-y-2 border-t border-border pt-3">
@@ -1182,7 +1204,7 @@ export function RoleSettingsForm({
 
       <SheetFooter className="justify-between">
         <div>
-          {form.id && (
+          {form.id && !sub.isTemplate && (
             <>
               <Button
                 type="button"
@@ -1234,7 +1256,7 @@ export function RoleSettingsForm({
           )}
         </div>
 
-        <Button type="submit" size="sm" disabled={readonly || saving}>
+        <Button type="submit" size="sm" disabled={readonly || saving || Boolean(sub.isTemplate && !form.enabled)}>
           {saving ? '保存中...' : '保存'}
         </Button>
       </SheetFooter>

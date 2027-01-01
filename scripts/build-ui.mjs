@@ -42,13 +42,14 @@ const bundleResult = await esbuild.build({
 });
 
 // MCP Apps receive one offline document. Each asset is shared by all desks.
-const textures = ['office-room', 'office-team', 'office-boss'].map((name) => {
+// office-challenger is the dedicated 1:1 ephemeral specialist portrait (portrait 6).
+const textures = ['office-room', 'office-team', 'office-boss', 'office-challenger'].map((name) => {
   const bytes = fs.readFileSync(path.join(ROOT, 'assets', name + '.webp'));
   return '--gtd-' + name + ':url("data:image/webp;base64,' + bytes.toString('base64') + '")';
 });
 // Keep motion URLs out of component markup. Reduced motion only loads the atlas.
 const deskMotion = [];
-for (let portrait = 0; portrait < 6; portrait++) {
+for (let portrait = 0; portrait < 7; portrait++) {
   for (const state of ['idle', 'busy']) {
     const key = portrait + '-' + state;
     const gif = fs.readFileSync(path.join(ROOT, 'assets', 'office', key + '.gif'));

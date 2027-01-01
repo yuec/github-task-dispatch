@@ -211,6 +211,10 @@ export function App() {
     () => (state ? extractRepoAgentStates(state, effectiveScopeKey || activeRepo) : undefined),
     [state, effectiveScopeKey, activeRepo]
   );
+  const activeEphemeral = React.useMemo(() => {
+    const inScope = (x: { scopeKey?: string; repo?: string }) => (effectiveScopeKey && x.scopeKey ? x.scopeKey === effectiveScopeKey : x.repo === activeRepo);
+    return { specialists: (state?.ephemeralSpecialists || []).filter(inScope), receipts: (state?.ephemeralReceipts || []).filter(inScope) };
+  }, [state?.ephemeralSpecialists, state?.ephemeralReceipts, effectiveScopeKey, activeRepo]);
 
   const bossTodos = React.useMemo(
     () =>
@@ -814,6 +818,7 @@ export function App() {
                   hostRuntimes={state.hostRuntimes || []}
                   readonly={isUiReadonly}
                   agentStates={activeAgentStates}
+                  ephemeralSpecialists={activeEphemeral.specialists}
                   syncSummary={extractRepoSyncSummary(state, effectiveScopeKey || activeRepo)}
                   taskSheetOpen={Boolean(taskInspector.inspectedTask)}
                   onInspectTask={(t) => {
@@ -978,6 +983,7 @@ export function App() {
         occupancies={activeOccupancies}
         agentStates={activeAgentStates}
         dispatchLogs={activeDispatchLogs}
+        ephemeralReceipts={activeEphemeral.receipts}
         readonly={isUiReadonly}
         onReleaseSlot={(args) => void roleMgr.handleReleaseSlot(args)}
         onRetryChannelInbox={(args) => void roleMgr.handleRetryChannelInbox(args)}
@@ -990,7 +996,7 @@ export function App() {
       <TeamSheet
         open={teamSheetOpen}
         onOpenChange={setTeamSheetOpen}
-        subscriptions={activeSubs}
+        subscriptions={activeSubs} ephemeralSpecialists={activeEphemeral.specialists}
         repoConfig={activeRepoConfig}
         githubAccounts={state.config.githubAccounts || []}
         githubAccountsAuth={state.githubAccountsAuth || {}}
@@ -1074,6 +1080,7 @@ export function App() {
         task={taskInspector.inspectedTask}
         events={taskInspector.taskEvents}
         taskLogs={taskInspector.taskLogs}
+        ephemeralReceipts={activeEphemeral.receipts}
         subscriptions={activeSubs}
         repoConfig={activeRepoConfig}
         githubAccounts={state.config.githubAccounts || []}

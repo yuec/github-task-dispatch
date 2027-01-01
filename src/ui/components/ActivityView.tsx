@@ -5,6 +5,7 @@ import type {
   AgentRoleState,
   ChannelInboxItem,
   DispatchLogItem,
+  EphemeralReceipt,
   OccupancyItem,
 } from '@/types';
 import { getDispatchStatusMeta, parseDispatchFailureReceipt } from '@/lib/status';
@@ -25,6 +26,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { EmptyState } from '@/components/ui/empty';
+import { EphemeralReceiptList } from '@/components/EphemeralReceiptList';
 import {
   Item,
   ItemActions,
@@ -41,6 +43,7 @@ interface ActivityViewProps {
   occupancies: OccupancyItem[];
   agentStates?: AgentRoleState[];
   dispatchLogs: DispatchLogItem[];
+  ephemeralReceipts?: EphemeralReceipt[];
   readonly?: boolean;
   onReleaseSlot: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
   onRetryChannelInbox?: (args: {
@@ -66,6 +69,7 @@ export function ActivityView({
   occupancies,
   agentStates,
   dispatchLogs,
+  ephemeralReceipts = [],
   readonly = false,
   onReleaseSlot,
   onRetryChannelInbox,
@@ -105,10 +109,12 @@ export function ActivityView({
     return list;
   }, [agentStates]);
 
+  const receipts = ephemeralReceipts.filter((r) => !repo || !r.repo || r.repo === repo);
   const hasAnyContent =
     channelInboxItems.length > 0 ||
     occupancies.length > 0 ||
     githubLeaseTasks.length > 0 ||
+    receipts.length > 0 ||
     dispatchLogs.length > 0;
 
   if (!hasAnyContent) {
@@ -256,6 +262,9 @@ export function ActivityView({
           </ItemGroup>
         </section>
       )}
+
+      {/* 1b. Ephemeral specialist archive receipts (collapsible, sanitized) */}
+      <EphemeralReceiptList receipts={receipts} />
 
       {/* 2. Active Busy Slots */}
       {occupancies.length > 0 && (

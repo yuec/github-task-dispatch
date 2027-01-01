@@ -499,3 +499,21 @@
   .gtd-job-more { transition: opacity .09s ease-in, max-width var(--grow-time) var(--grow-curve), visibility 0s .09s; }
   .gtd-job-bubble[data-preview="true"] .gtd-job-more { transition: opacity .14s .07s ease-out, max-width var(--grow-time) var(--grow-curve); }
 }
+
+/* Lifecycle "ephemeral" desks reuse the exact same station, 1:1 portrait box and
+   nameplate as resident desks. Only the dedicated portrait (light gray wood desk,
+   hair clip and visitor lanyard) and a 240ms enter/exit fade tell them apart. */
+.gtd-office-person[data-portrait="6"] { background: var(--gtd-office-challenger) center / contain no-repeat; }
+.gtd-avatar-pixel { position: relative; display: block; width: 100%; height: 100%; overflow: hidden; }
+.gtd-avatar-pixel .gtd-office-person { transform: scale(1.85); transform-origin: 50% 27%; }
+.gtd-office-station[data-leaving="true"] { pointer-events: none; }
+@keyframes gtd-guest-enter { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@keyframes gtd-guest-exit { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateY(4px); } }
+@media (prefers-reduced-motion: no-preference) {
+  .gtd-office-station[data-lifecycle="ephemeral"] { animation: gtd-guest-enter 240ms ease-out both; }
+  .gtd-office-station[data-lifecycle="ephemeral"][data-leaving="true"] { animation: gtd-guest-exit 240ms ease-in both; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .gtd-office-station[data-lifecycle="ephemeral"] { animation: none; opacity: 1; }
+  .gtd-office-station[data-leaving="true"] { display: none; }
+}

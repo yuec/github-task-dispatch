@@ -6,6 +6,7 @@ import type {
   ChannelInboxItem,
   ChannelRuntimeStatus,
   DispatchLogItem,
+  EphemeralSpecialistProjection,
   HostRuntimeItem,
   IdentityMismatchEntry,
   OccupancyItem,
@@ -58,6 +59,7 @@ interface TasksViewProps {
   hostRuntimes?: HostRuntimeItem[];
   readonly?: boolean;
   agentStates?: AgentRoleState[];
+  ephemeralSpecialists?: EphemeralSpecialistProjection[];
   syncSummary?: RepoSyncSummary;
   scopeKey?: string;
   taskSheetOpen?: boolean;
@@ -196,6 +198,7 @@ export function TasksView({
   hostRuntimes = [],
   readonly = false,
   agentStates,
+  ephemeralSpecialists,
   syncSummary,
   scopeKey = '',
   taskSheetOpen = false,
@@ -650,6 +653,7 @@ export function TasksView({
             subscriptions={subscriptions}
             identityMismatches={identityMismatches}
             agentStates={resolvedAgentStates}
+            ephemeralSpecialists={ephemeralSpecialists}
             channelAccountAvatars={channelAccountAvatars}
             hostRuntimes={hostRuntimes}
             readonly={readonly}

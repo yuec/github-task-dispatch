@@ -1,6 +1,7 @@
 import * as React from 'react';
-import { Bot, Code2, Compass, ListTree, Plus, Radar, Scale } from 'lucide-react';
-import type { RoleKind } from '@/types';
+import { Code2, Compass, ListTree, Plus, Radar, Scale } from 'lucide-react';
+import type { RoleKind, RoleLifecycle } from '@/types';
+import { CUSTOM_PORTRAIT, EPHEMERAL_PORTRAIT } from '@/lib/ephemeral-specialist';
 import { cn } from '@/lib/utils';
 
 export type AvatarStatus = 'ready' | 'needs_bind' | 'binding' | 'none';
@@ -13,6 +14,8 @@ interface RoleAvatarProps {
   dashedIcon?: 'radar' | 'plus';
   imageUrl?: string;
   label?: string;
+  /** Ephemeral roles use their dedicated pixel portrait at the exact same avatar size. */
+  lifecycle?: RoleLifecycle;
   className?: string;
 }
 
@@ -57,7 +60,7 @@ function renderRoleIcon(role: RoleKind, iconClass: string, dashed: boolean, dash
     case 'judge':
       return <Scale className={iconClass} />;
     default:
-      return <Bot className={iconClass} />;
+      return null;
   }
 }
 
@@ -69,6 +72,7 @@ export function RoleAvatar({
   dashedIcon = 'plus',
   imageUrl = '',
   label,
+  lifecycle,
   className,
 }: RoleAvatarProps) {
   const dims = SIZE_CLASSES[size];
@@ -79,6 +83,10 @@ export function RoleAvatar({
   }, [imageUrl]);
 
   const showImage = Boolean(imageUrl && !imgError && !dashed);
+  // Custom and ephemeral roles render a human pixel portrait (never a machine icon).
+  const pixelPortrait = !showImage && !dashed && (lifecycle === 'ephemeral' || role === 'custom')
+    ? (lifecycle === 'ephemeral' ? EPHEMERAL_PORTRAIT : CUSTOM_PORTRAIT)
+    : null;
 
   return (
     <span
@@ -90,7 +98,7 @@ export function RoleAvatar({
           'inline-flex h-full w-full aspect-square items-center justify-center overflow-hidden rounded-full leading-none',
           dashed
             ? 'border border-dashed border-muted-foreground/50 bg-transparent text-muted-foreground'
-            : showImage
+            : showImage || pixelPortrait !== null
               ? 'bg-muted'
               : ROLE_COLOR_CLASSES[role] || ROLE_COLOR_CLASSES.custom
         )}
@@ -102,6 +110,10 @@ export function RoleAvatar({
             onError={() => setImgError(true)}
             className="h-full w-full object-cover"
           />
+        ) : pixelPortrait !== null ? (
+          <span data-avatar-kind="pixel" className="gtd-avatar-pixel">
+            <span className="gtd-office-person" data-portrait={pixelPortrait} />
+          </span>
         ) : (
           renderRoleIcon(role, dims.icon, dashed, dashedIcon)
         )}

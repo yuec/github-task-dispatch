@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type {
   DispatchLogItem,
+  EphemeralReceipt,
   GithubAccountAuthEntry,
   GithubAccountConfig,
   IdentityMismatchEntry,
@@ -66,11 +67,13 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Spinner } from '@/components/ui/spinner';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { EphemeralReceiptList } from '@/components/EphemeralReceiptList';
 
 interface TaskSheetProps {
   task: TaskItem | null;
   events: TaskEvent[];
   taskLogs: DispatchLogItem[];
+  ephemeralReceipts?: EphemeralReceipt[];
   subscriptions: SubscriptionConfig[];
   repoConfig?: RepoConfig | null;
   githubAccounts?: GithubAccountConfig[];
@@ -104,6 +107,7 @@ export function TaskSheet({
   task,
   events,
   taskLogs,
+  ephemeralReceipts = [],
   subscriptions,
   repoConfig = null,
   githubAccounts = [],
@@ -511,6 +515,13 @@ export function TaskSheet({
                         </div>
                       </Alert>
                     )}
+
+                    <EphemeralReceiptList
+                      defaultOpen
+                      receipts={ephemeralReceipts.filter(
+                        (r) => r.issueNumber === task.number && (!r.repo || r.repo === task.repo)
+                      )}
+                    />
 
                     <div className="space-y-1.5">
                       <div className="text-xs font-medium text-muted-foreground">正文描述</div>

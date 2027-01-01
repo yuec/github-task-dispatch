@@ -11,6 +11,7 @@ import {
   type TargetHostCheckContext,
 } from '@/lib/binding-status';
 import { formatElapsedDuration } from '@/lib/utils';
+import { normalizeEphemeralSub } from '@/lib/ephemeral-specialist';
 
 export type HostAvailabilityState = 'online' | 'runtime_unavailable' | 'offline';
 
@@ -453,7 +454,9 @@ function describeHost({ source, label, offline, runtimeUnavailable }: RoleBindin
   return text;
 }
 
-export function describeRoleBindingDisplay(input: BindingDisplayInput): RoleBindingDisplay {
+export function describeRoleBindingDisplay(rawInput: BindingDisplayInput): RoleBindingDisplay {
+  // lifecycle="ephemeral" always resolves to 新窗, even with a stale conversationId or per-role snapshot.
+  const input = { ...rawInput, sub: normalizeEphemeralSub(rawInput.sub) };
   if (input.sub.routeMode !== 'pool' || input.member) return describeWindow(input);
 
   const members = (input.sub.poolMembers || []).filter(m => m.enabled !== false);
