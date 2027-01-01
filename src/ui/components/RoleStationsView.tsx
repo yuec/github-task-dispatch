@@ -10,6 +10,7 @@ import type {
   AgentActiveTask,
   AgentPendingTask,
   AgentRoleState,
+  EphemeralSpecialistProjection,
   HostRuntimeItem,
   IdentityMismatchEntry,
   RoleKind,
@@ -56,6 +57,8 @@ export interface RoleStationsViewProps {
   subscriptions: SubscriptionConfig[];
   identityMismatches?: Record<string, IdentityMismatchEntry>;
   agentStates: AgentRoleState[];
+  /** Sanitized ephemeral specialist projection; in-flight guests join TeamOffice as a regular desk. */
+  ephemeralSpecialists?: EphemeralSpecialistProjection[];
   channelAccountAvatars?: Record<string, string>;
   hostRuntimes?: HostRuntimeItem[];
   readonly?: boolean;
@@ -388,6 +391,7 @@ export function RoleStationsView({
   subscriptions,
   identityMismatches = {},
   agentStates,
+  ephemeralSpecialists,
   channelAccountAvatars = {},
   hostRuntimes = [],
   readonly = false,
@@ -417,6 +421,10 @@ export function RoleStationsView({
 
   const taskByNumber = React.useMemo(
     () => new Map(tasks.map((t) => [Number(t.number), t])),
+    [tasks]
+  );
+  const guestTaskTitles = React.useMemo(
+    () => Object.fromEntries(tasks.map((t) => [Number(t.number), t.title])) as Record<number, string>,
     [tasks]
   );
   const subById = React.useMemo(
@@ -625,6 +633,8 @@ export function RoleStationsView({
           blocked={blocked}
           agents={agentStates}
           subscriptions={subById}
+          ephemeralSpecialists={ephemeralSpecialists}
+          guestTaskTitles={guestTaskTitles}
           channelAccountAvatars={channelAccountAvatars}
           hostRuntimes={hostRuntimes}
           onInspect={inspectByNumber}

@@ -40,6 +40,7 @@ import { getPerRoleBindGuard, type UnbindConfirmContext } from '@/lib/per-role-b
 import { PendingRebindBlock } from '@/components/PendingRebindBlock';
 import { formatTriggerSummary, ROLE_DESC_FALLBACK } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
+import { cleanupPolicyLabel, EPHEMERAL_GUIDANCE, isEphemeralRole } from '@/lib/ephemeral-specialist';
 import { RoleSettingsForm } from '@/components/RoleSettingsForm';
 import { UnbindConfirmAlertDialog } from '@/components/UnbindConfirmAlertDialog';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -163,6 +164,7 @@ export function RoleDetailSheet({
     Promise.resolve(onResolvePendingRebind(record, action)).finally(() => setResolvingKey(''));
   };
   const isNewRole = Boolean(sub && !sub.id);
+  const ephemeral = isEphemeralRole(sub);
   const effectiveCenterNodeId = centerNodeId || controlNodeId || '';
   const targetCtx = { centerNodeId: effectiveCenterNodeId, centerHostId, controlOnline };
   const readiness = sub ? getRoleReadiness(sub, bindingWait, hostRuntimes, targetCtx) : null;
@@ -212,11 +214,13 @@ export function RoleDetailSheet({
       <SheetContent variant="settings">
         <SheetHeader>
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+            {ephemeral && sub && <RoleAvatar role={sub.role} lifecycle="ephemeral" label={sub.name} size="md" />}
             <SheetTitle className="min-w-0 max-w-full truncate">
               {isNewRole ? '新增自定义角色' : sub?.name}
             </SheetTitle>
             {!isNewRole && (
               <div className="flex min-w-0 flex-wrap items-center gap-1">
+                {ephemeral && <Badge variant="info" className="shrink-0 text-[10px]">临时</Badge>}
                 {readiness && display && (
                   <RoleReadinessBadge readiness={readiness} display={display} pool={sub?.routeMode === 'pool'} />
                 )}
@@ -245,7 +249,7 @@ export function RoleDetailSheet({
           </div>
           <SheetDescription>
             {isNewRole
-              ? '配置新角色的仓库、路由模式与标签匹配规则。'
+              ? '配置新角色的岗位类型、所属仓库与标签匹配规则。'
               : roleDesc || '查看窗口绑定、触发条件与角色设置。'}
           </SheetDescription>
         </SheetHeader>
@@ -314,7 +318,20 @@ export function RoleDetailSheet({
                 <div className="space-y-1.5">
                   <div className="text-xs font-medium text-muted-foreground">接收窗口</div>
 
-                  {sub.routeMode === 'pool' ? (
+                  {ephemeral ? (
+                    <ItemGroup>
+                      <Item className="flex-wrap gap-2 sm:flex-nowrap sm:gap-3">
+                        <ItemMedia>
+                          <Monitor className="h-3.5 w-3.5" />
+                        </ItemMedia>
+                        <ItemContent>
+                          <ItemTitle>临时岗位（禁绑固定窗口）</ItemTitle>
+                          {renderTaskSourceBadges(roleAgentState?.activeTasks || [])}
+                          <ItemDescription className="whitespace-normal">{EPHEMERAL_GUIDANCE}</ItemDescription>
+                        </ItemContent>
+                      </Item>
+                    </ItemGroup>
+                  ) : sub.routeMode === 'pool' ? (
                     <ItemGroup>
                       {sub.poolMembers.map((m) => {
                         const busyOcc = occupancies.filter(
@@ -627,6 +644,15 @@ export function RoleDetailSheet({
                 </div>
 
                 {/* Section 3: Control-only External Human Channel */}
+                {ephemeral && (
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-medium text-muted-foreground">执行与回收策略</div>
+                    <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                      {[display?.host.label && `目标端: @${display.host.label}`, sub.model && `主模型: ${sub.model}`,
+                        `会话回收: ${cleanupPolicyLabel(sub.specialist?.cleanupPolicy)}`, '权限: 仅只读评审'].filter(Boolean).join(' | ')}
+                    </div>
+                  </div>
+                )}
                 {sub.role === 'control' && (() => {
                   const ch = sub.humanChannel;
                   const chEnabled = Boolean(ch?.enabled && ch?.provider && ch?.channelId);

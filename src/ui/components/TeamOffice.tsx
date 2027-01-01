@@ -19,6 +19,7 @@ import type {
   AgentRoleState,
   AgentRuntimeStatus,
   BindWindowTarget,
+  EphemeralSpecialistProjection,
   HostRuntimeItem,
   PendingRebindRecord,
   PoolMemberRuntimeState,
@@ -39,6 +40,8 @@ import {
 } from '@/lib/status';
 import { cn, formatElapsedDuration } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
+import { isEphemeralRole, type GuestDesk } from '@/lib/ephemeral-specialist';
+import { useGuestDesks } from '@/hooks/useGuestDesks';
 import type { UnbindConfirmContext } from '@/lib/per-role-bind-guard';
 import { DeskConfirmDialogs, DeskMoreMenu } from '@/components/TeamOfficeMenu';
 import { Badge } from '@/components/ui/badge';
@@ -106,7 +109,7 @@ export function getOfficeDesks(agents: AgentRoleState[]) {
   );
 }
 
-type Desk = ReturnType<typeof deskFor>;
+type Desk = ReturnType<typeof deskFor> & Partial<Pick<GuestDesk, 'guestSub' | 'lifecycle' | 'leaving'>>;
 
 interface OfficeProps extends OfficeActions {
   agents: AgentRoleState[];
@@ -114,6 +117,7 @@ interface OfficeProps extends OfficeActions {
   subscriptions: Map<string, SubscriptionConfig>;
   channelAccountAvatars: Record<string, string>;
   hostRuntimes?: HostRuntimeItem[];
+  ephemeralSpecialists?: EphemeralSpecialistProjection[]; guestTaskTitles?: Record<number, string>;
   onInspect: (number: number) => void;
   onQueue: (subscriptionId: string) => void;
   onActivity?: () => void;
@@ -400,7 +404,7 @@ function PendingBubble({ agent, compact = false, shared = false, office }: {
 }
 
 function resolveDeskHostTarget(desk: Desk, office: OfficeProps) {
-  const sub = office.subscriptions.get(desk.agent.subscriptionId);
+  const sub = office.subscriptions.get(desk.agent.subscriptionId) ?? desk.guestSub;
   const memberCfg = desk.member && sub?.poolMembers?.find(m => m.memberId === desk.member?.memberId);
   const memberForDisplay = desk.member
     ? {
@@ -449,10 +453,10 @@ function MemberDesk({
   const kind = display?.windows[0];
   const isThisWindow = kind === 'this';
   const isFixedMode = sub
-    ? sub.routeMode !== 'active-pane' && sub.routeMode !== 'notify-only'
+    ? !isEphemeralRole(sub) && sub.routeMode !== 'active-pane' && sub.routeMode !== 'notify-only'
     : false;
   const isActiveRole = Boolean(sub && sub.enabled !== false && member?.enabled !== false);
-  const deskTarget: BindWindowTarget | null = sub
+  const deskTarget: BindWindowTarget | null = sub && !isEphemeralRole(sub)
     ? memberCfg
       ? buildMemberBindTarget(sub, memberCfg)
       : sub.routeMode !== 'pool'
@@ -497,6 +501,7 @@ function MemberDesk({
   return (
     <div
       className="gtd-office-station"
+      data-lifecycle={desk.lifecycle} data-leaving={desk.leaving ? 'true' : undefined}
       data-this-window={isThisWindow ? 'true' : undefined}
       data-host-offline={isHostOffline ? 'true' : undefined}
       data-host-availability={hostAvailability}
@@ -616,7 +621,9 @@ function MemberDesk({
 export function TeamOffice(props: OfficeProps) {
   const { agents } = props;
   const readonly = Boolean(props.readonly) || props.controlOnline === false;
-  const desks = React.useMemo(() => getOfficeDesks(agents), [agents]);
+  // Ephemeral specialists never hold a resident seat; they join only while in flight.
+  const desks = React.useMemo(() => getOfficeDesks(agents.filter(a => !isEphemeralRole(props.subscriptions.get(a.subscriptionId)))), [agents, props.subscriptions]);
+  const guests = useGuestDesks(props.ephemeralSpecialists, props.subscriptions, props.guestTaskTitles);
   const [showAll, setShowAll] = React.useState(false);
   const [pendingSwitch, setPendingSwitch] = React.useState<{ from: BindWindowTarget; to: BindWindowTarget } | null>(null);
   const [pendingUnbind, setPendingUnbind] = React.useState<{ target: BindWindowTarget; isThisWindow: boolean } | null>(null);
@@ -625,7 +632,7 @@ export function TeamOffice(props: OfficeProps) {
     if (readonly) { setPendingSwitch(null); setPendingUnbind(null); }
   }, [readonly]);
 
-  const visible = (showAll ? desks : desks.slice(0, 6)).map(desk => ({
+  const visible = [...(showAll ? desks : desks.slice(0, 6)), ...guests].map((desk: Desk) => ({
     ...desk, ...resolveDeskHostTarget(desk, props),
   }));
   const hasAnyTargetHost = visible.some(
@@ -635,13 +642,13 @@ export function TeamOffice(props: OfficeProps) {
     Boolean(findPendingRebind(props.pendingRebinds, desk.agent.subscriptionId, desk.member?.memberId || ''))
   );
   const counts = (Object.keys(statusMeta) as AgentRuntimeStatus[])
-    .map(status => ({ status, count: desks.filter(d => d.status === status).length }))
+    .map(status => ({ status, count: [...desks, ...guests].filter((d: Desk) => d.status === status && !d.leaving).length }))
     .filter(item => item.count);
 
   const pendingTeamCount = React.useMemo(() => {
     let pending = 0;
     for (const sub of props.subscriptions.values()) {
-      if (!sub.enabled) continue;
+      if (!sub.enabled || isEphemeralRole(sub)) continue;
       if (sub.routeMode === 'pool') {
         for (const m of sub.poolMembers || []) {
           if (m.enabled !== false && !isMemberWindowBound(m) && m.windowMode !== 'ephemeral') {

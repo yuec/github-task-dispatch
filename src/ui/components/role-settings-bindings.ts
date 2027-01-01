@@ -5,6 +5,7 @@ import type {
   SubscriptionConfig,
 } from '@/types';
 import { splitCsv } from '@/lib/utils';
+import { normalizeEphemeralSub, resolveSpecialistConfig } from '@/lib/ephemeral-specialist';
 
 export interface DirtyBindingsState {
   conversationId: boolean;
@@ -242,7 +243,7 @@ export function buildRoleSubmitPayload({
   const hostChangedExternally =
     !dirty.hostId && (sub.hostId || '') !== (lastSyncedSub.hostId || '');
 
-  return {
+  return finalizeLifecyclePayload({
     ...form,
     routeMode: modeChangedExternally ? sub.routeMode : form.routeMode,
     conversationId: convChangedExternally ? sub.conversationId || '' : form.conversationId,
@@ -290,5 +291,11 @@ export function buildRoleSubmitPayload({
         capabilities: splitCsv(memberCapsDrafts[m.memberId] ?? (m.capabilities || []).join(', ')),
       };
     }),
-  };
+  });
+}
+
+/** Ephemeral roles always submit routeMode "ephemeral", no conversationId and an archive|keep policy. */
+function finalizeLifecyclePayload(payload: SubscriptionConfig): SubscriptionConfig {
+  if (payload.lifecycle !== 'ephemeral') return payload;
+  return { ...normalizeEphemeralSub(payload), specialist: resolveSpecialistConfig(payload.specialist) };
 }

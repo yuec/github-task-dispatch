@@ -13,6 +13,7 @@ import type {
   SubscriptionConfig,
 } from '@/types';
 import { HostTargetSelect } from '@/components/HostTargetSelect';
+import { EphemeralRoleCleanupFields, EphemeralRoleNotice, RoleLifecycleField, applyLifecycleChoice } from '@/components/EphemeralRoleFields';
 import {
   applyExternalSubscriptionSync,
   buildRoleSubmitPayload,
@@ -111,9 +112,10 @@ export function RoleSettingsForm({
   });
   const isPullOnlyHost = selectedTargetTransport === 'pull-only';
   const isRolePerRoleBoundLocked =
-    sub.routeMode === 'per-role' && isRoleWindowBound(sub);
+    sub.routeMode === 'per-role' && isRoleWindowBound(sub) && sub.lifecycle !== 'ephemeral';
   const isRoleRemoteBoundMasked =
     isRolePerRoleBoundLocked && !sub.conversationId;
+  const isEphemeral = form.lifecycle === 'ephemeral';
   const [fallbackModelsDraft, setFallbackModelsDraft] = React.useState(() =>
     (sub.fallbackModels || []).join(', ')
   );
@@ -443,6 +445,8 @@ export function RoleSettingsForm({
           </Alert>
         )}
         <fieldset disabled={Boolean(readonly)} className="min-w-0 space-y-3 disabled:opacity-75">
+        {!sub.id && <RoleLifecycleField value={isEphemeral ? 'ephemeral' : 'resident'} onChange={(next) => setForm(applyLifecycleChoice(form, next, sub))} />}
+        {isEphemeral && <EphemeralRoleNotice form={form} subs={effectiveRepoSubs} />}
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <div className="space-y-1">
             <Label>所属仓库</Label>
@@ -463,6 +467,7 @@ export function RoleSettingsForm({
             </Select>
           </div>
 
+          {!isEphemeral && (
           <div className="space-y-1">
             <Label>路由模式</Label>
             <Select
@@ -504,6 +509,7 @@ export function RoleSettingsForm({
               </p>
             )}
           </div>
+          )}
         </div>
 
         <HostTargetSelect
@@ -561,7 +567,7 @@ export function RoleSettingsForm({
           />
         </div>
 
-        {form.routeMode === 'per-role' && (
+        {form.routeMode === 'per-role' && !isEphemeral && (
             <div className="space-y-1">
               <Label htmlFor={`${formId}-conversation-id`}>目标会话 UUID (Conversation ID)</Label>
               <Input
@@ -955,6 +961,7 @@ export function RoleSettingsForm({
             <span>Best-of-2 双槽调度</span>
           </Label>
         </div>
+        {isEphemeral && <EphemeralRoleCleanupFields form={form} formId={formId} onChange={setForm} />}
 
         {form.routeMode === 'pool' && (
           <div className="space-y-2 border-t border-border pt-3">

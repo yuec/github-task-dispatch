@@ -3,6 +3,8 @@ export type RoleKind = 'control' | 'planner' | 'sensor' | 'worker' | 'judge' | '
 export type EphemeralSessionCleanupMode = 'archive' | 'keep' | 'delete';
 import type { ClusterConflictSummary, ClusterDiagnosticItem, ClusterRole, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostAdapterCapabilities, HostAdapterInfo, HostRuntimeItem, HostRuntimeStatus, LocalRepoProjection, PendingRebindRecord, ScopeMappingItem } from './types-cluster';
 import type { PendingQuickReplyThread } from '@/lib/boss-todos';
+import type { EphemeralReceipt, EphemeralSpecialistProjection, RoleLifecycle, SpecialistConfig } from './types-ephemeral';
+export type * from './types-ephemeral';
 export type { PendingQuickReplyThread };
 export type { ClusterConflictSummary, ClusterDiagnosticItem, ClusterGuardState, ClusterRole, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostAdapterCapabilities, HostAdapterInfo, HostRuntimeItem, HostRuntimeStatus, HostTargetOption, LocalRepoProjection, PairedPeerItem, PendingRebindRecord, ScopeMappingItem } from './types-cluster';
 
@@ -263,6 +265,7 @@ export interface SubscriptionConfig {
   githubAccountId?: string;
   nodeId?: string; hostId?: string;
   windowBound?: boolean; boundNodeId?: string; boundHostId?: string;
+  lifecycle?: RoleLifecycle; specialist?: SpecialistConfig;
 }
 
 export interface RepoGithubProjectConfig {
@@ -877,6 +880,7 @@ export interface AppState {
   pendingPaneCount?: number;
   agentStates?: Record<string, AgentRoleState[]>;
   pendingRebinds?: PendingRebindRecord[];
+  ephemeralSpecialists?: EphemeralSpecialistProjection[]; ephemeralReceipts?: EphemeralReceipt[];
   syncSummary?: Record<string, RepoSyncSummary>;
   dependencySummary?: Record<string, unknown>;
   localConversations?: unknown[];
