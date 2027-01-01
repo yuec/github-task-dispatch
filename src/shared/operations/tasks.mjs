@@ -2,16 +2,34 @@ import { createDefaultConfig, loadConfig, normalizeGithubAccountId, normalizeRep
 import { parseScopeKey, resolveScopeComponents, resolveTargetScopeFilter } from '../scope-key.mjs';
 import { attachDependencyStateToTasks } from '../dag.mjs';
 import { executeDispatchTarget } from '../dispatcher.mjs';
-import { extractItemSignals } from '../factory-protocol.mjs';
+import { extractItemSignals, STAGE_LABELS } from '../factory-protocol.mjs';
 import { createSanitizedGithubError, resolveScopedGithubAccountStrict } from '../github-accounts.mjs';
 import { postGitHubComment, syncRepo, syncSingleTask } from '../github-sync.mjs';
+import { buildLeaseTakeoverContext } from '../lease-takeover.mjs';
 import { runTickOnce } from '../orchestrator.mjs';
 import { getConfigPath } from '../paths.mjs';
 import { selectDispatchTargets } from '../pool-scheduler.mjs';
-import { resetReworkCounter } from '../rule-engine.mjs';
+import { matchesLabelCompoundRule, resetReworkCounter } from '../rule-engine.mjs';
+import { classifyLeaseForSubscription } from '../stale-lease-guard.mjs';
 import { getPendingRebindsMap } from '../pending-rebinds-store.mjs';
 import { promoteReadyPendingRebinds } from './pending-rebinds.mjs';
 import { resolveConfiguredRepoScope } from './repos.mjs';
+
+function buildTaskTakeoverOpts(item, subscriptions = [], resolvedScopeKey = '', slug = '', nowMs = Date.now()) {
+  const repoSubs = (Array.isArray(subscriptions) ? subscriptions : []).filter(
+    (s) => s && (s.scopeKey && resolvedScopeKey ? s.scopeKey === resolvedScopeKey : s.repo === slug)
+  );
+  if (repoSubs.length === 0) return { repoSubs: [], takeoverOpts: null };
+  const ctx = buildLeaseTakeoverContext({
+    item,
+    repoSubs,
+    matchRuleFn: matchesLabelCompoundRule,
+    classifyLeaseFn: classifyLeaseForSubscription,
+    stageLabels: STAGE_LABELS,
+    nowMs,
+  });
+  return { repoSubs, takeoverOpts: ctx ? { takeoverCtx: ctx } : null };
+}
 
 function loadConfigBestEffort(configPath = '') {
   try {
@@ -74,11 +92,9 @@ export async function performManualTrigger(
 
   const nowMs = Date.now();
   const effectiveForce = force !== undefined ? Boolean(force) : !Boolean(dryRun);
-  const repoSubs = (cfg.subscriptions || []).filter(
-    (s) => s.enabled !== false && (s.scopeKey && resolvedScopeKey ? s.scopeKey === resolvedScopeKey : s.repo === slug)
-  );
-  const events = db.listRepoEvents(resolvedScopeKey, Number(number));
-  const signals = extractItemSignals(item, events, nowMs);
+  const { repoSubs, takeoverOpts } = buildTaskTakeoverOpts(item, cfg.subscriptions, resolvedScopeKey, slug, nowMs);
+  const events = db.listRepoEvents(resolvedScopeKey, Number(number), { limit: null });
+  const signals = extractItemSignals(item, events, nowMs, takeoverOpts);
   const { targets, ignoredStaleLeases } = selectDispatchTargets(db, sub, item, signals, {
     nowMs,
     slotOverride: slot,
@@ -218,8 +234,9 @@ export async function opReadTask(
     throw new Error(`Task not found: ${slug}#${num}. Pass --refresh to fetch from GitHub.`);
   }
   const item = attachDependencyStateToTasks(db, [rawItem])[0] || rawItem;
-  const events = db.listRepoEvents(resolvedScopeKey, num);
-  const signals = extractItemSignals(item, events);
+  const events = db.listRepoEvents(resolvedScopeKey, num, { limit: null });
+  const { takeoverOpts } = buildTaskTakeoverOpts(item, effectiveCfg?.subscriptions, resolvedScopeKey, slug);
+  const signals = extractItemSignals(item, events, Date.now(), takeoverOpts);
   const dispatchLogs = db.listDispatchLogs({ scopeKey: resolvedScopeKey, number: num, limit: 20 });
   return {
     item,

@@ -31,7 +31,7 @@ import {
   resolveItemStageValue,
   resolveStrictPriorityBarrier,
 } from './dag.mjs';
-import { extractItemSignals, normalizeLabels, parseLeaseRecords } from './factory-protocol.mjs';
+import { extractItemSignals, normalizeLabels, parseLeaseRecords, STAGE_LABELS } from './factory-protocol.mjs';
 import {
   normalizeScopedGithubAuthError,
   resolveScopedGithubAccountStrict,
@@ -57,6 +57,7 @@ import {
   resolveSidecarInstanceId,
   shouldUseClaimReadback,
 } from './lease-claim.mjs';
+import { buildLeaseTakeoverContext } from './lease-takeover.mjs';
 import { resolveRepoApprovalPolicy } from './approval-mode.mjs';
 import {
   DEFAULT_EPHEMERAL_SESSION_CLEANUP,
@@ -80,7 +81,7 @@ import {
   syncEphemeralDeleteBaseline,
 } from './ephemeral-cleanup.mjs';
 import { selectDispatchTargets } from './pool-scheduler.mjs';
-import { evaluateStaleCrossStageLeases } from './stale-lease-guard.mjs';
+import { classifyLeaseForSubscription, evaluateStaleCrossStageLeases } from './stale-lease-guard.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
 import {
   detectMisplacedPrWorkSignals,
@@ -93,6 +94,12 @@ import {
   resetReworkCounter,
   sortCandidatesByPriority,
 } from './rule-engine.mjs';
+
+function buildOrchTakeoverOpts(item, repoSubs, nowMs) {
+  if (!Array.isArray(repoSubs) || repoSubs.length === 0) return null;
+  const ctx = buildLeaseTakeoverContext({ item, repoSubs, matchRuleFn: matchesLabelCompoundRule, classifyLeaseFn: classifyLeaseForSubscription, stageLabels: STAGE_LABELS, nowMs });
+  return ctx ? { takeoverCtx: ctx } : null;
+}
 
 export { DEFAULT_LIVENESS_GRACE_MS, cleanupFinishedEphemeralSessions, syncEphemeralDeleteBaseline };
 export const DEFAULT_LEASE_MAX_RETRIES = 2;
@@ -643,11 +650,12 @@ async function handleWatchdogRecovery(
             author_login: commentRes?.user?.login || 'watchdog',
             body: releaseBody,
             created_at_iso: commentRes?.created_at || new Date(nowMs).toISOString(),
-            created_at_ms: nowMs,
+            created_at_ms: Math.max(nowMs, Date.parse(commentRes?.created_at || '') || 0),
           };
           db.upsertRepoEvents(itemScope, item.number, [releaseEvent]);
-          const refreshedEvents = db.listRepoEvents(itemScope, item.number);
-          const refreshedSignals = extractItemSignals(item, refreshedEvents, nowMs);
+          const allSubs = (cfg?.subscriptions || subs || []).filter((s) => s && (s.scopeKey ? s.scopeKey === scopeKey : s.repo === repo));
+          const refreshedEvents = db.listRepoEvents(itemScope, item.number, { limit: null });
+          const refreshedSignals = extractItemSignals(item, refreshedEvents, nowMs, buildOrchTakeoverOpts(item, allSubs, nowMs));
           db.upsertRepoItem(
             {
               ...item,
@@ -1749,9 +1757,10 @@ export async function evaluateAndDispatchRepo(
   const repoScope = resolveOrchScope(repoConfig);
   const repo = repoScope.repo;
   const scopeKey = repoScope.scopeKey;
-  const subs = (cfg.subscriptions || []).filter(
-    (s) => s.enabled !== false && (s.scopeKey ? s.scopeKey === scopeKey : s.repo === repo)
+  const rawRepoSubs = (cfg.subscriptions || []).filter(
+    (s) => s && (s.scopeKey ? s.scopeKey === scopeKey : s.repo === repo)
   );
+  const subs = rawRepoSubs.filter((s) => s.enabled !== false);
   if (subs.length === 0) {
     return {
       scopeKey,
@@ -1792,9 +1801,9 @@ export async function evaluateAndDispatchRepo(
   const signalsByNumber = new Map();
 
   for (const item of allRepoItems) {
-    const events = db.listRepoEvents(scopeKey, item.number);
+    const events = db.listRepoEvents(scopeKey, item.number, { limit: null });
     eventsByNumber.set(item.number, events);
-    signalsByNumber.set(item.number, extractItemSignals(item, events, nowMs));
+    signalsByNumber.set(item.number, extractItemSignals(item, events, nowMs, buildOrchTakeoverOpts(item, rawRepoSubs, nowMs)));
   }
 
   const identityAlerts = [];
@@ -2239,7 +2248,7 @@ export async function evaluateAndDispatchRepo(
         JSON.stringify(normalizeLabels(freshItem.labels ?? freshItem.labels_json)) !==
           JSON.stringify(normalizeLabels(cand.item.labels ?? cand.item.labels_json)));
     const freshSignals = itemChanged
-      ? extractItemSignals(freshItem, db.listRepoEvents(scopeKey, cand.item.number), nowMs)
+      ? extractItemSignals(freshItem, db.listRepoEvents(scopeKey, cand.item.number, { limit: null }), nowMs, buildOrchTakeoverOpts(freshItem, rawRepoSubs, nowMs))
       : signalsByNumber.get(cand.item.number) || cand.signals;
     if (itemChanged) {
       signalsByNumber.set(cand.item.number, freshSignals);
@@ -2277,7 +2286,7 @@ export async function evaluateAndDispatchRepo(
     const { targets, ignoredStaleLeases } = selectDispatchTargets(db, cand.subscription, freshItem, freshSignals, {
       nowMs,
       slotOverride: cand.slotOverride || '',
-      repoSubs: subs,
+      repoSubs: rawRepoSubs,
     });
 
     const multiSlot = targets.length > 1;
@@ -2333,11 +2342,11 @@ export async function evaluateAndDispatchRepo(
         onDispatchAbort: useReadback
           ? async (claimRes, { reason, nowMs: ts }) => {
               await releaseClaimedLeaseOnAbort(db, claimRes, { reason, nowMs: ts, execFn });
-              const latestEvents = db.listRepoEvents(scopeKey, cand.item.number);
+              const latestEvents = db.listRepoEvents(scopeKey, cand.item.number, { limit: null });
               const latestItem = db.getRepoItem(scopeKey, cand.item.number) || freshItem;
               signalsByNumber.set(
                 cand.item.number,
-                extractItemSignals(latestItem, latestEvents, ts)
+                extractItemSignals(latestItem, latestEvents, ts, buildOrchTakeoverOpts(latestItem, rawRepoSubs, ts))
               );
             }
           : null,
@@ -2804,8 +2813,11 @@ export async function processDueRetries(
       );
       continue;
     }
-    const events = db.listRepoEvents(rowScopeKey, row.number);
-    const signals = extractItemSignals(item, events, nowMs);
+    const rowAllRepoSubs = (cfg.subscriptions || []).filter(
+      (s) => s && (s.scopeKey ? s.scopeKey === rowScopeKey : s.repo === row.repo)
+    );
+    const events = db.listRepoEvents(rowScopeKey, row.number, { limit: null });
+    const signals = extractItemSignals(item, events, nowMs, buildOrchTakeoverOpts(item, rowAllRepoSubs, nowMs));
     if (isCandidateDagDependencyGated({ subscription: sub, item, signals })) {
       const dag = evaluateRepoDagFromDb(db, rowScopeKey);
       const depMeta = dag.metaByNumber.get(Number(item.number));
@@ -2813,14 +2825,11 @@ export async function processDueRetries(
         continue;
       }
     }
-    const rowRepoSubs = (cfg.subscriptions || []).filter(
-      (s) => s.enabled !== false && (s.scopeKey ? s.scopeKey === rowScopeKey : s.repo === row.repo)
-    );
     const { targets, ignoredStaleLeases } = selectDispatchTargets(db, sub, item, signals, {
       nowMs,
       slotOverride: row.slot,
       force: false,
-      repoSubs: rowRepoSubs,
+      repoSubs: rowAllRepoSubs,
     });
     const target = targets[0];
     if (!target) continue;

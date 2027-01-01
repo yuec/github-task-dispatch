@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
-import { extractItemSignals, getActiveLeasesBySlot } from './factory-protocol.mjs';
+import {
+  extractItemSignals,
+  getActiveLeasesBySlot,
+  normalizeLabels,
+  parseLeaseRecords,
+  STAGE_LABELS,
+} from './factory-protocol.mjs';
 import {
   normalizeScopedGithubAuthError,
   resolveScopedGithubAccountStrict,
@@ -11,8 +17,14 @@ import {
   postGitHubComment,
   removeIssueAssignees,
 } from './github-sync.mjs';
-import { matchesAssigneeRule, normalizeItemAssignees } from './rule-engine.mjs';
+import {
+  buildLeaseTakeoverContext,
+  canCrossStageTakeOver,
+  selectEffectivePriorEvents,
+} from './lease-takeover.mjs';
+import { matchesAssigneeRule, matchesLabelCompoundRule, normalizeItemAssignees } from './rule-engine.mjs';
 import { resolveScopeComponents } from './scope-key.mjs';
+import { classifyLeaseForSubscription } from './stale-lease-guard.mjs';
 
 const INSTANCE_ID_KV_KEY = 'sidecar_instance_id';
 
@@ -59,27 +71,92 @@ function buildLeaseCommentBody(payload, actionLabel, note = '') {
   return `${tag}\n【${payload.unit}】【${actionLabel}】并发认领占位 (slot=${payload.slot}, sub=${payload.subscriptionId}, instance=${payload.instanceId}, expiresAt=${payload.expiresAt})`;
 }
 
-async function persistItemReadbackSnapshot(db, item, rawIssue, events, nowMs) {
+function resolveClaimRepoSubs(item, subscription, repoSubs = null, cfg = null) {
+  const source =
+    Array.isArray(repoSubs) && repoSubs.length > 0
+      ? repoSubs
+      : Array.isArray(cfg?.subscriptions)
+        ? cfg.subscriptions
+        : [];
+  if (source.length === 0) return [];
+  const targetScope = String(
+    item?.scope_key || item?.scopeKey || subscription?.scopeKey || subscription?.scope_key || ''
+  ).trim();
+  const targetRepo = String(item?.repo || subscription?.repo || '').trim().toLowerCase();
+  return source.filter((s) => {
+    if (!s || typeof s !== 'object') return false;
+    const subScope = String(s.scopeKey || s.scope_key || '').trim();
+    if (targetScope && subScope) return subScope === targetScope;
+    const subRepo = String(s.repo || '').trim().toLowerCase();
+    return targetRepo && subRepo ? subRepo === targetRepo : true;
+  });
+}
+
+function normalizeClaimItem(item, subscription = null, rawIssue = null) {
+  if (!item || typeof item !== 'object') return item;
+  const scopeKey =
+    item.scope_key ||
+    item.scopeKey ||
+    subscription?.scopeKey ||
+    resolveScopeComponents(subscription || item)?.scopeKey ||
+    '';
+  const kind =
+    rawIssue?.pull_request || rawIssue?.kind === 'pr' || item.pull_request || item.kind === 'pr'
+      ? 'pr'
+      : 'issue';
+  return {
+    ...item,
+    repo: item.repo || subscription?.repo || '',
+    ...(scopeKey && !item.scope_key && !item.scopeKey ? { scopeKey } : {}),
+    kind,
+  };
+}
+
+function buildClaimTakeoverOpts(item, repoSubs, nowMs) {
+  if (!item || !Array.isArray(repoSubs) || repoSubs.length === 0) return null;
+  const takeoverCtx = buildLeaseTakeoverContext({
+    item,
+    repoSubs,
+    matchRuleFn: matchesLabelCompoundRule,
+    classifyLeaseFn: classifyLeaseForSubscription,
+    stageLabels: STAGE_LABELS,
+    nowMs,
+  });
+  return takeoverCtx ? { takeoverCtx } : null;
+}
+
+async function persistItemReadbackSnapshot(db, item, rawIssue, events, nowMs, repoSubs = []) {
+  const scopedTarget = normalizeClaimItem(item, null, rawIssue);
+  const itemScopeKey = scopedTarget.scope_key || scopedTarget.scopeKey || '';
+  const sourceItem = rawIssue
+    ? {
+        ...rawIssue,
+        repo: rawIssue.repo || scopedTarget.repo || '',
+        ...(itemScopeKey && !rawIssue.scope_key && !rawIssue.scopeKey ? { scopeKey: itemScopeKey } : {}),
+        kind: scopedTarget.kind,
+      }
+    : scopedTarget;
+  const takeoverOpts = buildClaimTakeoverOpts(sourceItem, repoSubs, nowMs);
   if (!db) {
+    const signals = extractItemSignals(sourceItem, events, nowMs, takeoverOpts);
     return {
       refreshedItem: {
-        ...item,
+        ...scopedTarget,
+        kind: sourceItem.kind,
         assignees: rawIssue
           ? (rawIssue.assignees || []).map((a) => (typeof a === 'string' ? a : a?.login)).filter(Boolean)
           : item.assignees || [],
+        active_leases: signals.activeLeases,
       },
       refreshedEvents: events,
-      refreshedSignals: extractItemSignals(rawIssue || item, events, nowMs),
+      refreshedSignals: signals,
     };
   }
-  const itemScopeKey = item.scope_key || item.scopeKey || resolveScopeComponents(item)?.scopeKey || '';
-  const scopedTarget = itemScopeKey ? { ...item, scopeKey: itemScopeKey } : item;
   if (Array.isArray(events) && events.length > 0) {
-    db.upsertRepoEvents(itemScopeKey ? scopedTarget : item.repo, item.number, events);
+    db.upsertRepoEvents(itemScopeKey ? scopedTarget : scopedTarget.repo, item.number, events);
   }
-  const allEvents = db.listRepoEvents(itemScopeKey ? scopedTarget : item.repo, item.number);
-  const sourceItem = rawIssue || item;
-  const signals = extractItemSignals(sourceItem, allEvents, nowMs);
+  const allEvents = db.listRepoEvents(itemScopeKey ? scopedTarget : scopedTarget.repo, item.number, { limit: null });
+  const signals = extractItemSignals(sourceItem, allEvents, nowMs, takeoverOpts);
   const assignees = rawIssue
     ? (rawIssue.assignees || []).map((a) => (typeof a === 'string' ? a : a?.login)).filter(Boolean)
     : Array.isArray(item.assignees)
@@ -89,6 +166,7 @@ async function persistItemReadbackSnapshot(db, item, rawIssue, events, nowMs) {
   const saved = db.upsertRepoItem(
     {
       ...scopedTarget,
+      kind: sourceItem.kind,
       ...(rawIssue
         ? {
             title: rawIssue.title ?? item.title ?? '',
@@ -113,7 +191,7 @@ async function persistItemReadbackSnapshot(db, item, rawIssue, events, nowMs) {
   );
 
   return {
-    refreshedItem: saved || { ...item, assignees, active_leases: signals.activeLeases },
+    refreshedItem: saved || { ...scopedTarget, kind: sourceItem.kind, assignees, active_leases: signals.activeLeases },
     refreshedEvents: allEvents,
     refreshedSignals: signals,
   };
@@ -121,7 +199,7 @@ async function persistItemReadbackSnapshot(db, item, rawIssue, events, nowMs) {
 
 async function releaseClaimBestEffort(
   db,
-  { item, claimPayload, note, addedSelfAssignee, selfAssignee, nowMs, execFn, ghAuthOpts = {} }
+  { item, claimPayload, note, addedSelfAssignee, selfAssignee, nowMs, execFn, ghAuthOpts = {}, repoSubs = null }
 ) {
   const releasePayload = {
     issue: Number(item.number),
@@ -142,8 +220,10 @@ async function releaseClaimBestEffort(
   } catch {
     // Best-effort GitHub lease release during backoff
   }
+  let releaseResult = null;
   if (db) {
-    const itemScope = item.scope_key || item.scopeKey ? item : item.repo;
+    const scopedItem = normalizeClaimItem(item);
+    const itemScope = scopedItem.scope_key || scopedItem.scopeKey ? scopedItem : scopedItem.repo;
     const releaseEvent = {
       event_uid: commentRes?.id
         ? `comment:${commentRes.id}`
@@ -152,19 +232,25 @@ async function releaseClaimBestEffort(
       author_login: commentRes?.user?.login || '',
       body: releaseBody,
       created_at_iso: commentRes?.created_at || new Date(nowMs).toISOString(),
-      created_at_ms: nowMs,
+      created_at_ms: Math.max(nowMs, Date.parse(commentRes?.created_at || '') || 0),
     };
     db.upsertRepoEvents(itemScope, item.number, [releaseEvent]);
-    const allEvents = db.listRepoEvents(itemScope, item.number);
-    const signals = extractItemSignals(item, allEvents, nowMs);
-    db.upsertRepoItem(
+    const allEvents = db.listRepoEvents(itemScope, item.number, { limit: null });
+    const effectiveRepoSubs = resolveClaimRepoSubs(scopedItem, null, repoSubs, ghAuthOpts?.cfg || null);
+    const takeoverOpts = buildClaimTakeoverOpts(scopedItem, effectiveRepoSubs, nowMs);
+    const signals = extractItemSignals(scopedItem, allEvents, nowMs, takeoverOpts);
+    const saved = db.upsertRepoItem(
       {
-        ...item,
+        ...scopedItem,
         active_leases: signals.activeLeases,
         has_human_override: signals.hasHumanOverride,
       },
       nowMs
     );
+    releaseResult = {
+      refreshedItem: saved || { ...scopedItem, active_leases: signals.activeLeases },
+      refreshedSignals: signals,
+    };
   }
   if (addedSelfAssignee && selfAssignee) {
     try {
@@ -176,6 +262,47 @@ async function releaseClaimBestEffort(
       // Best-effort assignee cleanup
     }
   }
+  return releaseResult;
+}
+
+async function handleReadbackError(
+  db,
+  err,
+  prefix,
+  { item, claimPayload, addedSelfAssignee, cleanLogin, ghAuthOpts, repoSubs, fallbackAssignees = null, fallbackSignals = null, nowMs, execFn }
+) {
+  const isAuthErr = err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND';
+  const normalizedErr = isAuthErr ? normalizeScopedGithubAuthError(err, ghAuthOpts.accountId) : null;
+  const backoffReason = isAuthErr
+    ? `github_account_auth_failed: ${normalizedErr.message}`
+    : `${prefix}: ${String(err?.stderr || err?.message || err || 'unknown error').trim()}`;
+  const released = isAuthErr
+    ? null
+    : await releaseClaimBestEffort(db, {
+        item,
+        claimPayload,
+        note: backoffReason,
+        addedSelfAssignee,
+        selfAssignee: cleanLogin,
+        nowMs,
+        execFn,
+        ghAuthOpts,
+        repoSubs,
+      });
+  const outSignals = released?.refreshedSignals || fallbackSignals;
+  return {
+    ok: false,
+    failureResult: {
+      ok: false,
+      status: isAuthErr ? 'failed' : 'claim_backoff',
+      ...(isAuthErr ? { code: 'github_account_auth_failed', accountId: normalizedErr.accountId || ghAuthOpts.accountId || '' } : {}),
+      claimNonce: claimPayload.nonce,
+      claimPayload,
+      ...(fallbackAssignees ? { remoteAssignees: fallbackAssignees } : {}),
+      ...(outSignals ? { refreshedItem: released?.refreshedItem || item, refreshedSignals: outSignals } : {}),
+      reason: backoffReason,
+    },
+  };
 }
 
 /**
@@ -184,10 +311,11 @@ async function releaseClaimBestEffort(
 function evaluateClaimReadback(
   readbackEvents,
   refreshedItem,
-  { subscription, slot, nonce, resolvedInstanceId, expectedLogin = '', nowMs }
+  { subscription, slot, nonce, resolvedInstanceId, expectedLogin = '', nowMs, repoSubs = [] }
 ) {
-  const remoteAssignees = normalizeItemAssignees(refreshedItem);
-  if (!matchesAssigneeRule(refreshedItem, subscription.rules)) {
+  const normalizedItem = normalizeClaimItem(refreshedItem, subscription);
+  const remoteAssignees = normalizeItemAssignees(normalizedItem);
+  if (!matchesAssigneeRule(normalizedItem, subscription.rules)) {
     return {
       ok: false,
       remoteAssignees,
@@ -195,7 +323,19 @@ function evaluateClaimReadback(
       reason: `remote_assignee_conflict: assignees=[${remoteAssignees.join(',')}] outside subscription territory`,
     };
   }
-  const activeLeases = getActiveLeasesBySlot(readbackEvents, nowMs);
+  const takeoverOpts = buildClaimTakeoverOpts(normalizedItem, repoSubs, nowMs);
+  const activeLeases = getActiveLeasesBySlot(readbackEvents, nowMs, takeoverOpts);
+  const ownIdx = readbackEvents.findIndex((ev) =>
+    parseLeaseRecords([ev]).some((r) => r.nonce === nonce && r.subscriptionId === subscription.id)
+  );
+  const priorWinner =
+    ownIdx > 0
+      ? getActiveLeasesBySlot(
+          selectEffectivePriorEvents(readbackEvents.slice(0, ownIdx), parseLeaseRecords, nowMs, getActiveLeasesBySlot, takeoverOpts),
+          nowMs,
+          takeoverOpts
+        )[slot] || null
+      : null;
   const winner = activeLeases[slot] || null;
   const isOwnWinner = Boolean(
     winner &&
@@ -228,7 +368,7 @@ function evaluateClaimReadback(
       reason: `github_identity_mismatch: factory:lease author @${actualAuthor} != expected @${cleanExpected}`,
     };
   }
-  return { ok: true, remoteAssignees, holder: winner };
+  return { ok: true, remoteAssignees, holder: winner, priorWinner };
 }
 
 /**
@@ -248,92 +388,33 @@ async function verifyReadbackStep(
     cleanLogin,
     expectedLogin = '',
     ghAuthOpts = {},
+    repoSubs = [],
     fallbackAssignees = null,
     fallbackSignals = null,
+    confirmedTakeover = false,
     nowMs,
     execFn,
   }
 ) {
+  const errOpts = { item, claimPayload, addedSelfAssignee, cleanLogin, ghAuthOpts, repoSubs, nowMs, execFn };
   let snapshot;
   try {
-    snapshot = await fetchIssueSnapshot(item.repo, item.number, {
-      ...(execFn ? { execFn } : {}),
-      ...ghAuthOpts,
-    });
+    snapshot = await fetchIssueSnapshot(item.repo, item.number, { ...(execFn ? { execFn } : {}), ...ghAuthOpts });
   } catch (err) {
-    const isAuthErr =
-      err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND';
-    const normalizedErr = isAuthErr ? normalizeScopedGithubAuthError(err, ghAuthOpts.accountId) : null;
-    const backoffReason = isAuthErr
-      ? `github_account_auth_failed: ${normalizedErr.message}`
-      : `claim_readback_failed: ${String(err?.stderr || err?.message || err || 'unknown error').trim()}`;
-    if (!isAuthErr) {
-      await releaseClaimBestEffort(db, {
-        item,
-        claimPayload,
-        note: backoffReason,
-        addedSelfAssignee,
-        selfAssignee: cleanLogin,
-        nowMs,
-        execFn,
-        ghAuthOpts,
-      });
-    }
-    return {
-      ok: false,
-      failureResult: {
-        ok: false,
-        status: isAuthErr ? 'failed' : 'claim_backoff',
-        ...(isAuthErr
-          ? {
-              code: 'github_account_auth_failed',
-              accountId: normalizedErr.accountId || ghAuthOpts.accountId || '',
-            }
-          : {}),
-        claimNonce: nonce,
-        claimPayload,
-        ...(fallbackAssignees ? { remoteAssignees: fallbackAssignees } : {}),
-        ...(fallbackSignals ? { refreshedItem: item, refreshedSignals: fallbackSignals } : {}),
-        reason: backoffReason,
-      },
-    };
+    return handleReadbackError(db, err, 'claim_readback_failed', { ...errOpts, fallbackAssignees, fallbackSignals });
   }
 
-  const itemScopeKey =
-    item.scope_key ||
-    item.scopeKey ||
-    subscription?.scopeKey ||
-    resolveScopeComponents(subscription || item)?.scopeKey ||
-    '';
-  const scopedItem = itemScopeKey && !item.scope_key && !item.scopeKey ? { ...item, scopeKey: itemScopeKey } : item;
+  const scopedItem = normalizeClaimItem(item, subscription);
   const readbackEvents = Array.isArray(snapshot?.events) ? [...snapshot.events] : [];
-  const { refreshedItem, refreshedEvents, refreshedSignals } = await persistItemReadbackSnapshot(
-    db,
-    scopedItem,
-    snapshot?.rawIssue || null,
-    readbackEvents,
-    nowMs
+  let { refreshedItem, refreshedEvents, refreshedSignals } = await persistItemReadbackSnapshot(
+    db, scopedItem, snapshot?.rawIssue || null, readbackEvents, nowMs, repoSubs
   );
 
   const check = evaluateClaimReadback(refreshedEvents, refreshedItem, {
-    subscription,
-    slot,
-    nonce,
-    resolvedInstanceId,
-    expectedLogin,
-    nowMs,
+    subscription, slot, nonce, resolvedInstanceId, expectedLogin, nowMs, repoSubs,
   });
   if (!check.ok) {
-    await releaseClaimBestEffort(db, {
-      item: refreshedItem,
-      claimPayload,
-      note: check.reason,
-      addedSelfAssignee,
-      selfAssignee: cleanLogin,
-      nowMs,
-      execFn,
-      ghAuthOpts,
-    });
+    await releaseClaimBestEffort(db, { ...errOpts, item: refreshedItem, note: check.reason });
     return {
       ok: false,
       failureResult: {
@@ -353,11 +434,57 @@ async function verifyReadbackStep(
     };
   }
 
+  let didConfirmTakeover = Boolean(confirmedTakeover);
+  const supersededNonce = String(check.priorWinner?.nonce || '').trim();
+  if (!didConfirmTakeover && claimPayload.stage && supersededNonce && supersededNonce !== nonce && claimPayload.takeoverNonce !== supersededNonce) {
+    const confirmBody = buildLeaseCommentBody({ ...claimPayload, takeoverNonce: supersededNonce }, '认领');
+    let confirmRes = null;
+    try {
+      confirmRes = await postGitHubComment(scopedItem.repo, scopedItem.number, confirmBody, {
+        ...(execFn ? { execFn } : {}),
+        ...ghAuthOpts,
+      });
+    } catch (err) {
+      return handleReadbackError(db, err, 'takeover_confirm_failed', {
+        ...errOpts,
+        item: refreshedItem,
+        fallbackAssignees: check.remoteAssignees,
+        fallbackSignals: refreshedSignals,
+      });
+    }
+    didConfirmTakeover = true;
+    const confirmEvent = {
+      event_uid: confirmRes?.id ? `comment:${confirmRes.id}` : `claim-confirm:${scopedItem.repo}#${scopedItem.number}:${slot}:${nonce}:${nowMs}`,
+      event_type: 'comment',
+      author_login: confirmRes?.user?.login || '',
+      body: confirmBody,
+      created_at_iso: confirmRes?.created_at || new Date(nowMs).toISOString(),
+      created_at_ms: Math.max(nowMs, Date.parse(confirmRes?.created_at || '') || 0),
+    };
+    try {
+      const updated = await persistItemReadbackSnapshot(
+        db,
+        refreshedItem,
+        snapshot?.rawIssue || null,
+        db ? [confirmEvent] : [...refreshedEvents, confirmEvent],
+        nowMs,
+        repoSubs
+      );
+      refreshedItem = updated.refreshedItem;
+      refreshedSignals = updated.refreshedSignals;
+    } catch (err) {
+      console.warn(
+        `[lease-claim] local takeover snapshot save failed after remote confirm for ${scopedItem.repo}#${scopedItem.number}: ${err?.message || err}`
+      );
+    }
+  }
+
   return {
     ok: true,
     refreshedItem,
     refreshedSignals,
     remoteAssignees: check.remoteAssignees,
+    confirmedTakeover: didConfirmTakeover,
   };
 }
 
@@ -377,6 +504,7 @@ export async function claimAndVerifyLeaseWithReadback(
     accountId = '',
     expectedLogin = '',
     cfg = null,
+    repoSubs = null,
     configPath = '',
     secretsPath = '',
     instanceId = '',
@@ -441,6 +569,50 @@ export async function claimAndVerifyLeaseWithReadback(
 
   const cleanLogin = String(authLogin || resolvedExpectedLogin || '').trim().replace(/^@+/, '');
 
+  const preScopedItem = normalizeClaimItem(item, subscription);
+  const effectiveRepoSubs = resolveClaimRepoSubs(preScopedItem, subscription, repoSubs, cfg);
+  const preTakeoverOpts = buildClaimTakeoverOpts(preScopedItem, effectiveRepoSubs, nowMs);
+  const itemLabels = normalizeLabels(preScopedItem.labels ?? preScopedItem.labels_json);
+  const stageTags = itemLabels.filter((l) => l.startsWith('stage:'));
+  const claimStage = stageTags.length === 1 ? stageTags[0] : '';
+  const acquiredAtIso = new Date(nowMs).toISOString();
+  const expiresAtIso = new Date(nowMs + ttl * 60_000).toISOString();
+  let takeoverNonce = '';
+  if (db && claimStage) {
+    const localScope = preScopedItem.scope_key || preScopedItem.scopeKey ? preScopedItem : preScopedItem.repo;
+    const localEvents = selectEffectivePriorEvents(
+      db.listRepoEvents(localScope, item.number, { limit: null }),
+      parseLeaseRecords,
+      nowMs,
+      getActiveLeasesBySlot,
+      preTakeoverOpts
+    );
+    const localActive = getActiveLeasesBySlot(localEvents, nowMs, preTakeoverOpts);
+    const currentSlotLease = localActive[slot] || null;
+    if (
+      currentSlotLease?.nonce &&
+      canCrossStageTakeOver(
+        currentSlotLease,
+        {
+          issue: Number(item.number),
+          slot,
+          unit,
+          subscriptionId: subscription.id,
+          instanceId: resolvedInstanceId,
+          nonce,
+          stage: claimStage,
+          acquiredAt: acquiredAtIso,
+          expiresAt: expiresAtIso,
+          status: 'active',
+        },
+        preTakeoverOpts?.takeoverCtx,
+        nowMs
+      )
+    ) {
+      takeoverNonce = String(currentSlotLease.nonce).trim();
+    }
+  }
+
   const claimPayload = {
     issue: Number(item.number),
     slot,
@@ -450,8 +622,10 @@ export async function claimAndVerifyLeaseWithReadback(
     machine: os.hostname(),
     model: String(target?.model || subscription.model || 'inherit'),
     nonce,
-    acquiredAt: new Date(nowMs).toISOString(),
-    expiresAt: new Date(nowMs + ttl * 60_000).toISOString(),
+    ...(claimStage ? { stage: claimStage } : {}),
+    ...(takeoverNonce ? { takeoverNonce } : {}),
+    acquiredAt: acquiredAtIso,
+    expiresAt: expiresAtIso,
     status: 'active',
   };
 
@@ -502,6 +676,7 @@ export async function claimAndVerifyLeaseWithReadback(
       nowMs,
       execFn,
       ghAuthOpts,
+      repoSubs: effectiveRepoSubs,
     });
     return {
       ok: false,
@@ -516,45 +691,30 @@ export async function claimAndVerifyLeaseWithReadback(
     };
   }
 
+  const baseReadbackOpts = {
+    subscription, slot, nonce, resolvedInstanceId, claimPayload, cleanLogin,
+    expectedLogin: resolvedExpectedLogin, ghAuthOpts, repoSubs: effectiveRepoSubs, nowMs, execFn,
+  };
   const firstReadback = await verifyReadbackStep(db, {
-    item: item.scope_key || item.scopeKey || !subscription?.scopeKey ? item : { ...item, scopeKey: subscription.scopeKey },
-    subscription,
-    slot,
-    nonce,
-    resolvedInstanceId,
-    claimPayload,
-    addedSelfAssignee: false,
-    cleanLogin,
-    expectedLogin: resolvedExpectedLogin,
-    ghAuthOpts,
-    nowMs,
-    execFn,
+    ...baseReadbackOpts, item: preScopedItem, addedSelfAssignee: false,
   });
   if (!firstReadback.ok) {
     return firstReadback.failureResult;
   }
 
-  let { refreshedItem, refreshedSignals, remoteAssignees } = firstReadback;
+  let { refreshedItem, refreshedSignals, remoteAssignees, confirmedTakeover } = firstReadback;
 
   const ruleAssignees = Array.isArray(subscription.rules?.assignees)
-    ? subscription.rules.assignees
-        .map((a) => String(a || '').trim().replace(/^@+/, '').toLowerCase())
-        .filter(Boolean)
+    ? subscription.rules.assignees.map((a) => String(a || '').trim().replace(/^@+/, '').toLowerCase()).filter(Boolean)
     : [];
   const shouldAssignSelf = Boolean(
-    cleanLogin &&
-      remoteAssignees.length === 0 &&
-      subscription.rules?.unassignedOnly &&
-      ruleAssignees.includes(cleanLogin.toLowerCase())
+    cleanLogin && remoteAssignees.length === 0 && subscription.rules?.unassignedOnly && ruleAssignees.includes(cleanLogin.toLowerCase())
   );
 
   let addedSelfAssignee = false;
   if (shouldAssignSelf) {
     try {
-      await addIssueAssignees(item.repo, item.number, [cleanLogin], {
-        ...(execFn ? { execFn } : {}),
-        ...ghAuthOpts,
-      });
+      await addIssueAssignees(item.repo, item.number, [cleanLogin], { ...(execFn ? { execFn } : {}), ...ghAuthOpts });
       addedSelfAssignee = true;
     } catch {
       // Non-fatal: lease CAS ownership already won
@@ -563,20 +723,12 @@ export async function claimAndVerifyLeaseWithReadback(
 
   if (addedSelfAssignee) {
     const secondReadback = await verifyReadbackStep(db, {
+      ...baseReadbackOpts,
       item: refreshedItem,
-      subscription,
-      slot,
-      nonce,
-      resolvedInstanceId,
-      claimPayload,
       addedSelfAssignee: true,
-      cleanLogin,
-      expectedLogin: resolvedExpectedLogin,
-      ghAuthOpts,
       fallbackAssignees: remoteAssignees,
       fallbackSignals: refreshedSignals,
-      nowMs,
-      execFn,
+      confirmedTakeover,
     });
     if (!secondReadback.ok) {
       return secondReadback.failureResult;
@@ -595,6 +747,7 @@ export async function claimAndVerifyLeaseWithReadback(
     accountId: resolvedAccountId,
     expectedLogin: resolvedExpectedLogin,
     ghAuthOpts,
+    repoSubs: effectiveRepoSubs,
     remoteAssignees,
     refreshedItem,
     refreshedSignals,
@@ -614,5 +767,6 @@ export async function releaseClaimedLeaseOnAbort(db, claimResult, { reason = 'di
     nowMs,
     execFn,
     ghAuthOpts: claimResult.ghAuthOpts || {},
+    repoSubs: claimResult.repoSubs || null,
   });
 }
