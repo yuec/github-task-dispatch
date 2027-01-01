@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildAgentStatesForRepo } from '../shared/agent-state.mjs';
+import { normalizeRepoApprovalFields, projectRepoApprovalStatesMap } from '../shared/approval-mode.mjs';
 import { computeSlackScopeGap, listChannelProviders, normalizeQuickReplies, projectScopedSlackUserAuth, readCachedAvatarDataUrl, resolveTaskThreadAnchor } from '../shared/channels/index.mjs';
 import { GLOBAL_CONFIG_LIMITS, normalizeConversationId, normalizeGithubAccountConfig, normalizeHumanChannelConfig, normalizeRepoGithubProject, normalizeSubscriptionRules, resolveEphemeralSessionCleanup } from '../shared/config.mjs';
 import { attachDependencyStateToTasks, evaluateRepoDagFromDb, resolveStrictPriorityBarrier } from '../shared/dag.mjs';
@@ -141,7 +142,7 @@ function buildSanitizedRepoEntry(r, extraPrefixes = []) {
     gitHost: scope.gitHost, accountId: scope.accountId, repo: scope.repo,
     alias: sanitizeProjectionText(String(r.alias || scope.repo.split('/')[1] || scope.repo).trim(), { extraPrefixes }),
     enabled: r.enabled !== false, allowSelfWakeMarkers: r.allowSelfWakeMarkers !== false,
-    ...(typeof r.strictPriorityBarrier === 'boolean' ? { strictPriorityBarrier: r.strictPriorityBarrier } : {}),
+    ...(typeof r.strictPriorityBarrier === 'boolean' ? { strictPriorityBarrier: r.strictPriorityBarrier } : {}), ...normalizeRepoApprovalFields(r),
     githubAccountId: scope.githubAccountId, hostProjectId: String(r.hostProjectId || '').trim(),
     githubProject: { ...gp, title: sanitizeProjectionText(gp.title, { extraPrefixes }) },
   };
@@ -792,6 +793,6 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
     channelCursors: ch.channelCursors, channelRuntimeStatus: ch.channelRuntimeStatus,
     channelPreview: buildChannelPreview(conn, rawSubs, cleanScopeKey, parsedScope.repo, extraPrefixes),
     taskChannelThreads: ch.taskChannelThreads, pendingQuickReplyThreads: ch.pendingQuickReplyThreads,
-    channelInboxItems: ch.channelInboxItems, channelInboxSummary: ch.channelInboxSummary, factoryConfigDrift,
+    channelInboxItems: ch.channelInboxItems, channelInboxSummary: ch.channelInboxSummary, factoryConfigDrift, repoApprovalStates: projectRepoApprovalStatesMap(rawCfg, cleanScopeKey),
   }, { db: dbFacade, cfg: rawCfg, scopeKey: cleanScopeKey, centerHostId: effectiveCenterHostId, extraPrefixes, nowMs });
 }

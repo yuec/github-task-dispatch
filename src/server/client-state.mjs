@@ -435,6 +435,8 @@ export function buildClientUiState({
     ephemeralSpecialists,
     ephemeralReceipts,
     dependencySummary,
+    repoApprovalStates:
+      pickPlainObject(scope.repoApprovalStates, cs.repoApprovalStates, snapshot.repoApprovalStates) || {},
     controlServer: localControlServer,
     controlRuntime: pickPlainObject(cs.controlRuntime, snapshot.controlRuntime),
     pairedPeersCount: Number(directory.pairedPeersCount ?? cs.pairedPeersCount ?? snapshot.pairedPeersCount ?? 0),

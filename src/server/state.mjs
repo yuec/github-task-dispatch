@@ -1,5 +1,6 @@
 import { collectProjectionPathPrefixes, sanitizeProjectionText } from '../control/state-projection.mjs';
 import { buildAgentStatesForRepo } from '../shared/agent-state.mjs';
+import { projectRepoApprovalStatesMap } from '../shared/approval-mode.mjs';
 import { projectEphemeralSpecialists } from '../shared/ephemeral-specialist-state.mjs';
 import {
   computeSlackScopeGap,
@@ -491,6 +492,7 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       agentStates,
       syncSummary,
       pendingRebinds,
+      repoApprovalStates: projectRepoApprovalStatesMap(cfg),
     }, db, { centerHostId: hostAdapter?.id || '' }), {
       db,
       cfg,
