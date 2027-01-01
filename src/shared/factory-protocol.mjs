@@ -250,7 +250,8 @@ export function computeFactoryConfigHash(factoryConfig) {
 }
 
 export function normalizeLabels(rawLabels = []) {
-  return (Array.isArray(rawLabels) ? rawLabels : [])
+  const list = typeof rawLabels === 'string' ? (() => { try { return JSON.parse(rawLabels); } catch { return []; } })() : rawLabels;
+  return (Array.isArray(list) ? list : [])
     .map((l) => (typeof l === 'string' ? l : l?.name || ''))
     .map((s) => s.trim())
     .filter(Boolean);
@@ -303,7 +304,7 @@ export function getActiveLeasesBySlot(events = [], nowMs = Date.now(), opts = nu
     }
 
     if (r.status === 'active') {
-      if (r.nonce && supersededNonces.has(r.nonce)) continue;
+      if (r.nonce && supersededNonces.has(`${slot}\0${r.nonce}`)) continue;
       const expMs = Date.parse(r.expiresAt || '');
       const expired = !Number.isFinite(expMs) || expMs <= nowMs;
       if (expired) {
@@ -311,7 +312,7 @@ export function getActiveLeasesBySlot(events = [], nowMs = Date.now(), opts = nu
         const evalMs = Number.isFinite(acqMs) ? acqMs : expMs - 1;
         if (current?.nonce && r.nonce && current.nonce === r.nonce) delete bySlot[slot];
         else if (takeoverCtx && current && Number.isFinite(expMs) && evalMs < expMs && canCrossStageTakeOver(current, r, takeoverCtx, evalMs)) {
-          if (current.nonce) supersededNonces.add(current.nonce);
+          if (current.nonce) supersededNonces.add(`${slot}\0${current.nonce}`);
           delete bySlot[slot];
         }
         continue;
@@ -319,7 +320,7 @@ export function getActiveLeasesBySlot(events = [], nowMs = Date.now(), opts = nu
       if (!current || (current.nonce && r.nonce && current.nonce === r.nonce && current.unit === r.unit)) {
         bySlot[slot] = r;
       } else if (canCrossStageTakeOver(current, r, takeoverCtx, nowMs)) {
-        if (current.nonce) supersededNonces.add(current.nonce);
+        if (current.nonce) supersededNonces.add(`${slot}\0${current.nonce}`);
         bySlot[slot] = r;
       }
     }

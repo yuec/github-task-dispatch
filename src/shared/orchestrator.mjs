@@ -654,7 +654,7 @@ async function handleWatchdogRecovery(
           };
           db.upsertRepoEvents(itemScope, item.number, [releaseEvent]);
           const allSubs = (cfg?.subscriptions || subs || []).filter((s) => s && (s.scopeKey ? s.scopeKey === scopeKey : s.repo === repo));
-          const refreshedEvents = db.listRepoEvents(itemScope, item.number);
+          const refreshedEvents = db.listRepoEvents(itemScope, item.number, { limit: null });
           const refreshedSignals = extractItemSignals(item, refreshedEvents, nowMs, buildOrchTakeoverOpts(item, allSubs, nowMs));
           db.upsertRepoItem(
             {
@@ -1801,7 +1801,7 @@ export async function evaluateAndDispatchRepo(
   const signalsByNumber = new Map();
 
   for (const item of allRepoItems) {
-    const events = db.listRepoEvents(scopeKey, item.number);
+    const events = db.listRepoEvents(scopeKey, item.number, { limit: null });
     eventsByNumber.set(item.number, events);
     signalsByNumber.set(item.number, extractItemSignals(item, events, nowMs, buildOrchTakeoverOpts(item, rawRepoSubs, nowMs)));
   }
@@ -2248,7 +2248,7 @@ export async function evaluateAndDispatchRepo(
         JSON.stringify(normalizeLabels(freshItem.labels ?? freshItem.labels_json)) !==
           JSON.stringify(normalizeLabels(cand.item.labels ?? cand.item.labels_json)));
     const freshSignals = itemChanged
-      ? extractItemSignals(freshItem, db.listRepoEvents(scopeKey, cand.item.number), nowMs, buildOrchTakeoverOpts(freshItem, rawRepoSubs, nowMs))
+      ? extractItemSignals(freshItem, db.listRepoEvents(scopeKey, cand.item.number, { limit: null }), nowMs, buildOrchTakeoverOpts(freshItem, rawRepoSubs, nowMs))
       : signalsByNumber.get(cand.item.number) || cand.signals;
     if (itemChanged) {
       signalsByNumber.set(cand.item.number, freshSignals);
@@ -2342,7 +2342,7 @@ export async function evaluateAndDispatchRepo(
         onDispatchAbort: useReadback
           ? async (claimRes, { reason, nowMs: ts }) => {
               await releaseClaimedLeaseOnAbort(db, claimRes, { reason, nowMs: ts, execFn });
-              const latestEvents = db.listRepoEvents(scopeKey, cand.item.number);
+              const latestEvents = db.listRepoEvents(scopeKey, cand.item.number, { limit: null });
               const latestItem = db.getRepoItem(scopeKey, cand.item.number) || freshItem;
               signalsByNumber.set(
                 cand.item.number,
@@ -2816,7 +2816,7 @@ export async function processDueRetries(
     const rowAllRepoSubs = (cfg.subscriptions || []).filter(
       (s) => s && (s.scopeKey ? s.scopeKey === rowScopeKey : s.repo === row.repo)
     );
-    const events = db.listRepoEvents(rowScopeKey, row.number);
+    const events = db.listRepoEvents(rowScopeKey, row.number, { limit: null });
     const signals = extractItemSignals(item, events, nowMs, buildOrchTakeoverOpts(item, rowAllRepoSubs, nowMs));
     if (isCandidateDagDependencyGated({ subscription: sub, item, signals })) {
       const dag = evaluateRepoDagFromDb(db, rowScopeKey);

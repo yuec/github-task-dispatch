@@ -74,8 +74,10 @@ export function buildLeaseTakeoverContext({
     return null;
   }
 
-  const itemScope = String(item.scope_key || item.scopeKey || '').trim();
-  const itemRepo = String(item.repo || '').trim().toLowerCase();
+  const normalizedItem =
+    item.pull_request && item.kind !== 'pr' ? { ...item, kind: 'pr' } : item;
+  const itemScope = String(normalizedItem.scope_key || normalizedItem.scopeKey || '').trim();
+  const itemRepo = String(normalizedItem.repo || '').trim().toLowerCase();
   const scopedSubs = repoSubs.filter((sub) => {
     if (!sub || typeof sub !== 'object') return false;
     const subScope = String(sub.scopeKey || sub.scope_key || '').trim();
@@ -93,13 +95,30 @@ export function buildLeaseTakeoverContext({
   }
 
   return {
-    item,
+    item: normalizedItem,
     repoSubs: scopedSubs,
     matchRuleFn,
     classifyLeaseFn,
     stageLabelSet: new Set(Array.isArray(stageLabels) ? stageLabels : []),
     nowMs: Number.isFinite(nowMs) ? nowMs : null,
   };
+}
+
+function hasCrossStageEvidence(current, candidate, targetStage, ownerSubOfCurrent) {
+  const curStage = String(current?.stage || '').trim();
+  const candStage = String(candidate?.stage || '').trim();
+  if (curStage && candStage && curStage === candStage) return false;
+  if (curStage && targetStage && curStage === targetStage) return false;
+  if (!targetStage) return false;
+
+  const ownerRules = ownerSubOfCurrent?.rules || {};
+  const ownerExcludeStages = normalizeLabels(ownerRules.excludeLabels).filter((l) => l.startsWith('stage:'));
+  if (ownerExcludeStages.includes(targetStage)) return true;
+  const ownerAllStages = normalizeLabels(ownerRules.allLabels).filter((l) => l.startsWith('stage:'));
+  if (ownerAllStages.length > 0) return !ownerAllStages.includes(targetStage);
+  const ownerAnyStages = normalizeLabels(ownerRules.anyLabels).filter((l) => l.startsWith('stage:'));
+  if (ownerAnyStages.length > 0) return !ownerAnyStages.includes(targetStage);
+  return Boolean(curStage && curStage !== targetStage);
 }
 
 /**
@@ -202,8 +221,11 @@ export function canCrossStageTakeOver(current, candidate, takeoverCtx, nowMs = u
     return false;
   }
 
-  // Path 1: current item stage has already left owner's rules and matches candidate
+  // Path 1: current item stage has genuinely left owner's stage rules and matches candidate
+  const itemStage = itemStageLabels.length === 1 ? itemStageLabels[0] : '';
   if (
+    itemStage &&
+    hasCrossStageEvidence(current, candidate, itemStage, ownerSubOfCurrent) &&
     classifyLeaseFn(current, candidateSub, item, repoSubs, matchRuleFn) === 'stale_cross_stage' &&
     matchRuleFn(item, candidateSub.rules || {}) === true
   ) {
@@ -218,6 +240,9 @@ export function canCrossStageTakeOver(current, candidate, takeoverCtx, nowMs = u
   }
   const candStage = String(candidate.stage || '').trim();
   if (!candStage || !(stageLabelSet instanceof Set) || !stageLabelSet.has(candStage)) {
+    return false;
+  }
+  if (!hasCrossStageEvidence(current, candidate, candStage, ownerSubOfCurrent)) {
     return false;
   }
   const nonStageLabels = itemLabels.filter((l) => !l.startsWith('stage:'));

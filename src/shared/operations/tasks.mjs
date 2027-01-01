@@ -93,7 +93,7 @@ export async function performManualTrigger(
   const nowMs = Date.now();
   const effectiveForce = force !== undefined ? Boolean(force) : !Boolean(dryRun);
   const { repoSubs, takeoverOpts } = buildTaskTakeoverOpts(item, cfg.subscriptions, resolvedScopeKey, slug, nowMs);
-  const events = db.listRepoEvents(resolvedScopeKey, Number(number));
+  const events = db.listRepoEvents(resolvedScopeKey, Number(number), { limit: null });
   const signals = extractItemSignals(item, events, nowMs, takeoverOpts);
   const { targets, ignoredStaleLeases } = selectDispatchTargets(db, sub, item, signals, {
     nowMs,
@@ -234,7 +234,7 @@ export async function opReadTask(
     throw new Error(`Task not found: ${slug}#${num}. Pass --refresh to fetch from GitHub.`);
   }
   const item = attachDependencyStateToTasks(db, [rawItem])[0] || rawItem;
-  const events = db.listRepoEvents(resolvedScopeKey, num);
+  const events = db.listRepoEvents(resolvedScopeKey, num, { limit: null });
   const { takeoverOpts } = buildTaskTakeoverOpts(item, effectiveCfg?.subscriptions, resolvedScopeKey, slug);
   const signals = extractItemSignals(item, events, Date.now(), takeoverOpts);
   const dispatchLogs = db.listDispatchLogs({ scopeKey: resolvedScopeKey, number: num, limit: 20 });
