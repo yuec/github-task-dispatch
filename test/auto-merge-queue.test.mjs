@@ -91,7 +91,7 @@ function makeOpenPr({
 }
 
 function buildScenarioConfig({
-  secretsPath, repo = 'acme/alpha', localPath = '', autoMergeQueue = true,
+  secretsPath, repo = 'acme/alpha', localPath = '', approvalMode = 'risk-only',
   autoMergeAllowSingleAccount = false, singleAccount = false, dispatchEnabled = true,
 } = {}) {
   const judgeAccountId = singleAccount ? 'ghacct:solo0001' : 'ghacct:judg0001';
@@ -115,7 +115,7 @@ function buildScenarioConfig({
     id: `repo:${scopeKey}`, scopeKey, gitHost: 'github.com', accountId: judgeAccountId, repo,
     alias: repo.split('/')[1], localPath, enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true,
     githubAccountId: judgeAccountId,
-    ...(autoMergeQueue === undefined ? {} : { autoMergeQueue }),
+    ...(approvalMode === undefined ? {} : { approvalMode }),
     ...(autoMergeAllowSingleAccount === undefined ? {} : { autoMergeAllowSingleAccount }),
   }];
   cfg = upsertChannelAccount(cfg, {
@@ -304,22 +304,25 @@ function findEntryForIssue(db, issueNumber, headRefOid = '') {
   return null;
 }
 
-test('config: normalizeRepoConfig defaults autoMerge flags off and upsertRepo preserves or clears booleans', () => {
-  for (const bad of [undefined, false, 'true', 1, null, {}]) {
-    const norm = normalizeRepoConfig({ repo: 'acme/alpha', autoMergeQueue: bad, autoMergeAllowSingleAccount: bad });
+test('config: normalizeRepoConfig defaults approvalMode to risk-only, strips autoMergeQueue, and handles allowSingleAccount', () => {
+  for (const bad of [undefined, false, 'true', 1, null, {}, 'auto']) {
+    const norm = normalizeRepoConfig({ repo: 'acme/alpha', approvalMode: bad, autoMergeQueue: bad, autoMergeAllowSingleAccount: bad });
+    assert.equal(norm.approvalMode, 'risk-only', `approvalMode=${JSON.stringify(bad)}`);
     assert.equal('autoMergeQueue' in norm, false, `autoMergeQueue=${JSON.stringify(bad)}`);
     assert.equal('autoMergeAllowSingleAccount' in norm, false, `autoMergeAllowSingleAccount=${JSON.stringify(bad)}`);
   }
-  const enabled = normalizeRepoConfig({ repo: 'acme/alpha', autoMergeQueue: true, autoMergeAllowSingleAccount: true });
-  assert.equal(enabled.autoMergeQueue, true);
-  assert.equal(enabled.autoMergeAllowSingleAccount, true);
+  const legacyTrue = normalizeRepoConfig({ repo: 'acme/alpha', autoMergeQueue: true, autoMergeAllowSingleAccount: true });
+  assert.equal(legacyTrue.approvalMode, 'risk-only');
+  assert.equal('autoMergeQueue' in legacyTrue, false);
+  assert.equal(legacyTrue.autoMergeAllowSingleAccount, true);
 
-  let cfg = upsertRepo(createDefaultConfig(), { repo: 'acme/alpha', autoMergeQueue: true, autoMergeAllowSingleAccount: true }).config;
+  let cfg = upsertRepo(createDefaultConfig(), { repo: 'acme/alpha', approvalMode: 'full-auto', autoMergeAllowSingleAccount: true }).config;
   cfg = upsertRepo(cfg, { repo: 'acme/alpha', alias: 'alpha-renamed' }).config;
-  assert.equal(cfg.repos[0].autoMergeQueue, true);
+  assert.equal(cfg.repos[0].approvalMode, 'full-auto');
   assert.equal(cfg.repos[0].autoMergeAllowSingleAccount, true);
 
-  cfg = upsertRepo(cfg, { repo: 'acme/alpha', autoMergeQueue: false, autoMergeAllowSingleAccount: false }).config;
+  cfg = upsertRepo(cfg, { repo: 'acme/alpha', approvalMode: 'strict', autoMergeAllowSingleAccount: false }).config;
+  assert.equal(cfg.repos[0].approvalMode, 'strict');
   assert.equal('autoMergeQueue' in cfg.repos[0], false);
   assert.equal('autoMergeAllowSingleAccount' in cfg.repos[0], false);
 });
@@ -349,7 +352,7 @@ test('decision-options: auto_merge_queue_blocked meets matrix guard and partial:
 
 test('merge-queue CLI: blockSingleAccount is JS-only, blocks self-review pre-merge, and attaches metadata on fail and pass', async (t) => {
   const env = makeTempEnv(t);
-  const { cfg } = buildScenarioConfig({ secretsPath: env.secretsPath, singleAccount: true, autoMergeQueue: false });
+  const { cfg } = buildScenarioConfig({ secretsPath: env.secretsPath, singleAccount: true, approvalMode: 'balanced' });
   await assert.rejects(
     () => runMergeQueueCliCommand({ db: env.db, cfg, flags: { repo: 'acme/alpha', number: '42', 'block-single-account': true }, secretsPath: env.secretsPath }),
     /Unknown option/
@@ -362,6 +365,9 @@ test('merge-queue CLI: blockSingleAccount is JS-only, blocks self-review pre-mer
   });
   assert.equal(blocked.ok, false);
   assert.equal(blocked.data.code, 'AUTO_MERGE_SINGLE_ACCOUNT_BLOCKED');
+  assert.ok(String(blocked.data.error || '').length > 0 && String(blocked.data.error).length < 180);
+  assert.match(String(blocked.data.error || ''), /Judge/);
+  assert.match(String(blocked.data.error || ''), /允许单账号自审自动合入/);
   assert.equal(blocked.data.prNumber, 101);
   assert.equal(blocked.data.headRefOid, SHA_1);
   assert.equal(blocked.data.singleAccountMode, true);
@@ -402,13 +408,12 @@ test('merge-queue CLI: blockSingleAccount is JS-only, blocks self-review pre-mer
   assert.equal(okRes.data.singleAccountMode, true);
 });
 
-test('auto-merge-queue: disabled repo config is a no-op and maxPerTick defaults to 1', async (t) => {
+test('auto-merge-queue: strict/balanced/disabled repo config is a no-op and maxPerTick defaults to 1', async (t) => {
   const { evaluateAutoMergeQueueForRepo } = await loadAutoMergeModule();
   const env = makeTempEnv(t);
-  for (const rawVal of [undefined, false, 'true']) {
-    const { cfg, scopeKey, repoConfig } = buildScenarioConfig({ secretsPath: env.secretsPath, autoMergeQueue: false });
-    const rawRepo = rawVal === undefined ? { ...repoConfig } : { ...repoConfig, autoMergeQueue: rawVal };
-    if (rawVal === undefined) delete rawRepo.autoMergeQueue;
+  for (const [mode, enabled] of [['strict', true], ['balanced', true], ['risk-only', false]]) {
+    const { cfg, scopeKey, repoConfig } = buildScenarioConfig({ secretsPath: env.secretsPath, approvalMode: mode });
+    const rawRepo = { ...repoConfig, enabled };
     const item = seedCachedIssue(env.db, scopeKey, 'acme/alpha', makeOpenIssue({ number: 10 }));
     const slack = makeSlackFetchSpy();
     const gh = makeFakeExec({ issues: { 10: makeOpenIssue({ number: 10 }) }, prs: [makeOpenPr({ number: 201, issueNumber: 10 })] });
@@ -420,7 +425,7 @@ test('auto-merge-queue: disabled repo config is a no-op and maxPerTick defaults 
     assert.equal(Object.keys(readStateEntries(env.db)).length, 0);
   }
 
-  const { cfg, scopeKey, repoConfig } = buildScenarioConfig({ secretsPath: env.secretsPath, autoMergeQueue: true });
+  const { cfg, scopeKey, repoConfig } = buildScenarioConfig({ secretsPath: env.secretsPath, approvalMode: 'risk-only' });
   const i1 = seedCachedIssue(env.db, scopeKey, 'acme/alpha', makeOpenIssue({ number: 11 }));
   const i2 = seedCachedIssue(env.db, scopeKey, 'acme/alpha', makeOpenIssue({ number: 12 }));
   const slack = makeSlackFetchSpy();
@@ -440,7 +445,7 @@ test('auto-merge-queue: positive single-call merge detects plugin repo via packa
   // Subcase A: non-default repo name whose package.json IS github-task-dispatch
   const envA = makeTempEnv(t);
   const pluginDir = makeLocalRepoDir(t, 'github-task-dispatch');
-  const setupA = buildScenarioConfig({ secretsPath: envA.secretsPath, repo: 'acme/custom-fork', localPath: pluginDir, autoMergeQueue: true });
+  const setupA = buildScenarioConfig({ secretsPath: envA.secretsPath, repo: 'acme/custom-fork', localPath: pluginDir, approvalMode: 'risk-only' });
   const itemA = seedCachedIssue(envA.db, setupA.scopeKey, 'acme/custom-fork', makeOpenIssue({ number: 42 }));
   const slackA = makeSlackFetchSpy();
   const spyA = makeSpyAdapter();
@@ -476,7 +481,7 @@ test('auto-merge-queue: positive single-call merge detects plugin repo via packa
 
   // Subcase B: repo name contains github-task-dispatch, but package.json is NOT the plugin
   const envB = makeTempEnv(t);
-  const setupB = buildScenarioConfig({ secretsPath: envB.secretsPath, repo: 'acme/github-task-dispatch', localPath: makeLocalRepoDir(t, 'unrelated-app'), autoMergeQueue: true });
+  const setupB = buildScenarioConfig({ secretsPath: envB.secretsPath, repo: 'acme/github-task-dispatch', localPath: makeLocalRepoDir(t, 'unrelated-app'), approvalMode: 'risk-only' });
   const itemB = seedCachedIssue(envB.db, setupB.scopeKey, 'acme/github-task-dispatch', makeOpenIssue({ number: 52 }));
   const slackB = makeSlackFetchSpy();
   const ghB = makeFakeExec({ issues: { 52: makeOpenIssue({ number: 52 }) }, prs: [makeOpenPr({ number: 152, issueNumber: 52 })] });
@@ -490,7 +495,7 @@ test('auto-merge-queue: positive single-call merge detects plugin repo via packa
 test('auto-merge-queue: single-account repo blocks until autoMergeAllowSingleAccount=true', async (t) => {
   const { evaluateAutoMergeQueueForRepo } = await loadAutoMergeModule();
   const env = makeTempEnv(t);
-  const blocked = buildScenarioConfig({ secretsPath: env.secretsPath, singleAccount: true, autoMergeQueue: true, autoMergeAllowSingleAccount: false });
+  const blocked = buildScenarioConfig({ secretsPath: env.secretsPath, singleAccount: true, approvalMode: 'risk-only', autoMergeAllowSingleAccount: false });
   const item = seedCachedIssue(env.db, blocked.scopeKey, 'acme/alpha', makeOpenIssue({ number: 60 }));
   const slack = makeSlackFetchSpy();
   const spy = makeSpyAdapter();
@@ -504,7 +509,7 @@ test('auto-merge-queue: single-account repo blocks until autoMergeAllowSingleAcc
   assert.equal(spy.sendCalls.length, 1);
 
   const allowEnv = makeTempEnv(t);
-  const allow = buildScenarioConfig({ secretsPath: allowEnv.secretsPath, singleAccount: true, autoMergeQueue: true, autoMergeAllowSingleAccount: true });
+  const allow = buildScenarioConfig({ secretsPath: allowEnv.secretsPath, singleAccount: true, approvalMode: 'risk-only', autoMergeAllowSingleAccount: true });
   const allowItem = seedCachedIssue(allowEnv.db, allow.scopeKey, 'acme/alpha', makeOpenIssue({ number: 61 }));
   const allowGh = makeFakeExec({ login: 'solo-dev', issues: { 61: makeOpenIssue({ number: 61 }) }, prs: [makeOpenPr({ number: 161, issueNumber: 61, author: 'solo-dev' })] });
   await evaluateAutoMergeQueueForRepo(allowEnv.db, allow.cfg, allow.repoConfig, {
@@ -524,7 +529,7 @@ test('auto-merge-queue: transient gates stay silent without blacklisting headRef
   ];
   for (const tc of cases) {
     const env = makeTempEnv(t);
-    const { cfg, scopeKey, repoConfig } = buildScenarioConfig({ secretsPath: env.secretsPath, autoMergeQueue: true });
+    const { cfg, scopeKey, repoConfig } = buildScenarioConfig({ secretsPath: env.secretsPath, approvalMode: 'risk-only' });
     const issue = makeOpenIssue({ number: tc.num, labels: tc.labels || ['stage:merge-queue', 'P2'] });
     const item = seedCachedIssue(env.db, scopeKey, 'acme/alpha', issue);
     const slack = makeSlackFetchSpy();
@@ -562,7 +567,7 @@ test('auto-merge-queue: terminal failures wake Control once per (issue, headRefO
   ];
   for (const tc of cases) {
     const env = makeTempEnv(t);
-    const { cfg, scopeKey, repoConfig } = buildScenarioConfig({ secretsPath: env.secretsPath, autoMergeQueue: true, dispatchEnabled: true });
+    const { cfg, scopeKey, repoConfig } = buildScenarioConfig({ secretsPath: env.secretsPath, approvalMode: 'risk-only', dispatchEnabled: true });
     const issue = makeOpenIssue({ number: tc.num });
     const item = seedCachedIssue(env.db, scopeKey, 'acme/alpha', issue);
     const slack = makeSlackFetchSpy();
@@ -592,7 +597,7 @@ test('auto-merge-queue: PR_MERGE_FAILED race re-check records merged and partial
   const { evaluateAutoMergeQueueForRepo } = await loadAutoMergeModule();
 
   const envA = makeTempEnv(t);
-  const setupA = buildScenarioConfig({ secretsPath: envA.secretsPath, autoMergeQueue: true });
+  const setupA = buildScenarioConfig({ secretsPath: envA.secretsPath, approvalMode: 'risk-only' });
   const itemA = seedCachedIssue(envA.db, setupA.scopeKey, 'acme/alpha', makeOpenIssue({ number: 90 }));
   const slackA = makeSlackFetchSpy();
   const spyA = makeSpyAdapter();
@@ -606,7 +611,7 @@ test('auto-merge-queue: PR_MERGE_FAILED race re-check records merged and partial
   assert.equal(spyA.sendCalls.length, 0);
 
   const envB = makeTempEnv(t);
-  const setupB = buildScenarioConfig({ secretsPath: envB.secretsPath, autoMergeQueue: true });
+  const setupB = buildScenarioConfig({ secretsPath: envB.secretsPath, approvalMode: 'risk-only' });
   const itemB = seedCachedIssue(envB.db, setupB.scopeKey, 'acme/alpha', makeOpenIssue({ number: 91 }));
   const slackB = makeSlackFetchSpy();
   const ghB = makeFakeExec({ issues: { 91: makeOpenIssue({ number: 91 }) }, prs: [makeOpenPr({ number: 502, issueNumber: 91 })], failIssueEdit: true });
@@ -629,7 +634,7 @@ test('auto-merge-queue: staleInFlightMs recovery and concurrent runImmediateKvTx
   assert.equal(AUTO_MERGE_QUEUE_STATE_KV, 'auto_merge_queue_state');
 
   const env = makeTempEnv(t);
-  const { cfg, scopeKey, repoConfig } = buildScenarioConfig({ secretsPath: env.secretsPath, autoMergeQueue: true });
+  const { cfg, scopeKey, repoConfig } = buildScenarioConfig({ secretsPath: env.secretsPath, approvalMode: 'risk-only' });
   const item = seedCachedIssue(env.db, scopeKey, 'acme/alpha', makeOpenIssue({ number: 95 }));
   const slack = makeSlackFetchSpy();
 

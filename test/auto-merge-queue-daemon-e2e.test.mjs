@@ -141,7 +141,7 @@ function buildConfig(opts = {}) {
     dispatchEnabled = true, pollIntervalSec = 10, controlAnyLabels = null,
     extraRepo = null, thinClient = false, withSlack = true,
   } = opts;
-  const autoMergeQueue = Object.prototype.hasOwnProperty.call(opts, 'autoMergeQueue') ? opts.autoMergeQueue : true;
+  const approvalMode = Object.prototype.hasOwnProperty.call(opts, 'approvalMode') ? opts.approvalMode : 'risk-only';
   const judgeAccountId = singleAccount ? 'ghacct:solo0001' : 'ghacct:judg0001';
   const judgeLogin = singleAccount ? 'solo-dev' : 'judge-bot';
   const workerAccountId = singleAccount ? 'ghacct:solo0001' : 'ghacct:work0001';
@@ -166,11 +166,11 @@ function buildConfig(opts = {}) {
       id: `repo:${sk}`, scopeKey: sk, gitHost: 'github.com', accountId: judgeAccountId, repo: slug,
       alias: slug.split('/')[1], localPath: opts.localPath || '', enabled: true, factoryConfigPath: '',
       allowSelfWakeMarkers: true, githubAccountId: judgeAccountId,
-      ...(opts.autoMergeQueue === undefined ? {} : { autoMergeQueue: opts.autoMergeQueue }),
+      ...(opts.approvalMode === undefined ? {} : { approvalMode: opts.approvalMode }),
       ...(opts.autoMergeAllowSingleAccount === undefined ? {} : { autoMergeAllowSingleAccount: opts.autoMergeAllowSingleAccount }),
     };
   };
-  cfg.repos = [makeRepoEntry(repo, { localPath, autoMergeQueue, autoMergeAllowSingleAccount })];
+  cfg.repos = [makeRepoEntry(repo, { localPath, approvalMode, autoMergeAllowSingleAccount })];
   if (extraRepo) cfg.repos.push(makeRepoEntry(extraRepo.repo, extraRepo));
   if (withSlack) {
     cfg = upsertChannelAccount(cfg, {
@@ -447,9 +447,9 @@ test('structural gates: hotspot line budgets, ESCALATION_STAGES=3, CLI_COMMANDS=
   }
 });
 
-test('orchestrator: autoMergeQueue suppresses Control stage:merge-queue transition and queued retry while preserving other stages, wake, mention, and non-control roles', async (t) => {
+test('orchestrator: risk-only approvalMode suppresses Control stage:merge-queue transition and queued retry while preserving other stages, wake, mention, and non-control roles', async (t) => {
   const envOn = makeIsolatedEnv(t, 'gtd-amq-orch-on-');
-  const { cfg, scopeKey, repoConfig } = buildConfig({ secretsPath: envOn.secretsPath, autoMergeQueue: true, withSlack: false });
+  const { cfg, scopeKey, repoConfig } = buildConfig({ secretsPath: envOn.secretsPath, approvalMode: 'risk-only', withSlack: false });
   const ctrlSub = cfg.subscriptions.find((s) => s.role === 'control');
   ctrlSub.maxConcurrent = 10;
   ctrlSub.rules.wakeAgentIds = ['control'];
@@ -493,20 +493,20 @@ test('orchestrator: autoMergeQueue suppresses Control stage:merge-queue transiti
   });
 
   const ctrlDispatchedNums = resOn.dispatched.filter((d) => d.subscriptionId === ctrlSub.id && d.dispatched !== false).map((d) => d.number);
-  assert.equal(ctrlDispatchedNums.includes(42), false, 'Control stage:merge-queue transition must be suppressed when autoMergeQueue=true');
-  assert.equal(ctrlDispatchedNums.includes(43), false, 'Control stage:merge-queue queued retry must be suppressed when autoMergeQueue=true');
-  assert.equal(ctrlDispatchedNums.includes(44), true, 'Control stage:spec must still dispatch when autoMergeQueue=true');
-  assert.equal(ctrlDispatchedNums.includes(45), true, 'Control stage:human-gate must still dispatch when autoMergeQueue=true');
-  assert.equal(ctrlDispatchedNums.includes(46), true, 'Control stage:blocked must still dispatch when autoMergeQueue=true');
+  assert.equal(ctrlDispatchedNums.includes(42), false, 'Control stage:merge-queue transition must be suppressed when approvalMode=risk-only');
+  assert.equal(ctrlDispatchedNums.includes(43), false, 'Control stage:merge-queue queued retry must be suppressed when approvalMode=risk-only');
+  assert.equal(ctrlDispatchedNums.includes(44), true, 'Control stage:spec must still dispatch when approvalMode=risk-only');
+  assert.equal(ctrlDispatchedNums.includes(45), true, 'Control stage:human-gate must still dispatch when approvalMode=risk-only');
+  assert.equal(ctrlDispatchedNums.includes(46), true, 'Control stage:blocked must still dispatch when approvalMode=risk-only');
   assert.equal(ctrlDispatchedNums.includes(47), true, 'Control wake: trigger on stage:merge-queue must still dispatch');
   assert.equal(ctrlDispatchedNums.includes(48), true, 'Control mention: trigger on stage:merge-queue must still dispatch');
   const judgeDispatchedNums = resOn.dispatched.filter((d) => d.subscriptionId === judgeSub.id && d.dispatched !== false).map((d) => d.number);
   assert.equal(judgeDispatchedNums.includes(42), true, 'Non-control role matching stage:merge-queue must not be suppressed');
 
-  // autoMergeQueue: false and omitted keep Control behavior 100% unchanged
-  for (const [tag, flagVal] of [['false', false], ['omitted', undefined]]) {
+  // approvalMode: strict and balanced keep Control behavior 100% unchanged
+  for (const [tag, modeVal] of [['strict', 'strict'], ['balanced', 'balanced']]) {
     const envOff = makeIsolatedEnv(t, `gtd-amq-orch-${tag}-`);
-    const setupOff = buildConfig({ secretsPath: envOff.secretsPath, autoMergeQueue: flagVal, withSlack: false });
+    const setupOff = buildConfig({ secretsPath: envOff.secretsPath, approvalMode: modeVal, withSlack: false });
     const cSub = setupOff.cfg.subscriptions.find((s) => s.role === 'control');
     cSub.maxConcurrent = 5;
     seedCachedIssue(envOff.db, setupOff.scopeKey, 'acme/alpha', makeIssue({ number: 50, labels: ['stage:merge-queue', 'P2'] }));
@@ -524,14 +524,14 @@ test('orchestrator: autoMergeQueue suppresses Control stage:merge-queue transiti
       hostAdapter: spyOff.adapter, secretsPath: envOff.secretsPath, notifyFn: async () => {},
     });
     const nums = resOff.dispatched.filter((d) => d.subscriptionId === cSub.id && d.dispatched !== false).map((d) => d.number);
-    assert.equal(nums.includes(50), true, `autoMergeQueue=${tag}: transition #50 must dispatch to Control`);
-    assert.equal(nums.includes(51), true, `autoMergeQueue=${tag}: queued retry #51 must dispatch to Control`);
+    assert.equal(nums.includes(50), true, `approvalMode=${tag}: transition #50 must dispatch to Control`);
+    assert.equal(nums.includes(51), true, `approvalMode=${tag}: queued retry #51 must dispatch to Control`);
   }
 });
 
 test('notifications: skips escalation:stage:done only when auto_merge_queue_state is merged with notifiedAt > 0 and survives sync gaps', async (t) => {
   const env = makeIsolatedEnv(t, 'gtd-amq-notif-');
-  const { cfg, scopeKey, repoConfig } = buildConfig({ secretsPath: env.secretsPath, autoMergeQueue: true });
+  const { cfg, scopeKey, repoConfig } = buildConfig({ secretsPath: env.secretsPath, approvalMode: 'risk-only' });
   const otherScopeKey = 'github.com|ghacct:other001|acme/alpha';
   env.db.setKv(AUTO_MERGE_KV, {
     [`${scopeKey}|#42|${SHA_1}`]: { scopeKey, issueNumber: 42, prNumber: 101, headRefOid: SHA_1, status: 'merged', mergedSha: SQUASH_SHA, notifiedAt: NOW_BASE, updatedAt: NOW_BASE },
@@ -572,7 +572,7 @@ test('daemon E2E (positive): plugin repo auto-merges low-risk PR, suppresses Con
   t.after(() => t.mock.timers.reset());
   const env = makeIsolatedEnv(t, 'gtd-amq-pos-');
   const pluginDir = makeLocalRepoDir(t, 'github-task-dispatch');
-  const { cfg, scopeKey } = buildConfig({ secretsPath: env.secretsPath, repo: 'acme/custom-plugin-fork', localPath: pluginDir, autoMergeQueue: true });
+  const { cfg, scopeKey } = buildConfig({ secretsPath: env.secretsPath, repo: 'acme/custom-plugin-fork', localPath: pluginDir, approvalMode: 'risk-only' });
   const issue = makeIssue({ number: 42, repo: 'acme/custom-plugin-fork' });
   seedCachedIssue(env.db, scopeKey, 'acme/custom-plugin-fork', issue);
   const specIssue = makeIssue({ number: 55, repo: 'acme/custom-plugin-fork', labels: ['stage:spec', 'P2'] });
@@ -613,7 +613,7 @@ test('daemon E2E (single-account & blocked): allowSingleAccount=true merges; hig
 
   // Allowed single-account merges via daemon
   const envOk = makeIsolatedEnv(t, 'gtd-amq-solo-ok-');
-  const setupOk = buildConfig({ secretsPath: envOk.secretsPath, singleAccount: true, autoMergeQueue: true, autoMergeAllowSingleAccount: true });
+  const setupOk = buildConfig({ secretsPath: envOk.secretsPath, singleAccount: true, approvalMode: 'risk-only', autoMergeAllowSingleAccount: true });
   const issueOk = makeIssue({ number: 60 });
   seedCachedIssue(envOk.db, setupOk.scopeKey, 'acme/alpha', issueOk);
   const ghOk = makeFakeExec({ login: 'solo-dev', issues: { 60: issueOk }, prs: [makeOpenPr({ number: 201, issueNumber: 60, author: 'solo-dev' })] });
@@ -625,8 +625,8 @@ test('daemon E2E (single-account & blocked): allowSingleAccount=true merges; hig
 
   // Blocked cases: high-risk file and disallowed single-account
   for (const [name, opts, ghState] of [
-    ['high-risk', { autoMergeQueue: true }, { issues: { 61: makeIssue({ number: 61 }) }, prs: [makeOpenPr({ number: 202, issueNumber: 61, files: [{ filename: 'src/sidecar/daemon.mjs' }] })] }],
-    ['single-blocked', { singleAccount: true, autoMergeQueue: true, autoMergeAllowSingleAccount: false }, { login: 'solo-dev', issues: { 61: makeIssue({ number: 61 }) }, prs: [makeOpenPr({ number: 203, issueNumber: 61, author: 'solo-dev' })] }],
+    ['high-risk', { approvalMode: 'risk-only' }, { issues: { 61: makeIssue({ number: 61 }) }, prs: [makeOpenPr({ number: 202, issueNumber: 61, files: [{ filename: 'src/sidecar/daemon.mjs' }] })] }],
+    ['single-blocked', { singleAccount: true, approvalMode: 'risk-only', autoMergeAllowSingleAccount: false }, { login: 'solo-dev', issues: { 61: makeIssue({ number: 61 }) }, prs: [makeOpenPr({ number: 203, issueNumber: 61, author: 'solo-dev' })] }],
   ]) {
     const envBlk = makeIsolatedEnv(t, `gtd-amq-${name}-`);
     const setupBlk = buildConfig({ secretsPath: envBlk.secretsPath, ...opts });
@@ -650,7 +650,7 @@ test('daemon E2E (single-account & blocked): allowSingleAccount=true merges; hig
   }
 });
 
-test('daemon E2E (guards): zero auto-merge triggers for disabled, omitted, Thin Client, sidecarPaused, epochFence, configReadError, and stopping', async (t) => {
+test('daemon E2E (guards): zero auto-merge triggers for strict, balanced, Thin Client, sidecarPaused, epochFence, configReadError, and stopping', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: NOW_BASE });
   t.after(() => t.mock.timers.reset());
 
@@ -675,22 +675,22 @@ test('daemon E2E (guards): zero auto-merge triggers for disabled, omitted, Thin 
     }
   };
 
-  await runGuardCase('disabled', { configOpts: { autoMergeQueue: false }, expectControlDispatch: true });
-  await runGuardCase('omitted', { configOpts: { autoMergeQueue: undefined }, expectControlDispatch: true });
-  await runGuardCase('thin-client', { configOpts: { autoMergeQueue: true, thinClient: true } });
-  await runGuardCase('paused', { configOpts: { autoMergeQueue: true }, setupFn: (env) => setSidecarPaused(env.dir, true) });
+  await runGuardCase('strict', { configOpts: { approvalMode: 'strict' }, expectControlDispatch: true });
+  await runGuardCase('balanced', { configOpts: { approvalMode: 'balanced' }, expectControlDispatch: true });
+  await runGuardCase('thin-client', { configOpts: { approvalMode: 'risk-only', thinClient: true } });
+  await runGuardCase('paused', { configOpts: { approvalMode: 'risk-only' }, setupFn: (env) => setSidecarPaused(env.dir, true) });
   await runGuardCase('fenced', {
-    configOpts: { autoMergeQueue: true },
+    configOpts: { approvalMode: 'risk-only' },
     setupFn: (env) => {
       env.db.initOrGetClusterState({ clusterId: 'cluster-amq-test', centerNodeId: 'node-amq-test' });
       env.db.recordClusterFence({ reason: 'HIGHER_EPOCH', maxKnownEpoch: 2, nowMs: NOW_BASE });
     },
   });
-  await runGuardCase('stopping', { configOpts: { autoMergeQueue: true } });
+  await runGuardCase('stopping', { configOpts: { approvalMode: 'risk-only' } });
 
   // configReadError case: loadConfigFn throws when called during tick after start succeeds
   const envCfgErr = makeIsolatedEnv(t, 'gtd-amq-guard-cfgerr-');
-  const setupErr = buildConfig({ secretsPath: envCfgErr.secretsPath, autoMergeQueue: true });
+  const setupErr = buildConfig({ secretsPath: envCfgErr.secretsPath, approvalMode: 'risk-only' });
   const issueErr = makeIssue({ number: 71 });
   seedCachedIssue(envCfgErr.db, setupErr.scopeKey, 'acme/alpha', issueErr);
   let loadCalls = 0;
@@ -715,8 +715,8 @@ test('daemon E2E (non-blocking, single-flight, stop drain & error isolation): sl
 
   const env = makeIsolatedEnv(t, 'gtd-amq-nb-');
   const { cfg, scopeKey } = buildConfig({
-    secretsPath: env.secretsPath, repo: 'acme/alpha', autoMergeQueue: true,
-    extraRepo: { repo: 'acme/beta', autoMergeQueue: false },
+    secretsPath: env.secretsPath, repo: 'acme/alpha', approvalMode: 'risk-only',
+    extraRepo: { repo: 'acme/beta', approvalMode: 'balanced' },
   });
   const issue = makeIssue({ number: 80 });
   seedCachedIssue(env.db, scopeKey, 'acme/alpha', issue);
@@ -761,7 +761,7 @@ test('daemon E2E (non-blocking, single-flight, stop drain & error isolation): sl
 
   // Error isolation: crashing auto-merge must not poison sidecar_heartbeat or stop subsequent ticks
   const envCrash = makeIsolatedEnv(t, 'gtd-amq-crash-');
-  const setupCrash = buildConfig({ secretsPath: envCrash.secretsPath, autoMergeQueue: true });
+  const setupCrash = buildConfig({ secretsPath: envCrash.secretsPath, approvalMode: 'risk-only' });
   seedCachedIssue(envCrash.db, setupCrash.scopeKey, 'acme/alpha', makeIssue({ number: 81 }));
   const ghCrash = makeFakeExec({ issues: {}, prs: [], throwOnApiOrPr: 'simulated gh crash' });
   let crashTicks = 0;
@@ -783,9 +783,9 @@ test('daemon E2E (rework 1): mid-tick thin-client switch and mid-flight invalida
   // 1A: controlHost.syncWithConfig switches config source to Thin Client before auto-merge launches
   {
     const env = makeIsolatedEnv(t, 'gtd-amq-sync-tc-');
-    const setup = buildConfig({ secretsPath: env.secretsPath, autoMergeQueue: true });
+    const setup = buildConfig({ secretsPath: env.secretsPath, approvalMode: 'risk-only' });
     let activeCfg = setup.cfg;
-    const thinSetup = buildConfig({ secretsPath: env.secretsPath, autoMergeQueue: true, thinClient: true });
+    const thinSetup = buildConfig({ secretsPath: env.secretsPath, approvalMode: 'risk-only', thinClient: true });
     assert.equal(isThinClientConfig(thinSetup.cfg), true);
     const issue = makeIssue({ number: 90 });
     seedCachedIssue(env.db, setup.scopeKey, 'acme/alpha', issue);
@@ -819,11 +819,10 @@ test('daemon E2E (rework 1): mid-tick thin-client switch and mid-flight invalida
   // 1B: Pause right before gh pr view returns, trigger all 5 invalidation cases, then release read
   for (const mode of ['paused', 'fenced', 'stop', 'autoMergeOff', 'thinClient']) {
     const env = makeIsolatedEnv(t, `gtd-amq-mid-${mode}-`);
-    const setup = buildConfig({ secretsPath: env.secretsPath, autoMergeQueue: true });
+    const setup = buildConfig({ secretsPath: env.secretsPath, approvalMode: 'risk-only' });
     let activeCfg = setup.cfg;
     const issue = makeIssue({ number: 91 });
     seedCachedIssue(env.db, setup.scopeKey, 'acme/alpha', issue);
-    const viewEntered = makeDeferred();
     const viewRelease = makeDeferred();
     let seenFirstView = false;
     const gh = makeFakeExec({
@@ -832,7 +831,6 @@ test('daemon E2E (rework 1): mid-tick thin-client switch and mid-flight invalida
       onPrView: async () => {
         if (!seenFirstView) {
           seenFirstView = true;
-          viewEntered.resolve(true);
           await viewRelease.promise;
         }
       },
@@ -850,7 +848,7 @@ test('daemon E2E (rework 1): mid-tick thin-client switch and mid-flight invalida
     });
     t.after(() => runner.stop({ closeDb: false, writeStoppedHeartbeat: false }));
     runner.start();
-    await viewEntered.promise;
+    assert.equal(await waitFor(() => seenFirstView), true, `${mode}: auto-merge must enter gh pr view before invalidation`);
 
     let stopPromise = null;
     if (mode === 'paused') {
@@ -861,9 +859,9 @@ test('daemon E2E (rework 1): mid-tick thin-client switch and mid-flight invalida
     } else if (mode === 'stop') {
       stopPromise = runner.stop({ closeDb: false, writeStoppedHeartbeat: false });
     } else if (mode === 'autoMergeOff') {
-      activeCfg = buildConfig({ secretsPath: env.secretsPath, autoMergeQueue: false }).cfg;
+      activeCfg = buildConfig({ secretsPath: env.secretsPath, approvalMode: 'balanced' }).cfg;
     } else if (mode === 'thinClient') {
-      activeCfg = buildConfig({ secretsPath: env.secretsPath, autoMergeQueue: true, thinClient: true }).cfg;
+      activeCfg = buildConfig({ secretsPath: env.secretsPath, approvalMode: 'risk-only', thinClient: true }).cfg;
       assert.equal(isThinClientConfig(activeCfg), true);
     }
 
@@ -887,23 +885,23 @@ test('daemon E2E (rework 2): delayed or internal_error Slack receipt suppresses 
   {
     const env = makeIsolatedEnv(t, 'gtd-amq-delay-rcpt-');
     const pluginDir = makeLocalRepoDir(t, 'github-task-dispatch');
-    const { cfg, scopeKey } = buildConfig({ secretsPath: env.secretsPath, repo: 'acme/plugin-delay', localPath: pluginDir, autoMergeQueue: true });
+    const { cfg, scopeKey } = buildConfig({ secretsPath: env.secretsPath, repo: 'acme/plugin-delay', localPath: pluginDir, approvalMode: 'risk-only' });
     const issue = makeIssue({ number: 92, repo: 'acme/plugin-delay' });
     seedCachedIssue(env.db, scopeKey, 'acme/plugin-delay', issue);
     const gh = makeFakeExec({ issues: { 92: issue }, prs: [makeOpenPr({ number: 510, issueNumber: 92 })] });
-    const slackEntered = makeDeferred();
+    let slackStarted = false;
     const slackRelease = makeDeferred();
     const slack = makeSlackFetchSpy({
       onPostMessage: async (seq) => {
         if (seq === 1) {
-          slackEntered.resolve(true);
+          slackStarted = true;
           await slackRelease.promise;
         }
         return null;
       },
     });
     startRunner(t, env, cfg, { execFn: gh.execFn, fetchFn: slack.fetchFn, adapter: makeSpyAdapter().adapter });
-    await slackEntered.promise;
+    assert.equal(await waitFor(() => slackStarted), true, 'auto-merge must enter delayed Slack receipt before cache refresh');
 
     // Refresh cache to closed + stage:done while first Slack receipt is still in-flight
     seedCachedIssue(env.db, scopeKey, 'acme/plugin-delay', makeIssue({ number: 92, repo: 'acme/plugin-delay', state: 'closed', labels: ['stage:done'] }), NOW_BASE + 5000);
@@ -926,7 +924,7 @@ test('daemon E2E (rework 2): delayed or internal_error Slack receipt suppresses 
   {
     const env = makeIsolatedEnv(t, 'gtd-amq-retry-rcpt-');
     const pluginDir = makeLocalRepoDir(t, 'github-task-dispatch');
-    const { cfg, scopeKey } = buildConfig({ secretsPath: env.secretsPath, repo: 'acme/plugin-retry', localPath: pluginDir, autoMergeQueue: true });
+    const { cfg, scopeKey } = buildConfig({ secretsPath: env.secretsPath, repo: 'acme/plugin-retry', localPath: pluginDir, approvalMode: 'risk-only' });
     const issue = makeIssue({ number: 93, repo: 'acme/plugin-retry' });
     seedCachedIssue(env.db, scopeKey, 'acme/plugin-retry', issue);
     const gh = makeFakeExec({ issues: { 93: issue }, prs: [makeOpenPr({ number: 511, issueNumber: 93 })] });
@@ -962,7 +960,7 @@ test('daemon E2E (rework 2): delayed or internal_error Slack receipt suppresses 
 test('rework 3 & 4: 300+ newer closed issues never starve open stage:merge-queue candidate, off-queue retry stays intact, and per-repo query errors isolate cleanly', async (t) => {
   // 3: 300 newer closed P2 issues + 1 open P2 stage:merge-queue issue
   const env3 = makeIsolatedEnv(t, 'gtd-amq-300-');
-  const setup3 = buildConfig({ secretsPath: env3.secretsPath, autoMergeQueue: true });
+  const setup3 = buildConfig({ secretsPath: env3.secretsPath, approvalMode: 'risk-only' });
   for (let i = 1; i <= 300; i += 1) {
     seedCachedIssue(
       env3.db, setup3.scopeKey, 'acme/alpha',
@@ -994,8 +992,8 @@ test('rework 3 & 4: 300+ newer closed issues never starve open stage:merge-queue
   // 4: Two enabled repos; repo 1 listRepoItems throws -> repo 1 error recorded, repo 2 still merges; shouldAbortFn still stops globally
   const env4 = makeIsolatedEnv(t, 'gtd-amq-repo-iso-');
   const setup4 = buildConfig({
-    secretsPath: env4.secretsPath, repo: 'acme/alpha', autoMergeQueue: true,
-    extraRepo: { repo: 'acme/beta', autoMergeQueue: true },
+    secretsPath: env4.secretsPath, repo: 'acme/alpha', approvalMode: 'risk-only',
+    extraRepo: { repo: 'acme/beta', approvalMode: 'risk-only' },
   });
   const betaScopeKey = setup4.cfg.repos[1].scopeKey;
   setup4.cfg.subscriptions.push({

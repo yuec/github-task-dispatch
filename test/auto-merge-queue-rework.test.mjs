@@ -92,7 +92,7 @@ function buildConfig({ secretsPath, repo = 'acme/alpha', localPath = '' } = {}) 
   cfg.repos = [{
     id: `repo:${scopeKey}`, scopeKey, gitHost: 'github.com', accountId: judgeId, repo,
     alias: repo.split('/')[1], localPath, enabled: true, factoryConfigPath: '',
-    allowSelfWakeMarkers: true, githubAccountId: judgeId, autoMergeQueue: true,
+    allowSelfWakeMarkers: true, githubAccountId: judgeId, approvalMode: 'risk-only',
   }];
   cfg = upsertChannelAccount(cfg, {
     id: 'acct-amq-slack', provider: 'slack', label: 'AMQ Slack', accountId: 'U_BOT', botId: 'B_BOT',
