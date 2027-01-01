@@ -255,3 +255,32 @@ export function canCrossStageTakeOver(current, candidate, takeoverCtx, nowMs = u
   }
   return true;
 }
+
+/**
+ * Filter out released or expired lease claims that never recorded takeoverNonce evidence
+ * so a failed/aborted takeover retry does not hide the underlying prior holder.
+ */
+export function selectEffectivePriorEvents(events = [], parseLeaseRecordsFn, nowMs = Date.now()) {
+  if (!Array.isArray(events) || typeof parseLeaseRecordsFn !== 'function') return [];
+  const confirmed = new Set();
+  const closed = new Set();
+  const parsed = events.map((ev) => ({ ev, recs: parseLeaseRecordsFn([ev]) }));
+  for (const { recs } of parsed) {
+    for (const r of recs) {
+      if (!r.nonce) continue;
+      const key = `${r.slot}\0${r.nonce}`;
+      if (r.status === 'released' || r.status === 'expired') closed.add(key);
+      else if (r.status === 'active') {
+        if (r.takeoverNonce) confirmed.add(key);
+        const expMs = Date.parse(r.expiresAt || '');
+        if (Number.isFinite(expMs) && expMs > nowMs) closed.delete(key);
+        else closed.add(key);
+      }
+    }
+  }
+  return parsed
+    .filter(({ recs }) =>
+      recs.every((r) => !r.nonce || confirmed.has(`${r.slot}\0${r.nonce}`) || !closed.has(`${r.slot}\0${r.nonce}`))
+    )
+    .map(({ ev }) => ev);
+}

@@ -1579,6 +1579,282 @@ test('lease-claim: readback takeover, Path 1 missing local A1, release, bounce, 
     execFn: execFn37,
   });
   assert.equal(db.getRepoItem(SCOPE_KEY, 37)?.active_leases?.default?.nonce, claimJ1_37.claimNonce);
+
+  // 14. Stale non-empty local hint ([A1] locally, [A1, J1->A1, W2->J1] remotely) MUST be corrected
+  //     during readback to W2, survive bounce to stage:work, and clear to {} after release + sync;
+  //     also verify dedup when local hint is already up-to-date or remote slot is empty
+  const item38Judge = makeItem({ number: 38, labels: ['stage:judge', 'P2'], updatedAtMs: T0 + 20_000 });
+  const evA1_38 = makeLeaseEvent(
+    makeLeasePayload({ issue: 38, unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'A1-38', stage: 'stage:work', expiresAtMs: T0 + 60 * 60_000 }),
+    { id: 4101, login: 'worker-bot', createdAtMs: T0 - 90_000 }
+  );
+  const evJ1_38 = makeLeaseEvent(
+    makeLeasePayload({ issue: 38, unit: 'Judge', subscriptionId: judgeSub.id, instanceId: 'inst-j1', nonce: 'J1-38', stage: 'stage:judge', takeoverNonce: 'A1-38', expiresAtMs: T0 + 60 * 60_000 }),
+    { id: 4102, login: 'judge-bot', createdAtMs: T0 - 60_000 }
+  );
+  const evW2_38 = makeLeaseEvent(
+    makeLeasePayload({ issue: 38, unit: 'Worker-B', subscriptionId: workerSub.id, instanceId: 'inst-w2', nonce: 'W2-38', stage: 'stage:work', takeoverNonce: 'J1-38', expiresAtMs: T0 + 60 * 60_000 }),
+    { id: 4103, login: 'worker-bot', createdAtMs: T0 - 30_000 }
+  );
+  db.upsertRepoItem(item38Judge, T0 + 20_000);
+  db.upsertRepoEvents(SCOPE_KEY, 38, [evA1_38]);
+  const raw38Judge = { ...rawJudgeNoScope, number: 38 };
+  const gh38 = makeMockGhCommentTracker({
+    rawIssue: raw38Judge,
+    initialComments: [
+      { id: 4101, body: evA1_38.body, user: { login: 'worker-bot' }, created_at: evA1_38.created_at_iso },
+      { id: 4102, body: evJ1_38.body, user: { login: 'judge-bot' }, created_at: evJ1_38.created_at_iso },
+      { id: 4103, body: evW2_38.body, user: { login: 'worker-bot' }, created_at: evW2_38.created_at_iso },
+    ],
+    login: 'judge-bot',
+    nowMs: T0 + 20_000,
+  });
+  const claimJ2_38 = await claimAndVerifyLeaseWithReadback(db, {
+    subscription: judgeSub,
+    target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+    item: item38Judge,
+    cfg,
+    instanceId: 'inst-j2',
+    nowMs: T0 + 20_000,
+    execFn: gh38.execFn,
+  });
+  assert.equal(claimJ2_38.ok, true, claimJ2_38.reason);
+  assert.equal(claimJ2_38.claimPayload.takeoverNonce, 'A1-38', 'stale local DB precheck wrote A1-38');
+  const posted38 = gh38.postedBodies.map(parseLeasePayloadFromBody);
+  assert.equal(posted38.length, 2, 'must post corrective confirmation when stale local hint != W2-38');
+  assert.equal(posted38[1]?.nonce, claimJ2_38.claimNonce);
+  assert.equal(posted38[1]?.takeoverNonce, 'W2-38');
+  const raw38Work = { ...raw38Judge, labels: [{ name: 'stage:work' }, { name: 'P2' }] };
+  await syncItemDetails(db, cfg.repos[0], raw38Work, { cfg, nowMs: T0 + 25_000, execFn: gh38.execFn });
+  assert.equal(db.getRepoItem(SCOPE_KEY, 38)?.active_leases?.default?.nonce, claimJ2_38.claimNonce);
+  await releaseClaimedLeaseOnAbort(db, claimJ2_38, { reason: 'done_38', nowMs: T0 + 30_000, execFn: gh38.execFn });
+  assert.deepEqual(db.getRepoItem(SCOPE_KEY, 38)?.active_leases, {});
+  await syncItemDetails(db, cfg.repos[0], raw38Work, { cfg, nowMs: T0 + 31_000, execFn: gh38.execFn });
+  assert.deepEqual(db.getRepoItem(SCOPE_KEY, 38)?.active_leases, {});
+  await syncItemDetails(db, cfg.repos[0], raw38Judge, { cfg, nowMs: T0 + 32_000, execFn: gh38.execFn });
+  assert.deepEqual(db.getRepoItem(SCOPE_KEY, 38)?.active_leases, {});
+  assert.equal(
+    gh38.postedBodies.some((b) => {
+      const p = parseLeasePayloadFromBody(b);
+      return p?.status === 'released' && ['A1-38', 'J1-38', 'W2-38'].includes(p?.nonce);
+    }),
+    false
+  );
+
+  // Stale local [A1] while remote slot is empty [A1, J1->A1, J1_released] must NOT post confirmation
+  const item39Judge = makeItem({ number: 39, labels: ['stage:judge', 'P2'], updatedAtMs: T0 + 20_000 });
+  db.upsertRepoItem(item39Judge, T0 + 20_000);
+  db.upsertRepoEvents(SCOPE_KEY, 39, [evA1_36]);
+  const gh39 = makeMockGhCommentTracker({
+    rawIssue: { ...rawJudgeNoScope, number: 39 },
+    initialComments: [
+      { id: 395, body: evA1_36.body, user: { login: 'worker-bot' }, created_at: evA1_36.created_at_iso },
+      { id: 396, body: evJ1_36.body, user: { login: 'judge-bot' }, created_at: evJ1_36.created_at_iso },
+      { id: 397, body: evJ1Rel_36.body, user: { login: 'judge-bot' }, created_at: evJ1Rel_36.created_at_iso },
+    ],
+    login: 'judge-bot',
+    nowMs: T0 + 20_000,
+  });
+  const claimJ2_39 = await claimAndVerifyLeaseWithReadback(db, {
+    subscription: judgeSub,
+    target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+    item: item39Judge,
+    cfg,
+    instanceId: 'inst-j2',
+    nowMs: T0 + 20_000,
+    execFn: gh39.execFn,
+  });
+  assert.equal(claimJ2_39.ok, true, claimJ2_39.reason);
+  assert.equal(gh39.postedBodies.length, 1, 'empty remote slot must not post redundant confirmation');
+
+  // Up-to-date local hint ([A1, J1, W2] locally and remotely) posts only 1 comment (no duplicate confirm)
+  const item39b = makeItem({ number: 390, labels: ['stage:judge', 'P2'], updatedAtMs: T0 + 20_000 });
+  db.upsertRepoItem(item39b, T0 + 20_000);
+  db.upsertRepoEvents(SCOPE_KEY, 390, [
+    { ...evA1_38, body: evA1_38.body.replace('"issue":38', '"issue":390') },
+    { ...evJ1_38, body: evJ1_38.body.replace('"issue":38', '"issue":390') },
+    { ...evW2_38, body: evW2_38.body.replace('"issue":38', '"issue":390') },
+  ]);
+  const gh39b = makeMockGhCommentTracker({
+    rawIssue: { ...rawJudgeNoScope, number: 390 },
+    initialComments: [
+      { id: 4101, body: evA1_38.body.replace('"issue":38', '"issue":390'), user: { login: 'worker-bot' }, created_at: evA1_38.created_at_iso },
+      { id: 4102, body: evJ1_38.body.replace('"issue":38', '"issue":390'), user: { login: 'judge-bot' }, created_at: evJ1_38.created_at_iso },
+      { id: 4103, body: evW2_38.body.replace('"issue":38', '"issue":390'), user: { login: 'worker-bot' }, created_at: evW2_38.created_at_iso },
+    ],
+    login: 'judge-bot',
+    nowMs: T0 + 20_000,
+  });
+  const claimJ2_39b = await claimAndVerifyLeaseWithReadback(db, {
+    subscription: judgeSub,
+    target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+    item: item39b,
+    cfg,
+    instanceId: 'inst-j2',
+    nowMs: T0 + 20_000,
+    execFn: gh39b.execFn,
+  });
+  assert.equal(claimJ2_39b.ok, true, claimJ2_39b.reason);
+  assert.equal(gh39b.postedBodies.length, 1, 'matching local takeoverNonce must not post duplicate confirmation');
+  assert.equal(parseLeasePayloadFromBody(gh39b.postedBodies[0])?.takeoverNonce, 'W2-38');
+
+  // 15. Required takeover confirmation comment POST failure MUST fail-closed (never return ok=true),
+  //     roll back ONLY own claim (never release A1/W2), and allow clean recovery retry across both
+  //     single-round [A1] and multi-round [A1, J1, W2] (including recovery from a fresh DB)
+  for (const scenario of [
+    {
+      num: 40,
+      priorNonce: 'A1-40',
+      initialComments: [
+        {
+          id: 4201,
+          body: makeLeaseEvent(makeLeasePayload({ issue: 40, unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'A1-40', stage: 'stage:work', expiresAtMs: T0 + 60 * 60_000 }), { id: 4201, login: 'worker-bot', createdAtMs: T0 - 90_000 }).body,
+          user: { login: 'worker-bot' },
+          created_at: new Date(T0 - 90_000).toISOString(),
+        },
+      ],
+    },
+    {
+      num: 41,
+      priorNonce: 'W2-41',
+      initialComments: [
+        {
+          id: 4301,
+          body: makeLeaseEvent(makeLeasePayload({ issue: 41, unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'A1-41', stage: 'stage:work', expiresAtMs: T0 + 60 * 60_000 }), { id: 4301, login: 'worker-bot', createdAtMs: T0 - 90_000 }).body,
+          user: { login: 'worker-bot' },
+          created_at: new Date(T0 - 90_000).toISOString(),
+        },
+        {
+          id: 4302,
+          body: makeLeaseEvent(makeLeasePayload({ issue: 41, unit: 'Judge', subscriptionId: judgeSub.id, instanceId: 'inst-j1', nonce: 'J1-41', stage: 'stage:judge', takeoverNonce: 'A1-41', expiresAtMs: T0 + 60 * 60_000 }), { id: 4302, login: 'judge-bot', createdAtMs: T0 - 60_000 }).body,
+          user: { login: 'judge-bot' },
+          created_at: new Date(T0 - 60_000).toISOString(),
+        },
+        {
+          id: 4303,
+          body: makeLeaseEvent(makeLeasePayload({ issue: 41, unit: 'Worker-B', subscriptionId: workerSub.id, instanceId: 'inst-w2', nonce: 'W2-41', stage: 'stage:work', takeoverNonce: 'J1-41', expiresAtMs: T0 + 60 * 60_000 }), { id: 4303, login: 'worker-bot', createdAtMs: T0 - 30_000 }).body,
+          user: { login: 'worker-bot' },
+          created_at: new Date(T0 - 30_000).toISOString(),
+        },
+      ],
+    },
+  ]) {
+    const itemFail = makeItem({ number: scenario.num, labels: ['stage:judge', 'P2'], updatedAtMs: T0 + 20_000 });
+    db.upsertRepoItem(itemFail, T0 + 20_000);
+    const rawFailJudge = { ...rawJudgeNoScope, number: scenario.num };
+    const ghFail = makeMockGhCommentTracker({
+      rawIssue: rawFailJudge,
+      initialComments: scenario.initialComments,
+      login: 'judge-bot',
+      nowMs: T0 + 20_000,
+    });
+    let failConfirmPost = true;
+    const execWithConfirmFailure = async (bin, args) => {
+      const isPost = args.includes('-X') && args[args.indexOf('-X') + 1] === 'POST';
+      const bodyStr = String(args.find((a) => typeof a === 'string' && a.startsWith('body=')) || '');
+      if (isPost && failConfirmPost && bodyStr.includes(`"takeoverNonce":"${scenario.priorNonce}"`)) {
+        throw new Error('502 Bad Gateway during takeover confirmation');
+      }
+      return ghFail.execFn(bin, args);
+    };
+    const claimFailed = await claimAndVerifyLeaseWithReadback(db, {
+      subscription: judgeSub,
+      target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+      item: itemFail,
+      cfg,
+      instanceId: 'inst-j2-fail',
+      nowMs: T0 + 20_000,
+      execFn: execWithConfirmFailure,
+    });
+    assert.equal(claimFailed.ok, false, `issue #${scenario.num}: confirm POST failure must fail-closed`);
+    assert.equal(claimFailed.status, 'claim_backoff');
+    assert.match(claimFailed.reason, /takeover_confirm_failed/);
+    const failPosted = ghFail.postedBodies.map(parseLeasePayloadFromBody);
+    assert.deepEqual(
+      failPosted.map((p) => [p?.nonce, p?.status]),
+      [
+        [claimFailed.claimNonce, 'active'],
+        [claimFailed.claimNonce, 'released'],
+      ],
+      `issue #${scenario.num}: must roll back ONLY own claim and never release ${scenario.priorNonce}`
+    );
+
+    // Recovery retry from a fresh empty local DB (worst case: did not record prior rollback locally)
+    failConfirmPost = false;
+    const { db: freshDb } = makeTempEnv(t);
+    freshDb.upsertRepoItem(itemFail, T0 + 25_000);
+    const claimRecovered = await claimAndVerifyLeaseWithReadback(freshDb, {
+      subscription: judgeSub,
+      target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+      item: itemFail,
+      cfg,
+      instanceId: 'inst-j3-recover',
+      nowMs: T0 + 25_000,
+      execFn: execWithConfirmFailure,
+    });
+    assert.equal(claimRecovered.ok, true, claimRecovered.reason);
+    const confirmPosted = ghFail.postedBodies.slice(2).map(parseLeasePayloadFromBody);
+    assert.equal(confirmPosted.length, 2, `issue #${scenario.num}: recovery must establish takeoverNonce=${scenario.priorNonce}`);
+    assert.equal(confirmPosted[1]?.nonce, claimRecovered.claimNonce);
+    assert.equal(confirmPosted[1]?.takeoverNonce, scenario.priorNonce);
+
+    const rawBounceWork = { ...rawFailJudge, labels: [{ name: 'stage:work' }, { name: 'P2' }] };
+    await syncItemDetails(freshDb, cfg.repos[0], rawBounceWork, { cfg, nowMs: T0 + 26_000, execFn: execWithConfirmFailure });
+    assert.equal(freshDb.getRepoItem(SCOPE_KEY, scenario.num)?.active_leases?.default?.nonce, claimRecovered.claimNonce);
+
+    await releaseClaimedLeaseOnAbort(freshDb, claimRecovered, { reason: 'done_recover', nowMs: T0 + 30_000, execFn: execWithConfirmFailure });
+    assert.deepEqual(freshDb.getRepoItem(SCOPE_KEY, scenario.num)?.active_leases, {});
+    await syncItemDetails(freshDb, cfg.repos[0], rawBounceWork, { cfg, nowMs: T0 + 31_000, execFn: execWithConfirmFailure });
+    assert.deepEqual(freshDb.getRepoItem(SCOPE_KEY, scenario.num)?.active_leases, {});
+  }
+
+  // 16. Distinguish remote confirmation write succeeded vs local DB snapshot save failed:
+  //     when confirm comment already landed on GitHub, do NOT abort/release own lease on local save error
+  const item42Judge = makeItem({ number: 42, labels: ['stage:judge', 'P2'], updatedAtMs: T0 + 20_000 });
+  const evA1_42 = makeLeaseEvent(
+    makeLeasePayload({ issue: 42, unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'A1-42', stage: 'stage:work', expiresAtMs: T0 + 60 * 60_000 }),
+    { id: 4401, login: 'worker-bot', createdAtMs: T0 - 90_000 }
+  );
+  const { db: localErrDb } = makeTempEnv(t);
+  localErrDb.upsertRepoItem(item42Judge, T0 + 20_000);
+  const raw42Judge = { ...rawJudgeNoScope, number: 42 };
+  const gh42 = makeMockGhCommentTracker({
+    rawIssue: raw42Judge,
+    initialComments: [{ id: 4401, body: evA1_42.body, user: { login: 'worker-bot' }, created_at: evA1_42.created_at_iso }],
+    login: 'judge-bot',
+    nowMs: T0 + 20_000,
+  });
+  const origUpsertEvents = localErrDb.upsertRepoEvents.bind(localErrDb);
+  let upsertCallCount = 0;
+  localErrDb.upsertRepoEvents = (scopeArg, numArg, evsArg) => {
+    upsertCallCount += 1;
+    if (upsertCallCount === 2) {
+      throw new Error('SQLITE_BUSY simulated on local confirm snapshot save');
+    }
+    return origUpsertEvents(scopeArg, numArg, evsArg);
+  };
+  const claim42 = await claimAndVerifyLeaseWithReadback(localErrDb, {
+    subscription: judgeSub,
+    target: { status: 'ready', slot: 'default', unit: 'Judge', model: 'pro' },
+    item: item42Judge,
+    cfg,
+    instanceId: 'inst-j2-localerr',
+    nowMs: T0 + 20_000,
+    execFn: gh42.execFn,
+  });
+  assert.equal(claim42.ok, true, claim42.reason);
+  const posted42 = gh42.postedBodies.map(parseLeasePayloadFromBody);
+  assert.equal(posted42.length, 2, 'must post initial claim and confirmation without rolling back');
+  assert.equal(posted42[1]?.takeoverNonce, 'A1-42');
+  assert.equal(posted42.some((p) => p?.status === 'released'), false);
+  localErrDb.upsertRepoEvents = origUpsertEvents;
+  const raw42Work = { ...raw42Judge, labels: [{ name: 'stage:work' }, { name: 'P2' }] };
+  await syncItemDetails(localErrDb, cfg.repos[0], raw42Work, { cfg, nowMs: T0 + 25_000, execFn: gh42.execFn });
+  assert.equal(localErrDb.getRepoItem(SCOPE_KEY, 42)?.active_leases?.default?.nonce, claim42.claimNonce);
+  await releaseClaimedLeaseOnAbort(localErrDb, claim42, { reason: 'done_42', nowMs: T0 + 30_000, execFn: gh42.execFn });
+  assert.deepEqual(localErrDb.getRepoItem(SCOPE_KEY, 42)?.active_leases, {});
+  await syncItemDetails(localErrDb, cfg.repos[0], raw42Work, { cfg, nowMs: T0 + 31_000, execFn: gh42.execFn });
+  assert.deepEqual(localErrDb.getRepoItem(SCOPE_KEY, 42)?.active_leases, {});
 });
 
 test('github-sync: syncRepo (update & 304), syncItemDetails, and syncSingleTask preserve J1 with cfg or repoSubs-only and honor disabled sub guard', async (t) => {
