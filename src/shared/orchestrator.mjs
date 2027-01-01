@@ -87,8 +87,10 @@ import {
   DEFAULT_LEASE_MAX_RETRIES,
   DEFAULT_MAX_TOTAL_WATCHDOG_RETRIES,
   buildWatchdogDedupKey,
+  buildWatchdogRecoverySummary,
+  classifyWatchdogDispatchOutcome,
+  commitWatchdogRetryOutcome,
   getWatchdogRetryCount,
-  recordWatchdogRetryEpochs,
   resolveLeaseMaxRetries,
   resolveLeaseNonce,
   resolveMaxTotalWatchdogRetries,
@@ -264,14 +266,6 @@ function hasProgressSinceDispatch(item, events, allRepoItems, dispatchedAtMs, no
     }
   }
   return false;
-}
-
-function buildWatchdogRecoverySummary({ reason, lease, conv, unit, slot, nonce, attempt, maxRetries }) {
-  const detail =
-    reason === 'session_dead'
-      ? `会话疑似异常退出 (conversation=${conv?.id || ''}, runState=${conv?.runState || ''})`
-      : `租约已过期 (expiresAt=${lease?.expiresAt || ''})`;
-  return `上次租约超时/中断，先检查遗留 worktree 与未提交改动 (${detail}, unit=${unit}, slot=${slot}, nonce=${nonce}, retry=${attempt}/${maxRetries})`;
 }
 
 function buildPromptWithWatchdogNotice(
@@ -484,12 +478,17 @@ async function handleWatchdogRecovery(
 
     const prevEpochRow = db.getLabelEpoch(sub.id, itemScope, item.number, 'stage_rule');
     const prevEpoch = Number(prevEpochRow?.epoch || 0);
-    const nextEpoch = Math.max(1, prevEpoch) + 1;
-    const baseEventKey = `rule:${sub.id}:${scopeKey}#${item.number}:e${nextEpoch}`;
-    const isBestOf2 = Boolean(
-      sub.rules?.bestOf2Enabled && signals?.isBestOf2 && !signals?.hasWinner
+    const prevActive = Boolean(prevEpochRow?.is_active);
+    const reworkBaseRow = db.getLabelEpoch(
+      sub.id,
+      itemScope,
+      item.number,
+      'stage_rule_rework_base'
     );
-    const evKey = buildSlotEventKey(baseEventKey, slot, isBestOf2);
+    const expectedBaseEpoch = Number(reworkBaseRow?.epoch || 0);
+    const expectedBaseAt = Number(reworkBaseRow?.last_transition_at || 0);
+    const nextEpoch = Math.max(1, prevEpoch) + 1;
+    const evKey = `watchdog:${sub.id}:${scopeKey}#${item.number}:${slot}:${nonce}:retry`;
     const triggerReason = reason === 'session_dead' ? 'session_dead_retry' : 'lease_expired_retry';
     const summary = buildWatchdogRecoverySummary({
       reason,
@@ -566,19 +565,10 @@ async function handleWatchdogRecovery(
       ...(hostRegistry ? { hostRegistry } : {}),
     });
 
-    const handled =
-      res.dispatched === true ||
-      Boolean(res.deliveryId) ||
-      res.status === 'sent' ||
-      res.status === 'notified' ||
-      res.status === 'pending_pane' ||
-      res.status === 'queued_busy' ||
-      res.status === 'unconfigured' ||
-      res.status === 'unconfirmed' ||
-      res.status === 'already_processed' ||
-      (res.status === 'failed' && Number(res.nextRetryAt || 0) > 0);
+    const { postLog, inFlightClaimed, handled } = classifyWatchdogDispatchOutcome(db, evKey, res);
 
     let recordedTotalWatchdogRetries = totalWatchdogRetries;
+    let retryCommitted = false;
     if (handled) {
       const leaseUnit = String(lease?.unit || '').trim();
       const dispatchedUnit = String(res?.unit || target.unit || '').trim();
@@ -646,16 +636,16 @@ async function handleWatchdogRecovery(
         }
       }
 
-      recordedTotalWatchdogRetries = recordWatchdogRetryEpochs(db, {
+      const commitOutcome = commitWatchdogRetryOutcome(db, {
         subscriptionId: sub.id,
         scope: itemScope,
         number: item.number,
         prevEpoch,
         nextEpoch,
-        nowMs,
-      });
-      db.recordLeaseWatchdog(
-        {
+        prevActive,
+        expectedBaseEpoch,
+        expectedBaseAt,
+        watchdogEntry: {
           dedupKey,
           scopeKey,
           gitHost: itemScope.gitHost,
@@ -669,11 +659,13 @@ async function handleWatchdogRecovery(
           reason,
           action: 'retry',
           retryAttempt: attempt,
-          conversationId: res.conversationId || dispatchLog?.target_conversation_id || '',
+          conversationId: res.conversationId || postLog?.target_conversation_id || dispatchLog?.target_conversation_id || '',
           detail: summary,
         },
-        nowMs
-      );
+        nowMs,
+      });
+      recordedTotalWatchdogRetries = commitOutcome.totalWatchdogRetries;
+      retryCommitted = commitOutcome.committed;
     }
 
     const entry = {
@@ -682,7 +674,7 @@ async function handleWatchdogRecovery(
       repo,
       number: item.number,
       watchdogReason: reason,
-      watchdogAction: 'retry',
+      watchdogAction: handled && retryCommitted ? 'retry' : inFlightClaimed || res.status === 'already_processed' ? 'already_processed' : 'retry',
       retryAttempt: attempt,
       maxRetries,
       totalWatchdogRetries: recordedTotalWatchdogRetries,
@@ -725,7 +717,7 @@ async function handleWatchdogRecovery(
   }
   const alertText = alertLines.join('\n');
 
-  db.recordLeaseWatchdog(
+  const recordedEsc = db.recordLeaseWatchdog(
     {
       dedupKey,
       scopeKey,
@@ -746,7 +738,7 @@ async function handleWatchdogRecovery(
     nowMs
   );
 
-  if (alreadyEscalated) {
+  if (alreadyEscalated || recordedEsc === false) {
     return;
   }
 

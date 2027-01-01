@@ -935,3 +935,526 @@ test('structure and size caps: orchestrator <= 3510 (watchdog helpers extracted)
   const rwText = fs.readFileSync(rwHelperPath, 'utf8');
   assert.ok(countFileLines(rwText) <= 800, `rework-watchdog.mjs must stay <= 800 lines (got ${countFileLines(rwText)})`);
 });
+
+test('dual-connection concurrent same-nonce watchdog recovery counts once and 4th real rework still trips maxRework', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-rw-dual-race-'));
+  const dbPath = path.join(dir, 'dispatch.db');
+  const secretsPath = path.join(dir, 'channel-secrets.json');
+  const dbA = new DispatchDb(dbPath);
+  const dbB = new DispatchDb(dbPath);
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dir;
+  t.after(() => {
+    dbA.close();
+    dbB.close();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const repo = 'acme/rw-dual-race';
+  const scopeKey = `github.com|default|${repo}`;
+  const workerSubId = `sub:${repo.replace('/', '__')}:worker`;
+  const cfg = makeWorkerControlCfg(repo, { localPath: dir, maxRework: 3 });
+  const h = makeHarness({ dir, secretsPath, repo });
+
+  let ts = 1_793_000_000_000;
+  let eventId = 400;
+  const issue = 465;
+
+  upsertIssue(dbA, { scopeKey, repo, number: issue, labels: ['stage:work', 'P2'], ts });
+  const rInit = await evaluateAndDispatchRepo(dbA, cfg, cfg.repos[0], {
+    nowMs: ts,
+    execFn: h.execFn,
+    fetchFn: h.fetchFn,
+    notifyFn: h.notifyFn,
+    secretsPath,
+    localConversations: [],
+  });
+  assert.equal(rInit.dispatched.length, 1);
+  assert.equal(dbA.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule').epoch, 1);
+
+  const acq = ts + 5_000;
+  const exp = acq + 30_000;
+  dbA.upsertRepoEvents(scopeKey, issue, [
+    makeLeaseEvent({
+      issue,
+      nonce: 'race-n1',
+      acquiredAtMs: acq,
+      expiresAtMs: exp,
+      status: 'active',
+      eventId: ++eventId,
+    }),
+  ]);
+  ts = exp + 60_000;
+
+  let gateEntered;
+  const enteredPromise = new Promise((resolve) => {
+    gateEntered = resolve;
+  });
+  let releaseExecA;
+  const holdExecA = new Promise((resolve) => {
+    releaseExecA = resolve;
+  });
+  let pausedOnce = false;
+  const execFnA = async (bin, args) => {
+    const binName = path.basename(String(bin || ''));
+    if (binName !== 'gh' && !String(bin).endsWith('/gh') && (args.includes('new-conversation') || args[0] === 'new-conversation')) {
+      if (!pausedOnce) {
+        pausedOnce = true;
+        gateEntered();
+        await holdExecA;
+      }
+    }
+    return h.execFn(bin, args);
+  };
+
+  const promiseA = evaluateAndDispatchRepo(dbA, cfg, cfg.repos[0], {
+    nowMs: ts,
+    execFn: execFnA,
+    fetchFn: h.fetchFn,
+    notifyFn: h.notifyFn,
+    secretsPath,
+    localConversations: [],
+  });
+  await enteredPromise;
+
+  // Connection B runs while Connection A is paused inside external new-conversation execFn
+  const resB = await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+    nowMs: ts + 1_000,
+    execFn: h.execFn,
+    fetchFn: h.fetchFn,
+    notifyFn: h.notifyFn,
+    secretsPath,
+    localConversations: [],
+  });
+  assert.equal(resB.dispatched.length, 1);
+  assert.equal(resB.dispatched[0].status, 'already_processed');
+  assert.equal(resB.dispatched[0].watchdogAction, 'already_processed');
+  assert.equal(dbB.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_watchdog_retries').epoch, 0);
+  assert.equal(dbB.listLeaseWatchdogLogs({ scopeKey, number: issue, subscriptionId: workerSubId }).length, 0);
+
+  releaseExecA();
+  const resA = await promiseA;
+  assert.equal(resA.dispatched.length, 1);
+  assert.equal(resA.dispatched[0].status, 'sent');
+  assert.equal(resA.dispatched[0].watchdogAction, 'retry');
+  assert.equal(h.getConvSeq(), 2, 'must spawn only 1 initial + 1 retry session');
+  assert.equal(dbA.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule').epoch, 2);
+  assert.equal(dbA.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_watchdog_retries').epoch, 1);
+  assert.equal(dbA.listLeaseWatchdogLogs({ scopeKey, number: issue, subscriptionId: workerSubId }).length, 1);
+
+  // Release race-n1 and run 4 real judge -> work rounds: 1..3 dispatch, 4th trips maxRework=3
+  dbA.upsertRepoEvents(scopeKey, issue, [
+    makeLeaseEvent({ issue, nonce: 'race-n1', status: 'released', expiresAtMs: ts + 2_000, eventId: ++eventId }),
+  ]);
+  for (let round = 1; round <= 4; round += 1) {
+    ts += 10_000;
+    upsertIssue(dbA, { scopeKey, repo, number: issue, labels: ['stage:judge', 'P2'], ts });
+    await evaluateAndDispatchRepo(dbA, cfg, cfg.repos[0], {
+      nowMs: ts,
+      execFn: h.execFn,
+      fetchFn: h.fetchFn,
+      notifyFn: h.notifyFn,
+      secretsPath,
+      localConversations: [],
+    });
+    ts += 10_000;
+    upsertIssue(dbA, { scopeKey, repo, number: issue, labels: ['stage:work', 'P2'], ts });
+    const roundRes = await evaluateAndDispatchRepo(dbA, cfg, cfg.repos[0], {
+      nowMs: ts,
+      execFn: h.execFn,
+      fetchFn: h.fetchFn,
+      notifyFn: h.notifyFn,
+      secretsPath,
+      localConversations: [],
+    });
+    if (round < 4) {
+      assert.equal(roundRes.circuitBreaks.length, 0, `round ${round} must not circuit break`);
+      assert.equal(roundRes.dispatched.filter((d) => d.subscriptionId === workerSubId).length, 1);
+    } else {
+      assert.equal(roundRes.circuitBreaks.length, 1, '4th real rework must trip rework_limit_exceeded');
+      assert.equal(roundRes.circuitBreaks[0].reason, 'rework_limit_exceeded');
+      assert.equal(roundRes.circuitBreaks[0].reworkCount, 4);
+      assert.equal(dbA.getRepoItem(scopeKey, issue).stage, 'stage:blocked');
+    }
+  }
+});
+
+test('dual-connection late watchdog return does not regress newer stage epoch, resurrect exited stage, or overwrite resetReworkCounter', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-rw-late-'));
+  const dbPath = path.join(dir, 'dispatch.db');
+  const secretsPath = path.join(dir, 'channel-secrets.json');
+  const dbA = new DispatchDb(dbPath);
+  const dbB = new DispatchDb(dbPath);
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dir;
+  t.after(() => {
+    dbA.close();
+    dbB.close();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const repo = 'acme/rw-late-demo';
+  const scopeKey = `github.com|default|${repo}`;
+  const workerSubId = `sub:${repo.replace('/', '__')}:worker`;
+  const cfg = makeWorkerControlCfg(repo, { localPath: dir, maxRework: 3 });
+  const h = makeHarness({ dir, secretsPath, repo });
+
+  let ts = 1_794_000_000_000;
+  let eventId = 500;
+
+  // Scenario A: late watchdog returns after judge -> work re-entered newer epoch
+  const issueA = 467;
+  upsertIssue(dbA, { scopeKey, repo, number: issueA, labels: ['stage:work', 'P2'], ts });
+  await evaluateAndDispatchRepo(dbA, cfg, cfg.repos[0], {
+    nowMs: ts,
+    execFn: h.execFn,
+    fetchFn: h.fetchFn,
+    notifyFn: h.notifyFn,
+    secretsPath,
+    localConversations: [],
+  });
+
+  const acqA = ts + 5_000;
+  const expA = acqA + 30_000;
+  dbA.upsertRepoEvents(scopeKey, issueA, [
+    makeLeaseEvent({ issue: issueA, nonce: 'late-n1', acquiredAtMs: acqA, expiresAtMs: expA, status: 'active', eventId: ++eventId }),
+  ]);
+  ts = expA + 60_000;
+
+  let enteredA;
+  const enteredPromiseA = new Promise((r) => {
+    enteredA = r;
+  });
+  let releaseA;
+  const holdA = new Promise((r) => {
+    releaseA = r;
+  });
+  let gateArmedA = true;
+  const pausedExecA = async (bin, args) => {
+    const binName = path.basename(String(bin || ''));
+    if (gateArmedA && binName !== 'gh' && !String(bin).endsWith('/gh') && (args.includes('new-conversation') || args[0] === 'new-conversation')) {
+      gateArmedA = false;
+      enteredA();
+      await holdA;
+    }
+    return h.execFn(bin, args);
+  };
+
+  const latePromiseA = evaluateAndDispatchRepo(dbA, cfg, cfg.repos[0], {
+    nowMs: ts,
+    execFn: pausedExecA,
+    fetchFn: h.fetchFn,
+    notifyFn: h.notifyFn,
+    secretsPath,
+    localConversations: [],
+  });
+  await enteredPromiseA;
+
+  // B runs concurrently, gets already_processed, then lease releases and judge -> work advances stage_rule
+  const bConc = await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+    nowMs: ts + 1_000,
+    execFn: h.execFn,
+    fetchFn: h.fetchFn,
+    notifyFn: h.notifyFn,
+    secretsPath,
+    localConversations: [],
+  });
+  assert.equal(bConc.dispatched[0].status, 'already_processed');
+
+  dbB.upsertRepoEvents(scopeKey, issueA, [
+    makeLeaseEvent({ issue: issueA, nonce: 'late-n1', status: 'released', expiresAtMs: ts + 2_000, eventId: ++eventId }),
+  ]);
+  ts += 10_000;
+  upsertIssue(dbB, { scopeKey, repo, number: issueA, labels: ['stage:judge', 'P2'], ts });
+  await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+    nowMs: ts,
+    execFn: h.execFn,
+    fetchFn: h.fetchFn,
+    notifyFn: h.notifyFn,
+    secretsPath,
+    localConversations: [],
+  });
+  ts += 10_000;
+  upsertIssue(dbB, { scopeKey, repo, number: issueA, labels: ['stage:work', 'P2'], ts });
+  const reentryRes = await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+    nowMs: ts,
+    execFn: h.execFn,
+    fetchFn: h.fetchFn,
+    notifyFn: h.notifyFn,
+    secretsPath,
+    localConversations: [],
+  });
+  assert.equal(reentryRes.dispatched.filter((d) => d.subscriptionId === workerSubId).length, 1);
+  const epochBeforeLateReturn = dbB.getLabelEpoch(workerSubId, scopeKey, issueA, 'stage_rule').epoch;
+  assert.equal(epochBeforeLateReturn, 2);
+
+  // Release late execFn and verify stage_rule did not regress from e2 and watchdog_retries stayed 0
+  releaseA();
+  const lateResA = await latePromiseA;
+  assert.equal(lateResA.dispatched[0].status, 'sent');
+
+  const rowA = dbB.getLabelEpoch(workerSubId, scopeKey, issueA, 'stage_rule');
+  assert.equal(rowA.epoch, epochBeforeLateReturn);
+  assert.equal(Number(rowA.is_active), 1);
+  assert.equal(dbB.getLabelEpoch(workerSubId, scopeKey, issueA, 'stage_rule_watchdog_retries').epoch, 0);
+  const logsA = dbB.listLeaseWatchdogLogs({ scopeKey, number: issueA, subscriptionId: workerSubId });
+  assert.equal(logsA.length, 1);
+  assert.equal(Number(logsA[0].superseded), 1);
+});
+
+test('dual-connection late watchdog return does not resurrect exited stage or overwrite resetReworkCounter', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-rw-late-exit-'));
+  const dbPath = path.join(dir, 'dispatch.db');
+  const secretsPath = path.join(dir, 'channel-secrets.json');
+  const dbA = new DispatchDb(dbPath);
+  const dbB = new DispatchDb(dbPath);
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dir;
+  t.after(() => {
+    dbA.close();
+    dbB.close();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const repo = 'acme/rw-late-exit-demo';
+  const scopeKey = `github.com|default|${repo}`;
+  const workerSubId = `sub:${repo.replace('/', '__')}:worker`;
+  const cfg = makeWorkerControlCfg(repo, { localPath: dir, maxRework: 3 });
+  const h = makeHarness({ dir, secretsPath, repo });
+
+  let ts = 1_794_500_000_000;
+  let eventId = 550;
+  const issueB = 468;
+
+  upsertIssue(dbB, { scopeKey, repo, number: issueB, labels: ['stage:work', 'P2'], ts });
+  await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+    nowMs: ts,
+    execFn: h.execFn,
+    fetchFn: h.fetchFn,
+    notifyFn: h.notifyFn,
+    secretsPath,
+    localConversations: [],
+  });
+  const acqB = ts + 5_000;
+  const expB = acqB + 30_000;
+  dbB.upsertRepoEvents(scopeKey, issueB, [
+    makeLeaseEvent({ issue: issueB, nonce: 'late-exit-n1', acquiredAtMs: acqB, expiresAtMs: expB, status: 'active', eventId: ++eventId }),
+  ]);
+  ts = expB + 60_000;
+
+  let enteredB;
+  const enteredPromiseB = new Promise((r) => {
+    enteredB = r;
+  });
+  let releaseB;
+  const holdB = new Promise((r) => {
+    releaseB = r;
+  });
+  let gateArmedB = true;
+  const pausedExecB = async (bin, args) => {
+    const binName = path.basename(String(bin || ''));
+    if (gateArmedB && binName !== 'gh' && !String(bin).endsWith('/gh') && (args.includes('new-conversation') || args[0] === 'new-conversation')) {
+      gateArmedB = false;
+      enteredB();
+      await holdB;
+    }
+    return h.execFn(bin, args);
+  };
+  const latePromiseB = evaluateAndDispatchRepo(dbA, cfg, cfg.repos[0], {
+    nowMs: ts,
+    execFn: pausedExecB,
+    fetchFn: h.fetchFn,
+    notifyFn: h.notifyFn,
+    secretsPath,
+    localConversations: [],
+  });
+  await enteredPromiseB;
+
+  dbB.upsertRepoEvents(scopeKey, issueB, [
+    makeLeaseEvent({ issue: issueB, nonce: 'late-exit-n1', status: 'released', expiresAtMs: ts + 2_000, eventId: ++eventId }),
+  ]);
+  ts += 10_000;
+  upsertIssue(dbB, { scopeKey, repo, number: issueB, labels: ['stage:judge', 'P2'], ts });
+  await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+    nowMs: ts,
+    execFn: h.execFn,
+    fetchFn: h.fetchFn,
+    notifyFn: h.notifyFn,
+    secretsPath,
+    localConversations: [],
+  });
+  resetReworkCounter(dbB, { subscriptionId: workerSubId, scopeKey, repo, number: issueB, nowMs: ts + 1_000 });
+
+  releaseB();
+  const lateResB = await latePromiseB;
+  assert.equal(lateResB.dispatched[0].status, 'sent');
+
+  // Issue B must stay exited/reset (is_active=0, watchdog_retries=0)
+  const rowB = dbB.getLabelEpoch(workerSubId, scopeKey, issueB, 'stage_rule');
+  assert.equal(Number(rowB.is_active), 0);
+  assert.equal(rowB.epoch, 1);
+  assert.equal(dbB.getLabelEpoch(workerSubId, scopeKey, issueB, 'stage_rule_watchdog_retries').epoch, 0);
+  assert.equal(dbB.getLabelEpoch(workerSubId, scopeKey, issueB, 'stage_rule_rework_base').epoch, 1);
+});
+
+test('fault injection on lease_watchdog_log insert rolls back all epochs atomically and replays idempotently without duplicate dispatch', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-rw-fault-'));
+  const dbPath = path.join(dir, 'dispatch.db');
+  const secretsPath = path.join(dir, 'channel-secrets.json');
+  const dbA = new DispatchDb(dbPath);
+  const dbB = new DispatchDb(dbPath);
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dir;
+  t.after(() => {
+    dbA.close();
+    dbB.close();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const repo = 'acme/rw-fault-demo';
+  const scopeKey = `github.com|default|${repo}`;
+  const workerSubId = `sub:${repo.replace('/', '__')}:worker`;
+  const cfg = makeWorkerControlCfg(repo, { localPath: dir, maxRework: 3 });
+  const h = makeHarness({ dir, secretsPath, repo });
+
+  let ts = 1_795_000_000_000;
+  let eventId = 600;
+  const issue = 469;
+
+  upsertIssue(dbA, { scopeKey, repo, number: issue, labels: ['stage:work', 'P2'], ts });
+  await evaluateAndDispatchRepo(dbA, cfg, cfg.repos[0], {
+    nowMs: ts,
+    execFn: h.execFn,
+    fetchFn: h.fetchFn,
+    notifyFn: h.notifyFn,
+    secretsPath,
+    localConversations: [],
+  });
+  assert.equal(h.getConvSeq(), 1);
+
+  const acq = ts + 5_000;
+  const exp = acq + 30_000;
+  dbA.upsertRepoEvents(scopeKey, issue, [
+    makeLeaseEvent({ issue, nonce: 'fault-n1', acquiredAtMs: acq, expiresAtMs: exp, status: 'active', eventId: ++eventId }),
+  ]);
+  ts = exp + 60_000;
+
+  dbA.conn.exec(`
+    CREATE TRIGGER tmp_wd_log_abort
+    BEFORE INSERT ON lease_watchdog_log
+    BEGIN
+      SELECT RAISE(ABORT, 'judge log fault');
+    END;
+  `);
+
+  await assert.rejects(
+    () =>
+      evaluateAndDispatchRepo(dbA, cfg, cfg.repos[0], {
+        nowMs: ts,
+        execFn: h.execFn,
+        fetchFn: h.fetchFn,
+        notifyFn: h.notifyFn,
+        secretsPath,
+        localConversations: [],
+      }),
+    /judge log fault/
+  );
+
+  // All 3 epoch updates rolled back with lease_watchdog_log insert failure
+  assert.equal(dbA.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule').epoch, 1);
+  assert.equal(dbA.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_enter').epoch, 1);
+  assert.equal(dbA.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_watchdog_retries').epoch, 0);
+  assert.equal(dbA.listLeaseWatchdogLogs({ scopeKey, number: issue, subscriptionId: workerSubId }).length, 0);
+  assert.equal(h.getConvSeq(), 2);
+
+  // Remove fault trigger and replay 10s later on dbB: MUST recover without spawning a 3rd session!
+  dbA.conn.exec('DROP TRIGGER tmp_wd_log_abort;');
+  const replayRes = await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+    nowMs: ts + 10_000,
+    execFn: h.execFn,
+    fetchFn: h.fetchFn,
+    notifyFn: h.notifyFn,
+    secretsPath,
+    localConversations: [],
+  });
+  assert.equal(h.getConvSeq(), 2, 'replay after log write fault must NOT dispatch a duplicate session');
+  assert.equal(replayRes.dispatched.length, 1);
+  assert.equal(replayRes.dispatched[0].status, 'already_processed');
+  assert.equal(replayRes.dispatched[0].watchdogAction, 'retry');
+  assert.equal(dbB.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule').epoch, 2);
+  assert.equal(dbB.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_watchdog_retries').epoch, 1);
+  assert.equal(dbB.listLeaseWatchdogLogs({ scopeKey, number: issue, subscriptionId: workerSubId }).length, 1);
+
+  // Subsequent tick is completely deduplicated
+  const thirdTick = await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+    nowMs: ts + 20_000,
+    execFn: h.execFn,
+    fetchFn: h.fetchFn,
+    notifyFn: h.notifyFn,
+    secretsPath,
+    localConversations: [],
+  });
+  assert.equal(thirdTick.dispatched.length, 0);
+  assert.equal(thirdTick.watchdog.length, 0);
+  assert.equal(h.getConvSeq(), 2);
+});
+
+test('config read diagnostics sanitize paths/secrets with throttling, and resolveLeaseMaxRetries preserves null/empty local config semantics', async (t) => {
+  const { resolveLeaseMaxRetries, resolveMaxTotalWatchdogRetries } = await loadReworkWatchdog();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-rw-diag-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const warns = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warns.push(args.map((a) => String(a)).join(' '));
+  t.after(() => {
+    console.warn = origWarn;
+  });
+
+  // 1. Missing config -> silent fallback with zero warnings
+  const repoCfg = { repo: 'acme/diag-demo', localPath: tmpDir };
+  assert.equal(resolveMaxTotalWatchdogRetries({}, repoCfg, undefined), 6);
+  assert.equal(resolveLeaseMaxRetries({}, repoCfg, undefined), 2);
+  assert.equal(warns.length, 0);
+
+  // 2. Corrupt config -> sanitized + throttled warning, still falls back cleanly
+  fs.mkdirSync(path.join(tmpDir, 'factory'), { recursive: true });
+  const mockLeak = `ghp_${'a'.repeat(8)}mock`;
+  fs.writeFileSync(
+    path.join(tmpDir, 'factory', 'config.json'),
+    `{ "token": "${mockLeak}", bad-json }`,
+    'utf8'
+  );
+  assert.equal(resolveMaxTotalWatchdogRetries({}, repoCfg, undefined), 6);
+  assert.equal(resolveLeaseMaxRetries({}, repoCfg, undefined), 2);
+  assert.equal(resolveMaxTotalWatchdogRetries({}, repoCfg, undefined), 6);
+  assert.equal(warns.length, 1, 'corrupt factory/config.json should emit one throttled warning');
+  assert.match(warns[0], /factory\/config\.json/);
+  assert.equal(warns[0].includes(tmpDir), false, 'warning must not expose raw host temp path');
+  assert.equal(warns[0].includes(mockLeak), false, 'warning must redact secret tokens');
+
+  // 3. Preserve original pre-PR semantic: local JSON null / "" maxRetries -> 0 (not 2)
+  fs.writeFileSync(
+    path.join(tmpDir, 'factory', 'config.json'),
+    JSON.stringify({ leases: { maxRetries: null, maxTotalWatchdogRetries: 4 } }),
+    'utf8'
+  );
+  assert.equal(resolveLeaseMaxRetries({}, repoCfg, undefined), 0);
+  assert.equal(resolveMaxTotalWatchdogRetries({}, repoCfg, undefined), 4);
+
+  fs.writeFileSync(
+    path.join(tmpDir, 'factory', 'config.json'),
+    JSON.stringify({ leases: { maxRetries: '' } }),
+    'utf8'
+  );
+  assert.equal(resolveLeaseMaxRetries({}, repoCfg, undefined), 0);
+  assert.equal(resolveMaxTotalWatchdogRetries({}, repoCfg, undefined), 6);
+});
