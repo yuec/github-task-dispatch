@@ -30,6 +30,19 @@ function normalizeScopeKey(scopeInput) {
   return '';
 }
 
+function entryBelongsToScope(key, entry, scopeKey) {
+  const entryScope = String(entry?.scopeKey || entry?.scope_key || '').trim();
+  return entryScope ? entryScope === scopeKey : key.startsWith(`${scopeKey}#`);
+}
+
+function sortAlertEntries(entries) {
+  return entries.sort(
+    (a, b) =>
+      Number(a.acquiredAt ?? a.acquired_at ?? 0) - Number(b.acquiredAt ?? b.acquired_at ?? 0) ||
+      Number(a.number || 0) - Number(b.number || 0)
+  );
+}
+
 function evictOldestExpiredAlerts(store, maxEntries = MAX_EXPIRED_OCCUPANCY_ALERTS) {
   const keys = Object.keys(store);
   if (keys.length <= maxEntries) return store;
@@ -122,11 +135,8 @@ export function drainExpiredOccupancyAlerts(conn, scopeInput, nowMs = Date.now()
     }
     const drained = [];
     const remaining = {};
-    const prefix = `${scopeKey}#`;
     for (const [key, entry] of Object.entries(rawStore)) {
-      const entryScope = String(entry?.scopeKey || entry?.scope_key || '').trim();
-      const belongsToScope = entryScope ? entryScope === scopeKey : key.startsWith(prefix);
-      if (belongsToScope) {
+      if (entryBelongsToScope(key, entry, scopeKey)) {
         drained.push({ ...(entry && typeof entry === 'object' ? entry : {}), key });
       } else {
         remaining[key] = entry;
@@ -135,11 +145,67 @@ export function drainExpiredOccupancyAlerts(conn, scopeInput, nowMs = Date.now()
     if (drained.length > 0) {
       setKv(conn, EXPIRED_OCCUPANCY_ALERTS_KV, remaining, ts);
     }
-    drained.sort(
-      (a, b) =>
-        Number(a.acquiredAt ?? a.acquired_at ?? 0) - Number(b.acquiredAt ?? b.acquired_at ?? 0) ||
-        Number(a.number || 0) - Number(b.number || 0)
-    );
-    return drained;
+    return sortAlertEntries(drained);
   });
+}
+
+/**
+ * Read expired occupancy alerts matching scopeKey without deleting them from KV.
+ */
+export function peekExpiredOccupancyAlerts(conn, scopeInput) {
+  const scopeKey = normalizeScopeKey(scopeInput);
+  if (!scopeKey) return [];
+  const rawStore = getKv(conn, EXPIRED_OCCUPANCY_ALERTS_KV, {});
+  if (!rawStore || typeof rawStore !== 'object' || Array.isArray(rawStore)) {
+    return [];
+  }
+  const matched = [];
+  for (const [key, entry] of Object.entries(rawStore)) {
+    if (entryBelongsToScope(key, entry, scopeKey)) {
+      matched.push({ ...(entry && typeof entry === 'object' ? entry : {}), key });
+    }
+  }
+  return sortAlertEntries(matched);
+}
+
+/**
+ * Atomically remove only acknowledged expired occupancy alert keys for scopeKey inside a SAVEPOINT.
+ */
+export function ackExpiredOccupancyAlerts(conn, scopeInput, keys = [], nowMs = Date.now()) {
+  const scopeKey = normalizeScopeKey(scopeInput);
+  const ackSet = new Set((Array.isArray(keys) ? keys : []).map((k) => String(k || '').trim()).filter(Boolean));
+  if (!scopeKey || ackSet.size === 0) return 0;
+  const ts = Number(nowMs) || Date.now();
+  return runInSavepoint(conn, 'gtd_ack_expired_occ', () => {
+    const rawStore = getKv(conn, EXPIRED_OCCUPANCY_ALERTS_KV, {});
+    if (!rawStore || typeof rawStore !== 'object' || Array.isArray(rawStore)) {
+      return 0;
+    }
+    let removed = 0;
+    const remaining = {};
+    for (const [key, entry] of Object.entries(rawStore)) {
+      if (ackSet.has(key) && entryBelongsToScope(key, entry, scopeKey)) {
+        removed += 1;
+      } else {
+        remaining[key] = entry;
+      }
+    }
+    if (removed > 0) {
+      setKv(conn, EXPIRED_OCCUPANCY_ALERTS_KV, remaining, ts);
+    }
+    return removed;
+  });
+}
+
+/**
+ * Query the true maximum repo_events.created_at_ms for an issue without the 200-row listRepoEvents limit.
+ */
+export function getMaxRepoEventCreatedAtMs(conn, scopeInput, number) {
+  const scopeKey = normalizeScopeKey(scopeInput);
+  const num = Number(number);
+  if (!scopeKey || !Number.isFinite(num) || num <= 0) return 0;
+  const row = conn
+    .prepare('SELECT MAX(created_at_ms) AS max_ms FROM repo_events WHERE scope_key = ? AND number = ?')
+    .get(scopeKey, num);
+  return Number(row?.max_ms || 0);
 }

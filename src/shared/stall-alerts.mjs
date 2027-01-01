@@ -1,4 +1,5 @@
 import { extractLinkedIssueNumbers } from './channels/engine/anchoring.mjs';
+import { EXPIRED_OCCUPANCY_ALERTS_KV } from './db/occupancy-alerts.mjs';
 import { matchesLabelCompoundRule } from './rule-engine.mjs';
 
 export const DEFAULT_NO_PROGRESS_ALERT_MS = 30 * 60_000;
@@ -43,20 +44,78 @@ function evictOldestDedupEntries(store, maxEntries = MAX_NO_PROGRESS_DEDUP_ENTRI
   return removeCount > 0;
 }
 
-function buildLinkedPrUpdatedMap(items = []) {
+function buildLinkedPrUpdatedMap(db, scopeKey, items = []) {
   const maxByNumber = new Map();
-  for (const item of Array.isArray(items) ? items : []) {
-    if (!item || item.kind !== 'pr') continue;
-    const updatedMs = Number(item.updated_at_ms || 0);
-    if (!(updatedMs > 0)) continue;
-    for (const linkedNum of extractLinkedIssueNumbers(item)) {
-      const prev = Number(maxByNumber.get(linkedNum) || 0);
-      if (updatedMs > prev) {
-        maxByNumber.set(linkedNum, updatedMs);
+  const recordPrs = (list) => {
+    for (const item of Array.isArray(list) ? list : []) {
+      if (!item || item.kind !== 'pr') continue;
+      const updatedMs = Number(item.updated_at_ms || 0);
+      if (!(updatedMs > 0)) continue;
+      for (const linkedNum of extractLinkedIssueNumbers(item)) {
+        const prev = Number(maxByNumber.get(linkedNum) || 0);
+        if (updatedMs > prev) {
+          maxByNumber.set(linkedNum, updatedMs);
+        }
       }
     }
+  };
+  recordPrs(items);
+  // Load all repo PRs via DispatchDb so linked PR updates outside the 300-item preload window still suppress false alerts.
+  if (typeof db?.listRepoItems === 'function') {
+    recordPrs(db.listRepoItems({ scopeKey, kind: 'pr', limit: null }));
   }
   return maxByNumber;
+}
+
+function resolveMaxEventMs(db, scopeKey, number, eventsByNumber) {
+  let maxMs = 0;
+  // Query SQLite MAX(created_at_ms) via DispatchDb so issues with >200 events are never truncated.
+  if (typeof db?.getMaxRepoEventCreatedAtMs === 'function') {
+    const dbMax = Number(db.getMaxRepoEventCreatedAtMs(scopeKey, number) || 0);
+    if (dbMax > maxMs) maxMs = dbMax;
+  } else if (typeof db?.listRepoEvents === 'function') {
+    const allEvents = db.listRepoEvents(scopeKey, number, { limit: null });
+    for (const ev of Array.isArray(allEvents) ? allEvents : []) {
+      const evMs = Number(ev?.created_at_ms || 0);
+      if (evMs > maxMs) maxMs = evMs;
+    }
+  }
+  if (eventsByNumber instanceof Map && eventsByNumber.has(number)) {
+    for (const ev of eventsByNumber.get(number) || []) {
+      const evMs = Number(ev?.created_at_ms || 0);
+      if (evMs > maxMs) maxMs = evMs;
+    }
+  }
+  return maxMs;
+}
+
+function buildExpiredOccupancyPayload(occ, scopeKey, repo, ts) {
+  const num = Number(occ.number || 0);
+  const unit = String(occ.unit || '').trim() || 'unknown';
+  const slot = String(occ.slot || 'default').trim() || 'default';
+  const subId = String(occ.subscriptionId || occ.subscription_id || '').trim();
+  const acquiredAt = Number(occ.acquiredAt || occ.acquired_at || 0);
+  const expiredAt = Number(occ.expiredAt || occ.expiresAt || occ.expires_at || ts);
+  const elapsedMin = acquiredAt > 0 ? Math.max(1, Math.round((expiredAt - acquiredAt) / 60_000)) : 0;
+  const alertKey = `expired_occ:${occ.key || `${scopeKey}#${num}:${subId}:${slot}:${acquiredAt}`}`;
+  const alertTitle = `占用超时提醒: ${repo}#${num}`;
+  const alertText = [
+    `[占用超时告警] ${repo}#${num} 本地占用已过期释放 (${elapsedMin} 分钟):`,
+    `unit=${unit} | slot=${slot} | elapsedMin=${elapsedMin}m`,
+    '请排查后台挂死测试、长耗时命令阻塞或会话中断。',
+  ].join('\n');
+  return {
+    kind: 'expired_occupancy',
+    scopeKey,
+    repo,
+    number: num,
+    unit,
+    slot,
+    elapsedMin,
+    alertKey,
+    alertTitle,
+    alertText,
+  };
 }
 
 function buildNoProgressDedupKey(scopeKey, number, occ) {
@@ -68,7 +127,7 @@ function buildNoProgressDedupKey(scopeKey, number, occ) {
 }
 
 /**
- * Drain expired occupancy alerts and emit single non-disruptive Slack warnings for stalled active occupancies.
+ * Drain delivered expired occupancy alerts and emit single non-disruptive Slack warnings for stalled active occupancies.
  */
 export async function evaluateStallAndOccupancyAlerts({
   db,
@@ -87,39 +146,56 @@ export async function evaluateStallAndOccupancyAlerts({
   const expiredAlerts = [];
   const noProgressAlerts = [];
 
-  if (typeof db.drainExpiredOccupancyAlerts === 'function') {
-    const drained = db.drainExpiredOccupancyAlerts(scopeKey, ts);
-    for (const occ of drained) {
-      const num = Number(occ.number || 0);
-      const unit = String(occ.unit || '').trim() || 'unknown';
-      const slot = String(occ.slot || 'default').trim() || 'default';
-      const subId = String(occ.subscriptionId || occ.subscription_id || '').trim();
-      const acquiredAt = Number(occ.acquiredAt || occ.acquired_at || 0);
-      const expiredAt = Number(occ.expiredAt || occ.expiresAt || occ.expires_at || ts);
-      const elapsedMin = acquiredAt > 0 ? Math.max(1, Math.round((expiredAt - acquiredAt) / 60_000)) : 0;
-      const alertKey = `expired_occ:${occ.key || `${scopeKey}#${num}:${subId}:${slot}:${acquiredAt}`}`;
-      const alertTitle = `占用超时提醒: ${repo}#${num}`;
-      const alertText = [
-        `[占用超时告警] ${repo}#${num} 本地占用已过期释放 (${elapsedMin} 分钟):`,
-        `unit=${unit} | slot=${slot} | elapsedMin=${elapsedMin}m`,
-        '请排查后台挂死测试、长耗时命令阻塞或会话中断。',
-      ].join('\n');
-      const payload = {
-        kind: 'expired_occupancy',
-        scopeKey,
-        repo,
-        number: num,
-        unit,
-        slot,
-        elapsedMin,
-        alertKey,
-        alertTitle,
-        alertText,
-      };
-      if (typeof onAlert === 'function') {
-        await onAlert(payload);
+  let pendingExpired = [];
+  let usedPeekAck = false;
+  if (typeof db.peekExpiredOccupancyAlerts === 'function' && typeof db.ackExpiredOccupancyAlerts === 'function') {
+    pendingExpired = db.peekExpiredOccupancyAlerts(scopeKey);
+    usedPeekAck = true;
+  } else if (typeof db.drainExpiredOccupancyAlerts === 'function') {
+    pendingExpired = db.drainExpiredOccupancyAlerts(scopeKey, ts);
+  }
+
+  if (pendingExpired.length > 0) {
+    const ackedKeys = [];
+    const requeueEntries = [];
+    try {
+      for (let i = 0; i < pendingExpired.length; i += 1) {
+        const occ = pendingExpired[i];
+        const payload = buildExpiredOccupancyPayload(occ, scopeKey, repo, ts);
+        let alertOk = true;
+        if (typeof onAlert === 'function') {
+          try {
+            const alertRes = await onAlert(payload);
+            alertOk = isAlertSendSucceeded(alertRes);
+          } catch (err) {
+            if (!usedPeekAck) {
+              for (let j = i; j < pendingExpired.length; j += 1) {
+                requeueEntries.push(pendingExpired[j]);
+              }
+            }
+            throw err;
+          }
+        }
+        if (alertOk) {
+          if (occ.key) ackedKeys.push(occ.key);
+          expiredAlerts.push(payload);
+        } else if (!usedPeekAck) {
+          requeueEntries.push(occ);
+        }
       }
-      expiredAlerts.push(payload);
+    } finally {
+      if (usedPeekAck && ackedKeys.length > 0) {
+        if (typeof db.ackExpiredOccupancyAlerts === 'function') {
+          db.ackExpiredOccupancyAlerts(scopeKey, ackedKeys, ts);
+        }
+      } else if (!usedPeekAck && requeueEntries.length > 0 && typeof db.setKv === 'function') {
+        const cur = typeof db.getKv === 'function' ? db.getKv(EXPIRED_OCCUPANCY_ALERTS_KV, {}) : {};
+        const next = cur && typeof cur === 'object' && !Array.isArray(cur) ? { ...cur } : {};
+        for (const entry of requeueEntries) {
+          if (entry?.key) next[entry.key] = entry;
+        }
+        db.setKv(EXPIRED_OCCUPANCY_ALERTS_KV, next, ts);
+      }
     }
   }
 
@@ -127,13 +203,16 @@ export async function evaluateStallAndOccupancyAlerts({
   const activeOccupancies =
     typeof db.listActiveOccupancy === 'function' ? db.listActiveOccupancy({ scopeKey, nowMs: ts }) : [];
 
-  const itemsList = Array.isArray(items) && items.length > 0
-    ? items
-    : typeof db.listRepoItems === 'function'
-      ? db.listRepoItems({ scopeKey, limit: 300 })
-      : [];
+  const itemsList = activeOccupancies.length === 0
+    ? []
+    : Array.isArray(items) && items.length > 0
+      ? items
+      : typeof db.listRepoItems === 'function'
+        ? db.listRepoItems({ scopeKey, limit: 300 })
+        : [];
   const itemsByNumber = new Map(itemsList.map((it) => [Number(it.number), it]));
-  const maxLinkedPrUpdatedByNumber = buildLinkedPrUpdatedMap(itemsList);
+  const maxLinkedPrUpdatedByNumber =
+    activeOccupancies.length > 0 ? buildLinkedPrUpdatedMap(db, scopeKey, itemsList) : new Map();
   const subsById = new Map(
     (Array.isArray(subs) ? subs : []).filter(Boolean).map((s) => [String(s.id || '').trim(), s])
   );
@@ -160,17 +239,7 @@ export async function evaluateStallAndOccupancyAlerts({
     if (Number(dedupStore[dedupKey]?.alertedAt || 0) > 0) continue;
 
     const acquiredAt = Number(occ.acquired_at || 0);
-    const events =
-      eventsByNumber instanceof Map && eventsByNumber.has(num)
-        ? eventsByNumber.get(num)
-        : typeof db.listRepoEvents === 'function'
-          ? db.listRepoEvents(scopeKey, num)
-          : [];
-    let maxEventMs = 0;
-    for (const ev of Array.isArray(events) ? events : []) {
-      const evMs = Number(ev?.created_at_ms || 0);
-      if (evMs > maxEventMs) maxEventMs = evMs;
-    }
+    const maxEventMs = resolveMaxEventMs(db, scopeKey, num, eventsByNumber);
     const maxLinkedPrUpdatedMs = Number(maxLinkedPrUpdatedByNumber.get(num) || 0);
     const lastActivityMs = Math.max(acquiredAt, maxEventMs, maxLinkedPrUpdatedMs);
     const elapsedMs = ts - lastActivityMs;

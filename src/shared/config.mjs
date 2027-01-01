@@ -468,18 +468,14 @@ export function normalizeConfig(raw = {}) {
       )
     : base.channelPollIntervalSec;
 
-  const rawTtlMin =
-    raw.defaultOccupancyTtlMin === undefined ||
-    raw.defaultOccupancyTtlMin === null ||
-    raw.defaultOccupancyTtlMin === ''
-      ? NaN
-      : Number(raw.defaultOccupancyTtlMin);
+  const rawTtlMin = raw.defaultOccupancyTtlMin === undefined || raw.defaultOccupancyTtlMin === null || raw.defaultOccupancyTtlMin === '' ? NaN : Number(raw.defaultOccupancyTtlMin);
   const defaultOccupancyTtlMin = Number.isFinite(rawTtlMin)
     ? Math.max(
         GLOBAL_CONFIG_LIMITS.defaultOccupancyTtlMin.min,
         Math.min(GLOBAL_CONFIG_LIMITS.defaultOccupancyTtlMin.max, rawTtlMin)
       )
     : base.defaultOccupancyTtlMin;
+  const rawNoProgressMin = raw.noProgressAlertMin === undefined || raw.noProgressAlertMin === null || raw.noProgressAlertMin === '' || typeof raw.noProgressAlertMin === 'boolean' || Array.isArray(raw.noProgressAlertMin) ? NaN : Number(raw.noProgressAlertMin);
 
   const rawCleanupUpdatedAt = Number(raw.ephemeralSessionCleanupUpdatedAt);
   const ephemeralSessionCleanupUpdatedAt =
@@ -497,6 +493,7 @@ export function normalizeConfig(raw = {}) {
     defaultFallbackModels: normalizeStringArray(raw.defaultFallbackModels),
     notifyDesktop: raw.notifyDesktop !== false,
     defaultOccupancyTtlMin,
+    ...(Number.isFinite(rawNoProgressMin) && rawNoProgressMin > 0 ? { noProgressAlertMin: rawNoProgressMin } : {}),
     ephemeralSessionCleanup: normalizeEphemeralSessionCleanup(raw.ephemeralSessionCleanup, {
       fallback: base.ephemeralSessionCleanup,
     }),
@@ -562,6 +559,7 @@ export function applyGlobalConfigPatch(currentCfg, patch = {}, { nowMs = Date.no
     ...(patch.defaultOccupancyTtlMin !== undefined
       ? { defaultOccupancyTtlMin: validation.parsed.defaultOccupancyTtlMin }
       : {}),
+    ...(patch.noProgressAlertMin !== undefined ? { noProgressAlertMin: patch.noProgressAlertMin } : {}),
     ...(patch.controlServer !== undefined
       ? {
           controlServer: normalizeControlServerConfig(

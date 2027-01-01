@@ -64,7 +64,12 @@ import {
   updateDispatchStatus,
   upsertSubscriptionItem,
 } from './db/layer2-subscriptions.mjs';
-import { drainExpiredOccupancyAlerts } from './db/occupancy-alerts.mjs';
+import {
+  ackExpiredOccupancyAlerts,
+  drainExpiredOccupancyAlerts,
+  getMaxRepoEventCreatedAtMs,
+  peekExpiredOccupancyAlerts,
+} from './db/occupancy-alerts.mjs';
 import {
   PANE_CLAIM_TTL_MS,
   claimPendingPaneDispatch,
@@ -312,6 +317,10 @@ export class DispatchDb {
     return listRepoEvents(this.conn, scopeKey, number, { limit });
   }
 
+  getMaxRepoEventCreatedAtMs(scopeKey, number) {
+    return getMaxRepoEventCreatedAtMs(this.conn, scopeKey, number);
+  }
+
   // ---------- Layer 2: Subscription-Isolated State ----------
   getSubscriptionItem(subscriptionId, scopeKey, number) {
     return getSubscriptionItem(this.conn, subscriptionId, scopeKey, number);
@@ -348,6 +357,14 @@ export class DispatchDb {
 
   drainExpiredOccupancyAlerts(scopeKey, nowMs = Date.now()) {
     return drainExpiredOccupancyAlerts(this.conn, scopeKey, nowMs);
+  }
+
+  peekExpiredOccupancyAlerts(scopeKey) {
+    return peekExpiredOccupancyAlerts(this.conn, scopeKey);
+  }
+
+  ackExpiredOccupancyAlerts(scopeKey, keys = [], nowMs = Date.now()) {
+    return ackExpiredOccupancyAlerts(this.conn, scopeKey, keys, nowMs);
   }
 
   listActiveOccupancy(opts = {}) {

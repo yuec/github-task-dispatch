@@ -6,7 +6,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createStateRuntime } from '../src/server/state.mjs';
 import { setChannelSecret } from '../src/shared/channels/secret-store.mjs';
-import { normalizeConfig } from '../src/shared/config.mjs';
+import { loadConfig, normalizeConfig, saveConfig } from '../src/shared/config.mjs';
 import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import {
   buildFactoryScaffoldFiles,
@@ -1009,4 +1009,399 @@ test('boundary: file budgets, coordination/SAVEPOINT/extractLinkedIssueNumbers r
   ]) {
     assert.equal(src.includes(MIDDLE_DOT), false, `${label} must not contain U+00B7 middle dot`);
   }
+});
+
+test('rework: >200 repo_events do not truncate MAX(created_at_ms); 201st event at T+29m suppresses T+30m alert and fires once at T+59m', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t, 'gtd-stall-ev201-');
+  const sensorSub = makeSensorSub();
+  const controlSub = makeControlSub();
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    repos: [{ scopeKey: SCOPE_A, repo: REPO_A, enabled: true }],
+    subscriptions: [sensorSub, controlSub],
+  });
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const T0 = 1_797_000_000_000;
+  seedItem(db, { number: 70, labels: ['stage:sensor', 'P1'], updatedAtMs: T0 });
+
+  // Insert 200 older events before T0, plus the 201st event at T0 + 29m
+  const oldEvents = [];
+  for (let i = 0; i < 200; i += 1) {
+    const evMs = T0 - (200 - i) * 1000;
+    oldEvents.push({
+      event_uid: `comment:old-${String(i).padStart(3, '0')}`,
+      event_type: 'comment',
+      author_login: 'octo',
+      body: `old comment ${i}`,
+      created_at_iso: new Date(evMs).toISOString(),
+      created_at_ms: evMs,
+    });
+  }
+  db.upsertRepoEvents(SCOPE_A, 70, oldEvents);
+  db.acquireOccupancy({
+    memberId: 'sensor-ev201',
+    subscriptionId: sensorSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 70,
+    slot: 'default',
+    deliveryId: 'deliv-ev201',
+    unit: 'Sensor',
+    ttlMs: 90 * 60_000,
+    nowMs: T0,
+  });
+  db.upsertRepoEvents(SCOPE_A, 70, [
+    {
+      event_uid: 'comment:latest-201',
+      event_type: 'comment',
+      author_login: 'octo',
+      body: '201st event progress',
+      created_at_iso: new Date(T0 + 29 * 60_000).toISOString(),
+      created_at_ms: T0 + 29 * 60_000,
+    },
+  ]);
+
+  const execFn = async () => ({ stdout: '{}', stderr: '' });
+  const hostAdapter = createMockHostAdapter({ execFn });
+  const { slackPosts, fetchFn } = createSlackCapture();
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 30 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 0, '201st event at T+29m must suppress alert at T+30m');
+  assert.equal(
+    findDedupKeys(db.getKv(NO_PROGRESS_DEDUP_KV, {}), 'deliv-ev201').length,
+    0,
+    'suppressed tick must not pre-consume no_progress_alert_dedup key'
+  );
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 59 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 1, 'alert must fire once at T+59m (30m after 201st event)');
+});
+
+test('rework: linked PR outside 300-item preload window suppresses false T+30m alert with zero GitHub API calls', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t, 'gtd-stall-pr300-');
+  const sensorSub = makeSensorSub();
+  const controlSub = makeControlSub();
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    repos: [{ scopeKey: SCOPE_A, repo: REPO_A, enabled: true }],
+    subscriptions: [sensorSub, controlSub],
+  });
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const T0 = 1_797_100_000_000;
+  seedItem(db, { number: 50, labels: ['stage:sensor', 'P1'], updatedAtMs: T0 });
+  seedItem(db, {
+    number: 501,
+    kind: 'pr',
+    title: 'fix: progress',
+    body: 'Closes #50',
+    labels: [],
+    updatedAtMs: T0 + 29 * 60_000,
+  });
+  // Push PR #501 outside orchestrator's 300-item preload limit with 300 newer closed issues
+  for (let i = 0; i < 300; i += 1) {
+    seedItem(db, {
+      number: 1000 + i,
+      kind: 'issue',
+      state: 'closed',
+      labels: ['P1'],
+      updatedAtMs: T0 + 29 * 60_000 + 1,
+    });
+  }
+  assert.equal(
+    db.listRepoItems({ scopeKey: SCOPE_A, limit: 300 }).some((it) => it.number === 501),
+    false,
+    'precondition: PR #501 must sit outside the 300-item preload window'
+  );
+
+  db.acquireOccupancy({
+    memberId: 'sensor-pr300',
+    subscriptionId: sensorSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 50,
+    slot: 'default',
+    deliveryId: 'deliv-pr300',
+    unit: 'Sensor',
+    ttlMs: 90 * 60_000,
+    nowMs: T0,
+  });
+
+  const execFn = async (bin, args) => {
+    if (String(bin) === 'gh' || String(args?.[0] || '') === 'gh') {
+      throw new Error('unexpected GitHub API call');
+    }
+    return { stdout: '{}', stderr: '' };
+  };
+  const hostAdapter = createMockHostAdapter({ execFn });
+  const { slackPosts, fetchFn } = createSlackCapture();
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 30 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 0, 'linked PR updated at T+29m outside 300-item preload must suppress T+30m alert');
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 59 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 1, 'alert must fire once at T+59m (30m after linked PR update)');
+});
+
+test('rework: loadConfig and saveConfig preserve positive noProgressAlertMin across disk round-trip and tick', async (t) => {
+  const { db, dir, secretsPath } = makeTempEnv(t, 'gtd-stall-cfg-');
+  const cfgPath = path.join(dir, 'config.json');
+  const sensorSub = makeSensorSub();
+  const controlSub = makeControlSub();
+
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      version: 1,
+      dispatchEnabled: true,
+      notifyDesktop: false,
+      noProgressAlertMin: 10,
+      repos: [{ scopeKey: SCOPE_A, repo: REPO_A, enabled: true }],
+      subscriptions: [sensorSub, controlSub],
+    }),
+    'utf8'
+  );
+
+  const loaded = loadConfig(cfgPath);
+  assert.equal(loaded.noProgressAlertMin, 10);
+  const saved = saveConfig(loaded, cfgPath);
+  assert.equal(saved.noProgressAlertMin, 10);
+  const reloaded = loadConfig(cfgPath);
+  assert.equal(reloaded.noProgressAlertMin, 10);
+
+  // Invalid values must be discarded and fall back to default 30m
+  for (const badVal of [0, -5, 'abc', null, true]) {
+    assert.equal(normalizeConfig({ noProgressAlertMin: badVal }).noProgressAlertMin, undefined);
+  }
+
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+  const T0 = 1_797_200_000_000;
+  seedItem(db, { number: 80, labels: ['stage:sensor', 'P1'], updatedAtMs: T0 });
+  db.acquireOccupancy({
+    memberId: 'sensor-cfg',
+    subscriptionId: sensorSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 80,
+    slot: 'default',
+    deliveryId: 'deliv-cfg',
+    unit: 'Sensor',
+    ttlMs: 60 * 60_000,
+    nowMs: T0,
+  });
+
+  const execFn = async () => ({ stdout: '{}', stderr: '' });
+  const hostAdapter = createMockHostAdapter({ execFn });
+  const { slackPosts, fetchFn } = createSlackCapture();
+
+  await evaluateAndDispatchRepo(db, reloaded, reloaded.repos[0], {
+    nowMs: T0 + 10 * 60_000 - 1,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 0);
+
+  await evaluateAndDispatchRepo(db, reloaded, reloaded.repos[0], {
+    nowMs: T0 + 10 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 1, 'reloaded cfg.noProgressAlertMin=10 must trigger at T+10m');
+
+  await evaluateAndDispatchRepo(db, reloaded, reloaded.repos[0], {
+    nowMs: T0 + 30 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(slackPosts.length, 1, 'dedup must prevent duplicate alert at T+30m');
+});
+
+test('rework: expired occupancy alerts survive Slack failure and mid-batch abort, retry & dedup on recovery, and isolate scopes', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t, 'gtd-occ-retry-');
+  const { evaluateStallAndOccupancyAlerts } = await loadStallAlerts();
+  const sensorSub = makeSensorSub();
+  const controlSubA = makeControlSub();
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    repos: [
+      { scopeKey: SCOPE_A, repo: REPO_A, enabled: true },
+      { scopeKey: SCOPE_B, repo: REPO_B, enabled: true },
+    ],
+    subscriptions: [sensorSub, controlSubA],
+  });
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const T0 = 1_797_300_000_000;
+  const acqA = T0;
+  const acqB = T0 - 60_000;
+  const keyA = `${SCOPE_A}#91:${sensorSub.id}:default:${acqA}`;
+  const keyB = `${SCOPE_B}#92:sub:acme__other-app:worker-pool:default:${acqB}`;
+
+  seedItem(db, { number: 91, labels: ['stage:sensor', 'P1'], updatedAtMs: T0 });
+  db.acquireOccupancy({
+    memberId: 'sensor-retry-91',
+    subscriptionId: sensorSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 91,
+    slot: 'default',
+    unit: 'Sensor',
+    ttlMs: 45 * 60_000,
+    nowMs: acqA,
+  });
+  db.acquireOccupancy({
+    memberId: 'worker-other-92',
+    subscriptionId: 'sub:acme__other-app:worker-pool',
+    scopeKey: SCOPE_B,
+    repo: REPO_B,
+    number: 92,
+    slot: 'default',
+    unit: 'Worker-B',
+    ttlMs: 45 * 60_000,
+    nowMs: acqB,
+  });
+
+  const tReap = T0 + 45 * 60_000;
+  db.reapExpiredOccupancy(tReap);
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyA));
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyB));
+
+  let slackFailMode = true;
+  let attempts = 0;
+  const delivered = [];
+  const fetchFn = async (url, init = {}) => {
+    if (String(url).endsWith('/chat.postMessage')) {
+      attempts += 1;
+      if (slackFailMode) {
+        return { ok: false, status: 429, json: async () => ({ ok: false, error: 'ratelimited' }) };
+      }
+      const body = JSON.parse(init.body || '{}');
+      delivered.push(body);
+      return { ok: true, status: 200, json: async () => ({ ok: true, channel: body.channel, ts: `4000.${delivered.length}` }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const execFn = async () => ({ stdout: '{}', stderr: '' });
+  const hostAdapter = createMockHostAdapter({ execFn });
+
+  // First tick: Slack fails -> KV entry MUST NOT be removed
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: tReap,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  const attemptsAfterFail = attempts;
+  assert.ok(attemptsAfterFail >= 1);
+  assert.equal(delivered.length, 0);
+  const escAfterFail = db.conn.prepare(`SELECT status FROM channel_escalation_log WHERE number = 91`).get();
+  assert.equal(escAfterFail?.status, 'failed');
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyA), 'failed alert must remain in KV');
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyB), 'other scope alert must remain intact');
+
+  // Within cooldown (tReap + 30s): deferred status must also keep entry in KV
+  slackFailMode = false;
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: tReap + 30_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(delivered.length, 0);
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyA), 'deferred alert must remain in KV');
+
+  // Recovery tick at +47m: succeeds once and acks KV; subsequent +49m tick sends zero duplicates
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 47 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(delivered.length, 1, 'recovered tick must deliver the preserved alert');
+  assert.equal(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyA), false, 'acked alert must be removed from KV');
+  assert.ok(Object.hasOwn(db.getKv(EXPIRED_OCC_KV, {}), keyB), 'SCOPE_B alert must remain untouched');
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 49 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(delivered.length, 1, 'already delivered alert must not re-send at +49m');
+
+  // Mid-batch abort: item 1 succeeds (acked), item 2 throws -> item 2 AND unprocessed item 3 stay in KV
+  const tBatch = T0 + 50 * 60_000;
+  for (const num of [93, 94, 95]) {
+    db.acquireOccupancy({
+      memberId: `batch-${num}`,
+      subscriptionId: sensorSub.id,
+      scopeKey: SCOPE_A,
+      repo: REPO_A,
+      number: num,
+      slot: 'default',
+      unit: 'Sensor',
+      ttlMs: 60_000,
+      nowMs: tBatch + num,
+    });
+  }
+  db.reapExpiredOccupancy(tBatch + 65_000);
+
+  await assert.rejects(
+    () =>
+      evaluateStallAndOccupancyAlerts({
+        db,
+        cfg,
+        scopeKey: SCOPE_A,
+        repo: REPO_A,
+        nowMs: tBatch + 65_000,
+        onAlert: async (payload) => {
+          if (payload.number === 94) throw new Error('simulated mid-batch crash');
+          return { ok: true, status: 'sent' };
+        },
+      }),
+    /simulated mid-batch crash/
+  );
+  const kvAfterCrash = db.getKv(EXPIRED_OCC_KV, {});
+  assert.equal(Object.hasOwn(kvAfterCrash, `${SCOPE_A}#93:${sensorSub.id}:default:${tBatch + 93}`), false);
+  assert.ok(Object.hasOwn(kvAfterCrash, `${SCOPE_A}#94:${sensorSub.id}:default:${tBatch + 94}`));
+  assert.ok(Object.hasOwn(kvAfterCrash, `${SCOPE_A}#95:${sensorSub.id}:default:${tBatch + 95}`));
+  assert.ok(Object.hasOwn(kvAfterCrash, keyB), 'mid-batch ack must preserve SCOPE_B entry');
 });
