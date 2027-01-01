@@ -27,6 +27,7 @@ import {
   selectActiveControlChannelSubs,
 } from '../shared/config.mjs';
 import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
+import { runAutoMergeQueueTick } from '../shared/auto-merge-queue.mjs';
 import { checkFactoryConfigDrift } from '../shared/github-sync.mjs';
 import { runTickOnce } from '../shared/orchestrator.mjs';
 import { getConfigPath, getDataDir } from '../shared/paths.mjs';
@@ -119,6 +120,7 @@ export function createSidecarRunner({
   const activeHostAdapter = hostAdapter || resolveActiveHostAdapter(process.env);
   const hasExplicitConfigPath = Boolean(String(configPath || '').trim());
   const effectiveConfigPath = hasExplicitConfigPath ? configPath : getConfigPath();
+  const effectiveDataDir = hasExplicitConfigPath ? path.dirname(effectiveConfigPath) : getDataDir();
   const effectiveSecretsPath =
     secretsPath ||
     (hasExplicitConfigPath
@@ -133,6 +135,7 @@ export function createSidecarRunner({
   let sleepWatchTimer = null;
   let githubTickInFlight = null;
   let channelTickInFlight = null;
+  let autoMergeInFlight = null;
   let busyReleaseDrainPromise = null;
   let busyReleaseDrainQueued = false;
   let channelTickQueued = false;
@@ -737,6 +740,16 @@ export function createSidecarRunner({
             console.error('[sidecar] control-host sync failed:', syncErr?.message || syncErr);
           });
         }
+        const amqCfg = readActiveGuardCfg('runGithubTick:afterSync');
+        if (amqCfg && !autoMergeInFlight && !sidecarPaused(effectiveDataDir)) {
+          autoMergeInFlight = Promise.resolve().then(() => runAutoMergeQueueTick(db, amqCfg, {
+            nowMs: tickNowMs, fetchFn, execFn, notifyFn, secretsPath: effectiveSecretsPath, hostAdapter: activeHostAdapter,
+            shouldAbortFn: () => stopping || !running || Boolean(configReadError) || epochFence.isFenced() || sidecarPaused(effectiveDataDir),
+            getRuntimeConfigFn: () => (!stopping && !configReadError && !sidecarPaused(effectiveDataDir)) ? readActiveGuardCfg('autoMergeQueue:recheck') : null,
+          })).catch((amqErr) => {
+            console.error('[sidecar] auto-merge queue tick failed:', amqErr?.message || amqErr);
+          }).finally(() => { autoMergeInFlight = null; });
+        }
       } catch (err) {
         if (!stopping && running && !configReadError) {
           recordGithubTickErrorHeartbeat(getDbFn(), process.pid, err, Date.now());
@@ -872,6 +885,7 @@ export function createSidecarRunner({
     const pending = [
       githubTickInFlight,
       channelTickInFlight,
+      autoMergeInFlight,
       busyReleaseDrainPromise,
       pendingWatcher.waitForIdle(),
     ].filter(Boolean);

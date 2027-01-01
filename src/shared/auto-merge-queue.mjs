@@ -3,6 +3,7 @@ import path from 'node:path';
 import { runMergeQueueCliCommand } from '../cli/merge-queue.mjs';
 import { resolveTaskThreadAnchor } from './channels/engine/anchoring.mjs';
 import { getDefaultDecisionOptions, sendControlChannelMessage, sendControlDecisionNotification } from './channels/index.mjs';
+import { isThinClientConfig } from './cluster/discovery-config.mjs';
 import { normalizeRepoSlug } from './config.mjs';
 import { executeDispatchTarget } from './dispatcher.mjs';
 import { extractItemSignals, normalizeLabels } from './factory-protocol.mjs';
@@ -399,6 +400,7 @@ function recordMergedEntry(state, scopeKey, issueNumber, fields, { nowMs, staleM
     partial: nextPartial,
     ownerToken: '',
     skipReceipt: Boolean(fields.skipReceipt ?? prev.skipReceipt),
+    receiptPending: Boolean(fields.receiptPending),
     receiptSentAt: Number(prev.receiptSentAt || 0),
     receiptError: String(prev.receiptError || ''),
     ...(fields.delivery ? { delivery: fields.delivery } : prev.delivery ? { delivery: prev.delivery } : {}),
@@ -415,6 +417,7 @@ function recordMergedEntry(state, scopeKey, issueNumber, fields, { nowMs, staleM
 export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
   allRepoItems = [], maxPerTick = 1, staleInFlightMs = DEFAULT_STALE_IN_FLIGHT_MS, noSync = true,
   secretsPath = '', fetchFn, execFn = null, env = process.env, nowMs = Date.now(), hostAdapter, hostRegistry, notifyFn,
+  shouldAbortFn = null, getRuntimeConfigFn = null,
 } = {}) {
   void noSync; // auto-merge always enforces sync: false
   if (!repoConfig || repoConfig.enabled === false || repoConfig.autoMergeQueue !== true) {
@@ -426,6 +429,21 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
   }
 
   const { scopeKey, repo: slug } = scope;
+  const checkRuntimeEligible = () => {
+    if (typeof shouldAbortFn === 'function' && shouldAbortFn()) return { ok: false, code: 'AUTO_MERGE_ABORTED' };
+    if (typeof getRuntimeConfigFn === 'function') {
+      const liveCfg = getRuntimeConfigFn();
+      if (!liveCfg || isThinClientConfig(liveCfg)) return { ok: false, code: 'AUTO_MERGE_ABORTED' };
+      const liveRepo = (Array.isArray(liveCfg.repos) ? liveCfg.repos : []).find(
+        (r) => r && resolveScopeComponents(r)?.scopeKey === scopeKey
+      );
+      if (!liveRepo || liveRepo.enabled === false || liveRepo.autoMergeQueue !== true) {
+        return { ok: false, code: 'AUTO_MERGE_DISABLED' };
+      }
+      return { ok: true, cfg: liveCfg, repoConfig: liveRepo };
+    }
+    return { ok: true, cfg, repoConfig };
+  };
   const limit = Math.max(1, Number(maxPerTick) || 1);
   const staleMs = Math.max(1000, Number(staleInFlightMs) || DEFAULT_STALE_IN_FLIGHT_MS);
   const controlSub = findControlSubscription(cfg, { slug, scopeKey });
@@ -465,8 +483,8 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
       if (cur.receiptClaimToken !== claimToken || Number(cur.receiptSentAt || 0) > 0) return;
       protect(key);
       state[key] = sent.ok
-        ? { ...cur, receiptSentAt: nowMs, receiptError: '', receiptClaimToken: '', receiptClaimedAt: 0, notifiedAt: Number(cur.notifiedAt || 0) || nowMs, updatedAt: nowMs }
-        : { ...cur, receiptError: sent.error || 'receipt_failed', receiptClaimToken: '', receiptClaimedAt: 0, updatedAt: nowMs };
+        ? { ...cur, receiptSentAt: nowMs, receiptError: '', receiptClaimToken: '', receiptClaimedAt: 0, receiptPending: false, notifiedAt: Number(cur.notifiedAt || 0) || nowMs, updatedAt: nowMs }
+        : { ...cur, receiptError: sent.error || 'receipt_failed', receiptClaimToken: '', receiptClaimedAt: 0, receiptPending: true, updatedAt: nowMs };
     });
   };
 
@@ -488,7 +506,7 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
   };
 
   for (const item of candidates) {
-    if (merged >= limit) break;
+    if (merged >= limit || !checkRuntimeEligible().ok) break;
     const issueNumber = Number(item.number);
     const localPlan = inspectIssueLocalState(readStateMap(db), scopeKey, issueNumber, nowMs, staleMs, reqs);
     if (localPlan.action === 'skip') continue;
@@ -508,6 +526,7 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
     if (localPlan.action === 'recheck_stale_in_flight') {
       const stale = localPlan.entry;
       const check = await recheckPrAndIssueState({ cfg, repoConfig, scope, slug, issueNumber, prNumber: stale.prNumber, secretsPath, execFn });
+      if (!checkRuntimeEligible().ok) break;
       if (check.merged) {
         processed += 1;
         const head = stale.headRefOid || check.headRefOid || '';
@@ -516,7 +535,8 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
           if (findIssueEntries(state, scopeKey, issueNumber).some(([, v]) => v.status === 'merged')) return null;
           protect(key);
           return recordMergedEntry(state, scopeKey, issueNumber, {
-            prNumber: stale.prNumber, headRefOid: head, mergedSha: check.mergedSha, partial: false, skipReceipt: !check.issueDone, startedAt: stale.startedAt,
+            prNumber: stale.prNumber, headRefOid: head, mergedSha: check.mergedSha, partial: false,
+            skipReceipt: !check.issueDone, receiptPending: Boolean(reqs.slackCanReceipt && check.issueDone), startedAt: stale.startedAt,
           }, { nowMs, staleMs, keepKey: key });
         });
         if (rec && !rec.skipReceipt && reqs.slackCanReceipt && !(Number(rec.receiptSentAt || 0) > 0)) await deliverAndPersistReceipt(key, item, rec);
@@ -525,20 +545,27 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
       if (!check.error) updateStateTx(db, { nowMs, staleMs }, (state) => { cleanupIssueInFlight(state, scopeKey, issueNumber, { nowMs, staleMs }); });
     }
 
+    const preGate = checkRuntimeEligible();
+    if (!preGate.ok) break;
     processed += 1;
     const claimToken = `${nowMs}:${Math.random().toString(36).slice(2, 10)}`;
     let claimedByThisRun = false;
     let startedAt = nowMs;
     const res = await runMergeQueueCliCommand({
-      db, cfg,
+      db, cfg: preGate.cfg,
       flags: {
         repo: slug, number: String(issueNumber), sync: false, notify: false,
         ...(scopeKey ? { 'scope-key': scopeKey } : {}),
-        ...(repoConfig.localPath ? { 'local-path': repoConfig.localPath } : {}),
+        ...(preGate.repoConfig.localPath ? { 'local-path': preGate.repoConfig.localPath } : {}),
       },
-      env, execFn, secretsPath, blockSingleAccount: repoConfig.autoMergeAllowSingleAccount !== true,
-      onBeforeMerge: ({ prNumber, headRefOid }) =>
-        updateStateTx(db, { nowMs, staleMs, protectedKeys: [makeStateKey(scopeKey, issueNumber, headRefOid)] }, (state) => {
+      env, execFn, secretsPath, blockSingleAccount: preGate.repoConfig.autoMergeAllowSingleAccount !== true,
+      onBeforeMerge: ({ prNumber, headRefOid, singleAccountMode }) => {
+        const liveGate = checkRuntimeEligible();
+        if (!liveGate.ok) return { ok: false, code: liveGate.code, error: 'Auto-merge runtime eligibility lost' };
+        if (liveGate.repoConfig?.autoMergeAllowSingleAccount !== true && singleAccountMode) {
+          return { ok: false, code: 'AUTO_MERGE_SINGLE_ACCOUNT_BLOCKED', error: `PR #${prNumber} requires multi-account Judge approval for auto-merge` };
+        }
+        return updateStateTx(db, { nowMs, staleMs, protectedKeys: [makeStateKey(scopeKey, issueNumber, headRefOid)] }, (state) => {
           const entries = findIssueEntries(state, scopeKey, issueNumber);
           if (entries.some(([, v]) => v.status === 'merged')) return { ok: false, code: 'AUTO_MERGE_ALREADY_MERGED' };
           if (entries.some(([, v]) => isFreshInFlight(v, nowMs, staleMs))) return { ok: false, code: 'AUTO_MERGE_IN_FLIGHT' };
@@ -558,7 +585,8 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
             ownerToken: claimToken, notifiedAt: Number(prev.notifiedAt || 0), startedAt, updatedAt: nowMs,
           };
           return { ok: true };
-        }),
+        });
+      },
     });
 
     const data = res?.data || {};
@@ -571,7 +599,8 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
       merged += 1;
       const saved = updateStateTx(db, { nowMs, staleMs, protectedKeys: [stateKey] }, (state) =>
         recordMergedEntry(state, scopeKey, issueNumber, {
-          prNumber, headRefOid, mergedSha: String(data.mergedSha || ''), specRev: data.specRev || '', partial: false, startedAt,
+          prNumber, headRefOid, mergedSha: String(data.mergedSha || ''), specRev: data.specRev || '', partial: false,
+          receiptPending: reqs.slackCanReceipt, startedAt,
         }, { nowMs, staleMs, keepKey: stateKey })
       );
       if (reqs.slackCanReceipt && !(Number(saved.receiptSentAt || 0) > 0)) await deliverAndPersistReceipt(stateKey, item, saved);
@@ -615,6 +644,16 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
         });
         continue;
       }
+    }
+
+    if (code === 'AUTO_MERGE_ABORTED' || code === 'AUTO_MERGE_DISABLED' || !checkRuntimeEligible().ok) {
+      if (claimedByThisRun) {
+        updateStateTx(db, { nowMs, staleMs }, (state) => {
+          cleanupIssueInFlight(state, scopeKey, issueNumber, { nowMs, staleMs, all: true });
+        });
+      }
+      silent += 1;
+      break;
     }
 
     if (isTransientGateFailure(code, data)) {
@@ -669,6 +708,7 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
     .filter(([, e]) => e && typeof e === 'object' && e.scopeKey === scopeKey && e.status === 'merged' && !candidateIssueNums.has(Number(e.issueNumber)))
     .sort((a, b) => Number(a[1].issueNumber) - Number(b[1].issueNumber));
   for (const [key, entry] of offQueueEntries) {
+    if (!checkRuntimeEligible().ok) break;
     const issueNum = Number(entry.issueNumber);
     if (!Number.isFinite(issueNum) || issueNum <= 0) continue;
     if (entry.partial === true) {
@@ -685,4 +725,50 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
   }
 
   return { processed, merged, blocked, silent };
+}
+
+/**
+ * Execute one non-blocking auto-merge queue pass across all enabled autoMergeQueue repos.
+ */
+export async function runAutoMergeQueueTick(db, cfg, {
+  nowMs = Date.now(), maxPerTick = 1, staleInFlightMs = DEFAULT_STALE_IN_FLIGHT_MS, secretsPath = '',
+  fetchFn = globalThis.fetch, execFn = null, env = process.env, hostAdapter = null,
+  hostRegistry = undefined, notifyFn = null, shouldAbortFn = null, getRuntimeConfigFn = null,
+} = {}) {
+  if (!db || !cfg) return [];
+  const results = [];
+  for (const rawRepoConfig of Array.isArray(cfg.repos) ? cfg.repos : []) {
+    if (typeof shouldAbortFn === 'function' && shouldAbortFn()) break;
+    let scope = null;
+    try {
+      if (!rawRepoConfig || rawRepoConfig.enabled === false || rawRepoConfig.autoMergeQueue !== true) continue;
+      scope = resolveScopeComponents(rawRepoConfig);
+      if (!scope?.scopeKey) continue;
+      let activeCfg = cfg;
+      let activeRepo = rawRepoConfig;
+      if (typeof getRuntimeConfigFn === 'function') {
+        activeCfg = getRuntimeConfigFn();
+        if (!activeCfg || isThinClientConfig(activeCfg)) break;
+        activeRepo = (Array.isArray(activeCfg.repos) ? activeCfg.repos : []).find(
+          (r) => r && resolveScopeComponents(r)?.scopeKey === scope.scopeKey
+        );
+        if (!activeRepo || activeRepo.enabled === false || activeRepo.autoMergeQueue !== true) continue;
+      }
+      const allRepoItems = typeof db.listRepoItems === 'function'
+        ? db.listRepoItems({ scopeKey: scope.scopeKey, state: 'open', stage: 'stage:merge-queue', kind: 'issue', limit: null })
+        : [];
+      const res = await evaluateAutoMergeQueueForRepo(db, activeCfg, activeRepo, {
+        allRepoItems, maxPerTick, staleInFlightMs, noSync: true, secretsPath, fetchFn, execFn, env,
+        nowMs, hostAdapter, hostRegistry, notifyFn, shouldAbortFn, getRuntimeConfigFn,
+      });
+      results.push({ repo: scope.repo, scopeKey: scope.scopeKey, ...res });
+    } catch (err) {
+      const repoLabel = scope?.repo || String(rawRepoConfig?.repo || '');
+      const scopeLabel = scope?.scopeKey || String(rawRepoConfig?.scopeKey || '');
+      const msg = String(err?.message || err || 'auto-merge queue repo failed');
+      console.error(`[auto-merge-queue] ${repoLabel || scopeLabel || 'unknown'} failed:`, msg);
+      results.push({ repo: repoLabel, scopeKey: scopeLabel, processed: 0, merged: 0, blocked: 0, silent: 0, error: msg });
+    }
+  }
+  return results;
 }

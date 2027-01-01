@@ -271,6 +271,12 @@ export async function pushControlEscalationsForRepo(
     return [];
   }
   const prsByScopeCache = new Map();
+  const autoMergedKeys = new Set(
+    Object.values((typeof db.getKv === 'function' && db.getKv('auto_merge_queue_state', null)) || {})
+      .filter((v) => v?.scopeKey && Number(v.issueNumber) > 0 && ((v.status === 'in_flight' && (nowMs - Number(v.startedAt || v.updatedAt || 0)) < 300_000) ||
+        (v.status === 'merged' && (Number(v.notifiedAt || 0) > 0 || Number(v.receiptSentAt || 0) > 0 || (v.partial ? (Number(v.delivery?.slackSentAt || 0) > 0 || Boolean(v.delivery?.slackError)) : (!v.skipReceipt && Boolean(v.receiptPending || v.receiptClaimToken || v.receiptError)))))))
+      .map((v) => `${v.scopeKey}#${Number(v.issueNumber)}`)
+  );
 
   const itemsByRepoNum = new Map();
   for (const item of items) {
@@ -331,7 +337,7 @@ export async function pushControlEscalationsForRepo(
           if (gateState.action === 'skip') continue;
           nextEpoch = gateState.nextEpoch;
           escalationEvents = gateState.events;
-        } else if (prev.is_active) {
+        } else if (prev.is_active || (s === 'stage:done' && autoMergedKeys.has(`${itemScopeKey}#${num}`))) {
           continue;
         }
 
@@ -361,7 +367,7 @@ export async function pushControlEscalationsForRepo(
                 typeof db.getLabelEpoch === 'function'
                   ? db.getLabelEpoch(sub.id, itemScopeKey, linkedNum, 'escalation:stage:done')
                   : null;
-              return Boolean(linkedEpoch?.is_active);
+              return Boolean(linkedEpoch?.is_active) || autoMergedKeys.has(`${itemScopeKey}#${linkedNum}`);
             });
           if (shouldDedupeDone) {
             continue;
@@ -815,7 +821,7 @@ export async function syncControlProgressCardsForRepo(
           });
           if (
             threadMsgs.length > 0 &&
-            threadMsgs.every((m) => m.is_bot && m.raw?.source === 'escalation_push')
+            threadMsgs.every((m) => m.is_bot && (m.raw?.source === 'escalation_push' || m.raw?.source === 'auto_merge_receipt'))
           ) {
             continue;
           }
