@@ -3,6 +3,24 @@
  * Zero Node built-in or database dependencies.
  */
 
+export const PIPELINE_STAGE_RANK = Object.freeze({
+  'stage:spec': 0,
+  'stage:plan': 1,
+  'stage:sensor': 2,
+  'stage:work': 3,
+  'stage:judge': 4,
+  'stage:human-gate': 5,
+  'stage:merge-queue': 6,
+  'stage:done': 7,
+});
+
+const ROLE_STAGE_FALLBACK = Object.freeze({
+  planner: 1,
+  sensor: 2,
+  worker: 3,
+  judge: 4,
+});
+
 /**
  * @param {unknown} value
  * @returns {value is Record<string, any>}
@@ -108,7 +126,7 @@ export function hasActiveLease(activeLeases, nowMs = Date.now()) {
  * @param {Array<Record<string, any>>} allRepoSubs
  * @param {Record<string, any> | null} [item]
  * @param {((item: Record<string, any>, sub: Record<string, any>) => boolean) | null} [matchItemFn]
- * @returns {{ subscription: Record<string, any>, member: Record<string, any> | null, memberId: string, unit: string } | null}
+ * @returns {{ subscription: Record<string, any>, member: Record<string, any> | null, memberId: string, unit: string, stageMatched: boolean } | null}
  */
 export function resolveLeaseTarget(lease, allRepoSubs, item = null, matchItemFn = null) {
   if (!isPlainObject(lease)) return null;
@@ -155,13 +173,150 @@ export function resolveLeaseTarget(lease, allRepoSubs, item = null, matchItemFn 
 
   const candidates = poolMatches.length > 0 ? poolMatches : nonPoolMatches;
   if (candidates.length === 0) return null;
-  if (candidates.length === 1) return candidates[0];
 
   if (item && typeof matchItemFn === 'function') {
     const matched = candidates.find((c) => Boolean(matchItemFn(item, c.subscription)));
-    if (matched) return matched;
+    if (matched) return { ...matched, stageMatched: true };
+    return { ...candidates[0], stageMatched: false };
   }
-  return candidates[0];
+  return { ...candidates[0], stageMatched: true };
+}
+
+/**
+ * @param {Record<string, any>} item
+ * @returns {string[]}
+ */
+function extractItemLabels(item) {
+  if (Array.isArray(item?.labels)) return item.labels.map(String);
+  if (typeof item?.labels_json === 'string' && item.labels_json.trim()) {
+    try {
+      const parsed = JSON.parse(item.labels_json);
+      if (Array.isArray(parsed)) return parsed.map(String);
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+/**
+ * @param {Record<string, any>} item
+ * @returns {string}
+ */
+function resolveItemStageName(item) {
+  const explicit = trimNonEmptyString(item?.stage);
+  if (explicit) return explicit;
+  return extractItemLabels(item).find((lbl) => lbl.startsWith('stage:')) || '';
+}
+
+/**
+ * @param {string} stage
+ * @param {((stage: string) => number | null | undefined) | null} stageRankFn
+ * @returns {number | null}
+ */
+function rankForStage(stage, stageRankFn) {
+  if (!stage) return null;
+  if (typeof stageRankFn === 'function') {
+    const custom = stageRankFn(stage);
+    if (typeof custom === 'number' && Number.isFinite(custom)) return custom;
+  }
+  return Object.prototype.hasOwnProperty.call(PIPELINE_STAGE_RANK, stage)
+    ? PIPELINE_STAGE_RANK[stage]
+    : null;
+}
+
+/**
+ * @param {Record<string, any>} sub
+ * @param {Record<string, any> | null} item
+ * @param {((stage: string) => number | null | undefined) | null} stageRankFn
+ * @returns {number | null}
+ */
+function resolveSubStageRank(sub, item = null, stageRankFn = null) {
+  const allLabels = Array.isArray(sub?.rules?.allLabels) ? sub.rules.allLabels : [];
+  for (const lbl of allLabels) {
+    const rank = rankForStage(trimNonEmptyString(lbl), stageRankFn);
+    if (rank !== null) return rank;
+  }
+  const anyLabels = Array.isArray(sub?.rules?.anyLabels) ? sub.rules.anyLabels : [];
+  const rankedStages = [];
+  for (const lbl of anyLabels) {
+    const stage = trimNonEmptyString(lbl);
+    if (rankForStage(stage, stageRankFn) !== null && !rankedStages.includes(stage)) {
+      rankedStages.push(stage);
+    }
+  }
+  if (rankedStages.length === 1) {
+    return rankForStage(rankedStages[0], stageRankFn);
+  }
+  if (rankedStages.length > 1 && item) {
+    const itemStage = resolveItemStageName(item);
+    if (itemStage && rankedStages.includes(itemStage)) {
+      return rankForStage(itemStage, stageRankFn);
+    }
+  }
+  if (sub?.rules?.matchAllOpen !== true) {
+    const role = trimNonEmptyString(sub?.role).toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(ROLE_STAGE_FALLBACK, role)) {
+      return ROLE_STAGE_FALLBACK[role];
+    }
+  }
+  return null;
+}
+
+/**
+ * Suppress stale pending items on strictly earlier pipeline stages only when there is positive
+ * sync-lag evidence (an active later-stage lease acquired at or after item.updated_at_ms).
+ * Never suppresses rework bounce-backs or same-stage peers.
+ *
+ * @param {Record<string, any>} item
+ * @param {Record<string, any>} sub
+ * @param {Array<Record<string, any>>} allRepoSubs
+ * @param {((item: Record<string, any>, sub: Record<string, any>) => boolean) | null} [matchItemFn]
+ * @param {number} [nowMs]
+ * @param {((stage: string) => number | null | undefined) | null} [stageRankFn]
+ * @returns {boolean}
+ */
+export function shouldSkipPendingDueToActiveLease(
+  item,
+  sub,
+  allRepoSubs,
+  matchItemFn = null,
+  nowMs = Date.now(),
+  stageRankFn = null
+) {
+  if (!isPlainObject(item) || !isPlainObject(sub) || !Array.isArray(allRepoSubs) || allRepoSubs.length === 0) {
+    return false;
+  }
+  if (item.state !== undefined && item.state !== 'open') return false;
+  const itemStage = resolveItemStageName(item);
+  if (itemStage === 'stage:blocked') return false;
+
+  const rawLeases = item.active_leases;
+  if (!isPlainObject(rawLeases)) return false;
+
+  const subRank = resolveSubStageRank(sub, item, stageRankFn);
+  if (subRank === null) return false;
+
+  const rawUpdated = Number(item.updated_at_ms);
+  const itemUpdatedAtMs =
+    Number.isFinite(rawUpdated) && rawUpdated > 0
+      ? rawUpdated
+      : parseLivenessTimestampMs(item.updated_at_iso);
+
+  for (const lease of Object.values(rawLeases)) {
+    if (!isLeaseRecordActive(lease, nowMs)) continue;
+    const leaseAcquiredMs = parseLivenessTimestampMs(lease.acquiredAt || lease.createdAt);
+    if (leaseAcquiredMs <= 0 || leaseAcquiredMs < itemUpdatedAtMs) continue;
+
+    const target = resolveLeaseTarget(lease, allRepoSubs, item, matchItemFn);
+    if (!target?.subscription || target.subscription.id === sub.id) continue;
+
+    const holderRank = resolveSubStageRank(target.subscription, null, stageRankFn);
+    if (holderRank !== null && subRank < holderRank) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -307,6 +462,7 @@ export function projectActiveLeasesForSubscriptions({
         dependencyState: depMeta.dependencyState,
         blockedByOpen: depMeta.blockedByOpen,
         ...(depMeta.cyclePeers?.length ? { cyclePeers: depMeta.cyclePeers } : {}),
+        ...(target.stageMatched === false ? { isStaleCrossStageLease: true } : {}),
         progress,
       };
 

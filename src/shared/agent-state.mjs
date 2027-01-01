@@ -11,10 +11,7 @@ import {
   sortCandidatesByPriority,
 } from './rule-engine.mjs';
 
-import {
-  parseLivenessTimestampMs,
-  projectActiveLeasesForSubscriptions,
-} from './agent-state-leases.mjs';
+import { parseLivenessTimestampMs, projectActiveLeasesForSubscriptions, shouldSkipPendingDueToActiveLease } from './agent-state-leases.mjs';
 
 export { parseLivenessTimestampMs };
 
@@ -765,13 +762,14 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
     );
   }
 
+  const matchLeaseItem = (item, targetSub) => matchesItemForAgent(item, targetSub, buildEffectiveRulesForAgent(targetSub));
   const projectedLeasesBySubId = projectActiveLeasesForSubscriptions({
     openTasks,
     allRepoSubs,
     activeTasksBySubId: occTasksBySubId,
     taskByNumber,
     dag,
-    matchItemFn: (item, sub) => matchesItemForAgent(item, sub, buildEffectiveRulesForAgent(sub)),
+    matchItemFn: matchLeaseItem,
     nowMs,
     normalizeAssigneesFn: (it) => normalizeItemAssignees(it),
     resolveStageFn: (it) => resolveItemStage(it, normalizeLabels(it?.labels ?? it?.labels_json)),
@@ -907,7 +905,7 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
     }
 
     const effectiveRules = buildEffectiveRulesForAgent(sub);
-    const matchedOpen = openTasks.filter((item) => !activeNumberSet.has(Number(item.number)) && matchesItemForAgent(item, sub, effectiveRules));
+    const matchedOpen = openTasks.filter((item) => !activeNumberSet.has(Number(item.number)) && matchesItemForAgent(item, sub, effectiveRules) && !shouldSkipPendingDueToActiveLease(item, sub, allRepoSubs, matchLeaseItem, nowMs));
     const sortedCandidates = sortCandidatesByPriority(matchedOpen.map((item) => ({ item })));
     const queuedBusyNumbers = buildQueuedBusyNumberSet(dispatchLogs, queuedBusyLogs, sub.id, repoLower);
     const agentWindowBound = sub.windowBound !== undefined

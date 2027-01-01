@@ -404,7 +404,9 @@ test('All 3 queueLabel call sites (TeamOffice deskAction, PendingBubble, RoleSta
   // Call site 3: RoleStationsView.tsx drawer header after clicking Planner desk
   mounted.clickElement(deskBtn);
   mounted.settle();
-  const drawerText = mounted.textOf(mounted.findAll((el) => el.props?.role === 'dialog')[0] || null);
+  const drawerText = mounted.textOf(
+    mounted.findAll((el) => el.props?.['data-slot'] === 'sheet-content' || el.props?.role === 'dialog')[0] || null
+  );
   assert.ok(drawerText.includes('2 等依赖') && !drawerText.includes('2 待办'), `Drawer header must show 2 等依赖, got: ${drawerText}`);
 });
 
@@ -451,7 +453,7 @@ test('TeamOffice mixed queue bubble and >2 blocker truncation protect 360px layo
 
   const head = mounted.findAll((el) => el.tag === 'span' && String(el.props?.className || '').includes('gtd-job-head'))[0];
   assert.ok(head && mounted.textOf(head).includes(expected), `PendingBubble head must show "${expected}", got: ${mounted.textOf(head)}`);
-  const countSpan = mounted.findAll((el) => el.tag === 'span' && mounted.textOf(el).includes(expected), head)[0];
+  const countSpan = mounted.findAll((el) => el !== head && el.tag === 'span' && mounted.textOf(el).includes(expected), head)[0];
   assert.ok(String(countSpan?.props?.className || '').includes('truncate'), 'Queue count label must truncate cleanly on 360px screens');
 
   const bubbleText = mounted.textOf(mounted.findAll((el) => el.tag === 'div' && String(el.props?.className || '').includes('gtd-desk-waiting'))[0]);

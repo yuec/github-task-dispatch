@@ -35,6 +35,7 @@ import {
 } from '@/lib/scope';
 import {
   projectActiveLeasesForSubscriptions,
+  shouldSkipPendingDueToActiveLease,
 } from '../../shared/agent-state-leases.mjs';
 import {
   buildMemberBindTarget,
@@ -836,13 +837,15 @@ export function resolveRepoAgentStates({
     occTasksBySubId.set(sub.id, subOccs.map(buildActiveEntry));
   }
 
+  const matchLeaseItem = (item: Record<string, any>, targetSub: Record<string, any>) =>
+    matchesItemForAgentFrontend(item as TaskItem, targetSub as SubscriptionConfig, buildEffectiveRulesFrontend(targetSub as SubscriptionConfig));
+
   const projectedLeasesBySubId = projectActiveLeasesForSubscriptions({
     openTasks,
     allRepoSubs: repoSubs,
     activeTasksBySubId: occTasksBySubId,
     taskByNumber,
-    matchItemFn: (item, sub) =>
-      matchesItemForAgentFrontend(item as TaskItem, sub as SubscriptionConfig, buildEffectiveRulesFrontend(sub as SubscriptionConfig)),
+    matchItemFn: matchLeaseItem,
     nowMs,
     normalizeAssigneesFn: (it) => (Array.isArray(it?.assignees) ? it.assignees : []),
     resolveStageFn: (it) => resolveTaskStage(it as Partial<TaskItem>, normalizeItemLabels(it?.labels)),
@@ -966,7 +969,12 @@ export function resolveRepoAgentStates({
     if (enabled) {
       const effectiveRules = buildEffectiveRulesFrontend(sub);
       const matched = openTasks
-        .filter((item) => !activeNumSet.has(Number(item.number)) && matchesItemForAgentFrontend(item, sub, effectiveRules))
+        .filter(
+          (item) =>
+            !activeNumSet.has(Number(item.number)) &&
+            matchesItemForAgentFrontend(item, sub, effectiveRules) &&
+            !shouldSkipPendingDueToActiveLease(item, sub, repoSubs, matchLeaseItem, nowMs)
+        )
         .sort((a, b) => {
           const pa = resolveTaskPriorityRank(a, resolveTaskPriority(a, normalizeItemLabels(a.labels)));
           const pb = resolveTaskPriorityRank(b, resolveTaskPriority(b, normalizeItemLabels(b.labels)));

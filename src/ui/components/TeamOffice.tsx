@@ -27,7 +27,10 @@ import type {
   SubscriptionConfig,
 } from '@/types';
 import { findPendingRebind, formatPendingRebindLabel } from '@/lib/binding-status';
+import { isStaleCrossStageLeaseTask, needsAttention, phaseText, queueLabel } from '@/lib/queue-label';
 import { describeRoleBindingDisplay, formatHostStatusHint, safeConversationTitle } from '@/lib/role-binding-display';
+
+export { queueLabel } from '@/lib/queue-label';
 import { RoleHostBadge, RoleWindowTag } from '@/components/RoleBindingBadge';
 import {
   buildMemberBindTarget,
@@ -130,21 +133,6 @@ interface DeskMenuHandlers {
   onRequestSwitch: (from: BindWindowTarget, to: BindWindowTarget) => void;
   onDirectBind: (to: BindWindowTarget) => void;
   onRequestUnbind: (target: BindWindowTarget, isThisWindow?: boolean) => void;
-}
-
-function needsAttention(task: Job, blocked: ReadonlySet<number>) {
-  return blocked.has(task.number) || task.progress?.isBlocked ||
-    task.stage === 'stage:blocked' || task.stage === 'stage:human-gate';
-}
-
-export function queueLabel(tasks: AgentPendingTask[], blocked: ReadonlySet<number>, inbox = 0) {
-  const held = tasks.filter(task => needsAttention(task, blocked)).length;
-  const pending = tasks.length - held;
-  return [
-    pending && pending + ' 待办',
-    held && held + ' 阻塞',
-    inbox && inbox + ' 消息',
-  ].filter(Boolean).join(' / ');
 }
 
 function deskAction(desk: Desk, props: OfficeProps) {
@@ -292,25 +280,23 @@ function JobBubble({ kind, label, description, number, held, queue, onOpen, chil
   );
 }
 
-function phaseText(task: Job, blocked: ReadonlySet<number>) {
-  const p = task.progress;
-  const label = needsAttention(task, blocked) ? '阻塞' : p?.stageLabel || task.stage;
-  const steps = p?.stepIndex > 0 && p.stepIndex <= p.totalSteps ? p.stepIndex + '/' + p.totalSteps : '';
-  return [label, steps].filter(Boolean).join(' ');
-}
-
 function ActiveBubble({ task, name, office }: {
   task: AgentActiveTask;
   name: string;
   office: OfficeProps;
 }) {
   const isLease = task.source === 'github_lease';
-  const held = needsAttention(task, office.blocked) || (!isLease && Boolean(task.isStalled));
-  const stage = !isLease && task.isStalled ? '停滞待确认' : phaseText(task, office.blocked) || '执行中';
+  const staleLease = isLease && isStaleCrossStageLeaseTask(task);
+  const held = needsAttention(task, office.blocked) || (!isLease && Boolean(task.isStalled)) || staleLease;
+  const stage = !isLease && task.isStalled
+    ? '停滞待确认'
+    : staleLease
+      ? '遗留租约待释放'
+      : phaseText(task, office.blocked) || '执行中';
   const progress = task.progress;
   const meta = [
     name,
-    isLease ? 'GitHub 租约' : '',
+    isLease ? (staleLease ? '遗留租约待释放' : 'GitHub 租约') : '',
     task.priority,
     !isLease && task.isStalled
       ? task.lastActiveAt && task.lastActiveAt > 0
@@ -323,7 +309,7 @@ function ActiveBubble({ task, name, office }: {
     .filter(Boolean).join(' | ');
   return (
     <JobBubble kind="active" number={task.number} held={held} description={meta}
-      label={name + (isLease ? ' 租约' : '') + (!isLease && task.isStalled ? ' 停滞待确认 #' : ' 正在处理 #') + task.number + ' ' + task.title + ' ' + stage}
+      label={name + (isLease ? ' 租约' : '') + (staleLease ? ' 遗留租约待释放 #' : !isLease && task.isStalled ? ' 停滞待确认 #' : ' 正在处理 #') + task.number + ' ' + task.title + ' ' + stage}
       onOpen={() => office.onInspect(task.number)}>
       {() => (
         <>
@@ -331,12 +317,19 @@ function ActiveBubble({ task, name, office }: {
             <span className="inline-flex shrink-0 items-center gap-1">
               <span>#{task.number}</span>
               {isLease && (
-                <span className="shrink-0 rounded bg-primary/12 px-1 py-0 text-[9px] font-medium leading-[1.35] text-primary">
+                <span
+                  className={cn(
+                    'shrink-0 rounded px-1 py-0 text-[9px] font-medium leading-[1.35]',
+                    staleLease
+                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                      : 'bg-primary/12 text-primary'
+                  )}
+                >
                   租约
                 </span>
               )}
             </span>
-            <span className="min-w-0 truncate">{stage}</span>
+            <span className={cn('min-w-0 truncate', staleLease && 'text-amber-700 dark:text-amber-300')}>{stage}</span>
           </span>
           <span className="gtd-job-copy">
             <span className="gtd-job-scroll">
