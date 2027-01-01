@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  evaluateHighRiskFilesForMode,
+  resolveRepoAccountIsolation,
+} from './approval-mode.mjs';
 import { extractLinkedIssueNumbers } from './channels/engine/anchoring.mjs';
+import { hasApprovedHumanGateMarker } from './channels/engine/human-gate-suppression.mjs';
 import { stripMarkdownCodeRegionsStrict } from './factory-protocol-markdown.mjs';
 import { extractBlockerRepo } from './github-sync-helpers.mjs';
 import { normalizeRepoSlug } from './scope-key.mjs';
@@ -10,52 +15,11 @@ export { stripMarkdownForMarkers };
 
 const SHA_40_RE = /^[0-9a-f]{40}$/;
 const JUDGE_MARKER_RE = /<!--\s*factory:judge\b([\s\S]*?)-->/g;
+const STRICT_APPROVED_MARKER_RE = /<!--\s*gtd:approved(?:\s+([\s\S]*?))?\s*-->/gi;
 const IN_PROGRESS_CHECK_STATUSES = new Set(['PENDING', 'QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED']);
 const ALLOWED_NON_SUCCESS_CONCLUSIONS = new Set(['SKIPPED', 'NEUTRAL']);
 export const BLOCKING_ISSUE_LABELS = new Set(['stage:blocked', 'stage:human-gate', '叫停']);
 const FORBIDDEN_GIT_IN_PROGRESS_OPS = new Set(['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD']);
-
-const HIGH_RISK_PREFIXES = [
-  'factory/',
-  'src/shared/hosts/',
-  'src/shared/cluster/',
-  'src/control/',
-  'src/server/',
-  'adapters/',
-  '.github/workflows/',
-  'skills/',
-];
-
-const HIGH_RISK_EXACT_PATHS = new Set([
-  'package.json',
-  'package-lock.json',
-  'src/shared/db/schema.mjs',
-  'src/shared/db/migrations.mjs',
-  'src/shared/channels/secret-store.mjs',
-  'src/shared/channels/outgoing-files.mjs',
-  'src/shared/channels/control-contract.mjs',
-  'src/shared/channels/engine/human-gate-suppression.mjs',
-  'src/shared/github-accounts.mjs',
-  'src/shared/scope-key.mjs',
-  'plugin.json',
-  'mcp_config.json',
-  'hooks.json',
-  'rules/agents.md',
-  'scripts/install-local.mjs',
-  'scripts/install-preflight.mjs',
-  'scripts/codex-plugin.mjs',
-  'scripts/static-hygiene.mjs',
-  'scripts/file-size-baseline.json',
-  'bin/dispatch.mjs',
-  'src/shared/factory-scaffold.mjs',
-  'src/shared/merge-queue-gates.mjs',
-  'src/cli/merge-queue.mjs',
-  'src/shared/auto-merge-queue.mjs',
-  'src/shared/config.mjs',
-  'src/sidecar/daemon.mjs',
-]);
-
-const DB_MIGRATION_FILE_RE = /^src\/shared\/db\/migration-[^/]+\.mjs$/;
 
 function fail(code, error, extra = {}) {
   return { ok: false, code, error, ...extra };
@@ -287,46 +251,12 @@ export function evaluateCiChecks(rollupOrChecks) {
 /**
  * Collect expected Judge logins and multi-account policy from repository config & subscriptions.
  */
-export function collectExpectedJudgeLogins(cfg, repoSlug = '') {
-  const cleanRepo = String(repoSlug || '').trim().toLowerCase();
-  const accountsById = new Map(
-    (Array.isArray(cfg?.githubAccounts) ? cfg.githubAccounts : [])
-      .filter((a) => a && a.id)
-      .map((a) => [a.id, a])
-  );
-  const repoConfig = (Array.isArray(cfg?.repos) ? cfg.repos : []).find(
-    (r) => r && String(r.repo || '').trim().toLowerCase() === cleanRepo
-  );
-  const logins = new Set();
-  const addAccountLogin = (accountId) => {
-    const cleanId = String(accountId || '').trim();
-    if (!cleanId) return;
-    const acct = accountsById.get(cleanId);
-    if (!acct || acct.enabled === false) return;
-    const login = normalizeLogin(acct.login || '');
-    if (login) logins.add(login);
-  };
-
-  for (const sub of Array.isArray(cfg?.subscriptions) ? cfg.subscriptions : []) {
-    if (!sub || sub.enabled === false) continue;
-    if (cleanRepo && String(sub.repo || '').trim().toLowerCase() !== cleanRepo) continue;
-    const isJudge =
-      sub.role === 'judge' ||
-      (sub.role === 'custom' &&
-        ((Array.isArray(sub.rules?.allLabels) && sub.rules.allLabels.includes('stage:judge')) ||
-          (Array.isArray(sub.rules?.anyLabels) && sub.rules.anyLabels.includes('stage:judge'))));
-    if (!isJudge) continue;
-    addAccountLogin(sub.githubAccountId || repoConfig?.githubAccountId);
-    for (const member of Array.isArray(sub.poolMembers) ? sub.poolMembers : []) {
-      if (!member || member.enabled === false) continue;
-      addAccountLogin(member.githubAccountId);
-    }
-  }
-
-  return {
-    expectedJudgeLogins: [...logins],
-    multiAccountRequired: accountsById.size > 1,
-  };
+export function collectExpectedJudgeLogins(cfg, repoSlug = '', scopeKey = '') {
+  const { expectedJudgeLogins, multiAccountRequired } = resolveRepoAccountIsolation(cfg, {
+    repoSlug,
+    scopeKey,
+  });
+  return { expectedJudgeLogins, multiAccountRequired };
 }
 
 /**
@@ -452,48 +382,81 @@ export function evaluateIssueBlockers({ issue, blockedByResult } = {}) {
   return { ok: true };
 }
 
-function isHighRiskRepoPath(rawPath) {
-  const normalized = String(rawPath || '').trim().replaceAll('\\', '/');
-  if (!normalized) return false;
-  let rel = normalized.replace(/^\/+/, '');
-  while (rel.startsWith('./')) {
-    rel = rel.slice(2);
+function isRevokingApprovalEvent(body) {
+  const cleaned = stripMarkdownCodeRegionsStrict(String(body || ''));
+  if (!cleaned) return false;
+  let sawMarker = false;
+  let finalApproved = true;
+  for (const match of cleaned.matchAll(STRICT_APPROVED_MARKER_RE)) {
+    sawMarker = true;
+    const rawPayload = String(match[1] || '').trim();
+    let revoked = false;
+    if (rawPayload) {
+      try {
+        const parsed = JSON.parse(rawPayload);
+        revoked = Boolean(
+          parsed &&
+            typeof parsed === 'object' &&
+            !Array.isArray(parsed) &&
+            String(parsed.status || '').trim().toLowerCase() === 'revoked'
+        );
+      } catch {
+        revoked = false;
+      }
+    }
+    finalApproved = !revoked;
   }
-  const segments = rel.split('/');
-  if (segments.includes('..')) {
-    return true;
+  return sawMarker && !finalApproved;
+}
+
+/**
+ * Enforce strict human approval marker (`<!-- gtd:approved -->`) across Issue body, comments, and PR reviews.
+ * 沿用 hasApprovedHumanGateMarker 既有契约校验标记与撤销（不额外限制评论者 login，避免单账号仓自锁）。
+ */
+export function evaluateStrictApprovalForMerge({ issue, comments = [], reviews = [], commentsTruncated = false } = {}) {
+  if (commentsTruncated === true) {
+    return fail('ISSUE_COMMENTS_TRUNCATED', 'Issue comments list is truncated; cannot verify strict approval marker');
   }
-  const lower = rel.toLowerCase();
-  if (HIGH_RISK_EXACT_PATHS.has(lower) || DB_MIGRATION_FILE_RE.test(lower)) {
-    return true;
+  const combined = [];
+  for (const c of Array.isArray(comments) ? comments : []) {
+    if (!c || typeof c !== 'object') continue;
+    const body = String(c.body || '');
+    const tsMs = parseTimestampNullable(c.created_at ?? c.createdAt ?? c.submitted_at ?? c.submittedAt);
+    const revoked = isRevokingApprovalEvent(body);
+    combined.push({
+      sortKey: tsMs !== null ? tsMs : (revoked ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY),
+      revokedRank: revoked ? 1 : 0,
+      event: { event_type: 'comment', body },
+    });
   }
-  return HIGH_RISK_PREFIXES.some((prefix) => lower.startsWith(prefix));
+  for (const r of Array.isArray(reviews) ? reviews : []) {
+    if (!r || typeof r !== 'object') continue;
+    const body = String(r.body || '');
+    const tsMs = parseTimestampNullable(r.submitted_at ?? r.submittedAt ?? r.created_at ?? r.createdAt);
+    const revoked = isRevokingApprovalEvent(body);
+    combined.push({
+      sortKey: tsMs !== null ? tsMs : (revoked ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY),
+      revokedRank: revoked ? 1 : 0,
+      event: { event_type: 'review', review_state: r.state || r.review_state || '', body },
+    });
+  }
+  combined.sort((a, b) => (a.sortKey !== b.sortKey ? a.sortKey - b.sortKey : a.revokedRank - b.revokedRank));
+
+  const approved = hasApprovedHumanGateMarker(issue, combined.map((entry) => entry.event));
+  if (!approved) {
+    return fail(
+      'STRICT_APPROVAL_REQUIRED',
+      'Strict approval mode requires an active unrevoked <!-- gtd:approved --> human gate marker on the Issue or PR review'
+    );
+  }
+  return { ok: true };
 }
 
 /**
  * Intercept controlled high-risk paths (including renames, dot/dotdot/case variants) and truncated file lists.
  */
-export function evaluateHighRiskFiles({ files, truncated } = {}) {
-  if (truncated === true || !Array.isArray(files) || files.length >= 3000) {
-    return fail('PR_FILES_TRUNCATED', 'PR changed file list is truncated or reached the 3000-file pagination ceiling');
-  }
-  const matchedFiles = [];
-  for (let i = 0; i < files.length; i += 1) {
-    const entry = files[i];
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.filename !== 'string' || !entry.filename.trim()) {
-      return fail('INVALID_PR_FILES', `Invalid PR file entry at index ${i}: missing valid filename`);
-    }
-    if (entry.previous_filename != null && (typeof entry.previous_filename !== 'string' || !entry.previous_filename.trim())) {
-      return fail('INVALID_PR_FILES', `Invalid PR previous_filename at index ${i}`);
-    }
-    for (const filePath of [entry.filename, entry.previous_filename].filter(Boolean)) {
-      if (isHighRiskRepoPath(filePath)) matchedFiles.push(String(filePath));
-    }
-  }
-  if (matchedFiles.length > 0) {
-    return fail('HIGH_RISK_FILES_DETECTED', `PR touches controlled high-risk file(s): ${matchedFiles.join(', ')}`, { matchedFiles });
-  }
-  return { ok: true, checkedCount: files.length };
+export function evaluateHighRiskFiles({ files, truncated, approvalMode } = {}) {
+  return evaluateHighRiskFilesForMode({ files, truncated, approvalMode });
 }
 
 /**

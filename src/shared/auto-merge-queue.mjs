@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { runMergeQueueCliCommand } from '../cli/merge-queue.mjs';
+import { buildSingleAccountBlockedMessage, resolveRepoApprovalPolicy } from './approval-mode.mjs';
 import { resolveTaskThreadAnchor } from './channels/engine/anchoring.mjs';
 import { getDefaultDecisionOptions, sendControlChannelMessage, sendControlDecisionNotification } from './channels/index.mjs';
 import { isThinClientConfig } from './cluster/discovery-config.mjs';
@@ -9,7 +10,7 @@ import { executeDispatchTarget } from './dispatcher.mjs';
 import { extractItemSignals, normalizeLabels } from './factory-protocol.mjs';
 import { runGh } from './github-sync.mjs';
 import { parseGhApiHttpOutput } from './github-sync-helpers.mjs';
-import { BLOCKING_ISSUE_LABELS } from './merge-queue-gates.mjs';
+import { BLOCKING_ISSUE_LABELS, evaluateHighRiskFiles } from './merge-queue-gates.mjs';
 import { runImmediateKvTx } from './pending-rebinds-store.mjs';
 import { selectDispatchTargets } from './pool-scheduler.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
@@ -420,7 +421,7 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
   shouldAbortFn = null, getRuntimeConfigFn = null,
 } = {}) {
   void noSync; // auto-merge always enforces sync: false
-  if (!repoConfig || repoConfig.enabled === false || repoConfig.autoMergeQueue !== true) {
+  if (!repoConfig || repoConfig.enabled === false || !resolveRepoApprovalPolicy(repoConfig).autoMergeLowRisk) {
     return { processed: 0, merged: 0, blocked: 0, silent: 0, skippedReason: 'disabled' };
   }
   const scope = resolveScopeComponents(repoConfig);
@@ -437,7 +438,7 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
       const liveRepo = (Array.isArray(liveCfg.repos) ? liveCfg.repos : []).find(
         (r) => r && resolveScopeComponents(r)?.scopeKey === scopeKey
       );
-      if (!liveRepo || liveRepo.enabled === false || liveRepo.autoMergeQueue !== true) {
+      if (!liveRepo || liveRepo.enabled === false || !resolveRepoApprovalPolicy(liveRepo).autoMergeLowRisk) {
         return { ok: false, code: 'AUTO_MERGE_DISABLED' };
       }
       return { ok: true, cfg: liveCfg, repoConfig: liveRepo };
@@ -558,12 +559,20 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
         ...(scopeKey ? { 'scope-key': scopeKey } : {}),
         ...(preGate.repoConfig.localPath ? { 'local-path': preGate.repoConfig.localPath } : {}),
       },
-      env, execFn, secretsPath, blockSingleAccount: preGate.repoConfig.autoMergeAllowSingleAccount !== true,
-      onBeforeMerge: ({ prNumber, headRefOid, singleAccountMode }) => {
+      env, execFn, secretsPath, blockSingleAccount: !resolveRepoApprovalPolicy(preGate.repoConfig).allowSingleAccount,
+      onBeforeMerge: ({ prNumber, headRefOid, singleAccountMode, approvalPolicy, files, filesTruncated }) => {
         const liveGate = checkRuntimeEligible();
         if (!liveGate.ok) return { ok: false, code: liveGate.code, error: 'Auto-merge runtime eligibility lost' };
-        if (liveGate.repoConfig?.autoMergeAllowSingleAccount !== true && singleAccountMode) {
-          return { ok: false, code: 'AUTO_MERGE_SINGLE_ACCOUNT_BLOCKED', error: `PR #${prNumber} requires multi-account Judge approval for auto-merge` };
+        const livePolicy = resolveRepoApprovalPolicy(liveGate.repoConfig);
+        if (!livePolicy.allowSingleAccount && singleAccountMode) {
+          return { ok: false, code: 'AUTO_MERGE_SINGLE_ACCOUNT_BLOCKED', error: buildSingleAccountBlockedMessage(prNumber) };
+        }
+        if (approvalPolicy?.mode !== livePolicy.mode) {
+          if (livePolicy.requireHumanApprovedMarker || (!Array.isArray(files) && approvalPolicy?.autoMergeNonFloorControlled && !livePolicy.autoMergeNonFloorControlled)) {
+            return { ok: false, code: 'AUTO_MERGE_DISABLED', error: 'Auto-merge approval policy tightened mid-run' };
+          }
+          const filesRecheck = evaluateHighRiskFiles({ files, truncated: filesTruncated, approvalMode: livePolicy.mode });
+          if (!filesRecheck.ok) return filesRecheck;
         }
         return updateStateTx(db, { nowMs, staleMs, protectedKeys: [makeStateKey(scopeKey, issueNumber, headRefOid)] }, (state) => {
           const entries = findIssueEntries(state, scopeKey, issueNumber);
@@ -728,7 +737,7 @@ export async function evaluateAutoMergeQueueForRepo(db, cfg, repoConfig, {
 }
 
 /**
- * Execute one non-blocking auto-merge queue pass across all enabled autoMergeQueue repos.
+ * Execute one non-blocking auto-merge queue pass across all repos with auto-merge approvalMode enabled.
  */
 export async function runAutoMergeQueueTick(db, cfg, {
   nowMs = Date.now(), maxPerTick = 1, staleInFlightMs = DEFAULT_STALE_IN_FLIGHT_MS, secretsPath = '',
@@ -741,7 +750,7 @@ export async function runAutoMergeQueueTick(db, cfg, {
     if (typeof shouldAbortFn === 'function' && shouldAbortFn()) break;
     let scope = null;
     try {
-      if (!rawRepoConfig || rawRepoConfig.enabled === false || rawRepoConfig.autoMergeQueue !== true) continue;
+      if (!rawRepoConfig || rawRepoConfig.enabled === false || !resolveRepoApprovalPolicy(rawRepoConfig).autoMergeLowRisk) continue;
       scope = resolveScopeComponents(rawRepoConfig);
       if (!scope?.scopeKey) continue;
       let activeCfg = cfg;
@@ -752,7 +761,7 @@ export async function runAutoMergeQueueTick(db, cfg, {
         activeRepo = (Array.isArray(activeCfg.repos) ? activeCfg.repos : []).find(
           (r) => r && resolveScopeComponents(r)?.scopeKey === scope.scopeKey
         );
-        if (!activeRepo || activeRepo.enabled === false || activeRepo.autoMergeQueue !== true) continue;
+        if (!activeRepo || activeRepo.enabled === false || !resolveRepoApprovalPolicy(activeRepo).autoMergeLowRisk) continue;
       }
       const allRepoItems = typeof db.listRepoItems === 'function'
         ? db.listRepoItems({ scopeKey: scope.scopeKey, state: 'open', stage: 'stage:merge-queue', kind: 'issue', limit: null })

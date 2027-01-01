@@ -21,6 +21,7 @@ import {
   normalizeModelDeclaration,
   validateGlobalConfigDraft,
 } from './global-config-rules.mjs';
+import { normalizeRepoApprovalFields } from './approval-mode.mjs';
 import { getConfigPath } from './paths.mjs';
 import { createDefaultControlClientConfig, normalizeControlClientConfig } from './cluster/discovery-config.mjs';
 import { displaceConflictingBindings, normalizeTargetBinding, resolveTargetScope } from './cluster/target-binding.mjs';
@@ -286,8 +287,7 @@ export function normalizeRepoConfig(raw = {}) {
     ...(typeof raw.strictPriorityBarrier === 'boolean'
       ? { strictPriorityBarrier: raw.strictPriorityBarrier }
       : {}),
-    ...(raw.autoMergeQueue === true ? { autoMergeQueue: true } : {}),
-    ...(raw.autoMergeAllowSingleAccount === true ? { autoMergeAllowSingleAccount: true } : {}),
+    ...normalizeRepoApprovalFields(raw),
     githubAccountId: scope.githubAccountId,
     hostProjectId: String(raw.hostProjectId || '').trim(),
     githubProject: normalizeRepoGithubProject(raw.githubProject),

@@ -57,6 +57,7 @@ import {
   resolveSidecarInstanceId,
   shouldUseClaimReadback,
 } from './lease-claim.mjs';
+import { resolveRepoApprovalPolicy } from './approval-mode.mjs';
 import {
   DEFAULT_EPHEMERAL_SESSION_CLEANUP,
   normalizeConversationId,
@@ -1980,7 +1981,7 @@ export async function evaluateAndDispatchRepo(
 
       const effectiveStage = String(signals.stage || item.stage || '').trim();
       const suppressControlMergeQueue =
-        repoConfig?.autoMergeQueue === true &&
+        resolveRepoApprovalPolicy(repoConfig).autoMergeLowRisk &&
         String(subForEval.role || '').trim().toLowerCase() === 'control' &&
         effectiveStage === 'stage:merge-queue';
 
@@ -2008,8 +2009,15 @@ export async function evaluateAndDispatchRepo(
             if (
               suppressControlMergeQueue &&
               !qlReason.startsWith('wake:') &&
-              !qlReason.startsWith('mention:')
+              !qlReason.startsWith('mention:') &&
+              qlReason !== 'auto_merge_queue_blocked'
             ) {
+              db.updateDispatchStatus(
+                ql.event_key,
+                'skipped',
+                { detail: 'Retry skipped (suppressed by approvalMode auto-merge)', nextRetryAt: 0 },
+                nowMs
+              );
               continue;
             }
             candidates.push({
@@ -2758,13 +2766,13 @@ export async function processDueRetries(
     const retryReason = String(row.rule_reason || '');
     if (
       subRole === 'control' &&
-      rowRepoCfg?.autoMergeQueue === true &&
+      resolveRepoApprovalPolicy(rowRepoCfg).autoMergeLowRisk &&
       item.stage === 'stage:merge-queue' &&
       !retryReason.startsWith('wake:') &&
       !retryReason.startsWith('mention:') &&
       retryReason !== 'auto_merge_queue_blocked'
     ) {
-      db.updateDispatchStatus(row.event_key, 'skipped', { detail: 'Retry skipped (suppressed by autoMergeQueue)', nextRetryAt: 0 }, nowMs);
+      db.updateDispatchStatus(row.event_key, 'skipped', { detail: 'Retry skipped (suppressed by approvalMode auto-merge)', nextRetryAt: 0 }, nowMs);
       continue;
     }
     const repoMismatches = mismatchStore[rowScopeKey] && typeof mismatchStore[rowScopeKey] === 'object'
