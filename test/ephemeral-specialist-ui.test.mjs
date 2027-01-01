@@ -1659,3 +1659,180 @@ test('regression (AC-3/4 builtin Challenger template): TeamSheet + RoleDetailShe
   assert.equal(rowsAfter.length, 1, 'After persisting Challenger, TeamSheet must show strictly ONE Challenger row (no duplicate)');
   assert.equal(recheckMounted.textOf(rowsAfter[0]).includes('已停用'), false, 'Persisted enabled Challenger must no longer show 已停用');
 });
+
+test('regression (TaskSheet receipt scroll & layout): multi/long-summary receipts live inside scrollable SheetBody without squeezing Tabs or footer, collapse/expand cleanly, and preserve repo/issue filtering & redaction', async (t) => {
+  const { harness, ui } = await loadCoreUiBundle(t);
+  const { createElement, TaskSheet, TooltipProvider } = ui;
+
+  const shas = ['aaa1111', 'bbb2222', 'ccc3333', 'ddd4444', 'eee5555', 'fff6666'];
+  const longSummary =
+    '长摘要回归校验：在 360x800 与 540x800 视口下验证 TaskSheet 展开多条回执与长摘要文本时自动换行且不挤占 Tabs 与底部派发按钮空间。'.repeat(2);
+  const multiReceipts = Array.from({ length: 12 }, (_, idx) => ({
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    issueNumber: 101,
+    subscriptionId: 'sub:challenger',
+    unit: 'Challenger',
+    verdict: idx % 2 === 0 ? 'pass' : 'concern',
+    round: (idx % 2) + 1,
+    maxRounds: 2,
+    headSha: shas[Math.floor(idx / 2) % shas.length],
+    heterogeneityWarning: null,
+    cleanupStatus: 'archived',
+    status: 'completed',
+    errorCode: '',
+    summary: idx < 2 ? longSummary : `检查完成-${idx + 1}`,
+    createdAtMs: NOW - (12 - idx) * 60_000,
+    conversationId: SECRET_CONV_RECEIPT,
+    sessionId: SECRET_SESS_RECEIPT,
+  }));
+
+  // Add out-of-repo and out-of-issue noise that must be filtered out
+  multiReceipts.push(
+    {
+      scopeKey: 'github.com|default|other/repo',
+      repo: 'other/repo',
+      issueNumber: 101,
+      subscriptionId: 'sub:challenger',
+      unit: 'Challenger',
+      verdict: 'concern',
+      round: 1,
+      maxRounds: 2,
+      headSha: 'other11',
+      heterogeneityWarning: null,
+      cleanupStatus: 'archive_failed',
+      status: 'completed',
+      errorCode: 'archive_failed',
+      summary: 'SHOULD_NOT_APPEAR_OTHER_REPO',
+      createdAtMs: NOW - 30_000,
+      conversationId: SECRET_CONV_RECEIPT,
+    },
+    {
+      scopeKey: SCOPE_KEY,
+      repo: REPO,
+      issueNumber: 102,
+      subscriptionId: 'sub:challenger',
+      unit: 'Challenger',
+      verdict: 'pass',
+      round: 1,
+      maxRounds: 2,
+      headSha: 'other102',
+      heterogeneityWarning: null,
+      cleanupStatus: 'kept',
+      status: 'completed',
+      errorCode: '',
+      summary: 'SHOULD_NOT_APPEAR_OTHER_ISSUE',
+      createdAtMs: NOW - 20_000,
+      sessionId: SECRET_SESS_RECEIPT,
+    }
+  );
+
+  const mounted = await harness.mount(
+    () =>
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(TaskSheet, {
+          task: makeTaskItem(101, { body: '详情正文内容：用于验证展开与折叠状态均可正常到达。' }),
+          events: [],
+          taskLogs: [],
+          subscriptions: [...makeResidentTeamSubs(), makeChallengerSub()],
+          ephemeralReceipts: multiReceipts,
+          triggerSubId: '',
+          triggerSlot: 'default',
+          dryRunResult: null,
+          busy: false,
+          onChangeTriggerSubId: () => {},
+          onChangeTriggerSlot: () => {},
+          onClose: () => {},
+          onRefreshTask: () => {},
+          onTriggerDispatch: async () => false,
+          onPostComment: async () => false,
+        })
+      ),
+    {},
+    { ui }
+  );
+
+  const sheetContent = mounted.findAll((n) => n.props?.['data-slot'] === 'sheet-content')[0];
+  assert.ok(sheetContent, 'Expected SheetContent root');
+  assert.equal(hasClassToken(sheetContent, /^overflow-hidden$/), true, 'SheetContent keeps overflow-hidden frame');
+
+  const tablist = mounted.findAll((n) => n.props?.role === 'tablist', sheetContent)[0];
+  assert.ok(tablist, 'Expected TabsList (详情 / 动态)');
+  assert.equal(mounted.textOf(tablist).includes('详情'), true);
+  assert.equal(mounted.textOf(tablist).includes('动态'), true);
+
+  const detailsPanel = mounted.findAll(
+    (n) => n.props?.role === 'tabpanel' && n.props?.['data-value'] === 'details',
+    sheetContent
+  )[0];
+  assert.ok(detailsPanel, 'Expected details tabpanel');
+  assert.equal(hasClassToken(detailsPanel, /^min-h-0$/) && hasClassToken(detailsPanel, /^flex-1$/), true, 'details tabpanel must be min-h-0 flex-1');
+
+  const scrollBody = mounted.findAll(
+    (n) => n.tag === 'div' && hasClassToken(n, /^overflow-y-auto$/) && hasClassToken(n, /^min-h-0$/),
+    detailsPanel
+  )[0];
+  assert.ok(scrollBody, 'Expected scrollable SheetBody inside details tabpanel');
+
+  // Negative check: EphemeralReceiptList must NOT sit directly between SheetHeader and Tabs
+  const directChildren = Array.isArray(sheetContent.children) ? sheetContent.children : [];
+  const receiptOutsideTabs = directChildren.some(
+    (child) => child !== detailsPanel && !mounted.findAll((n) => n.props?.role === 'tablist', child).length && mounted.textOf(child).includes('临时岗位回执')
+  );
+  assert.equal(receiptOutsideTabs, false, 'EphemeralReceiptList must NOT sit outside Tabs/SheetBody');
+
+  // All 12 receipts for repo+#101 must render inside the scrollable SheetBody
+  const receiptItemsInBody = mounted.findAll((n) => Boolean(n.props?.['data-receipt-state']), scrollBody);
+  assert.equal(receiptItemsInBody.length, 12, 'All 12 matching receipts must render inside scrollable SheetBody');
+  assert.equal(mounted.textOf(scrollBody).includes('检查完成-12'), true, 'Last receipt (#12) must render inside SheetBody');
+  assert.equal(mounted.textOf(scrollBody).includes('长摘要回归校验'), true, 'Long summary must render inside SheetBody');
+  assert.equal(mounted.textOf(scrollBody).includes('详情正文内容'), true, 'Task body must remain inside SheetBody');
+
+  // Long summary wraps cleanly without horizontal overflow
+  const wrappedSummaries = mounted.findAll(
+    (n) => n.tag === 'p' && classOf(n).includes('[overflow-wrap:anywhere]'),
+    scrollBody
+  );
+  assert.equal(wrappedSummaries.length, 12, 'All receipt summaries must enforce [overflow-wrap:anywhere]');
+
+  // Repo/issue filtering & secret sanitization
+  const fullText = mounted.textOf();
+  assert.equal(fullText.includes('SHOULD_NOT_APPEAR_OTHER_REPO'), false, 'Must filter out other repo receipts');
+  assert.equal(fullText.includes('SHOULD_NOT_APPEAR_OTHER_ISSUE'), false, 'Must filter out other issue receipts');
+  assertNoMiddleDotOrSecrets(fullText, 'TaskSheet multi-receipt regression');
+
+  // Footer dispatch action remains accessible outside SheetBody
+  const dispatchBtns = findButtonByLabelOrText(mounted, /派发/);
+  assert.equal(dispatchBtns.length >= 1, true, 'Footer 派发... button must remain present and reachable');
+
+  // Collapse receipts -> hides items while keeping body & dispatch reachable; re-expand restores 12 items
+  const collapseTrigger = mounted.findAll(
+    (n) => n.tag === 'button' && n.props?.['data-stub-trigger'] === '1' && mounted.textOf(n).includes('临时岗位回执'),
+    scrollBody
+  )[0];
+  assert.ok(collapseTrigger, 'Expected EphemeralReceiptList collapsible trigger inside SheetBody');
+  mounted.clickElement(collapseTrigger);
+  assert.equal(mounted.findAll((n) => Boolean(n.props?.['data-receipt-state'])).length, 0, 'Collapsing must hide receipt rows');
+  assert.equal(mounted.textOf().includes('详情正文内容'), true, 'Collapsing receipts must keep task body visible');
+  assert.equal(findButtonByLabelOrText(mounted, /派发/).length >= 1, true, 'Collapsing receipts must keep footer dispatch reachable');
+
+  const expandTrigger = mounted.findAll(
+    (n) => n.tag === 'button' && n.props?.['data-stub-trigger'] === '1' && mounted.textOf(n).includes('临时岗位回执')
+  )[0];
+  mounted.clickElement(expandTrigger);
+  assert.equal(mounted.findAll((n) => Boolean(n.props?.['data-receipt-state'])).length, 12, 'Re-expanding must restore all 12 receipt rows');
+
+  // Switching to 动态 tab must remain functional
+  const timelineTab = mounted.findAll(
+    (n) => n.tag === 'button' && n.props?.role === 'tab' && n.props?.['data-value'] === 'timeline'
+  )[0];
+  assert.ok(timelineTab, 'Expected 动态 tab trigger');
+  mounted.clickElement(timelineTab);
+  const timelinePanel = mounted.findAll(
+    (n) => n.props?.role === 'tabpanel' && n.props?.['data-value'] === 'timeline'
+  )[0];
+  assert.ok(timelinePanel, 'Switching to 动态 tab must render timeline tabpanel');
+  assert.equal(mounted.textOf(timelinePanel).includes('回复到 GitHub'), true);
+});

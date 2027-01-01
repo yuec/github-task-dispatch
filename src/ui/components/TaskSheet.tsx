@@ -390,11 +390,6 @@ export function TaskSheet({
                   </Alert>
                 </div>
               )}
-              <EphemeralReceiptList
-                className="px-4 pt-2"
-                defaultOpen
-                receipts={ephemeralReceipts.filter((r) => r.issueNumber === task.number && (!r.repo || r.repo === task.repo))}
-              />
               <Tabs
                 value={innerTab}
                 onValueChange={(v) => setInnerTab(v as 'details' | 'timeline')}
@@ -520,6 +515,13 @@ export function TaskSheet({
                         </div>
                       </Alert>
                     )}
+
+                    <EphemeralReceiptList
+                      defaultOpen
+                      receipts={ephemeralReceipts.filter(
+                        (r) => r.issueNumber === task.number && (!r.repo || r.repo === task.repo)
+                      )}
+                    />
 
                     <div className="space-y-1.5">
                       <div className="text-xs font-medium text-muted-foreground">正文描述</div>
