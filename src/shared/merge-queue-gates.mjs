@@ -50,6 +50,9 @@ const HIGH_RISK_EXACT_PATHS = new Set([
   'src/shared/factory-scaffold.mjs',
   'src/shared/merge-queue-gates.mjs',
   'src/cli/merge-queue.mjs',
+  'src/shared/auto-merge-queue.mjs',
+  'src/shared/config.mjs',
+  'src/sidecar/daemon.mjs',
 ]);
 
 const DB_MIGRATION_FILE_RE = /^src\/shared\/db\/migration-[^/]+\.mjs$/;
@@ -261,7 +264,8 @@ export function evaluateCiChecks(rollupOrChecks) {
         successCount += 1;
         continue;
       }
-      return fail('CI_CHECKS_FAILED', `StatusContext "${name}" is ${state || 'UNKNOWN'}, expected SUCCESS`);
+      const code = state === 'PENDING' || state === 'EXPECTED' ? 'CI_CHECKS_PENDING' : 'CI_CHECKS_FAILED';
+      return fail(code, `StatusContext "${name}" is ${state || 'UNKNOWN'}, expected SUCCESS`);
     }
     const status = String(node.status || '').toUpperCase();
     const conclusion = String(node.conclusion || '').toUpperCase();

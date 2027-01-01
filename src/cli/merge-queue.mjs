@@ -518,38 +518,45 @@ function resolveNotificationTarget(db, { controlSub, scopeKey, slug, issueNumber
 }
 
 async function evaluateAllPreMergeGates({ cfg, slug, issueNumber, ghOpts, knownSecrets }) {
+  let prNumber = null;
+  let fullPr = null;
+  let judgeGate = null;
+  const gateFail = (code, err, extra = {}) => ({
+    ok: false,
+    res: failResult(code, err, { prNumber, headRefOid: String(fullPr?.headRefOid || ''), singleAccountMode: Boolean(judgeGate?.singleAccountMode), ...extra }, knownSecrets),
+  });
+
   let issue;
   let blockedByResult;
   try {
     const issueRes = await ghApiJson(`/repos/${slug}/issues/${issueNumber}`, ghOpts);
     if (issueRes.status >= 400 || !issueRes.data || typeof issueRes.data !== 'object') {
-      return { ok: false, res: failResult('ISSUE_FETCH_FAILED', `Failed to fetch issue #${issueNumber} (HTTP ${issueRes.status})`, {}, knownSecrets) };
+      return gateFail('ISSUE_FETCH_FAILED', `Failed to fetch issue #${issueNumber} (HTTP ${issueRes.status})`);
     }
     issue = issueRes.data;
     blockedByResult = await fetchIssueBlockedBy(slug, issueNumber, ghOpts);
   } catch (err) {
-    return { ok: false, res: failResult(err?.code || 'ISSUE_FETCH_FAILED', err, {}, knownSecrets) };
+    return gateFail(err?.code || 'ISSUE_FETCH_FAILED', err);
   }
 
   const issueGate = evaluateIssueBlockers({ issue, blockedByResult });
-  if (!issueGate.ok) return { ok: false, res: failResult(issueGate.code, issueGate.error, issueGate, knownSecrets) };
+  if (!issueGate.ok) return gateFail(issueGate.code, issueGate.error, issueGate);
 
   let openPrs;
   try {
     const openPrsRes = await fetchAllOpenPrs(slug, ghOpts, 30);
     if (openPrsRes.truncated) {
-      return { ok: false, res: failResult('PR_LIST_TRUNCATED', `Open PR list for ${slug} exceeded pagination ceiling`, {}, knownSecrets) };
+      return gateFail('PR_LIST_TRUNCATED', `Open PR list for ${slug} exceeded pagination ceiling`);
     }
     openPrs = openPrsRes.items;
   } catch (err) {
-    return { ok: false, res: failResult('PR_LIST_FAILED', err, {}, knownSecrets) };
+    return gateFail('PR_LIST_FAILED', err);
   }
 
   const prMatch = findUniqueOpenPrForIssue(openPrs, issueNumber);
-  if (!prMatch.ok) return { ok: false, res: failResult(prMatch.code, prMatch.error, prMatch, knownSecrets) };
+  if (!prMatch.ok) return gateFail(prMatch.code, prMatch.error, prMatch);
 
-  const prNumber = prMatch.pr.number;
-  let fullPr;
+  prNumber = prMatch.pr.number;
   let reviewsRes;
   let filesRes;
   try {
@@ -560,36 +567,31 @@ async function evaluateAllPreMergeGates({ cfg, slug, issueNumber, ghOpts, knownS
     fullPr = JSON.parse(stdout || '{}');
     reviewsRes = await fetchPaginatedPullList(slug, prNumber, 'reviews', 10, ghOpts);
     if (reviewsRes.truncated) {
-      return { ok: false, res: failResult('PR_REVIEWS_TRUNCATED', `PR #${prNumber} reviews exceeded pagination ceiling`, {}, knownSecrets) };
+      return gateFail('PR_REVIEWS_TRUNCATED', `PR #${prNumber} reviews exceeded pagination ceiling`);
     }
     filesRes = await fetchPaginatedPullList(slug, prNumber, 'files', 30, ghOpts);
   } catch (err) {
-    return { ok: false, res: failResult('PR_INSPECT_FAILED', err, {}, knownSecrets) };
+    return gateFail('PR_INSPECT_FAILED', err);
   }
 
   const readiness = evaluatePrReadiness(fullPr);
-  if (!readiness.ok) return { ok: false, res: failResult(readiness.code, readiness.error, readiness, knownSecrets) };
+  if (!readiness.ok) return gateFail(readiness.code, readiness.error, readiness);
 
   if (String(fullPr.baseRefName || '').trim() !== 'main') {
-    return {
-      ok: false,
-      res: failResult('PR_BASE_NOT_MAIN', `PR #${prNumber} targets base branch "${String(fullPr.baseRefName || '')}", expected "main"`, { prNumber, baseRefName: String(fullPr.baseRefName || '') }, knownSecrets),
-    };
+    return gateFail('PR_BASE_NOT_MAIN', `PR #${prNumber} targets base branch "${String(fullPr.baseRefName || '')}", expected "main"`, { baseRefName: String(fullPr.baseRefName || '') });
   }
-  if (Number(fullPr.number) !== prNumber) {
-    return { ok: false, res: failResult('PR_NUMBER_MISMATCH', `Expected PR #${prNumber}, got #${fullPr.number}`, { prNumber }, knownSecrets) };
-  }
+  if (Number(fullPr.number) !== prNumber) return gateFail('PR_NUMBER_MISMATCH', `Expected PR #${prNumber}, got #${fullPr.number}`);
   const detailMatch = findUniqueOpenPrForIssue([fullPr], issueNumber);
   if (!detailMatch.ok) {
     const detailCode = detailMatch.code === 'PR_NOT_FOUND' ? 'PR_DETAIL_ISSUE_MISMATCH' : detailMatch.code;
-    return { ok: false, res: failResult(detailCode, `PR #${prNumber} detail verification failed for issue #${issueNumber}: ${detailMatch.error}`, { prNumber, issueNumber }, knownSecrets) };
+    return gateFail(detailCode, `PR #${prNumber} detail verification failed for issue #${issueNumber}: ${detailMatch.error}`, { issueNumber });
   }
 
   const ciGate = evaluateCiChecks(fullPr.statusCheckRollup);
-  if (!ciGate.ok) return { ok: false, res: failResult(ciGate.code, ciGate.error, ciGate, knownSecrets) };
+  if (!ciGate.ok) return gateFail(ciGate.code, ciGate.error, ciGate);
 
   const { expectedJudgeLogins, multiAccountRequired } = collectExpectedJudgeLogins(cfg, slug);
-  const judgeGate = evaluateJudgeVerdict({
+  judgeGate = evaluateJudgeVerdict({
     reviews: reviewsRes.items,
     headRefOid: fullPr.headRefOid,
     issueNumber,
@@ -597,19 +599,19 @@ async function evaluateAllPreMergeGates({ cfg, slug, issueNumber, ghOpts, knownS
     prAuthorLogin: fullPr.author?.login || '',
     multiAccountRequired,
   });
-  if (!judgeGate.ok) return { ok: false, res: failResult(judgeGate.code, judgeGate.error, judgeGate, knownSecrets) };
+  if (!judgeGate.ok) return gateFail(judgeGate.code, judgeGate.error, judgeGate);
 
   const specGate = evaluateSpecRevParity({ issueBody: issue.body, prBody: fullPr.body });
-  if (!specGate.ok) return { ok: false, res: failResult(specGate.code, specGate.error, specGate, knownSecrets) };
+  if (!specGate.ok) return gateFail(specGate.code, specGate.error, specGate);
 
   const filesGate = evaluateHighRiskFiles({ files: filesRes.items, truncated: filesRes.truncated });
-  if (!filesGate.ok) return { ok: false, res: failResult(filesGate.code, filesGate.error, filesGate, knownSecrets) };
+  if (!filesGate.ok) return gateFail(filesGate.code, filesGate.error, filesGate);
 
   return { ok: true, issue, prNumber, fullPr, judgeGate, specGate };
 }
 
 export async function runMergeQueueCliCommand({
-  db, cfg, flags = {}, extraPos = [], cwd = process.cwd(), env = process.env, execFn = null, secretsPath = '',
+  db, cfg, flags = {}, extraPos = [], cwd = process.cwd(), env = process.env, execFn = null, secretsPath = '', blockSingleAccount = false, onBeforeMerge = null,
 } = {}) {
   for (const key of Object.keys(flags)) {
     if (!ALLOWED_FLAGS.has(key)) throw new Error(`Unknown option "--${key}" for merge-queue run`);
@@ -674,6 +676,7 @@ export async function runMergeQueueCliCommand({
   const gates = await evaluateAllPreMergeGates({ cfg, slug, issueNumber, ghOpts, knownSecrets });
   if (!gates.ok) return gates.res;
   const { issue, prNumber, fullPr, judgeGate, specGate } = gates;
+  const prMeta = { prNumber, headRefOid: String(fullPr.headRefOid || ''), singleAccountMode: Boolean(judgeGate.singleAccountMode) };
 
   const notifyPlan = noNotify
     ? { canNotify: false, reason: 'no_notify_flag' }
@@ -699,10 +702,18 @@ export async function runMergeQueueCliCommand({
     };
   }
 
+  if (blockSingleAccount === true && prMeta.singleAccountMode) {
+    return failResult('AUTO_MERGE_SINGLE_ACCOUNT_BLOCKED', `PR #${prNumber} requires multi-account Judge approval for auto-merge`, prMeta, knownSecrets);
+  }
+  if (typeof onBeforeMerge === 'function') {
+    const pre = await onBeforeMerge({ issueNumber, ...prMeta });
+    if (pre && pre.ok === false) return failResult(pre.code || 'AUTO_MERGE_SKIPPED', pre.error || 'Auto-merge skipped', prMeta, knownSecrets);
+  }
+
   try {
     await runGh(['pr', 'merge', String(prNumber), '--repo', slug, '--squash', '--match-head-commit', fullPr.headRefOid], ghOpts);
   } catch (err) {
-    return failResult('PR_MERGE_FAILED', err, {}, knownSecrets);
+    return failResult('PR_MERGE_FAILED', err, prMeta, knownSecrets);
   }
 
   let mergedSha = '';
@@ -711,10 +722,10 @@ export async function runMergeQueueCliCommand({
     const mergedData = JSON.parse(mergedOut || '{}');
     mergedSha = String(mergedData?.mergeCommit?.oid || '').trim();
     if (String(mergedData?.state || '').toUpperCase() !== 'MERGED' || !SHA_40_RE.test(mergedSha)) {
-      return failResult('MERGE_COMMIT_UNAVAILABLE', `PR #${prNumber} did not report MERGED state and 40-char mergeCommit.oid`, { partial: true, mergedSha: mergedSha || null, failedStep: 'merge_readback' }, knownSecrets);
+      return failResult('MERGE_COMMIT_UNAVAILABLE', `PR #${prNumber} did not report MERGED state and 40-char mergeCommit.oid`, { ...prMeta, partial: true, mergedSha: mergedSha || null, failedStep: 'merge_readback' }, knownSecrets);
     }
   } catch (err) {
-    return failResult('MERGE_COMMIT_UNAVAILABLE', err, { partial: true, mergedSha: null, failedStep: 'merge_readback' }, knownSecrets);
+    return failResult('MERGE_COMMIT_UNAVAILABLE', err, { ...prMeta, partial: true, mergedSha: null, failedStep: 'merge_readback' }, knownSecrets);
   }
 
   try {
@@ -726,7 +737,7 @@ export async function runMergeQueueCliCommand({
     for (const label of removeSet) editArgs.push('--remove-label', label);
     await runGh(editArgs, ghOpts);
   } catch (err) {
-    return failResult('ISSUE_LABEL_UPDATE_FAILED', err, { partial: true, mergedSha, failedStep: 'label' }, knownSecrets);
+    return failResult('ISSUE_LABEL_UPDATE_FAILED', err, { ...prMeta, partial: true, mergedSha, failedStep: 'label' }, knownSecrets);
   }
 
   const parentState = await tryCloseParentTrackingIssue(slug, parentNumber, mergedSha, issueNumber, ghOpts, knownSecrets);
@@ -739,7 +750,7 @@ export async function runMergeQueueCliCommand({
       });
     } catch (err) {
       return failResult('SYNC_INSTALL_FAILED', err, {
-        partial: true, mergedSha, failedStep: 'sync', ...(err?.code ? { syncErrorCode: err.code } : {}), ...parentState,
+        ...prMeta, partial: true, mergedSha, failedStep: 'sync', ...(err?.code ? { syncErrorCode: err.code } : {}), ...parentState,
       }, knownSecrets);
     }
   }
@@ -762,7 +773,7 @@ export async function runMergeQueueCliCommand({
         if (!notifyResult || notifyResult.ok === false) throw new Error(notifyResult?.error || 'Channel send returned ok=false');
       } catch (err) {
         return failResult('CHANNEL_NOTIFY_FAILED', err, {
-          partial: true, mergedSha, failedStep: 'notify', ...parentState, ...(syncReport ? { sync: syncReport } : {}),
+          ...prMeta, partial: true, mergedSha, failedStep: 'notify', ...parentState, ...(syncReport ? { sync: syncReport } : {}),
         }, knownSecrets);
       }
     }
@@ -772,7 +783,7 @@ export async function runMergeQueueCliCommand({
     ok: true, exitCode: 0,
     data: {
       ok: true, dryRun: false, repo: slug, number: issueNumber, prNumber, headRefOid: fullPr.headRefOid, mergedSha,
-      specRev: specGate.rev, judgeLogin: judgeGate.judgeLogin, ...parentState, syncSkipped: noSync,
+      singleAccountMode: prMeta.singleAccountMode, specRev: specGate.rev, judgeLogin: judgeGate.judgeLogin, ...parentState, syncSkipped: noSync,
       ...(syncReport ? { sync: syncReport } : {}),
       notifySkipped, ...(notifySkipReason ? { notifySkipReason } : {}),
       ...(notifyResult ? { notify: { ok: true, channelId: notifyResult.channelId || '', messageId: notifyResult.messageId || '' } } : {}),

@@ -518,7 +518,7 @@ test('auto-merge-queue: transient gates stay silent without blacklisting headRef
   const { evaluateAutoMergeQueueForRepo } = await loadAutoMergeModule();
   const cases = [
     { name: 'CI_CHECKS_PENDING', num: 71, pr: makeOpenPr({ number: 301, issueNumber: 71, statusCheckRollup: [{ __typename: 'StatusContext', context: 'ext', state: 'PENDING', startedAt: '2027-01-01T00:50:00Z' }] }) },
-    { name: 'ISSUE_HAS_OPEN_BLOCKERS', num: 72, blockedBy: { 72: [{ blocked_by_number: 5, blocked_by_state: 'open', blocked_by_stage: 'stage:work' }] }, pr: makeOpenPr({ number: 302, issueNumber: 72 }) },
+    { name: 'ISSUE_HAS_OPEN_BLOCKERS', num: 72, blockedBy: { 72: [{ number: 5, state: 'open', labels: [{ name: 'stage:work' }] }] }, pr: makeOpenPr({ number: 302, issueNumber: 72 }) },
     { name: 'PR_NOT_READY_UNKNOWN', num: 73, pr: makeOpenPr({ number: 303, issueNumber: 73, mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' }) },
     { name: 'ISSUE_BLOCKED_BY_LABEL', num: 74, labels: ['stage:merge-queue', 'stage:blocked'], pr: makeOpenPr({ number: 304, issueNumber: 74 }) },
   ];
