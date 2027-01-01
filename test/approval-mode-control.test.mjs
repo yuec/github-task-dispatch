@@ -536,26 +536,8 @@ test('dual-end isomorphic repoApprovalStates projection (directory, scope, local
 
   // Negative: Thin Client strips extra/secret keys & validates types across scope, clientState, and snapshot
   const polluted = {
-    [alphaScope]: {
-      approvalMode: 'strict',
-      allowSingleAccount: false,
-      isSingleAccountRepo: true,
-      singleAccountReason: 'no_judge_account',
-      hardFloorItems: ['safe-item', 42, { botToken: FAKE_SECRET_SENTINEL }],
-      localPath: alphaPath,
-      botToken: FAKE_SECRET_SENTINEL,
-      downloadUrl: DOWNLOAD_URL_SENTINEL,
-    },
-    [betaScope]: {
-      approvalMode: 123,
-      allowSingleAccount: 'true',
-      isSingleAccountRepo: 'false',
-      singleAccountReason: { leaked: FAKE_SECRET_SENTINEL },
-      hardFloorItems: 'not-an-array',
-      localPath: betaPath,
-      botToken: FAKE_SECRET_SENTINEL,
-      downloadUrl: DOWNLOAD_URL_SENTINEL,
-    },
+    [alphaScope]: { approvalMode: 'strict', allowSingleAccount: false, isSingleAccountRepo: true, singleAccountReason: 'no_judge_account', hardFloorItems: ['safe-item', 42, { botToken: FAKE_SECRET_SENTINEL }], localPath: alphaPath, botToken: FAKE_SECRET_SENTINEL, downloadUrl: DOWNLOAD_URL_SENTINEL },
+    [betaScope]: { approvalMode: 123, allowSingleAccount: 'true', isSingleAccountRepo: 'false', singleAccountReason: { leaked: FAKE_SECRET_SENTINEL }, hardFloorItems: 'not-an-array', localPath: betaPath, botToken: FAKE_SECRET_SENTINEL, downloadUrl: DOWNLOAD_URL_SENTINEL },
   };
   for (const [srcLabel, clientStateInput] of [
     ['scope', { connectionState: 'online', scope: { scopeKey: alphaScope, repoApprovalStates: polluted }, repoApprovalStates: { stale: expectedAll[betaScope] }, snapshot: { repoApprovalStates: { snap: expectedAll[gammaScope] } } }],
@@ -644,6 +626,32 @@ test('Center vs Local parity on implicit subscription scopeKey, execution overri
     assert.deepEqual(clientStates[scopeKey], localStates[scopeKey], `${scopeKey}: Thin Client must match Local`);
     assert.equal(clientStates[scopeKey].isSingleAccountRepo, expectedSingle, `${scopeKey}: isSingleAccountRepo`);
     assert.equal(clientStates[scopeKey].singleAccountReason, expectedReason, `${scopeKey}: singleAccountReason`);
+  }
+  const baseCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  for (const roleVal of [undefined, 'custom']) {
+    const tag = roleVal || 'omitted';
+    const rField = roleVal ? { role: roleVal } : {};
+    for (const [label, expectedSingle, expectedReason, subs] of [
+      [`judge ${tag}`, false, '', [
+        { id: 's:w', scopeKey: scopeSharedA, repo: 'acme/shared', unit: 'Worker', role: 'worker', githubAccountId: 'acct_b', enabled: true },
+        { id: 's:j', scopeKey: scopeSharedA, repo: 'acme/shared', unit: 'Judge', ...rField, rules: { allLabels: ['stage:judge'] }, enabled: true },
+      ]],
+      [`worker ${tag}`, true, 'shared_worker_judge_account', [
+        { id: 's:j', scopeKey: scopeSharedA, repo: 'acme/shared', unit: 'Judge', role: 'judge', enabled: true },
+        { id: 's:w', scopeKey: scopeSharedA, repo: 'acme/shared', unit: 'Worker', ...rField, rules: { anyLabels: ['stage:work'] }, githubAccountId: 'acct_a', enabled: true },
+        { id: 's:b:j', scopeKey: scopeSharedB, repo: 'acme/shared', unit: 'Judge', role: 'judge', enabled: true },
+      ]],
+    ]) {
+      fs.writeFileSync(cfgPath, JSON.stringify({ ...baseCfg, subscriptions: subs }, null, 2));
+      const localView = makeTestStateRuntime().buildUiState(db, loadConfig(cfgPath), {}).repoApprovalStates[scopeSharedA];
+      const scopeProj = buildSanitizedScopeProjection(db, cfgPath, scopeSharedA, Date.now());
+      const clientView = buildClientUiState({ clientState: { connectionState: 'online', scope: scopeProj }, cfg: {} }).repoApprovalStates[scopeSharedA];
+      assert.deepEqual(Object.keys(clientView).sort(), EXPECTED_VIEW_KEYS);
+      assert.deepEqual(scopeProj.repoApprovalStates[scopeSharedA], localView, `${label}: Center must match Local`);
+      assert.deepEqual(clientView, localView, `${label}: Thin Client must match Local`);
+      assert.equal(clientView.isSingleAccountRepo, expectedSingle, `${label}: isSingleAccountRepo`);
+      assert.equal(clientView.singleAccountReason, expectedReason, `${label}: singleAccountReason`);
+    }
   }
 });
 
