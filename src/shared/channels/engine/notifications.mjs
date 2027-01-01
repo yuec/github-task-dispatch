@@ -273,7 +273,8 @@ export async function pushControlEscalationsForRepo(
   const prsByScopeCache = new Map();
   const autoMergedKeys = new Set(
     Object.values((typeof db.getKv === 'function' && db.getKv('auto_merge_queue_state', null)) || {})
-      .filter((v) => v?.status === 'merged' && Number(v.notifiedAt || 0) > 0 && v.scopeKey && Number(v.issueNumber) > 0)
+      .filter((v) => v?.scopeKey && Number(v.issueNumber) > 0 && ((v.status === 'in_flight' && (nowMs - Number(v.startedAt || v.updatedAt || 0)) < 300_000) ||
+        (v.status === 'merged' && (Number(v.notifiedAt || 0) > 0 || Number(v.receiptSentAt || 0) > 0 || (v.partial ? (Number(v.delivery?.slackSentAt || 0) > 0 || Boolean(v.delivery?.slackError)) : (!v.skipReceipt && Boolean(v.receiptPending || v.receiptClaimToken || v.receiptError)))))))
       .map((v) => `${v.scopeKey}#${Number(v.issueNumber)}`)
   );
 
@@ -366,7 +367,7 @@ export async function pushControlEscalationsForRepo(
                 typeof db.getLabelEpoch === 'function'
                   ? db.getLabelEpoch(sub.id, itemScopeKey, linkedNum, 'escalation:stage:done')
                   : null;
-              return Boolean(linkedEpoch?.is_active);
+              return Boolean(linkedEpoch?.is_active) || autoMergedKeys.has(`${itemScopeKey}#${linkedNum}`);
             });
           if (shouldDedupeDone) {
             continue;

@@ -740,10 +740,12 @@ export function createSidecarRunner({
             console.error('[sidecar] control-host sync failed:', syncErr?.message || syncErr);
           });
         }
-        if (!autoMergeInFlight && !stopping && running && !configReadError && !epochFence.isFenced() && !isThinClientConfig(finalCfg) && !sidecarPaused(effectiveDataDir)) {
-          autoMergeInFlight = Promise.resolve().then(() => runAutoMergeQueueTick(db, finalCfg, {
+        const amqCfg = readActiveGuardCfg('runGithubTick:afterSync');
+        if (amqCfg && !autoMergeInFlight && !sidecarPaused(effectiveDataDir)) {
+          autoMergeInFlight = Promise.resolve().then(() => runAutoMergeQueueTick(db, amqCfg, {
             nowMs: tickNowMs, fetchFn, execFn, notifyFn, secretsPath: effectiveSecretsPath, hostAdapter: activeHostAdapter,
             shouldAbortFn: () => stopping || !running || Boolean(configReadError) || epochFence.isFenced() || sidecarPaused(effectiveDataDir),
+            getRuntimeConfigFn: () => (!stopping && !configReadError && !sidecarPaused(effectiveDataDir)) ? readActiveGuardCfg('autoMergeQueue:recheck') : null,
           })).catch((amqErr) => {
             console.error('[sidecar] auto-merge queue tick failed:', amqErr?.message || amqErr);
           }).finally(() => { autoMergeInFlight = null; });

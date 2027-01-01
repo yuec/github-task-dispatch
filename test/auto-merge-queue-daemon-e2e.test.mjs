@@ -5,7 +5,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { CLI_COMMANDS } from '../src/cli/commands.mjs';
+import { runAutoMergeQueueTick } from '../src/shared/auto-merge-queue.mjs';
 import { ESCALATION_STAGES, pushControlEscalationsForRepo, setChannelSecret } from '../src/shared/channels/index.mjs';
+import { isThinClientConfig } from '../src/shared/cluster/discovery-config.mjs';
 import { createDefaultConfig, normalizeConfig, upsertChannelAccount } from '../src/shared/config.mjs';
 import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import { githubSecretKey } from '../src/shared/github-accounts.mjs';
@@ -209,7 +211,7 @@ function buildConfig(opts = {}) {
   return { cfg: normalized, scopeKey, repoConfig: normalized.repos[0] };
 }
 
-function makeSlackFetchSpy() {
+function makeSlackFetchSpy({ onPostMessage = null } = {}) {
   const calls = [];
   let seq = 0;
   const fetchFn = async (input, init = {}) => {
@@ -220,6 +222,10 @@ function makeSlackFetchSpy() {
     calls.push({ url, method, body });
     if (method === 'chat.postMessage') {
       seq += 1;
+      if (typeof onPostMessage === 'function') {
+        const override = await onPostMessage(seq, body);
+        if (override) return override;
+      }
       const ts = `1700000200.000${seq}00`;
       return new Response(JSON.stringify({ ok: true, channel: body.channel || 'C_E2E_CTRL', ts, message: { ts, thread_ts: body.thread_ts || '', text: body.text || '' } }), {
         status: 200, headers: { 'content-type': 'application/json' },
@@ -326,6 +332,7 @@ function makeFakeExec(state) {
     if (args[0] === 'pr' && args[1] === 'view') {
       const num = Number(args[2]);
       calls.push({ op: 'pr_view', number: num, args: [...args] });
+      if (typeof state.onPrView === 'function') await state.onPrView(num, args);
       const pr = state.prs.find((p) => p.number === num);
       if (!pr) throw new Error(`PR #${num} not found`);
       return { stdout: JSON.stringify(pick(pr, flagVal(args, '--json'))), stderr: '' };
@@ -767,4 +774,256 @@ test('daemon E2E (non-blocking, single-flight, stop drain & error isolation): sl
   t.mock.timers.tick(10_000);
   await flushAsync(20);
   assert.ok(crashTicks >= 2, 'subsequent ticks must continue after isolated auto-merge error');
+});
+
+test('daemon E2E (rework 1): mid-tick thin-client switch and mid-flight invalidation during gh pr view stop cleanly without merge, occupancy, or false alarms', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: NOW_BASE });
+  t.after(() => t.mock.timers.reset());
+
+  // 1A: controlHost.syncWithConfig switches config source to Thin Client before auto-merge launches
+  {
+    const env = makeIsolatedEnv(t, 'gtd-amq-sync-tc-');
+    const setup = buildConfig({ secretsPath: env.secretsPath, autoMergeQueue: true });
+    let activeCfg = setup.cfg;
+    const thinSetup = buildConfig({ secretsPath: env.secretsPath, autoMergeQueue: true, thinClient: true });
+    assert.equal(isThinClientConfig(thinSetup.cfg), true);
+    const issue = makeIssue({ number: 90 });
+    seedCachedIssue(env.db, setup.scopeKey, 'acme/alpha', issue);
+    const gh = makeFakeExec({ issues: { 90: issue }, prs: [makeOpenPr({ number: 500, issueNumber: 90 })] });
+    const slack = makeSlackFetchSpy();
+    const spy = makeSpyAdapter();
+    let thinTriggered = 0;
+    const controlHost = makeFakeControlHost();
+    controlHost.syncWithConfig = async () => {
+      controlHost.calls.syncWithConfig += 1;
+      activeCfg = thinSetup.cfg;
+    };
+    writeJson(env.configPath, setup.cfg);
+    const runner = createSidecarRunner({
+      loadConfigFn: () => activeCfg, getDbFn: () => env.db, closeDbFn: () => {},
+      configPath: env.configPath, secretsPath: env.secretsPath,
+      configWatchIntervalMs: 0, sleepWatchIntervalMs: 0, factoryRefreshIntervalMs: 0, userSyncIntervalMs: 0,
+      socketManager: makeFakeSocketManager(), controlHost, hostAdapter: spy.adapter,
+      fetchFn: slack.fetchFn, execFn: gh.execFn, notifyFn: async () => {}, unrefTimers: true,
+      onThinClientMode: () => { thinTriggered += 1; },
+      runTickFn: async (db, c, opts) => runTickOnce(db, c, { ...opts, skipSync: true, skipProjectSync: true }),
+    });
+    t.after(() => runner.stop({ closeDb: false, writeStoppedHeartbeat: false }));
+    runner.start();
+    await flushAsync(25);
+    assert.equal(thinTriggered, 1, 'syncWithConfig switching to thin client must trigger thin-client abort');
+    assert.equal(gh.calls.some((c) => c.op === 'pr_merge' || c.op === 'pr_view'), false, 'must not trigger auto-merge after syncWithConfig switches to thin client');
+    assert.equal(Object.keys(readStateMap(env.db)).length, 0);
+  }
+
+  // 1B: Pause right before gh pr view returns, trigger all 5 invalidation cases, then release read
+  for (const mode of ['paused', 'fenced', 'stop', 'autoMergeOff', 'thinClient']) {
+    const env = makeIsolatedEnv(t, `gtd-amq-mid-${mode}-`);
+    const setup = buildConfig({ secretsPath: env.secretsPath, autoMergeQueue: true });
+    let activeCfg = setup.cfg;
+    const issue = makeIssue({ number: 91 });
+    seedCachedIssue(env.db, setup.scopeKey, 'acme/alpha', issue);
+    const viewEntered = makeDeferred();
+    const viewRelease = makeDeferred();
+    let seenFirstView = false;
+    const gh = makeFakeExec({
+      issues: { 91: issue },
+      prs: [makeOpenPr({ number: 501, issueNumber: 91 })],
+      onPrView: async () => {
+        if (!seenFirstView) {
+          seenFirstView = true;
+          viewEntered.resolve(true);
+          await viewRelease.promise;
+        }
+      },
+    });
+    const slack = makeSlackFetchSpy();
+    const spy = makeSpyAdapter();
+    writeJson(env.configPath, setup.cfg);
+    const runner = createSidecarRunner({
+      loadConfigFn: () => activeCfg, getDbFn: () => env.db, closeDbFn: () => {},
+      configPath: env.configPath, secretsPath: env.secretsPath,
+      configWatchIntervalMs: 0, sleepWatchIntervalMs: 0, factoryRefreshIntervalMs: 0, userSyncIntervalMs: 0,
+      socketManager: makeFakeSocketManager(), controlHost: makeFakeControlHost(), hostAdapter: spy.adapter,
+      fetchFn: slack.fetchFn, execFn: gh.execFn, notifyFn: async () => {}, unrefTimers: true,
+      runTickFn: async (db, c, opts) => runTickOnce(db, c, { ...opts, skipSync: true, skipProjectSync: true }),
+    });
+    t.after(() => runner.stop({ closeDb: false, writeStoppedHeartbeat: false }));
+    runner.start();
+    await viewEntered.promise;
+
+    let stopPromise = null;
+    if (mode === 'paused') {
+      setSidecarPaused(env.dir, true);
+    } else if (mode === 'fenced') {
+      env.db.initOrGetClusterState({ clusterId: 'cluster-mid', centerNodeId: 'node-mid' });
+      env.db.recordClusterFence({ reason: 'HIGHER_EPOCH', maxKnownEpoch: 2, nowMs: NOW_BASE });
+    } else if (mode === 'stop') {
+      stopPromise = runner.stop({ closeDb: false, writeStoppedHeartbeat: false });
+    } else if (mode === 'autoMergeOff') {
+      activeCfg = buildConfig({ secretsPath: env.secretsPath, autoMergeQueue: false }).cfg;
+    } else if (mode === 'thinClient') {
+      activeCfg = buildConfig({ secretsPath: env.secretsPath, autoMergeQueue: true, thinClient: true }).cfg;
+      assert.equal(isThinClientConfig(activeCfg), true);
+    }
+
+    viewRelease.resolve(true);
+    if (stopPromise) await stopPromise;
+    await flushAsync(25);
+
+    assert.equal(gh.calls.some((c) => c.op === 'pr_merge'), false, `${mode}: must not merge after eligibility lost during pr_view`);
+    assert.equal(gh.calls.some((c) => c.op === 'issue_edit'), false, `${mode}: must not edit issue after eligibility lost during pr_view`);
+    assert.equal(Object.keys(readStateMap(env.db)).length, 0, `${mode}: must not occupy auto_merge_queue_state`);
+    assert.equal(slack.postCalls().length, 0, `${mode}: must not send false Slack alert`);
+    assert.equal(spy.sendCalls.length, 0, `${mode}: must not wake Control`);
+  }
+});
+
+test('daemon E2E (rework 2): delayed or internal_error Slack receipt suppresses escalation:stage:done and delivers exactly 1 unified receipt', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: NOW_BASE });
+  t.after(() => t.mock.timers.reset());
+
+  // 2A: First Slack receipt delayed past next tick + cache refreshed to closed + stage:done
+  {
+    const env = makeIsolatedEnv(t, 'gtd-amq-delay-rcpt-');
+    const pluginDir = makeLocalRepoDir(t, 'github-task-dispatch');
+    const { cfg, scopeKey } = buildConfig({ secretsPath: env.secretsPath, repo: 'acme/plugin-delay', localPath: pluginDir, autoMergeQueue: true });
+    const issue = makeIssue({ number: 92, repo: 'acme/plugin-delay' });
+    seedCachedIssue(env.db, scopeKey, 'acme/plugin-delay', issue);
+    const gh = makeFakeExec({ issues: { 92: issue }, prs: [makeOpenPr({ number: 510, issueNumber: 92 })] });
+    const slackEntered = makeDeferred();
+    const slackRelease = makeDeferred();
+    const slack = makeSlackFetchSpy({
+      onPostMessage: async (seq) => {
+        if (seq === 1) {
+          slackEntered.resolve(true);
+          await slackRelease.promise;
+        }
+        return null;
+      },
+    });
+    startRunner(t, env, cfg, { execFn: gh.execFn, fetchFn: slack.fetchFn, adapter: makeSpyAdapter().adapter });
+    await slackEntered.promise;
+
+    // Refresh cache to closed + stage:done while first Slack receipt is still in-flight
+    seedCachedIssue(env.db, scopeKey, 'acme/plugin-delay', makeIssue({ number: 92, repo: 'acme/plugin-delay', state: 'closed', labels: ['stage:done'] }), NOW_BASE + 5000);
+    t.mock.timers.tick(10_000);
+    await flushAsync(20);
+    assert.equal(slack.postCalls().length, 1, 'escalation:stage:done must be skipped while unified receipt is claimed in-flight');
+
+    slackRelease.resolve(true);
+    assert.equal(await waitFor(() => findMergedEntry(env.db, scopeKey, 92)?.receiptSentAt > 0), true);
+    t.mock.timers.tick(10_000);
+    await flushAsync(20);
+    assert.equal(gh.calls.filter((c) => c.op === 'pr_merge').length, 1);
+    assert.equal(slack.postCalls().length, 1, 'delayed receipt must deliver exactly 1 message total');
+    assert.match(slack.postCalls()[0].body.text || '', new RegExp(SQUASH_SHA));
+    assert.match(slack.postCalls()[0].body.text || '', /待本机同步安装/);
+    assert.doesNotMatch(slack.postCalls()[0].body.text || '', /任务已完成/);
+  }
+
+  // 2B: First Slack receipt returns internal_error, then cache refreshes to closed + stage:done, retry succeeds once
+  {
+    const env = makeIsolatedEnv(t, 'gtd-amq-retry-rcpt-');
+    const pluginDir = makeLocalRepoDir(t, 'github-task-dispatch');
+    const { cfg, scopeKey } = buildConfig({ secretsPath: env.secretsPath, repo: 'acme/plugin-retry', localPath: pluginDir, autoMergeQueue: true });
+    const issue = makeIssue({ number: 93, repo: 'acme/plugin-retry' });
+    seedCachedIssue(env.db, scopeKey, 'acme/plugin-retry', issue);
+    const gh = makeFakeExec({ issues: { 93: issue }, prs: [makeOpenPr({ number: 511, issueNumber: 93 })] });
+    const deliveredTexts = [];
+    const slack = makeSlackFetchSpy({
+      onPostMessage: async (seq, body) => {
+        if (seq === 1) {
+          return new Response(JSON.stringify({ ok: false, error: 'internal_error' }), {
+            status: 200, headers: { 'content-type': 'application/json' },
+          });
+        }
+        deliveredTexts.push(String(body.text || ''));
+        return null;
+      },
+    });
+    startRunner(t, env, cfg, { execFn: gh.execFn, fetchFn: slack.fetchFn, adapter: makeSpyAdapter().adapter });
+    assert.equal(await waitFor(() => Boolean(findMergedEntry(env.db, scopeKey, 93)?.receiptError)), true);
+
+    seedCachedIssue(env.db, scopeKey, 'acme/plugin-retry', makeIssue({ number: 93, repo: 'acme/plugin-retry', state: 'closed', labels: ['stage:done'] }), NOW_BASE + 5000);
+    t.mock.timers.tick(10_000);
+    assert.equal(await waitFor(() => findMergedEntry(env.db, scopeKey, 93)?.receiptSentAt > 0), true);
+    t.mock.timers.tick(10_000);
+    await flushAsync(20);
+
+    assert.equal(gh.calls.filter((c) => c.op === 'pr_merge').length, 1);
+    assert.equal(deliveredTexts.length, 1, 'failed first receipt + retry must deliver exactly 1 successful Slack message');
+    assert.match(deliveredTexts[0], new RegExp(SQUASH_SHA));
+    assert.match(deliveredTexts[0], /待本机同步安装/);
+    assert.doesNotMatch(deliveredTexts[0], /任务已完成/);
+  }
+});
+
+test('rework 3 & 4: 300+ newer closed issues never starve open stage:merge-queue candidate, off-queue retry stays intact, and per-repo query errors isolate cleanly', async (t) => {
+  // 3: 300 newer closed P2 issues + 1 open P2 stage:merge-queue issue
+  const env3 = makeIsolatedEnv(t, 'gtd-amq-300-');
+  const setup3 = buildConfig({ secretsPath: env3.secretsPath, autoMergeQueue: true });
+  for (let i = 1; i <= 300; i += 1) {
+    seedCachedIssue(
+      env3.db, setup3.scopeKey, 'acme/alpha',
+      makeIssue({ number: 1000 + i, state: 'closed', labels: ['stage:done', 'P2'] }),
+      NOW_BASE + 100_000 + i
+    );
+  }
+  const targetIssue = makeIssue({ number: 42, labels: ['stage:merge-queue', 'P2'] });
+  seedCachedIssue(env3.db, setup3.scopeKey, 'acme/alpha', targetIssue, NOW_BASE);
+  const gh3 = makeFakeExec({ issues: { 42: targetIssue }, prs: [makeOpenPr({ number: 601, issueNumber: 42 })] });
+  const slack3 = makeSlackFetchSpy({
+    onPostMessage: async (seq) => (seq === 1 ? new Response(JSON.stringify({ ok: false, error: 'internal_error' }), { status: 200 }) : null),
+  });
+  const res3a = await runAutoMergeQueueTick(env3.db, setup3.cfg, {
+    nowMs: NOW_BASE + 200_000, execFn: gh3.execFn, fetchFn: slack3.fetchFn, secretsPath: env3.secretsPath,
+  });
+  assert.equal(res3a[0].processed, 1, 'open merge-queue candidate must not be starved by 300 newer closed issues');
+  assert.equal(res3a[0].merged, 1);
+
+  // Off-queue retry when issue has moved to closed + stage:done (excluded from filtered open+stage:merge-queue query)
+  seedCachedIssue(env3.db, setup3.scopeKey, 'acme/alpha', makeIssue({ number: 42, state: 'closed', labels: ['stage:done', 'P2'] }), NOW_BASE + 210_000);
+  const res3b = await runAutoMergeQueueTick(env3.db, setup3.cfg, {
+    nowMs: NOW_BASE + 220_000, execFn: gh3.execFn, fetchFn: slack3.fetchFn, secretsPath: env3.secretsPath,
+  });
+  assert.equal(res3b[0].processed, 1, 'off-queue receipt retry must still run via getRepoItem fallback');
+  assert.equal(findMergedEntry(env3.db, setup3.scopeKey, 42)?.receiptSentAt > 0, true);
+  assert.equal(slack3.postCalls().length, 2);
+
+  // 4: Two enabled repos; repo 1 listRepoItems throws -> repo 1 error recorded, repo 2 still merges; shouldAbortFn still stops globally
+  const env4 = makeIsolatedEnv(t, 'gtd-amq-repo-iso-');
+  const setup4 = buildConfig({
+    secretsPath: env4.secretsPath, repo: 'acme/alpha', autoMergeQueue: true,
+    extraRepo: { repo: 'acme/beta', autoMergeQueue: true },
+  });
+  const betaScopeKey = setup4.cfg.repos[1].scopeKey;
+  setup4.cfg.subscriptions.push({
+    ...setup4.cfg.subscriptions.find((s) => s.role === 'judge'),
+    id: 'sub:acme__beta:judge', scopeKey: betaScopeKey, repo: 'acme/beta',
+  });
+  const betaIssue = makeIssue({ number: 88, repo: 'acme/beta' });
+  seedCachedIssue(env4.db, betaScopeKey, 'acme/beta', betaIssue);
+  const gh4 = makeFakeExec({ issues: { 88: betaIssue }, prs: [makeOpenPr({ number: 602, issueNumber: 88 })] });
+  const slack4 = makeSlackFetchSpy();
+  const origList = env4.db.listRepoItems.bind(env4.db);
+  let listCalls = 0;
+  env4.db.listRepoItems = (opts) => {
+    listCalls += 1;
+    if (opts?.scopeKey === setup4.scopeKey) throw new Error('simulated repo1 db failure');
+    return origList(opts);
+  };
+  const res4 = await runAutoMergeQueueTick(env4.db, setup4.cfg, {
+    nowMs: NOW_BASE, execFn: gh4.execFn, fetchFn: slack4.fetchFn, secretsPath: env4.secretsPath,
+  });
+  assert.equal(listCalls, 2, 'must continue to repo 2 after repo 1 listRepoItems throws');
+  assert.equal(res4.length, 2);
+  assert.match(String(res4[0].error || ''), /simulated repo1 db failure/);
+  assert.equal(res4[1].merged, 1, 'repo 2 must still merge despite repo 1 query error');
+
+  const abortedRes = await runAutoMergeQueueTick(env4.db, setup4.cfg, {
+    nowMs: NOW_BASE + 1000, execFn: gh4.execFn, fetchFn: slack4.fetchFn, secretsPath: env4.secretsPath,
+    shouldAbortFn: () => true,
+  });
+  assert.deepEqual(abortedRes, [], 'global shouldAbortFn must stop before processing any repo');
 });
