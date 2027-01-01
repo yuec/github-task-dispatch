@@ -18,6 +18,7 @@ import type {
   HostAdapterInfo,
   IdentityMismatchEntry,
   LocalRepoProjection,
+  RepoApprovalStateView,
   RepoConfig,
   SlackAppFactorySummary,
   SlackOAuthStatus,
@@ -46,6 +47,7 @@ export interface SettingsDialogProps {
   channelFocus?: SlackDialogFocus;
   channelFocusKey?: number;
   repoConfig: RepoConfig | null;
+  repoApprovalStates?: Record<string, RepoApprovalStateView>;
   subscriptions: SubscriptionConfig[];
   allSubscriptions?: SubscriptionConfig[];
   workspaceLocalPath?: string;

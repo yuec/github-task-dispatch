@@ -14,7 +14,9 @@ import {
   Trash2,
   Wrench,
 } from 'lucide-react';
-import type { AppState, RepoConfig, SubscriptionConfig } from '@/types';
+import type { AppState, RepoApprovalStateView, RepoConfig, SubscriptionConfig } from '@/types';
+import { resolveEntryScopeKey } from '@/lib/scope';
+import { ApprovalModeCard } from './ApprovalModeCard';
 import {
   copyTextToClipboard,
   getRepoModeBadge,
@@ -44,8 +46,10 @@ import { useToast } from '@/components/ui/toaster';
 export interface RepoGeneralTabProps {
   open: boolean;
   repoConfig: RepoConfig | null;
+  repoApprovalStates?: Record<string, RepoApprovalStateView>;
   subscriptions: SubscriptionConfig[];
   workspaceLocalPath?: string;
+  readonly?: boolean;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onStateUpdated: (next: AppState) => void;
   onClose: () => void;
@@ -57,8 +61,10 @@ export interface RepoGeneralTabProps {
 export function RepoGeneralTab({
   open,
   repoConfig,
+  repoApprovalStates = {},
   subscriptions,
   workspaceLocalPath = '',
+  readonly = false,
   callUiTool,
   onStateUpdated,
   onClose,
@@ -123,6 +129,13 @@ export function RepoGeneralTab({
   const persistedPath = (repoConfig.localPath || '').trim();
   const githubProject = repoConfig.githubProject;
   const hasLinkedProject = Boolean(githubProject?.enabled && Number(githubProject?.number) > 0);
+  const resolvedScopeKey = resolveEntryScopeKey(repoConfig);
+  const approvalState =
+    repoApprovalStates[String(repoConfig.scopeKey || '').trim()] ||
+    repoApprovalStates[resolvedScopeKey] ||
+    Object.entries(repoApprovalStates).find(
+      ([key]) => key.toLowerCase() === resolvedScopeKey.toLowerCase()
+    )?.[1];
 
   const handlePickDirectory = async () => {
     setPickingDir(true);
@@ -445,6 +458,14 @@ export function RepoGeneralTab({
           </div>
         </div>
       </div>
+
+      <ApprovalModeCard
+        repoConfig={repoConfig}
+        approvalState={approvalState}
+        readonly={readonly}
+        callUiTool={callUiTool}
+        onStateUpdated={onStateUpdated}
+      />
 
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-3 rounded-lg border border-border p-3">

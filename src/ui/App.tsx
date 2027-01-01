@@ -918,7 +918,7 @@ export function App() {
         localNodeId={state.localNodeId || ''}
         controlEpoch={state.controlEpoch}
         clusterId={state.clusterId} clusterRole={state.clusterRole} maxKnownEpoch={state.maxKnownEpoch}
-        fencedReason={state.fencedReason} conflict={state.conflict} fencedAt={state.fencedAt} localRepos={state.localRepos}
+        fencedReason={state.fencedReason} conflict={state.conflict} fencedAt={state.fencedAt} localRepos={state.localRepos} repoApprovalStates={state.repoApprovalStates}
         networkDiagnostics={clusterDiagnostics}
         callUiTool={callUiTool}
         onStateUpdated={applyNextState} stateEpochRef={stateEpochRef}
