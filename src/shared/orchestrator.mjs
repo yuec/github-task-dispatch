@@ -79,6 +79,7 @@ import {
   syncEphemeralDeleteBaseline,
 } from './ephemeral-cleanup.mjs';
 import { selectDispatchTargets } from './pool-scheduler.mjs';
+import { evaluateStaleCrossStageLeases } from './stale-lease-guard.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
 import {
   detectMisplacedPrWorkSignals,
@@ -527,6 +528,7 @@ async function handleWatchdogRecovery(
     const { targets } = selectDispatchTargets(db, sub, item, signalsForRecovery, {
       nowMs,
       slotOverride: slot,
+      repoSubs: subs,
     });
     const target = targets[0];
     if (!target) return;
@@ -1167,7 +1169,7 @@ async function emitControlDependencyAlert(
     env = process.env,
     hostAdapter = null,
     hostRegistry = undefined,
-    extra = {},
+    extra = {}, slackOnly = false,
   }
 ) {
   console.warn(`[dag] ${alertTitle}: ${alertText.replace(/\n+/g, ' | ')}`);
@@ -1327,7 +1329,11 @@ async function emitControlDependencyAlert(
           );
         }
       }
+    } else if (slackOnly) {
+      slackStatus = db.getEscalationPushByKey?.(escDedupKey)?.status === 'sent' ? 'sent' : 'deferred';
     }
+  } else if (slackOnly) {
+    slackStatus = 'skipped_no_channel';
   }
 
   if (controlSub && cfg.dispatchEnabled === true && anchorItem) {
@@ -1371,17 +1377,18 @@ async function emitControlDependencyAlert(
     }
   }
 
-  if (typeof notifyFn === 'function') {
+  if (!slackOnly && typeof notifyFn === 'function') {
     try {
       await notifyFn(alertTitle, alertText);
     } catch {
       // notify failure must not abort tick
     }
-  } else if (cfg?.notifyDesktop !== false && !execFn && !process.env.NODE_TEST_CONTEXT) {
+  } else if (!slackOnly && cfg?.notifyDesktop !== false && !execFn && !process.env.NODE_TEST_CONTEXT) {
     await sendDesktopNotification(alertTitle, alertText);
   }
 
   return {
+    ...(slackOnly ? { ok: slackStatus === 'sent' } : {}),
     subscriptionId: controlSub?.id || '',
     repo,
     kind,
@@ -2266,16 +2273,11 @@ export async function evaluateAndDispatchRepo(
       continue;
     }
 
-    const { targets } = selectDispatchTargets(
-      db,
-      cand.subscription,
-      freshItem,
-      freshSignals,
-      {
-        nowMs,
-        slotOverride: cand.slotOverride || '',
-      }
-    );
+    const { targets, ignoredStaleLeases } = selectDispatchTargets(db, cand.subscription, freshItem, freshSignals, {
+      nowMs,
+      slotOverride: cand.slotOverride || '',
+      repoSubs: subs,
+    });
 
     const multiSlot = targets.length > 1;
     let shouldCommitEpoch = false;
@@ -2391,6 +2393,7 @@ export async function evaluateAndDispatchRepo(
         repo,
         number: cand.item.number,
         ...res,
+        ...(ignoredStaleLeases?.length ? { ignoredStaleLeases } : {}),
       });
     }
     if (cand.isLabelTransition && shouldCommitEpoch) {
@@ -2417,7 +2420,7 @@ export async function evaluateAndDispatchRepo(
   const watchdogEscalations = [];
   const sortedWatchdogs = sortCandidatesByPriority(watchdogTasks);
   for (const task of sortedWatchdogs) {
-    await handleWatchdogRecovery(db, cfg, subsForEval, {
+    await handleWatchdogRecovery(db, cfg, subs, {
       ...task,
       maxRetries,
       nowMs,
@@ -2679,6 +2682,16 @@ export async function evaluateAndDispatchRepo(
     );
   }
 
+  await evaluateStaleCrossStageLeases({
+    db, scopeKey, repo, items: allRepoItems, signalsByNumber, subs, nowMs,
+    onAlert: ({ number, alertKey, alertTitle, alertText }) =>
+      emitControlDependencyAlert(db, cfg, subs, {
+        scopeKey, repo, kind: 'stale_cross_stage_lease', alertKey, anchorItem: null,
+        alertTitle, alertText, nowMs, execFn, fetchFn, secretsPath, env,
+        hostAdapter, hostRegistry, slackOnly: true, extra: { number },
+      }),
+  });
+
   const escalations = await pushControlEscalationsForRepo(db, cfg, repoConfig, {
     allRepoItems,
     eventsByNumber,
@@ -2800,10 +2813,14 @@ export async function processDueRetries(
         continue;
       }
     }
-    const { targets } = selectDispatchTargets(db, sub, item, signals, {
+    const rowRepoSubs = (cfg.subscriptions || []).filter(
+      (s) => s.enabled !== false && (s.scopeKey ? s.scopeKey === rowScopeKey : s.repo === row.repo)
+    );
+    const { targets, ignoredStaleLeases } = selectDispatchTargets(db, sub, item, signals, {
       nowMs,
       slotOverride: row.slot,
       force: false,
+      repoSubs: rowRepoSubs,
     });
     const target = targets[0];
     if (!target) continue;
@@ -2880,7 +2897,7 @@ export async function processDueRetries(
       });
       mismatchStore = db.getKv(GITHUB_IDENTITY_MISMATCH_KV, {}) || {};
     }
-    results.push({ eventKey: row.event_key, repo: row.repo, number: row.number, ...res });
+    results.push({ eventKey: row.event_key, repo: row.repo, number: row.number, ...res, ...(ignoredStaleLeases?.length ? { ignoredStaleLeases } : {}) });
   }
 
   return results;

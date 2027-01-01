@@ -225,6 +225,7 @@ export async function executeDispatchTarget(
       dryRun: true,
       status: isRevokedTarget ? 'failed' : target.status,
       ...(isRevokedTarget ? { code: 'target_node_revoked', reason: revokedDetail, detail: revokedDetail } : {}),
+      ...(!isRevokedTarget && target.reason ? { reason: target.reason } : {}),
       routeMode,
       targetNodeId,
       targetHostId,

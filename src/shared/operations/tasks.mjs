@@ -42,7 +42,7 @@ export async function performManualTrigger(
     subscriptionId = '',
     slot = '',
     dryRun = false,
-    force = true,
+    force = undefined,
     controlNodeId = undefined,
     env = undefined,
     hostRegistry = undefined,
@@ -73,17 +73,32 @@ export async function performManualTrigger(
   }
 
   const nowMs = Date.now();
+  const effectiveForce = force !== undefined ? Boolean(force) : !Boolean(dryRun);
+  const repoSubs = (cfg.subscriptions || []).filter(
+    (s) => s.enabled !== false && (s.scopeKey && resolvedScopeKey ? s.scopeKey === resolvedScopeKey : s.repo === slug)
+  );
   const events = db.listRepoEvents(resolvedScopeKey, Number(number));
   const signals = extractItemSignals(item, events, nowMs);
-  const { targets } = selectDispatchTargets(db, sub, item, signals, {
+  const { targets, ignoredStaleLeases } = selectDispatchTargets(db, sub, item, signals, {
     nowMs,
     slotOverride: slot,
-    force,
+    force: effectiveForce,
+    repoSubs,
   });
 
   if (targets.length === 0) {
     throw new Error(`Scheduler returned no targets for ${sub.id}`);
   }
+
+  const ignoredSummary =
+    Array.isArray(ignoredStaleLeases) && ignoredStaleLeases.length > 0
+      ? ignoredStaleLeases.map((l) => ({
+          slot: l.slot || '',
+          unit: l.unit || '',
+          nonce: l.nonce || '',
+          expiresAt: l.expiresAt || '',
+        }))
+      : null;
 
   const results = [];
   for (const target of targets) {
@@ -94,17 +109,19 @@ export async function performManualTrigger(
       signals,
       triggerReason: 'manual_trigger',
       ignoreCooldown: true,
-      force,
+      force: effectiveForce,
       dryRun,
       ...(controlNodeId !== undefined ? { controlNodeId } : {}),
       ...(env ? { env } : {}),
       ...(hostRegistry ? { hostRegistry } : {}),
       nowMs,
     });
-    results.push(res);
+    results.push(ignoredSummary ? { ...res, ignoredStaleLeases: ignoredSummary } : res);
   }
 
-  return results.length === 1 ? results[0] : { ...results[0], results };
+  return results.length === 1
+    ? results[0]
+    : { ...results[0], ...(ignoredSummary ? { ignoredStaleLeases: ignoredSummary } : {}), results };
 }
 
 export function opListTasks(
@@ -217,7 +234,7 @@ export async function opReadTask(
 export async function opTriggerTask(
   db,
   cfg,
-  { repo = '', scopeKey = '', number, subscriptionId = '', slot = '', dryRun = false, force = true }
+  { repo = '', scopeKey = '', number, subscriptionId = '', slot = '', dryRun = false, force = undefined }
 ) {
   return performManualTrigger(db, cfg, {
     repo,
@@ -226,7 +243,7 @@ export async function opTriggerTask(
     subscriptionId: subscriptionId || '',
     slot: slot || '',
     dryRun: Boolean(dryRun),
-    force: force !== false,
+    force: force !== undefined ? Boolean(force) : !Boolean(dryRun),
   });
 }
 

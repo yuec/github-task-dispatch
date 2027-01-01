@@ -806,7 +806,7 @@ export async function runCli(
         subscriptionId: getStrFlag(flags, 'sub', 'subscription', 'subscription-id') || '',
         slot: getStrFlag(flags, 'slot') || '',
         dryRun: Boolean(flags['dry-run']),
-        force: flags.force !== false,
+        force: flags.force !== undefined ? Boolean(flags.force) : !flags['dry-run'],
       });
       break;
     }
