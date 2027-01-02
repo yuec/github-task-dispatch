@@ -1216,3 +1216,410 @@ test('Issue #479 Judge boundary: isBindingTargetBusy matches host-delivery owner
     db.conn.prepare('UPDATE dispatch_log SET status = ? WHERE event_key = ?').run('sent', key);
   }
 });
+
+test('Issue #479 Judge R2: remote-delivery-probe aligns default TTL once on queued->started, ignores repeated started, drops on rejected, and bounds disconnected entries', async (t) => {
+  const clock = createVirtualClock(t);
+  const statuses = new Map();
+  const probedBatches = [];
+  const acks = [];
+  let ackImpl = async (payload) => {
+    acks.push(payload);
+    return 'ok';
+  };
+
+  const fakeAdapter = {
+    capabilities: { receiptProbe: 'api' },
+    async checkDeliveries(items) {
+      probedBatches.push(items.map((item) => ({ ...item })));
+      const out = new Map();
+      for (const item of items) {
+        const st = statuses.get(item.deliveryId);
+        if (st) out.set(item.deliveryId, st);
+      }
+      return out;
+    },
+  };
+
+  const probe = createRemoteDeliveryProbe({
+    hostAdapter: fakeAdapter,
+    isOnline: () => true,
+    sendAck: (payload) => ackImpl(payload),
+  });
+
+  // Case 1: 35m queued -> started at 2100s -> repeated started -> sent at 2831s (probed at 2850s > 47m from enqueue)
+  assert.equal(
+    probe.enqueue({
+      ackBase: { eventKey: 'evt:r2-longq-ok', deliveryId: 'pane-r2-longq-ok', hostId: 'codex' },
+      adapterDeliveryId: 'gtd-r2-longq-ok',
+      probeConvId: THREAD_ID,
+      status: 'queued',
+    }),
+    true
+  );
+
+  // Stay queued for 34m30s (no status change yet)
+  for (let i = 0; i < 69; i += 1) {
+    await clock.fireDue(30_000);
+    await probe.probeDue();
+  }
+  assert.equal(probe.getCount(), 1);
+  assert.equal(acks.length, 0);
+
+  // At 35m (2100s): queued -> started emits 1 started ACK and aligns TTL anchor to 2100s
+  statuses.set('gtd-r2-longq-ok', 'started');
+  await clock.fireDue(30_000);
+  await probe.probeDue();
+  assert.equal(acks.filter((a) => a.eventKey === 'evt:r2-longq-ok' && a.status === 'started').length, 1);
+
+  // Repeated started through 47m from enqueue (2820s) keeps entry alive without duplicate started ACKs
+  for (let i = 0; i < 24; i += 1) {
+    await clock.fireDue(30_000);
+    await probe.probeDue();
+  }
+  assert.equal(probe.getCount(), 1, 'queued->started entry must not evict at 47m from enqueue');
+  assert.equal(acks.filter((a) => a.eventKey === 'evt:r2-longq-ok' && a.status === 'started').length, 1);
+
+  // Turn completes at 2831s (12m11s after started) -> probed at 2850s -> single terminal sent ACK with pane-* ID
+  await clock.fireDue(11_000);
+  statuses.set('gtd-r2-longq-ok', 'sent');
+  await clock.fireDue(19_000);
+  await probe.probeDue();
+  assert.equal(probe.getCount(), 0);
+  const sentAcks = acks.filter((a) => a.eventKey === 'evt:r2-longq-ok' && a.status === 'sent');
+  assert.equal(sentAcks.length, 1);
+  assert.equal(sentAcks[0].deliveryId, 'pane-r2-longq-ok');
+
+  // Case 2: Repeated started must NOT extend TTL indefinitely past startedAt + DEFAULT_PROBE_TTL_MS
+  assert.equal(
+    probe.enqueue({
+      ackBase: { eventKey: 'evt:r2-lost', deliveryId: 'pane-r2-lost', hostId: 'codex' },
+      adapterDeliveryId: 'gtd-r2-lost',
+      probeConvId: THREAD_ID,
+      status: 'queued',
+    }),
+    true
+  );
+  // Transition queued -> started at +35m
+  await clock.fireDue(35 * 60_000);
+  statuses.set('gtd-r2-lost', 'started');
+  await probe.probeDue();
+  assert.equal(acks.filter((a) => a.eventKey === 'evt:r2-lost' && a.status === 'started').length, 1);
+
+  // Repeated started probes at +44m59s and +46m59s from startedAt stay alive without duplicate ACK
+  await clock.fireDue(44 * 60_000 + 59_000);
+  await probe.probeDue();
+  assert.equal(probe.getCount(), 1);
+  await clock.fireDue(2 * 60_000);
+  await probe.probeDue();
+  assert.equal(probe.getCount(), 1);
+  assert.equal(acks.filter((a) => a.eventKey === 'evt:r2-lost' && a.status === 'started').length, 1);
+
+  // At +47m (DEFAULT_PROBE_TTL_MS) from first queued->started transition, repeated started no longer keeps it alive
+  const batchesBeforeLostEvict = probedBatches.length;
+  await clock.fireDue(1000);
+  await probe.probeDue();
+  assert.equal(probe.getCount(), 0, 'repeated started must not extend TTL past startedAt + DEFAULT_PROBE_TTL_MS');
+  assert.equal(probedBatches.length, batchesBeforeLostEvict);
+  assert.equal(acks.some((a) => a.eventKey === 'evt:r2-lost' && (a.status === 'sent' || a.status === 'failed')), false);
+
+  // Case 3: queued -> started rejected by Center immediately drops probe entry
+  ackImpl = async () => 'rejected';
+  assert.equal(
+    probe.enqueue({
+      ackBase: { eventKey: 'evt:r2-rej', deliveryId: 'pane-r2-rej', hostId: 'codex' },
+      adapterDeliveryId: 'gtd-r2-rej',
+      probeConvId: THREAD_ID,
+      status: 'queued',
+    }),
+    true
+  );
+  statuses.set('gtd-r2-rej', 'started');
+  await clock.fireDue(30_000);
+  await probe.probeDue();
+  assert.equal(probe.getCount(), 0, 'rejected queued->started ack must drop probe entry immediately');
+});
+
+test('Issue #479 Judge R2 E2E: long queue (35m+12m11s and 10m+40m) converges to sent via original pane-* ID while disconnected repeated-started fails-closed', async (t) => {
+  const clock = createVirtualClock(t);
+  const waitReal = async (predicate, timeoutMs = 8000) => {
+    const startWall = process.hrtime.bigint();
+    const limitNs = BigInt(timeoutMs) * 1_000_000n;
+    while (!predicate()) {
+      if (process.hrtime.bigint() - startWall > limitNs) {
+        throw new Error('Timed out waiting for async R2 E2E step');
+      }
+      await realDelay(15);
+    }
+  };
+
+  const db = new DispatchDb(':memory:');
+  t.after(() => db.close());
+  db.initOrGetClusterState({ clusterId: 'cluster-479-r2-e2e', centerNodeId: CENTER_NODE_ID, nowMs: clock.now });
+
+  const cli = mockCodex(t, { mode: 'busy', queue: [], turns: [] });
+  let listener = null;
+  const ackHistory = [];
+  const claimQueue = [];
+  let probeSettledCount = 0;
+  let probeBatchCount = 0;
+
+  const instrumentedCodexAdapter = {
+    ...codexAdapter,
+    async checkDeliveries(items, opts) {
+      probeBatchCount += 1;
+      try {
+        return await codexAdapter.checkDeliveries(items, opts);
+      } finally {
+        probeSettledCount += 1;
+      }
+    },
+  };
+
+  const fakeClient = {
+    getState: () => ({
+      connectionState: 'online',
+      localNodeId: PEER_NODE_ID,
+      configuredScopeKeys: ['github.com|default|acme/app'],
+    }),
+    subscribeEvents: (fn) => {
+      listener = fn;
+      return () => { listener = null; };
+    },
+    async claimPendingDispatch() {
+      const next = claimQueue.shift() || null;
+      return { dispatch: next, dispatches: next ? [next] : [] };
+    },
+    async ackPendingDispatch(payload) {
+      ackHistory.push({ ...payload, atMs: clock.now });
+      const settled = settlePendingPaneDispatch(db.conn, {
+        ...payload,
+        nodeId: PEER_NODE_ID,
+        hostId: 'codex',
+        requireDeliveryId: true,
+        nowMs: clock.now,
+      });
+      if (!settled) {
+        throw Object.assign(new Error('ACK_REJECTED'), { status: 409, code: 'ACK_REJECTED' });
+      }
+      return { ok: true, status: settled.status };
+    },
+  };
+
+  const worker = createRemoteDispatchWorker({
+    client: fakeClient,
+    hostAdapter: instrumentedCodexAdapter,
+    identity: { nodeId: PEER_NODE_ID },
+    env: cli.env,
+    scheduleFn: clock.scheduleFn,
+    clearScheduleFn: clock.clearScheduleFn,
+  });
+  t.after(() => worker.stop());
+
+  const seedAndClaimPane = (eventKey, subId = 'sub:acme__app:judge') => {
+    db.claimDispatchEvent({
+      eventKey,
+      subscriptionId: subId,
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'acme/app',
+      number: 479,
+      unit: 'Judge',
+      routeMode: 'per-role',
+      targetNodeId: PEER_NODE_ID,
+      targetHostId: 'codex',
+      targetConversationId: THREAD_ID,
+      nowMs: clock.now,
+    });
+    db.updateDispatchStatus(eventKey, 'pending_pane', { targetConversationId: THREAD_ID }, clock.now);
+    const claimed = claimPendingPaneDispatch(db.conn, {
+      scopeKey: 'github.com|default|acme/app',
+      targetNodeId: PEER_NODE_ID,
+      targetHostId: 'codex',
+      paneId: 'pane-codex-r2',
+      conversationId: THREAD_ID,
+      nowMs: clock.now,
+    });
+    assert.ok(claimed && claimed.delivery_id.startsWith('pane-'), 'must claim pane-* deliveryId');
+    claimQueue.push({
+      eventKey,
+      deliveryId: claimed.delivery_id,
+      scopeKey: 'github.com|default|acme/app',
+      routeMode: 'per-role',
+      targetConversationId: THREAD_ID,
+      retryCount: 0,
+      prompt: 'Review PR #479 R2',
+      modelRequested: 'inherit',
+    });
+    return claimed.delivery_id;
+  };
+
+  worker.start();
+
+  // Scenario A: 35m queue (2100s) -> started@2100s -> completes 12m11s later (2831s) -> probed@2850s -> Center sent
+  const evtQueue35 = 'evt:r2-queue35-run12m11';
+  const adapterQueue35Id = computeAdapterDeliveryId(THREAD_ID, evtQueue35);
+  cli.configure({ mode: 'busy', queue: [], turns: [] });
+  const paneQueue35Id = seedAndClaimPane(evtQueue35);
+  listener({
+    type: 'dispatch_queued',
+    data: { scopeKey: 'github.com|default|acme/app', targetNodeId: PEER_NODE_ID, targetHostId: 'codex', routeMode: 'per-role' },
+  });
+  await waitReal(() => db.getDispatchByEventKey(evtQueue35)?.status === 'queued');
+
+  // Tick 30s * 69 = 2070s (34m30s) while still queued
+  for (let i = 1; i <= 69; i += 1) {
+    const targetSettled = probeSettledCount + 1;
+    await clock.fireDue(30_000);
+    await waitReal(() => probeSettledCount >= targetSettled);
+    await refreshHostDeliveries(db, antigravityAdapter, clock.now, { centerNodeId: CENTER_NODE_ID });
+    assert.equal(db.getDispatchByEventKey(evtQueue35).status, 'queued');
+  }
+
+  // At 35m (2100s): turn starts -> probe emits one started ACK
+  cli.configure({
+    mode: 'busy',
+    queue: [],
+    turns: [{ status: 'inProgress', items: [{ type: 'userMessage', clientId: adapterQueue35Id }] }],
+  });
+  let targetSettled = probeSettledCount + 1;
+  await clock.fireDue(30_000);
+  await waitReal(() => probeSettledCount >= targetSettled);
+  await waitReal(() => db.getDispatchByEventKey(evtQueue35)?.status === 'started');
+
+  // Tick 30s * 24 -> reaches 2820s (47m from enqueue, 12m since started): must stay started, no duplicate started ACK
+  for (let i = 1; i <= 24; i += 1) {
+    targetSettled = probeSettledCount + 1;
+    await clock.fireDue(30_000);
+    await waitReal(() => probeSettledCount >= targetSettled);
+    await refreshHostDeliveries(db, antigravityAdapter, clock.now, { centerNodeId: CENTER_NODE_ID });
+    assert.equal(db.getDispatchByEventKey(evtQueue35).status, 'started');
+  }
+  assert.equal(ackHistory.filter((a) => a.eventKey === evtQueue35 && a.status === 'started').length, 1);
+
+  // Completes at 2831s (+11s) -> probed at 2850s (+19s) -> Center settles sent with original pane-* ID
+  await clock.fireDue(11_000);
+  cli.configure({
+    mode: 'busy',
+    queue: [],
+    turns: [{ status: 'completed', items: [{ type: 'userMessage', clientId: adapterQueue35Id }] }],
+  });
+  targetSettled = probeSettledCount + 1;
+  await clock.fireDue(19_000);
+  await waitReal(() => probeSettledCount >= targetSettled);
+  await waitReal(() => db.getDispatchByEventKey(evtQueue35)?.status === 'sent');
+  const queue35Terminal = ackHistory.filter(
+    (a) => a.eventKey === evtQueue35 && (a.status === 'sent' || a.status === 'failed' || a.status === 'unconfirmed')
+  );
+  assert.equal(queue35Terminal.length, 1);
+  assert.equal(queue35Terminal[0].status, 'sent');
+  assert.equal(queue35Terminal[0].deliveryId, paneQueue35Id);
+
+  // Scenario B: 10m queue (600s) + 40m execution (completes at 3000s, past 47m from enqueue) -> sent
+  const evtQueue10 = 'evt:r2-queue10-run40m';
+  const adapterQueue10Id = computeAdapterDeliveryId(THREAD_ID, evtQueue10);
+  cli.configure({ mode: 'busy', queue: [], turns: [] });
+  const paneQueue10Id = seedAndClaimPane(evtQueue10);
+  listener({
+    type: 'dispatch_queued',
+    data: { scopeKey: 'github.com|default|acme/app', targetNodeId: PEER_NODE_ID, targetHostId: 'codex', routeMode: 'per-role' },
+  });
+  await waitReal(() => db.getDispatchByEventKey(evtQueue10)?.status === 'queued');
+
+  for (let i = 1; i <= 19; i += 1) {
+    targetSettled = probeSettledCount + 1;
+    await clock.fireDue(30_000);
+    await waitReal(() => probeSettledCount >= targetSettled);
+  }
+  cli.configure({
+    mode: 'busy',
+    queue: [],
+    turns: [{ status: 'inProgress', items: [{ type: 'userMessage', clientId: adapterQueue10Id }] }],
+  });
+  targetSettled = probeSettledCount + 1;
+  await clock.fireDue(30_000);
+  await waitReal(() => probeSettledCount >= targetSettled);
+  await waitReal(() => db.getDispatchByEventKey(evtQueue10)?.status === 'started');
+
+  // Run for 39m30s (79 ticks -> 49m30s from enqueue, past 47m from enqueue)
+  for (let i = 1; i <= 79; i += 1) {
+    targetSettled = probeSettledCount + 1;
+    await clock.fireDue(30_000);
+    await waitReal(() => probeSettledCount >= targetSettled);
+  }
+  await refreshHostDeliveries(db, antigravityAdapter, clock.now, { centerNodeId: CENTER_NODE_ID });
+  assert.equal(db.getDispatchByEventKey(evtQueue10).status, 'started');
+  assert.equal(ackHistory.filter((a) => a.eventKey === evtQueue10 && a.status === 'started').length, 1);
+
+  // Completes at 40m execution -> probed -> converges to sent with single terminal ACK
+  cli.configure({
+    mode: 'busy',
+    queue: [],
+    turns: [{ status: 'completed', items: [{ type: 'userMessage', clientId: adapterQueue10Id }] }],
+  });
+  targetSettled = probeSettledCount + 1;
+  await clock.fireDue(30_000);
+  await waitReal(() => probeSettledCount >= targetSettled);
+  await waitReal(() => db.getDispatchByEventKey(evtQueue10)?.status === 'sent');
+  const queue10Terminal = ackHistory.filter(
+    (a) => a.eventKey === evtQueue10 && (a.status === 'sent' || a.status === 'failed' || a.status === 'unconfirmed')
+  );
+  assert.equal(queue10Terminal.length, 1);
+  assert.equal(queue10Terminal[0].status, 'sent');
+  assert.equal(queue10Terminal[0].deliveryId, paneQueue10Id);
+
+  // Scenario C: 35m queue -> started -> truly disconnected with repeated started -> Center unconfirmed at +45m, probe evicts at +47m
+  const evtLost = 'evt:r2-queue35-lost';
+  const adapterLostId = computeAdapterDeliveryId(THREAD_ID, evtLost);
+  cli.configure({ mode: 'busy', queue: [], turns: [] });
+  seedAndClaimPane(evtLost);
+  listener({
+    type: 'dispatch_queued',
+    data: { scopeKey: 'github.com|default|acme/app', targetNodeId: PEER_NODE_ID, targetHostId: 'codex', routeMode: 'per-role' },
+  });
+  await waitReal(() => db.getDispatchByEventKey(evtLost)?.status === 'queued');
+
+  for (let i = 1; i <= 69; i += 1) {
+    targetSettled = probeSettledCount + 1;
+    await clock.fireDue(30_000);
+    await waitReal(() => probeSettledCount >= targetSettled);
+  }
+  cli.configure({
+    mode: 'busy',
+    queue: [],
+    turns: [{ status: 'inProgress', items: [{ type: 'userMessage', clientId: adapterLostId }] }],
+  });
+  targetSettled = probeSettledCount + 1;
+  await clock.fireDue(30_000);
+  await waitReal(() => probeSettledCount >= targetSettled);
+  await waitReal(() => db.getDispatchByEventKey(evtLost)?.status === 'started');
+
+  // 89 ticks = 44m30s since started: still started, only 1 started ACK
+  for (let i = 1; i <= 89; i += 1) {
+    targetSettled = probeSettledCount + 1;
+    await clock.fireDue(30_000);
+    await waitReal(() => probeSettledCount >= targetSettled);
+  }
+  await refreshHostDeliveries(db, antigravityAdapter, clock.now, { centerNodeId: CENTER_NODE_ID });
+  assert.equal(db.getDispatchByEventKey(evtLost).status, 'started');
+  assert.equal(ackHistory.filter((a) => a.eventKey === evtLost && a.status === 'started').length, 1);
+
+  // At +45m since started: Center settles unconfirmed
+  targetSettled = probeSettledCount + 1;
+  await clock.fireDue(30_000);
+  await waitReal(() => probeSettledCount >= targetSettled);
+  await refreshHostDeliveries(db, antigravityAdapter, clock.now, { centerNodeId: CENTER_NODE_ID });
+  assert.equal(db.getDispatchByEventKey(evtLost).status, 'unconfirmed');
+
+  // At +47m since started: repeated started has not extended TTL, probe evicts and stops calling checkDeliveries
+  for (let i = 1; i <= 4; i += 1) {
+    await clock.fireDue(30_000);
+    await realDelay(20);
+  }
+  const batchesAtEvict = probeBatchCount;
+  await clock.fireDue(30_000);
+  await realDelay(40);
+  assert.equal(probeBatchCount, batchesAtEvict, 'disconnected repeated-started entry must stop probing after startedAt + DEFAULT_PROBE_TTL_MS');
+  assert.equal(
+    ackHistory.some((a) => a.eventKey === evtLost && (a.status === 'sent' || a.status === 'failed')),
+    false
+  );
+});

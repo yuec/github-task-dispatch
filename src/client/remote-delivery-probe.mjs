@@ -24,14 +24,17 @@ export function createRemoteDeliveryProbe({
   isOnline,
   sendAck,
   probeIntervalMs = DEFAULT_PROBE_INTERVAL_MS,
-  ttlMs = DEFAULT_PROBE_TTL_MS,
+  ttlMs,
   maxEntries = DEFAULT_MAX_PENDING_PROBES,
 } = {}) {
   const canProbeAdapter =
     hostAdapter?.capabilities?.receiptProbe === 'api' &&
     typeof hostAdapter?.checkDeliveries === 'function';
   const effectiveIntervalMs = normalizePositiveMs(probeIntervalMs, DEFAULT_PROBE_INTERVAL_MS);
-  const effectiveTtlMs = normalizePositiveMs(ttlMs, DEFAULT_PROBE_TTL_MS);
+  const explicitTtlMs = typeof ttlMs === 'boolean' ? NaN : Number(ttlMs);
+  const hasExplicitTtl =
+    ttlMs !== undefined && ttlMs !== null && Number.isFinite(explicitTtlMs) && explicitTtlMs > 0;
+  const effectiveTtlMs = hasExplicitTtl ? Math.floor(explicitTtlMs) : DEFAULT_PROBE_TTL_MS;
   const effectiveMaxEntries = normalizePositiveMs(maxEntries, DEFAULT_MAX_PENDING_PROBES);
 
   const pendingProbes = new Map();
@@ -40,7 +43,7 @@ export function createRemoteDeliveryProbe({
 
   function pruneExpired(now = Date.now()) {
     for (const [key, entry] of pendingProbes.entries()) {
-      if (now - entry.createdAt >= effectiveTtlMs) {
+      if (now - entry.ttlAnchorAt >= effectiveTtlMs) {
         pendingProbes.delete(key);
       }
     }
@@ -68,6 +71,8 @@ export function createRemoteDeliveryProbe({
       probeConvId: cleanConvId,
       lastStatus: status,
       createdAt: now,
+      ttlAnchorAt: now,
+      startedExtended: false,
       nextProbeAt: now + effectiveIntervalMs,
     });
     return true;
@@ -95,7 +100,7 @@ export function createRemoteDeliveryProbe({
         conversationId: entry.probeConvId,
         deliveryId: entry.adapterDeliveryId,
         status: entry.lastStatus,
-        updatedAt: entry.createdAt,
+        updatedAt: entry.ttlAnchorAt,
       }));
       let results;
       try {
@@ -123,7 +128,7 @@ export function createRemoteDeliveryProbe({
         const rawStatus = results instanceof Map ? results.get(entry.adapterDeliveryId) : undefined;
         const observed = VALID_PROBE_STATUSES.has(rawStatus) ? rawStatus : '';
         if (!observed || observed === entry.lastStatus) {
-          if (Date.now() - entry.createdAt >= effectiveTtlMs) {
+          if (Date.now() - entry.ttlAnchorAt >= effectiveTtlMs) {
             pendingProbes.delete(entry.key);
           } else {
             entry.nextProbeAt = probeStartedAt + effectiveIntervalMs;
@@ -141,6 +146,7 @@ export function createRemoteDeliveryProbe({
           continue;
         }
 
+        const previousStatus = entry.lastStatus;
         const outcome = await sendAck({
           ...entry.ackBase,
           status: observed,
@@ -151,6 +157,15 @@ export function createRemoteDeliveryProbe({
         if (outcome === 'rejected') {
           pendingProbes.delete(entry.key);
         } else {
+          if (
+            !hasExplicitTtl &&
+            !entry.startedExtended &&
+            previousStatus === 'queued' &&
+            observed === 'started'
+          ) {
+            entry.ttlAnchorAt = Date.now();
+            entry.startedExtended = true;
+          }
           entry.lastStatus = observed;
           entry.nextProbeAt = probeStartedAt + effectiveIntervalMs;
         }
