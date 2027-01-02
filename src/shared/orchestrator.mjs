@@ -84,6 +84,25 @@ import { selectDispatchTargets } from './pool-scheduler.mjs';
 import { classifyLeaseForSubscription, evaluateStaleCrossStageLeases } from './stale-lease-guard.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
 import {
+  DEFAULT_LEASE_MAX_RETRIES,
+  DEFAULT_MAX_TOTAL_WATCHDOG_RETRIES,
+  acquireWatchdogBudgetLock,
+  buildWatchdogDedupKey,
+  buildWatchdogExhaustedAlert,
+  buildWatchdogHandoffRelease,
+  buildWatchdogInFlightEntry,
+  buildWatchdogRecoverySummary,
+  classifyWatchdogDispatchOutcome,
+  clearWatchdogDispatchOrigin,
+  commitWatchdogRetryOutcome,
+  hasWatchdogHandled,
+  recordWatchdogDispatchOrigin,
+  resolveLeaseMaxRetries,
+  resolveLeaseNonce,
+  resolveMaxTotalWatchdogRetries,
+  resolveWatchdogBudgetState,
+} from './rework-watchdog.mjs';
+import {
   detectMisplacedPrWorkSignals,
   evaluateEventTriggers,
   evaluateLabelTransition,
@@ -101,8 +120,12 @@ function buildOrchTakeoverOpts(item, repoSubs, nowMs) {
   return ctx ? { takeoverCtx: ctx } : null;
 }
 
-export { DEFAULT_LIVENESS_GRACE_MS, cleanupFinishedEphemeralSessions, syncEphemeralDeleteBaseline };
-export const DEFAULT_LEASE_MAX_RETRIES = 2;
+export {
+  DEFAULT_LEASE_MAX_RETRIES,
+  DEFAULT_LIVENESS_GRACE_MS,
+  cleanupFinishedEphemeralSessions,
+  syncEphemeralDeleteBaseline,
+};
 const LIVENESS_OBSERVATIONS_KV = 'lease_liveness_observations';
 const DAG_ALERT_DEDUP_KV = 'dag_alert_dedup';
 const PR_MISPLACED_WORK_ALERT_DEDUP_KV = 'pr_misplaced_work_alert_dedup';
@@ -168,50 +191,6 @@ function buildSlotEventKey(baseEventKey, slot, multiSlot = false) {
     return baseEventKey;
   }
   return `${baseEventKey}:${slot}`;
-}
-
-function resolveLeaseMaxRetries(cfg, repoConfig, explicitMaxRetries) {
-  for (const candidate of [
-    explicitMaxRetries,
-    cfg?.leases?.maxRetries,
-    cfg?.leaseMaxRetries,
-    repoConfig?.leases?.maxRetries,
-  ]) {
-    if (candidate !== undefined && candidate !== null && candidate !== '') {
-      const n = Number(candidate);
-      if (Number.isFinite(n)) return Math.max(0, Math.floor(n));
-    }
-  }
-  const localPath = String(repoConfig?.localPath || '').trim();
-  if (localPath) {
-    const factoryRel =
-      String(repoConfig?.factoryConfigPath || 'factory/config.json').trim() ||
-      'factory/config.json';
-    const localFile = path.join(path.resolve(localPath), factoryRel);
-    try {
-      if (fs.existsSync(localFile)) {
-        const parsed = JSON.parse(fs.readFileSync(localFile, 'utf8'));
-        const n = Number(parsed?.leases?.maxRetries);
-        if (Number.isFinite(n)) return Math.max(0, Math.floor(n));
-      }
-    } catch {
-      // ignore local factory/config.json parse errors
-    }
-  }
-  return DEFAULT_LEASE_MAX_RETRIES;
-}
-
-function buildWatchdogDedupKey({ scopeKey = '', repo = '', number, subscriptionId, unit, nonce }) {
-  const cleanUnit = String(unit || 'unknown').trim() || 'unknown';
-  const cleanNonce = String(nonce || 'no-nonce').trim() || 'no-nonce';
-  const keyScope = scopeKey || resolveOrchScope({ repo })?.scopeKey || repo;
-  return `watchdog:${keyScope}#${number}:${subscriptionId}:${cleanUnit}:${cleanNonce}`;
-}
-
-function resolveLeaseNonce(lease) {
-  return String(
-    lease?.nonce || lease?.commentId || lease?.expiresAt || lease?.acquiredAt || 'no-nonce'
-  ).trim();
 }
 
 function subscriptionOwnsUnit(sub, unitLower) {
@@ -296,14 +275,6 @@ function hasProgressSinceDispatch(item, events, allRepoItems, dispatchedAtMs, no
   return false;
 }
 
-function buildWatchdogRecoverySummary({ reason, lease, conv, unit, slot, nonce, attempt, maxRetries }) {
-  const detail =
-    reason === 'session_dead'
-      ? `会话疑似异常退出 (conversation=${conv?.id || ''}, runState=${conv?.runState || ''})`
-      : `租约已过期 (expiresAt=${lease?.expiresAt || ''})`;
-  return `上次租约超时/中断，先检查遗留 worktree 与未提交改动 (${detail}, unit=${unit}, slot=${slot}, nonce=${nonce}, retry=${attempt}/${maxRetries})`;
-}
-
 function buildPromptWithWatchdogNotice(
   subscription,
   item,
@@ -370,7 +341,7 @@ function detectStalledActiveLeasesForItem(
       unit,
       nonce,
     });
-    if (db.hasLeaseWatchdogHandled(dedupKey)) continue;
+    if (hasWatchdogHandled(db, { dedupKey, scopeKey: itemScope.scopeKey, number: item.number, subscriptionId: sub.id, slot, nonce })) continue;
 
     const dispatchLog = findDispatchedEphemeralLog(
       db,
@@ -448,6 +419,7 @@ async function handleWatchdogRecovery(
     conv = null,
     dispatchLog = null,
     maxRetries,
+    maxTotalWatchdogRetries = DEFAULT_MAX_TOTAL_WATCHDOG_RETRIES,
     nowMs,
     execFn,
     notifyFn,
@@ -474,19 +446,46 @@ async function handleWatchdogRecovery(
     unit,
     nonce,
   });
-  if (db.hasLeaseWatchdogHandled(dedupKey)) {
+  if (hasWatchdogHandled(db, { dedupKey, scopeKey, number: item.number, subscriptionId: sub.id, slot, nonce })) {
+    return;
+  }
+  const evKey = `watchdog:${sub.id}:${scopeKey}#${item.number}:${slot}:${nonce}:retry`;
+  const budgetLock = acquireWatchdogBudgetLock(
+    db,
+    { scopeKey, repo, number: item.number, subscriptionId: sub.id, nonce },
+    nowMs
+  );
+  if (!budgetLock.acquired) {
+    const inFlightEntry = buildWatchdogInFlightEntry(db, {
+      sub, itemScope, repo, number: item.number, slot, reason, evKey, maxRetries, maxTotalWatchdogRetries,
+    });
+    if (inFlightEntry) {
+      dispatched.push(inFlightEntry);
+      watchdogResults.push(inFlightEntry);
+    }
     return;
   }
 
-  const priorRetries = db.countActiveLeaseWatchdogRetries({
-    scopeKey,
-    number: item.number,
-    subscriptionId: sub.id,
-    slot,
-  });
+  try {
+    const budgetState = resolveWatchdogBudgetState(db, {
+      subscriptionId: sub.id,
+      scope: itemScope,
+      number: item.number,
+      slot,
+      nonce,
+      dedupKey,
+      evKey,
+      maxRetries,
+      maxTotalWatchdogRetries,
+      nowMs,
+    });
+    if (budgetState.alreadyHandled) {
+      return;
+    }
+    const { priorRetries, totalWatchdogRetries, visitExhausted, totalExhausted, attemptCtx } = budgetState;
 
-  if (priorRetries < maxRetries) {
-    if (cfg.dispatchEnabled !== true) {
+  if (attemptCtx.isRecoveryPending || (!visitExhausted && !totalExhausted)) {
+    if (!attemptCtx.isRecoveryPending && cfg.dispatchEnabled !== true) {
       db.upsertSubscriptionItem(
         sub.id,
         itemScope,
@@ -501,193 +500,142 @@ async function handleWatchdogRecovery(
     }
 
     const attempt = priorRetries + 1;
-    db.releaseOccupancy({
-      subscriptionId: sub.id,
-      scopeKey,
-      number: item.number,
-      slot,
-    });
-
-    const prevEpochRow = db.getLabelEpoch(sub.id, itemScope, item.number, 'stage_rule');
-    const nextEpoch = Math.max(1, Number(prevEpochRow?.epoch || 0)) + 1;
-    const baseEventKey = `rule:${sub.id}:${scopeKey}#${item.number}:e${nextEpoch}`;
-    const isBestOf2 = Boolean(
-      sub.rules?.bestOf2Enabled && signals?.isBestOf2 && !signals?.hasWinner
-    );
-    const evKey = buildSlotEventKey(baseEventKey, slot, isBestOf2);
+    const { isRecoveryPending, hasOriginRow, originRuleKey, prevEpoch, prevActive, prevWatchdog, expectedBaseEpoch, expectedBaseAt, dispatchTimestampMs, recoveryResult } = attemptCtx;
+    const nextEpoch = Math.max(1, prevEpoch) + 1;
     const triggerReason = reason === 'session_dead' ? 'session_dead_retry' : 'lease_expired_retry';
-    const summary = buildWatchdogRecoverySummary({
-      reason,
-      lease,
-      conv,
-      unit,
-      slot,
-      nonce,
-      attempt,
-      maxRetries,
-    });
+    const summary = buildWatchdogRecoverySummary({ reason, lease, conv, unit, slot, nonce, attempt, maxRetries });
 
-    const signalsForRecovery = {
-      ...signals,
-      activeLeases: { ...(signals?.activeLeases || {}) },
-    };
-    delete signalsForRecovery.activeLeases[slot];
+    let res = recoveryResult;
+    let target = null;
+    if (!isRecoveryPending) {
+      db.releaseOccupancy({
+        subscriptionId: sub.id,
+        scopeKey,
+        number: item.number,
+        slot,
+      });
+      recordWatchdogDispatchOrigin(db, {
+        subscriptionId: sub.id,
+        scope: itemScope,
+        number: item.number,
+        originRuleKey,
+        prevEpoch,
+        prevActive,
+        prevWatchdog,
+        expectedBaseEpoch,
+        expectedBaseAt,
+      });
 
-    const { targets } = selectDispatchTargets(db, sub, item, signalsForRecovery, {
-      nowMs,
-      slotOverride: slot,
-      repoSubs: subs,
-    });
-    const target = targets[0];
-    if (!target) return;
+      const signalsForRecovery = {
+        ...signals,
+        activeLeases: { ...(signals?.activeLeases || {}) },
+      };
+      delete signalsForRecovery.activeLeases[slot];
 
-    const promptOverride = buildPromptWithWatchdogNotice(sub, item, signalsForRecovery, {
-      slot: target.slot || slot,
-      unit: target.unit || unit,
-      triggerReason,
-      eventKey: evKey,
-      summary,
-      cfg,
-    });
+      const { targets } = selectDispatchTargets(db, sub, item, signalsForRecovery, {
+        nowMs,
+        slotOverride: slot,
+        repoSubs: subs,
+      });
+      target = targets[0];
+      if (!target) {
+        clearWatchdogDispatchOrigin(db, { subscriptionId: sub.id, scope: itemScope, number: item.number, originRuleKey });
+        return;
+      }
 
-    const useReadback = shouldUseClaimReadback(sub, target);
-    const res = await executeDispatchTarget(db, cfg, {
-      subscription: sub,
-      target,
-      item,
-      signals: signalsForRecovery,
-      triggerReason,
-      eventKey: evKey,
-      summary,
-      promptOverride,
-      ignoreCooldown: true,
-      secretsPath,
-      beforeDispatch: async ({ subscription: subArg, target: targetArg }) => {
-        const scopedAuth = await verifyTargetScopedGithubAuth(db, cfg, {
-          repo,
-          subscription: subArg,
-          target: targetArg,
-          secretsPath,
-          execFn,
-          nowMs,
-        });
-        if (!scopedAuth.ok) {
-          return scopedAuth;
-        }
-        if (useReadback) {
-          return {
-            ok: true,
-            accountId: scopedAuth.accountId,
-            expectedLogin: scopedAuth.expectedLogin,
-          };
-        }
-        return { ok: true };
-      },
-      nowMs,
-      execFn,
-      notifyFn,
-      env,
-      hostAdapter,
-      ...(hostRegistry ? { hostRegistry } : {}),
-    });
+      const promptOverride = buildPromptWithWatchdogNotice(sub, item, signalsForRecovery, {
+        slot: target.slot || slot,
+        unit: target.unit || unit,
+        triggerReason,
+        eventKey: evKey,
+        summary,
+        cfg,
+      });
 
-    const handled =
-      res.dispatched === true ||
-      Boolean(res.deliveryId) ||
-      res.status === 'sent' ||
-      res.status === 'notified' ||
-      res.status === 'pending_pane' ||
-      res.status === 'queued_busy' ||
-      res.status === 'unconfigured' ||
-      res.status === 'unconfirmed' ||
-      res.status === 'already_processed' ||
-      (res.status === 'failed' && Number(res.nextRetryAt || 0) > 0);
+      const useReadback = shouldUseClaimReadback(sub, target);
+      res = await executeDispatchTarget(db, cfg, {
+        subscription: sub,
+        target,
+        item,
+        signals: signalsForRecovery,
+        triggerReason,
+        eventKey: evKey,
+        summary,
+        promptOverride,
+        ignoreCooldown: true,
+        secretsPath,
+        beforeDispatch: async ({ subscription: subArg, target: targetArg }) => {
+          const scopedAuth = await verifyTargetScopedGithubAuth(db, cfg, {
+            repo,
+            subscription: subArg,
+            target: targetArg,
+            secretsPath,
+            execFn,
+            nowMs,
+          });
+          if (!scopedAuth.ok) {
+            return scopedAuth;
+          }
+          if (useReadback) {
+            return {
+              ok: true,
+              accountId: scopedAuth.accountId,
+              expectedLogin: scopedAuth.expectedLogin,
+            };
+          }
+          return { ok: true };
+        },
+        nowMs,
+        execFn,
+        notifyFn,
+        env,
+        hostAdapter,
+        ...(hostRegistry ? { hostRegistry } : {}),
+      });
+    }
 
+    const { postLog, inFlightClaimed, handled } = classifyWatchdogDispatchOutcome(db, evKey, res);
+
+    let recordedTotalWatchdogRetries = totalWatchdogRetries;
+    let retryCommitted = false;
     if (handled) {
-      const leaseUnit = String(lease?.unit || '').trim();
-      const dispatchedUnit = String(res?.unit || target.unit || '').trim();
-      const handedOffToOtherUnit =
-        reason === 'session_dead' &&
-        (res.dispatched === true ||
-          res.status === 'sent' ||
-          res.status === 'notified' ||
-          res.status === 'pending_pane') &&
-        leaseUnit &&
-        dispatchedUnit &&
-        leaseUnit.toLowerCase() !== dispatchedUnit.toLowerCase();
-
-      if (handedOffToOtherUnit) {
-        const releasePayload = {
-          issue: Number(item.number),
-          slot,
-          unit: leaseUnit,
-          nonce,
-          status: 'released',
-        };
-        const releaseBody = `<!-- factory:lease ${JSON.stringify(releasePayload)} -->\n【${leaseUnit}】释放租约 (slot=${slot})：watchdog session_dead handoff to ${dispatchedUnit}`;
+      const handoff = buildWatchdogHandoffRelease({ reason, res, target, lease, number: item.number, slot, nonce, nowMs });
+      if (handoff) {
         let commentRes = null;
         try {
-          commentRes = await postGitHubComment(repo, item.number, releaseBody, {
-            cfg,
-            subscription: sub,
-            member: leaseUnit,
-            secretsPath,
-            ...(execFn ? { execFn } : {}),
+          commentRes = await postGitHubComment(repo, item.number, handoff.body, {
+            cfg, subscription: sub, member: handoff.leaseUnit, secretsPath, ...(execFn ? { execFn } : {}),
           });
         } catch (err) {
           // Best-effort GitHub release: local occupancy & watchdog retry must still proceed
           console.warn(
-            `[watchdog] failed to release GitHub lease on ${repo}#${item.number} (unit=${leaseUnit}, slot=${slot}, nonce=${nonce}):`,
+            `[watchdog] failed to release GitHub lease on ${repo}#${item.number} (unit=${handoff.leaseUnit}, slot=${slot}, nonce=${nonce}):`,
             err?.message || String(err || 'unknown error')
           );
         }
         if (commentRes) {
-          const releaseEvent = {
-            event_uid: commentRes?.id
-              ? `comment:${commentRes.id}`
-              : `watchdog-release:${repo}#${item.number}:${slot}:${nonce}:${nowMs}`,
-            event_type: 'comment',
-            author_login: commentRes?.user?.login || 'watchdog',
-            body: releaseBody,
-            created_at_iso: commentRes?.created_at || new Date(nowMs).toISOString(),
-            created_at_ms: Math.max(nowMs, Date.parse(commentRes?.created_at || '') || 0),
-          };
-          db.upsertRepoEvents(itemScope, item.number, [releaseEvent]);
+          db.upsertRepoEvents(itemScope, item.number, [handoff.buildEvent(commentRes, repo)]);
           const allSubs = (cfg?.subscriptions || subs || []).filter((s) => s && (s.scopeKey ? s.scopeKey === scopeKey : s.repo === repo));
-          const refreshedEvents = db.listRepoEvents(itemScope, item.number, { limit: null });
-          const refreshedSignals = extractItemSignals(item, refreshedEvents, nowMs, buildOrchTakeoverOpts(item, allSubs, nowMs));
-          db.upsertRepoItem(
-            {
-              ...item,
-              scopeKey,
-              gitHost: itemScope.gitHost,
-              accountId: itemScope.accountId,
-              active_leases: refreshedSignals.activeLeases,
-              has_human_override: refreshedSignals.hasHumanOverride,
-            },
-            nowMs
-          );
+          const refreshedSignals = extractItemSignals(item, db.listRepoEvents(itemScope, item.number, { limit: null }), nowMs, buildOrchTakeoverOpts(item, allSubs, nowMs));
+          db.upsertRepoItem({ ...item, scopeKey, gitHost: itemScope.gitHost, accountId: itemScope.accountId, active_leases: refreshedSignals.activeLeases, has_human_override: refreshedSignals.hasHumanOverride }, nowMs);
         }
       }
 
-      db.setLabelEpoch(
-        sub.id,
-        itemScope,
-        item.number,
-        'stage_rule',
-        { isActive: true, epoch: nextEpoch },
-        nowMs
-      );
-      db.setLabelEpoch(
-        sub.id,
-        itemScope,
-        item.number,
-        'stage_rule_enter',
-        { isActive: true, epoch: nextEpoch },
-        nowMs
-      );
-      db.recordLeaseWatchdog(
-        {
+      const effectiveDispatchTs = dispatchTimestampMs || Number(postLog?.updated_at || postLog?.created_at || 0);
+      const commitOutcome = commitWatchdogRetryOutcome(db, {
+        subscriptionId: sub.id,
+        scope: itemScope,
+        number: item.number,
+        hasOriginRow,
+        prevEpoch,
+        nextEpoch,
+        prevActive,
+        prevWatchdog,
+        expectedBaseEpoch,
+        expectedBaseAt,
+        dispatchTimestampMs: effectiveDispatchTs,
+        originRuleKey,
+        watchdogEntry: {
           dedupKey,
           scopeKey,
           gitHost: itemScope.gitHost,
@@ -701,11 +649,15 @@ async function handleWatchdogRecovery(
           reason,
           action: 'retry',
           retryAttempt: attempt,
-          conversationId: res.conversationId || dispatchLog?.target_conversation_id || '',
+          conversationId: res.conversationId || postLog?.target_conversation_id || dispatchLog?.target_conversation_id || '',
           detail: summary,
         },
-        nowMs
-      );
+        nowMs,
+      });
+      recordedTotalWatchdogRetries = commitOutcome.totalWatchdogRetries;
+      retryCommitted = commitOutcome.committed;
+    } else if (!inFlightClaimed) {
+      clearWatchdogDispatchOrigin(db, { subscriptionId: sub.id, scope: itemScope, number: item.number, originRuleKey });
     }
 
     const entry = {
@@ -714,9 +666,11 @@ async function handleWatchdogRecovery(
       repo,
       number: item.number,
       watchdogReason: reason,
-      watchdogAction: 'retry',
+      watchdogAction: handled && retryCommitted ? 'retry' : inFlightClaimed || res.status === 'already_processed' ? 'already_processed' : 'retry',
       retryAttempt: attempt,
       maxRetries,
+      totalWatchdogRetries: recordedTotalWatchdogRetries,
+      maxTotalWatchdogRetries,
       ...res,
     };
     dispatched.push(entry);
@@ -724,7 +678,7 @@ async function handleWatchdogRecovery(
     return;
   }
 
-  // Exceeded maxRetries -> circuit breaker: terminal dispatch_log + single escalation alert
+  // Exceeded maxRetries or maxTotalWatchdogRetries -> circuit breaker: terminal dispatch_log + single escalation alert
   const alreadyEscalated = db.hasActiveLeaseWatchdogEscalation({
     scopeKey,
     number: item.number,
@@ -732,26 +686,12 @@ async function handleWatchdogRecovery(
     slot,
   });
 
-  const reasonLabel = reason === 'session_dead' ? '会话疑似异常退出' : '租约过期未释放';
-  const branchHint =
-    sub.role === 'sensor'
-      ? `sensor/issue-${item.number}`
-      : `work/issue-${item.number}${slot !== 'default' ? `-${slot}` : ''}`;
-  const kindLabel = item.kind === 'pr' ? 'PR' : 'Issue';
-  const alertTitle = `[租约看门狗熔断] ${repo} #${item.number}`;
-  const alertLines = [
-    `[租约看门狗熔断告警] ${kindLabel} ${repo} #${item.number}`,
-    `标题: ${item.title || `#${item.number}`}`,
-    `角色/槽位: ${unit} (slot=${slot}, nonce=${nonce})`,
-    `原因: ${reasonLabel}，已重派 ${priorRetries} 次仍未闭环（上限 ${maxRetries} 次），已停止自动重派。`,
-    `建议: 推荐先检查遗留 worktree / 分支（${branchHint}）后释放槽位重新派发；也可暂缓由人工接管排查或重置至 stage:plan 重新评估。`,
-  ];
-  if (item.html_url) {
-    alertLines.push(`链接: ${item.html_url}`);
-  }
-  const alertText = alertLines.join('\n');
+  const { reasonLabel, limitDesc, branchHint, alertTitle, alertText } = buildWatchdogExhaustedAlert({
+    sub, item, repo, unit, slot, nonce, reason, visitExhausted, totalExhausted,
+    priorRetries, maxRetries, totalWatchdogRetries, maxTotalWatchdogRetries,
+  });
 
-  db.recordLeaseWatchdog(
+  const recordedEsc = db.recordLeaseWatchdog(
     {
       dedupKey,
       scopeKey,
@@ -772,7 +712,7 @@ async function handleWatchdogRecovery(
     nowMs
   );
 
-  if (alreadyEscalated) {
+  if (alreadyEscalated || recordedEsc === false) {
     return;
   }
 
@@ -805,7 +745,7 @@ async function handleWatchdogRecovery(
       exhaustedEventKey,
       'failed',
       {
-        detail: `租约看门狗熔断 (${reasonLabel}, retries=${priorRetries}/${maxRetries}, nonce=${nonce})`,
+        detail: `租约看门狗熔断 (${reasonLabel}, ${limitDesc}, visit=${priorRetries}/${maxRetries}, total=${totalWatchdogRetries}/${maxTotalWatchdogRetries}, nonce=${nonce})`,
         targetConversationId: dispatchLog?.target_conversation_id || '',
         retryCount: priorRetries,
         nextRetryAt: 0,
@@ -1009,6 +949,8 @@ async function handleWatchdogRecovery(
     nonce,
     retries: priorRetries,
     maxRetries,
+    totalWatchdogRetries,
+    maxTotalWatchdogRetries,
     terminalDispatchEventKey: exhaustedEventKey,
     status: slackStatus || controlDispatchStatus || 'recorded',
     ...(slackChannelId ? { channelId: slackChannelId } : {}),
@@ -1024,9 +966,14 @@ async function handleWatchdogRecovery(
     watchdogAction: 'escalated',
     retries: priorRetries,
     maxRetries,
+    totalWatchdogRetries,
+    maxTotalWatchdogRetries,
     terminalDispatchEventKey: exhaustedEventKey,
     status: escEntry.status,
   });
+  } finally {
+    budgetLock.release();
+  }
 }
 
 const PRIORITY_BARRIER_EXEMPT_ROLES = new Set(['control', 'planner', 'sensor', 'judge']);
@@ -1748,6 +1695,7 @@ export async function evaluateAndDispatchRepo(
     localConversations = [],
     livenessGraceMs = undefined,
     maxLeaseRetries = undefined,
+    maxTotalWatchdogRetries = undefined,
     instanceId = '',
     env = process.env,
     hostAdapter = null,
@@ -1782,6 +1730,11 @@ export async function evaluateAndDispatchRepo(
   db.reapExpiredOccupancy(nowMs);
 
   const maxRetries = resolveLeaseMaxRetries(cfg, repoConfig, maxLeaseRetries);
+  const effectiveMaxTotalWatchdogRetries = resolveMaxTotalWatchdogRetries(
+    cfg,
+    repoConfig,
+    maxTotalWatchdogRetries
+  );
   const resolvedInstanceId = resolveSidecarInstanceId(db, instanceId);
   const claimTtlMinutes = Math.max(5, Number(cfg?.defaultOccupancyTtlMin || 45));
   const effectiveGraceMs = resolveLivenessGraceMs(cfg, livenessGraceMs);
@@ -2433,6 +2386,7 @@ export async function evaluateAndDispatchRepo(
     await handleWatchdogRecovery(db, cfg, subs, {
       ...task,
       maxRetries,
+      maxTotalWatchdogRetries: effectiveMaxTotalWatchdogRetries,
       nowMs,
       execFn,
       notifyFn,
