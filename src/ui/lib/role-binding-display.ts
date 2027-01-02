@@ -102,11 +102,18 @@ export function resolveHostAvailability(
   const cleanNode = String(target?.nodeId || '').trim();
   const cleanHost = String(target?.hostId || '').trim();
   const centerNodeId = String(ctx?.centerNodeId || '').trim();
+  const centerHostId = String(ctx?.centerHostId || '').trim();
   const nowMs = ctx?.nowMs ?? Date.now();
   if ((!cleanNode && !cleanHost) || !Array.isArray(hostRuntimes)) {
     return ONLINE_AVAILABILITY;
   }
-  const isOnlineCenter = ctx?.controlOnline !== false && Boolean(cleanNode) && cleanNode === centerNodeId;
+  const isOnlineCenterNode = Boolean(cleanNode) && cleanNode === centerNodeId;
+  const isOnlineCenterHost =
+    !cleanNode &&
+    Boolean(cleanHost) &&
+    Boolean(centerHostId) &&
+    cleanHost.toLowerCase() === centerHostId.toLowerCase();
+  const isOnlineCenter = ctx?.controlOnline !== false && (isOnlineCenterNode || isOnlineCenterHost);
   const matched = hostRuntimes.filter(
     (r) => (!cleanNode || r.nodeId === cleanNode) && (!cleanHost || r.hostId === cleanHost)
   );
@@ -238,7 +245,12 @@ function resolveRoleHostInternal({
     }
   }
 
-  const ctx: TargetHostCheckContext = { centerNodeId: cleanCenterNodeId, controlOnline, nowMs };
+  const ctx: TargetHostCheckContext = {
+    centerNodeId: cleanCenterNodeId,
+    centerHostId: cleanCenterHostId,
+    controlOnline,
+    nowMs,
+  };
   const explicitAvailability = resolveHostAvailability({ nodeId: rawNodeId, hostId: rawHostId }, hostRuntimes, ctx);
 
   // 1. Explicit target configuration takes precedence over inferred/bound defaults.
@@ -378,7 +390,7 @@ function resolveCenterDefaultRuntimeAvailability(
   const avail = resolveHostAvailability(
     { nodeId: cleanCenterNodeId, hostId: cleanCenterHostId },
     hostRuntimes,
-    { centerNodeId: cleanCenterNodeId, controlOnline, nowMs }
+    { centerNodeId: cleanCenterNodeId, centerHostId: cleanCenterHostId, controlOnline, nowMs }
   );
   return avail.runtimeUnavailable ? avail : ONLINE_AVAILABILITY;
 }
