@@ -1,13 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import {
-  DEFAULT_LIVENESS_GRACE_MS,
-  isConversationRunStateBusy,
-  isConversationRunStateInactive,
-  parseLivenessTimestampMs,
-  resolveLivenessGraceMs,
-} from './agent-state.mjs';
+import { DEFAULT_LIVENESS_GRACE_MS } from './agent-state.mjs';
 import { extractLinkedIssueNumbers } from './channels/engine/anchoring.mjs';
 import { resolveTaskThreadAnchor, syncControlProgressCardsForRepo } from './channels/channel-engine.mjs';
 import {
@@ -31,7 +25,7 @@ import {
   resolveItemStageValue,
   resolveStrictPriorityBarrier,
 } from './dag.mjs';
-import { extractItemSignals, normalizeLabels, parseLeaseRecords, STAGE_LABELS } from './factory-protocol.mjs';
+import { extractItemSignals, normalizeLabels, STAGE_LABELS } from './factory-protocol.mjs';
 import {
   normalizeScopedGithubAuthError,
   resolveScopedGithubAccountStrict,
@@ -91,7 +85,6 @@ import {
   buildWatchdogExhaustedAlert,
   buildWatchdogHandoffRelease,
   buildWatchdogInFlightEntry,
-  buildWatchdogRecoverySummary,
   classifyWatchdogDispatchOutcome,
   clearWatchdogDispatchOrigin,
   commitWatchdogRetryOutcome,
@@ -113,6 +106,12 @@ import {
   resetReworkCounter,
   sortCandidatesByPriority,
 } from './rule-engine.mjs';
+import {
+  buildWatchdogRecoverySummary,
+  detectStalledActiveLeasesForItem,
+  pruneLivenessObservations,
+  resolveExplicitLivenessGraceMs,
+} from './watchdog-liveness.mjs';
 
 function buildOrchTakeoverOpts(item, repoSubs, nowMs) {
   if (!Array.isArray(repoSubs) || repoSubs.length === 0) return null;
@@ -222,59 +221,6 @@ function subscriptionMatchesLease(sub, lease, matchingSubsForItem = []) {
   return matchingSubsForItem.length === 1;
 }
 
-function findDispatchedEphemeralLog(db, subscriptionId, scopeKey, number, slot, leaseUnit = '') {
-  const logs = db.listDispatchLogs({ subscriptionId, scopeKey, number, limit: 40 });
-  const targetSlot = String(slot || 'default').trim() || 'default';
-  const matching = logs.filter(
-    (l) =>
-      l &&
-      ['sent', 'started', 'queued'].includes(l.status) &&
-      l.route_mode === 'ephemeral' &&
-      Boolean(String(l.target_conversation_id || '').trim()) &&
-      (String(l.slot || 'default').trim() || 'default') === targetSlot
-  );
-  if (matching.length === 0) return null;
-  const cleanUnit = String(leaseUnit || '').trim().toLowerCase();
-  if (cleanUnit) {
-    const byUnit = matching.find(
-      (l) => String(l.unit || '').trim().toLowerCase() === cleanUnit
-    );
-    if (byUnit) return byUnit;
-    // Never cross-match a different pool member's ephemeral session to this lease unit
-    return matching.find((l) => !String(l.unit || '').trim()) || null;
-  }
-  return matching[0];
-}
-
-function isOwnLeaseEvent(ev, nonce) {
-  const body = String(ev?.body || '');
-  if (!body.includes('factory:lease')) return false;
-  const records = parseLeaseRecords([ev]);
-  return records.some((r) => String(r?.nonce || '').trim() === nonce);
-}
-
-function hasProgressSinceDispatch(item, events, allRepoItems, dispatchedAtMs, nonce) {
-  for (const ev of Array.isArray(events) ? events : []) {
-    const ts = Number(ev?.created_at_ms || 0);
-    if (!Number.isFinite(ts) || ts <= dispatchedAtMs) continue;
-    if (isOwnLeaseEvent(ev, nonce)) continue;
-    return true;
-  }
-  const issueNum = Number(item?.number || 0);
-  if (issueNum > 0) {
-    const refRe = new RegExp(`(?:^|[^0-9])#${issueNum}(?:$|[^0-9])`);
-    for (const candidate of Array.isArray(allRepoItems) ? allRepoItems : []) {
-      if (!candidate || candidate.kind !== 'pr') continue;
-      if (Number(candidate.number) === issueNum) continue;
-      if (candidate.state !== 'open' && !candidate.is_merged) continue;
-      if (Number(candidate.updated_at_ms || 0) < dispatchedAtMs) continue;
-      const text = `${candidate.title || ''}\n${candidate.body || ''}`;
-      if (refRe.test(text)) return true;
-    }
-  }
-  return false;
-}
-
 function buildPromptWithWatchdogNotice(
   subscription,
   item,
@@ -300,109 +246,6 @@ function buildPromptWithWatchdogNotice(
   });
   const noticeLine = `[Watchdog Notice] ${summary}`;
   return `${base}\n\n${noticeLine}`;
-}
-
-function pruneLivenessObservations(mapObj, nowMs) {
-  const out = {};
-  const maxAgeMs = 24 * 60 * 60_000;
-  for (const [k, v] of Object.entries(mapObj || {})) {
-    if (v && Number(v.updatedAt || 0) + maxAgeMs > nowMs) {
-      out[k] = v;
-    }
-  }
-  return out;
-}
-
-function detectStalledActiveLeasesForItem(
-  db,
-  sub,
-  item,
-  signals,
-  events,
-  allRepoItems,
-  convById,
-  observations,
-  { nowMs, graceMs }
-) {
-  if (convById.size === 0) return [];
-  const activeLeases = signals?.activeLeases || {};
-  const stalled = [];
-
-  for (const [slot, lease] of Object.entries(activeLeases)) {
-    if (!lease) continue;
-    const unit = String(lease.unit || sub.unit || '').trim() || sub.unit;
-    const nonce = resolveLeaseNonce(lease);
-    const itemScope = resolveOrchScope(item, sub);
-    const dedupKey = buildWatchdogDedupKey({
-      scopeKey: itemScope.scopeKey,
-      repo: itemScope.repo,
-      number: item.number,
-      subscriptionId: sub.id,
-      unit,
-      nonce,
-    });
-    if (hasWatchdogHandled(db, { dedupKey, scopeKey: itemScope.scopeKey, number: item.number, subscriptionId: sub.id, slot, nonce })) continue;
-
-    const dispatchLog = findDispatchedEphemeralLog(
-      db,
-      sub.id,
-      itemScope.scopeKey,
-      item.number,
-      slot,
-      lease.unit || ''
-    );
-    if (!dispatchLog) continue;
-
-    const convId = String(dispatchLog.target_conversation_id || '').trim();
-    const conv = convById.get(convId);
-    if (!conv) continue;
-
-    const obsKey = `${convId}:${nonce}`;
-    const prevObs = observations[obsKey] || null;
-    if (isConversationRunStateBusy(conv.runState)) {
-      observations[obsKey] = { lastBusyAt: nowMs, firstInactiveAt: 0, updatedAt: nowMs };
-      continue;
-    }
-    if (!isConversationRunStateInactive(conv.runState)) {
-      continue;
-    }
-
-    const leaseActivityMs = Math.max(
-      Date.parse(lease.acquiredAt || '') || 0,
-      Date.parse(lease.createdAt || '') || 0
-    );
-    const dispatchedAtMs = Math.max(Number(dispatchLog.updated_at || 0), leaseActivityMs);
-    if (dispatchedAtMs <= 0 || nowMs - dispatchedAtMs < graceMs) {
-      continue;
-    }
-
-    const updateTimeMs = parseLivenessTimestampMs(conv.updateTime);
-    let inactiveSinceMs = dispatchedAtMs;
-    if (updateTimeMs > 0) {
-      inactiveSinceMs = Math.max(dispatchedAtMs, updateTimeMs);
-    } else if (prevObs && Number(prevObs.lastBusyAt || 0) > 0) {
-      const firstInactiveAt =
-        Number(prevObs.firstInactiveAt || 0) > 0 ? Number(prevObs.firstInactiveAt) : nowMs;
-      observations[obsKey] = {
-        lastBusyAt: Number(prevObs.lastBusyAt),
-        firstInactiveAt,
-        updatedAt: nowMs,
-      };
-      inactiveSinceMs = Math.max(dispatchedAtMs, firstInactiveAt);
-    }
-
-    if (nowMs - inactiveSinceMs < graceMs) {
-      continue;
-    }
-
-    if (hasProgressSinceDispatch(item, events, allRepoItems, dispatchedAtMs, nonce)) {
-      continue;
-    }
-
-    stalled.push({ slot, lease, conv, dispatchLog });
-  }
-
-  return stalled;
 }
 
 async function handleWatchdogRecovery(
@@ -503,7 +346,18 @@ async function handleWatchdogRecovery(
     const { isRecoveryPending, hasOriginRow, originRuleKey, prevEpoch, prevActive, prevWatchdog, expectedBaseEpoch, expectedBaseAt, dispatchTimestampMs, recoveryResult } = attemptCtx;
     const nextEpoch = Math.max(1, prevEpoch) + 1;
     const triggerReason = reason === 'session_dead' ? 'session_dead_retry' : 'lease_expired_retry';
-    const summary = buildWatchdogRecoverySummary({ reason, lease, conv, unit, slot, nonce, attempt, maxRetries });
+    const summary = buildWatchdogRecoverySummary({
+      reason,
+      lease,
+      conv,
+      unit,
+      slot,
+      nonce,
+      attempt,
+      maxRetries,
+      totalWatchdogRetries,
+      maxTotalWatchdogRetries,
+    });
 
     let res = recoveryResult;
     let target = null;
@@ -1737,7 +1591,7 @@ export async function evaluateAndDispatchRepo(
   );
   const resolvedInstanceId = resolveSidecarInstanceId(db, instanceId);
   const claimTtlMinutes = Math.max(5, Number(cfg?.defaultOccupancyTtlMin || 45));
-  const effectiveGraceMs = resolveLivenessGraceMs(cfg, livenessGraceMs);
+  const explicitGraceMs = resolveExplicitLivenessGraceMs(cfg, livenessGraceMs);
   const convById = new Map();
   for (const c of Array.isArray(localConversations) ? localConversations : []) {
     const id = String(c?.id || c?.conversationId || '').trim();
@@ -2034,7 +1888,12 @@ export async function evaluateAndDispatchRepo(
                 allRepoItems,
                 convById,
                 observations,
-                { nowMs, graceMs: effectiveGraceMs }
+                {
+                  nowMs,
+                  graceMs: explicitGraceMs,
+                  idleGraceSec: cfg?.leaseIdleGraceSec,
+                  hostAdapter,
+                }
               );
               for (const stalled of stalledList) {
                 watchdogTasks.push({
