@@ -7,6 +7,14 @@ export const HANDSHAKE_SIGNAL_FILENAME = '.handshake.seq';
 export const HANDSHAKE_EVENT_NAME = 'handshake';
 export const DEFAULT_HANDSHAKE_POLL_INTERVAL_MS = 150;
 const MAX_SEQ_SIGNATURE_BYTES = 256;
+// Use non-blocking read-only open on POSIX so non-regular files (e.g. writerless FIFOs)
+// never block the event loop before fstatSync checks st.isFile().
+const READ_OPEN_FLAGS =
+  typeof fs.constants?.O_RDONLY === 'number' && typeof fs.constants?.O_NONBLOCK === 'number'
+    ? fs.constants.O_RDONLY |
+      fs.constants.O_NONBLOCK |
+      (typeof fs.constants?.O_NOCTTY === 'number' ? fs.constants.O_NOCTTY : 0)
+    : 'r';
 
 export const handshakeEmitter = new EventEmitter();
 handshakeEmitter.setMaxListeners(50);
@@ -124,7 +132,7 @@ function normalizePollIntervalMs(pollIntervalMs) {
 function readSeqSignature(seqPath) {
   let fd = null;
   try {
-    fd = fs.openSync(seqPath, 'r');
+    fd = fs.openSync(seqPath, READ_OPEN_FLAGS);
     const st = fs.fstatSync(fd, { bigint: true });
     if (st.isFile() && st.size <= BigInt(MAX_SEQ_SIGNATURE_BYTES)) {
       const byteLen = Number(st.size);
