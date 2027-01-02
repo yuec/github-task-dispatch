@@ -130,6 +130,10 @@ export {
 const LIVENESS_OBSERVATIONS_KV = 'lease_liveness_observations';
 const DAG_ALERT_DEDUP_KV = 'dag_alert_dedup';
 const PR_MISPLACED_WORK_ALERT_DEDUP_KV = 'pr_misplaced_work_alert_dedup';
+const RETRY_DISPATCH_LIMIT = 15;
+const RETRY_PAGE_SIZE = 15;
+const RETRY_MAX_SCAN_PER_TICK = 150;
+const RETRY_SCAN_CURSOR_KV = 'process_due_retries_cursor';
 
 const SUPERSEDABLE_PENDING_STATUSES = new Set([
   'queued_busy',
@@ -2647,187 +2651,189 @@ export async function evaluateAndDispatchRepo(
   };
 }
 
+function parseRetryRow(row) {
+  let fallbackAttempts = [];
+  try {
+    fallbackAttempts = row?.fallback_attempts_json ? JSON.parse(row.fallback_attempts_json) : [];
+  } catch {
+    fallbackAttempts = [];
+  }
+  return { ...row, fallback_attempts: Array.isArray(fallbackAttempts) ? fallbackAttempts : [] };
+}
+
+function fetchPendingRetryPage(db, nowMs, { cursor = null, maxCursor = null, limit = RETRY_PAGE_SIZE, fallbackLimit = RETRY_PAGE_SIZE, seenEventKeys } = {}) {
+  if (typeof db?.conn?.prepare === 'function') {
+    const where = ["status = 'failed'", 'next_retry_at > 0', 'next_retry_at <= ?', "event_key NOT LIKE 'ch:%'", 'number > 0'];
+    const params = [nowMs];
+    if (cursor) {
+      where.push('(next_retry_at > ? OR (next_retry_at = ? AND id > ?))');
+      params.push(cursor.nextRetryAt, cursor.nextRetryAt, cursor.id);
+    }
+    if (maxCursor) {
+      where.push('(next_retry_at < ? OR (next_retry_at = ? AND id <= ?))');
+      params.push(maxCursor.nextRetryAt, maxCursor.nextRetryAt, maxCursor.id);
+    }
+    params.push(limit);
+    const rows = db.conn
+      .prepare(`SELECT * FROM dispatch_log WHERE ${where.join(' AND ')} ORDER BY next_retry_at ASC, id ASC LIMIT ?`)
+      .all(...params)
+      .map(parseRetryRow);
+    return { rows, exhausted: rows.length < limit };
+  }
+  const rawRows = typeof db?.listPendingRetries === 'function' ? db.listPendingRetries(nowMs, fallbackLimit) : [];
+  const rows = seenEventKeys ? rawRows.filter((r) => !seenEventKeys.has(r.event_key)) : rawRows;
+  return { rows, exhausted: rawRows.length < fallbackLimit };
+}
+
 /**
  * Re-attempt failed dispatches whose backoff timer has elapsed.
  */
 export async function processDueRetries(
   db,
   cfg,
-  {
-    nowMs = Date.now(),
-    execFn = null,
-    notifyFn = null,
-    fetchFn,
-    authLogin = '',
-    instanceId = '',
-    secretsPath = '',
-    env = process.env,
-    hostAdapter = null,
-    hostRegistry = undefined,
-  } = {}
+  { nowMs = Date.now(), execFn = null, notifyFn = null, fetchFn, authLogin = '', instanceId = '', secretsPath = '', env = process.env, hostAdapter = null, hostRegistry = undefined } = {}
 ) {
   if (cfg.dispatchEnabled !== true) return [];
-  const due = db.listPendingRetries(nowMs, 15);
   const results = [];
   const resolvedInstanceId = resolveSidecarInstanceId(db, instanceId);
   const claimTtlMinutes = Math.max(5, Number(cfg?.defaultOccupancyTtlMin || 45));
   let mismatchStore = db.getKv(GITHUB_IDENTITY_MISMATCH_KV, {}) || {};
 
-  for (const row of due) {
-    if (String(row.event_key || '').startsWith('ch:') || Number(row.number || 0) <= 0) {
-      continue;
-    }
-    const sub = (cfg.subscriptions || []).find((s) => s.id === row.subscription_id && s.enabled !== false);
-    const rowScopeKey = row.scope_key || sub?.scopeKey || resolveOrchScope({ repo: row.repo })?.scopeKey || row.repo;
-    const item = db.getRepoItem(rowScopeKey, row.number);
-    if (!sub || !item || item.state !== 'open' || !matchesAssigneeRule(item, sub.rules)) {
-      db.updateDispatchStatus(row.event_key, 'skipped', { detail: 'Retry skipped (closed, disabled, or outside territory)', nextRetryAt: 0 }, nowMs);
-      continue;
-    }
-    const subRole = String(sub.role || '').trim().toLowerCase();
-    const rowRepoCfg = (cfg.repos || []).find((r) => (r.scopeKey ? r.scopeKey === rowScopeKey : r.repo === row.repo));
-    const retryReason = String(row.rule_reason || '');
-    if (
-      subRole === 'control' &&
-      resolveRepoApprovalPolicy(rowRepoCfg).autoMergeLowRisk &&
-      item.stage === 'stage:merge-queue' &&
-      !retryReason.startsWith('wake:') &&
-      !retryReason.startsWith('mention:') &&
-      retryReason !== 'auto_merge_queue_blocked'
-    ) {
-      db.updateDispatchStatus(row.event_key, 'skipped', { detail: 'Retry skipped (suppressed by approvalMode auto-merge)', nextRetryAt: 0 }, nowMs);
-      continue;
-    }
-    const repoMismatches = mismatchStore[rowScopeKey] && typeof mismatchStore[rowScopeKey] === 'object'
-      ? Object.values(mismatchStore[rowScopeKey])
-      : [];
-    const itemIdentityBlocked =
-      subRole !== 'control' &&
-      item.stage === 'stage:blocked' &&
-      repoMismatches.some((m) => Number(m?.number) === Number(item.number) && m?.blocked !== false);
-    if (itemIdentityBlocked) {
-      db.updateDispatchStatus(
-        row.event_key,
-        'skipped',
-        { detail: 'Retry skipped (blocked by github_identity_mismatch)', nextRetryAt: 0 },
-        nowMs
-      );
-      continue;
-    }
-    const rowAllRepoSubs = (cfg.subscriptions || []).filter(
-      (s) => s && (s.scopeKey ? s.scopeKey === rowScopeKey : s.repo === row.repo)
-    );
-    const events = db.listRepoEvents(rowScopeKey, row.number, { limit: null });
-    const wakePolicy = evaluateExistingWakeDispatchPolicy({
-      db,
-      subscription: sub,
-      item,
-      scopeKey: rowScopeKey,
-      row,
-      events,
+  const hasKeysetConn = typeof db?.conn?.prepare === 'function';
+  const rawCursor = hasKeysetConn && typeof db?.getKv === 'function' ? db.getKv(RETRY_SCAN_CURSOR_KV, null) : null;
+  const initialCursor =
+    rawCursor && Number(rawCursor.nextRetryAt) > 0 && Number.isFinite(Number(rawCursor.id))
+      ? { nextRetryAt: Number(rawCursor.nextRetryAt), id: Number(rawCursor.id) }
+      : null;
+
+  const seenEventKeys = new Set();
+  let scannedRows = 0;
+  let actualDispatchAttempts = 0;
+  let phase = 1;
+  let pageCursor = initialCursor;
+  let fallbackLimit = RETRY_PAGE_SIZE;
+  let nextPersistCursor = null;
+
+  while (scannedRows < RETRY_MAX_SCAN_PER_TICK && actualDispatchAttempts < RETRY_DISPATCH_LIMIT) {
+    const pageLimit = Math.min(RETRY_PAGE_SIZE, RETRY_MAX_SCAN_PER_TICK - scannedRows);
+    const { rows: page, exhausted } = fetchPendingRetryPage(db, nowMs, {
+      cursor: pageCursor,
+      maxCursor: phase === 2 ? initialCursor : null,
+      limit: pageLimit,
+      fallbackLimit,
+      seenEventKeys,
     });
-    if (wakePolicy.suppress) {
-      db.updateDispatchStatus(
-        row.event_key,
-        'skipped',
-        { detail: wakePolicy.detail, nextRetryAt: 0 },
-        nowMs
-      );
-      continue;
-    }
-    if (wakePolicy.defer) {
-      continue;
-    }
-    const signals = extractItemSignals(item, events, nowMs, buildOrchTakeoverOpts(item, rowAllRepoSubs, nowMs));
-    if (isCandidateDagDependencyGated({ subscription: sub, item, signals })) {
-      const dag = evaluateRepoDagFromDb(db, rowScopeKey);
-      const depMeta = dag.metaByNumber.get(Number(item.number));
-      if (depMeta && depMeta.dependencyState !== 'ready') {
+
+    let lastRowInPage = null;
+    for (const row of page) {
+      if (seenEventKeys.has(row.event_key)) continue;
+      seenEventKeys.add(row.event_key);
+      scannedRows += 1;
+      lastRowInPage = row;
+      if (hasKeysetConn && Number(row.next_retry_at || 0) > 0 && Number.isFinite(Number(row.id))) {
+        pageCursor = { nextRetryAt: Number(row.next_retry_at), id: Number(row.id) };
+      }
+
+      if (String(row.event_key || '').startsWith('ch:') || Number(row.number || 0) <= 0) continue;
+      const sub = (cfg.subscriptions || []).find((s) => s.id === row.subscription_id && s.enabled !== false);
+      const rowScopeKey = row.scope_key || sub?.scopeKey || resolveOrchScope({ repo: row.repo })?.scopeKey || row.repo;
+      const item = db.getRepoItem(rowScopeKey, row.number);
+      if (!sub || !item || item.state !== 'open' || !matchesAssigneeRule(item, sub.rules)) {
+        db.updateDispatchStatus(row.event_key, 'skipped', { detail: 'Retry skipped (closed, disabled, or outside territory)', nextRetryAt: 0 }, nowMs);
         continue;
       }
-    }
-    const { targets, ignoredStaleLeases } = selectDispatchTargets(db, sub, item, signals, {
-      nowMs,
-      slotOverride: row.slot,
-      force: false,
-      repoSubs: rowAllRepoSubs,
-    });
-    const target = targets[0];
-    if (!target) continue;
+      const subRole = String(sub.role || '').trim().toLowerCase();
+      const rowRepoCfg = (cfg.repos || []).find((r) => (r.scopeKey ? r.scopeKey === rowScopeKey : r.repo === row.repo));
+      const retryReason = String(row.rule_reason || '');
+      if (subRole === 'control' && resolveRepoApprovalPolicy(rowRepoCfg).autoMergeLowRisk && item.stage === 'stage:merge-queue' && !retryReason.startsWith('wake:') && !retryReason.startsWith('mention:') && retryReason !== 'auto_merge_queue_blocked') {
+        db.updateDispatchStatus(row.event_key, 'skipped', { detail: 'Retry skipped (suppressed by approvalMode auto-merge)', nextRetryAt: 0 }, nowMs);
+        continue;
+      }
+      const repoMismatches = mismatchStore[rowScopeKey] && typeof mismatchStore[rowScopeKey] === 'object' ? Object.values(mismatchStore[rowScopeKey]) : [];
+      if (subRole !== 'control' && item.stage === 'stage:blocked' && repoMismatches.some((m) => Number(m?.number) === Number(item.number) && m?.blocked !== false)) {
+        db.updateDispatchStatus(row.event_key, 'skipped', { detail: 'Retry skipped (blocked by github_identity_mismatch)', nextRetryAt: 0 }, nowMs);
+        continue;
+      }
+      const rowAllRepoSubs = (cfg.subscriptions || []).filter((s) => s && (s.scopeKey ? s.scopeKey === rowScopeKey : s.repo === row.repo));
+      const events = db.listRepoEvents(rowScopeKey, row.number, { limit: null });
+      const wakePolicy = evaluateExistingWakeDispatchPolicy({ db, subscription: sub, item, scopeKey: rowScopeKey, row, events });
+      if (wakePolicy.suppress) {
+        db.updateDispatchStatus(row.event_key, 'skipped', { detail: wakePolicy.detail, nextRetryAt: 0 }, nowMs);
+        continue;
+      }
+      if (wakePolicy.defer) continue;
+      const signals = extractItemSignals(item, events, nowMs, buildOrchTakeoverOpts(item, rowAllRepoSubs, nowMs));
+      if (isCandidateDagDependencyGated({ subscription: sub, item, signals })) {
+        const depMeta = evaluateRepoDagFromDb(db, rowScopeKey).metaByNumber.get(Number(item.number));
+        if (depMeta && depMeta.dependencyState !== 'ready') continue;
+      }
+      const { targets, ignoredStaleLeases } = selectDispatchTargets(db, sub, item, signals, { nowMs, slotOverride: row.slot, force: false, repoSubs: rowAllRepoSubs });
+      const target = targets[0];
+      if (!target) continue;
 
-    const useReadback = shouldUseClaimReadback(sub, target);
-    const res = await executeDispatchTarget(db, cfg, {
-      subscription: sub,
-      target,
-      item,
-      signals,
-      triggerReason: row.rule_reason || 'retry',
-      eventKey: row.event_key,
-      ignoreCooldown: true,
-      secretsPath,
-      beforeDispatch: async ({ subscription: subArg, target: targetArg, item: itemArg, nowMs: ts }) => {
-        const scopedAuth = await verifyTargetScopedGithubAuth(db, cfg, {
-          repo: row.repo,
-          subscription: subArg,
-          target: targetArg,
-          secretsPath,
-          execFn,
-          nowMs: ts,
-        });
-        if (!scopedAuth.ok) {
-          return scopedAuth;
-        }
-        if (!useReadback) {
-          return { ok: true };
-        }
-        return claimAndVerifyLeaseWithReadback(db, {
-          subscription: subArg,
-          target: targetArg,
-          item: itemArg,
-          authLogin: scopedAuth.accountId ? scopedAuth.expectedLogin : authLogin,
-          accountId: scopedAuth.accountId,
-          expectedLogin: scopedAuth.expectedLogin,
-          cfg,
-          secretsPath,
-          instanceId: resolvedInstanceId,
-          ttlMinutes: claimTtlMinutes,
-          nowMs: ts,
-          execFn,
-        });
-      },
-      onDispatchAbort: useReadback
-        ? (claimRes, { reason, nowMs: ts }) =>
-            releaseClaimedLeaseOnAbort(db, claimRes, { reason, nowMs: ts, execFn })
-        : null,
-      nowMs,
-      execFn,
-      notifyFn,
-      env,
-      hostAdapter,
-      ...(hostRegistry ? { hostRegistry } : {}),
-    });
-    if (res.code === 'github_account_auth_failed') {
-      console.warn(
-        `[github-auth] failed closed on retry for ${row.repo}#${row.number} (${res.accountId || target.unit}): ${res.reason || res.detail || res.code}`
-      );
-    } else if (res.code === 'github_identity_mismatch') {
-      await handleClaimLeaseIdentityMismatch(db, cfg, {
-        repo: row.repo,
-        sub,
+      const useReadback = shouldUseClaimReadback(sub, target);
+      const res = await executeDispatchTarget(db, cfg, {
+        subscription: sub,
         target,
         item,
-        res,
+        signals,
+        triggerReason: row.rule_reason || 'retry',
         eventKey: row.event_key,
-        signalsByNumber: new Map([[Number(item.number), signals]]),
-        nowMs,
-        execFn,
-        notifyFn,
-        fetchFn,
+        ignoreCooldown: true,
         secretsPath,
+        beforeDispatch: async ({ subscription: subArg, target: targetArg, item: itemArg, nowMs: ts }) => {
+          const scopedAuth = await verifyTargetScopedGithubAuth(db, cfg, { repo: row.repo, subscription: subArg, target: targetArg, secretsPath, execFn, nowMs: ts });
+          if (!scopedAuth.ok) return scopedAuth;
+          if (!useReadback) return { ok: true };
+          return claimAndVerifyLeaseWithReadback(db, {
+            subscription: subArg, target: targetArg, item: itemArg,
+            authLogin: scopedAuth.accountId ? scopedAuth.expectedLogin : authLogin,
+            accountId: scopedAuth.accountId, expectedLogin: scopedAuth.expectedLogin,
+            cfg, secretsPath, instanceId: resolvedInstanceId, ttlMinutes: claimTtlMinutes, nowMs: ts, execFn,
+          });
+        },
+        onDispatchAbort: useReadback ? (claimRes, { reason, nowMs: ts }) => releaseClaimedLeaseOnAbort(db, claimRes, { reason, nowMs: ts, execFn }) : null,
+        nowMs, execFn, notifyFn, env, hostAdapter,
+        ...(hostRegistry ? { hostRegistry } : {}),
       });
-      mismatchStore = db.getKv(GITHUB_IDENTITY_MISMATCH_KV, {}) || {};
+      if (res.code === 'github_account_auth_failed') {
+        console.warn(`[github-auth] failed closed on retry for ${row.repo}#${row.number} (${res.accountId || target.unit}): ${res.reason || res.detail || res.code}`);
+      } else if (res.code === 'github_identity_mismatch') {
+        await handleClaimLeaseIdentityMismatch(db, cfg, {
+          repo: row.repo, sub, target, item, res, eventKey: row.event_key,
+          signalsByNumber: new Map([[Number(item.number), signals]]),
+          nowMs, execFn, notifyFn, fetchFn, secretsPath,
+        });
+        mismatchStore = db.getKv(GITHUB_IDENTITY_MISMATCH_KV, {}) || {};
+      }
+      results.push({ eventKey: row.event_key, repo: row.repo, number: row.number, ...res, ...(ignoredStaleLeases?.length ? { ignoredStaleLeases } : {}) });
+      if (res.status !== 'skipped_leased' && res.status !== 'skipped_occupied' && res.status !== 'already_processed') {
+        actualDispatchAttempts += 1;
+      }
+      if (actualDispatchAttempts >= RETRY_DISPATCH_LIMIT || scannedRows >= RETRY_MAX_SCAN_PER_TICK) break;
     }
-    results.push({ eventKey: row.event_key, repo: row.repo, number: row.number, ...res, ...(ignoredStaleLeases?.length ? { ignoredStaleLeases } : {}) });
+
+    if (actualDispatchAttempts >= RETRY_DISPATCH_LIMIT || scannedRows >= RETRY_MAX_SCAN_PER_TICK) {
+      if (!exhausted || (phase === 1 && initialCursor) || actualDispatchAttempts >= RETRY_DISPATCH_LIMIT) {
+        nextPersistCursor = pageCursor;
+      }
+      break;
+    }
+    if (exhausted) {
+      if (hasKeysetConn && phase === 1 && initialCursor) {
+        phase = 2;
+        pageCursor = null;
+        continue;
+      }
+      nextPersistCursor = null;
+      break;
+    }
+    if (!hasKeysetConn) fallbackLimit += RETRY_PAGE_SIZE;
+    else if (!lastRowInPage) break;
+  }
+
+  if (hasKeysetConn && typeof db?.setKv === 'function' && (nextPersistCursor !== null || initialCursor !== null)) {
+    db.setKv(RETRY_SCAN_CURSOR_KV, nextPersistCursor, nowMs);
   }
 
   return results;
