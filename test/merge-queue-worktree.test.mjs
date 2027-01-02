@@ -606,7 +606,7 @@ test('Passthrough configPath, db.dbPath, in-memory cfg, controlSub fallback, WAL
     ptCtx.seedOccupancy(10, customDbPath);
     const customConfigPath = path.join(separateDir, 'missing-config.json');
     const scenario = ptCtx.makeScenario({ mergedSha: ptCtx.squashOntoOrigin('slice-10.txt', 'feat: passthrough #10') });
-    const execFn = async (bin, args = []) => {
+    const execFn = async (bin, args = [], opts = {}) => {
       if (bin === 'gh' || String(bin).endsWith('/gh')) {
         let stdout = '';
         let stderr = '';
@@ -614,7 +614,7 @@ test('Passthrough configPath, db.dbPath, in-memory cfg, controlSub fallback, WAL
         if (code !== 0) throw Object.assign(new Error(stderr || `gh exited ${code}`), { code, status: code, stdout, stderr });
         return { stdout, stderr };
       }
-      return execFileAsync(bin, args, { cwd: ptCtx.primaryRepo, env: ptCtx.baseEnv, encoding: 'utf8' });
+      return execFileAsync(bin, args, { cwd: opts?.cwd || ptCtx.primaryRepo, env: ptCtx.baseEnv, encoding: 'utf8' });
     };
     const altDb = new DispatchDb(customDbPath);
     try {
@@ -643,7 +643,7 @@ test('Passthrough configPath, db.dbPath, in-memory cfg, controlSub fallback, WAL
     const emptyDataDir = path.join(altCfgDir, 'empty-data');
     fs.mkdirSync(emptyDataDir, { recursive: true });
     const cliEnv = { ...cliCtx.baseEnv, GITHUB_TASK_DISPATCH_DATA_DIR: emptyDataDir };
-    const cliExecFn = async (bin, args = []) => {
+    const cliExecFn = async (bin, args = [], opts = {}) => {
       if (bin === 'gh' || String(bin).endsWith('/gh')) {
         let stdout = '';
         let stderr = '';
@@ -651,7 +651,7 @@ test('Passthrough configPath, db.dbPath, in-memory cfg, controlSub fallback, WAL
         if (code !== 0) throw Object.assign(new Error(stderr || `gh exited ${code}`), { code, status: code, stdout, stderr });
         return { stdout, stderr };
       }
-      return execFileAsync(bin, args, { cwd: cliCtx.primaryRepo, env: cliEnv, encoding: 'utf8' });
+      return execFileAsync(bin, args, { cwd: opts?.cwd || cliCtx.primaryRepo, env: cliEnv, encoding: 'utf8' });
     };
     const cliRes = await runCli(
       ['merge-queue', 'run', '--repo', REPO_SLUG, '--number', '10', '--no-notify'],

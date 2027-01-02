@@ -33,6 +33,7 @@ const HARD_FLOOR_EXACT_PATHS = new Set([
   'src/shared/factory-scaffold.mjs',
   'src/shared/merge-queue-gates.mjs',
   'src/cli/merge-queue.mjs',
+  'src/cli/merge-queue-worktree.mjs',
   'src/shared/auto-merge-queue.mjs',
   'src/shared/config.mjs',
   'src/sidecar/daemon.mjs',

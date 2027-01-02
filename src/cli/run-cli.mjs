@@ -1347,7 +1347,7 @@ export async function runCli(
       return runFlowCliCommand(commandKey, { db, cfg, flags, extraPos, cwd, env });
     }
     case 'merge-queue run': {
-      return runMergeQueueCliCommand({ db, cfg, flags, extraPos, cwd, env, execFn, secretsPath });
+      return runMergeQueueCliCommand({ db, cfg, flags, extraPos, cwd, env, execFn, secretsPath, configPath });
     }
   }
 

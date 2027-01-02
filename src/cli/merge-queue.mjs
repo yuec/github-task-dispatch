@@ -35,12 +35,22 @@ import { resolveConfiguredRepoScope, resolveLocalPathForRepo } from '../shared/o
 import { getGhResolution, getGitResolution } from '../shared/paths.mjs';
 import { parseGitRemoteUrl } from '../shared/scope-key.mjs';
 import { getStrFlag } from './commands.mjs';
+import {
+  buildSlackReceiptText,
+  MERGE_QUEUE_WORKTREE_FLAGS,
+  parseMergeQueueWorktreeFlags,
+  planMergeQueueWorktreePrune,
+  runPostMergeWorktreePrune,
+} from './merge-queue-worktree.mjs';
 
 const execFileAsync = promisify(execFile);
 const SHA_40_RE = /^[0-9a-f]{40}$/;
 const EXPECTED_MCP_TOOL_COUNT = 5;
 const MAX_MCP_TOOL_NAME_LEN = 30;
-const ALLOWED_FLAGS = new Set(['repo', 'number', 'dry-run', 'sync', 'notify', 'account', 'gh-account', 'sub', 'subscription', 'local-path', 'parent', 'scope-key', 'help']);
+const ALLOWED_FLAGS = new Set([
+  'repo', 'number', 'dry-run', 'sync', 'notify', 'account', 'gh-account', 'sub', 'subscription', 'local-path', 'parent', 'scope-key', 'help',
+  ...MERGE_QUEUE_WORKTREE_FLAGS,
+]);
 
 function failResult(code, error, extra = {}, knownSecrets = []) {
   const msg = error instanceof Error ? error.message : String(error || 'Unknown error');
@@ -449,35 +459,6 @@ async function runLocalSyncAndInstall({ absLocalPath, slug, expectedGitHost, mer
   return report;
 }
 
-function buildSlackReceiptText({ slug, issueNumber, prNumber, mergedSha, specRev, parentState, noSync, syncReport }) {
-  const lines = [
-    `[Merge Queue] ${slug} #${issueNumber} (PR #${prNumber}) 已合入 main`,
-    `- mergedSha: \`${mergedSha}\``,
-    `- Spec-Rev: \`${specRev}\` | Issue #${issueNumber}: \`stage:done\``,
-  ];
-  if (parentState?.parentClosed) {
-    lines.push(
-      parentState.parentLabelUpdateError
-        ? `- 父跟踪单 #${parentState.parentNumber}: 已汇总关闭，但标记 \`stage:done\` 失败 (${parentState.parentLabelUpdateError})`
-        : `- 父跟踪单 #${parentState.parentNumber}: 已汇总关闭并标记 \`stage:done\``
-    );
-  } else if (parentState?.parentCloseSkipped && parentState.parentCloseReason !== 'no_parent_specified') {
-    lines.push(`- 父跟踪单收口跳过: ${parentState.parentCloseReason}`);
-  }
-  if (noSync) {
-    lines.push('- 本机插件同步: 已跳过 (--no-sync)');
-  } else if (syncReport) {
-    const syncedSummary = syncReport.synced
-      .map((e) => `${e.hostId} (app.html ${e.appHtmlSize} B, MCP ${e.toolCount} tools, maxLen=${e.maxToolNameLength})`)
-      .join('; ');
-    const skippedSummary = syncReport.skipped.length > 0 ? syncReport.skipped.map((s) => s.hostId).join(', ') : 'none';
-    lines.push(`- 本机插件同步完成: ${syncedSummary}`);
-    lines.push(`- 未安装跳过: ${skippedSummary}`);
-    lines.push('- 请重启/重载一次对应已同步桌面宿主（Antigravity / Codex / DeepSeek Harness），使 Sidecar、MCP Server 与侧栏面板加载新包。');
-  }
-  return lines.join('\n');
-}
-
 function resolveNotificationTarget(db, { controlSub, scopeKey, slug, issueNumber, prObj }) {
   const ch = controlSub?.humanChannel;
   if (!controlSub || !ch?.enabled || !ch.provider || !ch.accountId || !ch.channelId) {
@@ -609,12 +590,13 @@ async function evaluateAllPreMergeGates({ cfg, slug, scopeKey = '', repoConfig =
 }
 
 export async function runMergeQueueCliCommand({
-  db, cfg, flags = {}, extraPos = [], cwd = process.cwd(), env = process.env, execFn = null, secretsPath = '', blockSingleAccount = false, onBeforeMerge = null,
+  db, cfg, flags = {}, extraPos = [], cwd = process.cwd(), env = process.env, execFn = null, secretsPath = '', configPath = '', blockSingleAccount = false, onBeforeMerge = null,
 } = {}) {
   for (const key of Object.keys(flags)) {
     if (!ALLOWED_FLAGS.has(key)) throw new Error(`Unknown option "--${key}" for merge-queue run`);
   }
   if (extraPos.length > 0) throw new Error(`Unexpected positional arguments for merge-queue run: ${extraPos.join(' ')}`);
+  const { pruneWorktree, deleteBranches } = parseMergeQueueWorktreeFlags(flags);
 
   const rawRepoFlag = getStrFlag(flags, 'repo') || '';
   const slug = normalizeRepoSlug(rawRepoFlag);
@@ -684,6 +666,10 @@ export async function runMergeQueueCliCommand({
     const parentPlan = parentNumber
       ? await fetchParentEvaluation(slug, parentNumber, issueNumber, ghOpts).catch((err) => ({ ok: false, code: 'PARENT_FETCH_FAILED', error: err?.message || String(err) }))
       : { ok: false, code: 'no_parent_specified' };
+    const worktreePrunePlan = await planMergeQueueWorktreePrune({
+      noSync, pruneWorktree, deleteBranches, rawRepoFlag, slug, issueNumber, localMain, scopeKey, explicitSubId,
+      cfg, db, auth, cwd, env, runner, configPath, secretsPath, knownSecrets,
+    });
     return {
       ok: true,
       exitCode: 0,
@@ -691,6 +677,7 @@ export async function runMergeQueueCliCommand({
         ok: true, dryRun: true, repo: slug, number: issueNumber, prNumber, headRefOid: fullPr.headRefOid,
         specRev: specGate.rev, judgeLogin: judgeGate.judgeLogin, noSync, noNotify,
         syncPlan: noSync ? { skipped: true, reason: 'no_sync_flag' } : { skipped: false, localPath: localMain.localPath },
+        worktreePrunePlan,
         parentPlan,
         notifyPlan: notifyPlan.canNotify
           ? { skipped: false, channelId: notifyPlan.anchor.channel_id || controlSub.humanChannel.channelId, threadId: notifyPlan.anchor.thread_id }
@@ -758,6 +745,11 @@ export async function runMergeQueueCliCommand({
     }
   }
 
+  const worktreePrune = await runPostMergeWorktreePrune({
+    noSync, pruneWorktree, deleteBranches, rawRepoFlag, slug, issueNumber, localMain, scopeKey, explicitSubId,
+    cfg, db, auth, cwd, env, runner, configPath, secretsPath, knownSecrets,
+  });
+
   let notifySkipped = noNotify;
   let notifySkipReason = noNotify ? 'no_notify_flag' : '';
   let notifyResult = null;
@@ -766,7 +758,9 @@ export async function runMergeQueueCliCommand({
       notifySkipped = true;
       notifySkipReason = notifyPlan.reason;
     } else {
-      const receiptText = buildSlackReceiptText({ slug, issueNumber, prNumber, mergedSha, specRev: specGate.rev, parentState, noSync, syncReport });
+      const receiptText = buildSlackReceiptText({
+        slug, issueNumber, prNumber, mergedSha, specRev: specGate.rev, parentState, noSync, syncReport, worktreePrune, knownSecrets,
+      });
       try {
         notifyResult = await opChannelSend(db, cfg, {
           subscriptionId: notifyPlan.sub.id, text: receiptText,
@@ -776,7 +770,7 @@ export async function runMergeQueueCliCommand({
         if (!notifyResult || notifyResult.ok === false) throw new Error(notifyResult?.error || 'Channel send returned ok=false');
       } catch (err) {
         return failResult('CHANNEL_NOTIFY_FAILED', err, {
-          ...prMeta, partial: true, mergedSha, failedStep: 'notify', ...parentState, ...(syncReport ? { sync: syncReport } : {}),
+          ...prMeta, partial: true, mergedSha, failedStep: 'notify', ...parentState, ...(syncReport ? { sync: syncReport } : {}), worktreePrune,
         }, knownSecrets);
       }
     }
@@ -788,6 +782,7 @@ export async function runMergeQueueCliCommand({
       ok: true, dryRun: false, repo: slug, number: issueNumber, prNumber, headRefOid: fullPr.headRefOid, mergedSha,
       singleAccountMode: prMeta.singleAccountMode, specRev: specGate.rev, judgeLogin: judgeGate.judgeLogin, ...parentState, syncSkipped: noSync,
       ...(syncReport ? { sync: syncReport } : {}),
+      worktreePrune,
       notifySkipped, ...(notifySkipReason ? { notifySkipReason } : {}),
       ...(notifyResult ? { notify: { ok: true, channelId: notifyResult.channelId || '', messageId: notifyResult.messageId || '' } } : {}),
     },
