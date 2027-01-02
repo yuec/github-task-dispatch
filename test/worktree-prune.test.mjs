@@ -1667,6 +1667,9 @@ test('regression (Judge Round 3 - 1): unrecoverable branch restore failure recor
   const wtPrunable = sb.addWorktree({ dir: 'work-issue-303/sample-repo', branch: 'work/issue-303', commitFile: 'f303.txt' });
   sb.mergeIntoOriginMain('work/issue-303');
   fs.rmSync(wtPrunable.path, { recursive: true, force: true });
+  const newWt = path.join(sb.baseDir, 'late-wt-301');
+  gitSync(sb.primaryDir, ['worktree', 'add', '--detach', newWt, sb.baseSha]);
+  const newGitDir = path.resolve(newWt, gitSync(newWt, ['rev-parse', '--git-dir']));
 
   seedV8Db(sb.dbPath, { items: [301, 302, 303].map((n) => ({ number: n, state: 'closed' })) });
 
@@ -1686,13 +1689,9 @@ test('regression (Judge Round 3 - 1): unrecoverable branch restore failure recor
         if (args[0] === 'update-ref' && args[1] === '-d' && args[2] === 'refs/heads/work/issue-301') {
           const out = await execFileAsync(REAL_GIT, args, opts);
           deleted301 = true;
-          // Simulate a new worktree checking out the deleted branch and another writer holding the ref lock during restore.
-          const newWt = path.join(sb.baseDir, 'late-wt-301');
+          // Simulate linked worktree pointing HEAD to the deleted branch while another writer holds the ref lock during restore.
           fs.mkdirSync(path.dirname(refLockPath), { recursive: true });
           fs.writeFileSync(refLockPath, 'other-writer\n', 'utf8');
-          fs.mkdirSync(newWt, { recursive: true });
-          gitSync(sb.primaryDir, ['worktree', 'add', '--detach', newWt, sb.baseSha]);
-          const newGitDir = path.resolve(newWt, gitSync(newWt, ['rev-parse', '--git-dir']));
           fs.writeFileSync(path.join(newGitDir, 'HEAD'), 'ref: refs/heads/work/issue-301\n', 'utf8');
           return out;
         }
@@ -1892,4 +1891,199 @@ test('regression (Judge Round 3 - 2): global prune completes all remote checks b
   assert.equal(gitSync(sb3.primaryDir, ['rev-parse', '--verify', 'refs/heads/work/issue-207']), wt3_207.headOid);
   assert.equal(gitSync(sb3.primaryDir, ['rev-parse', '--verify', 'refs/heads/personal']), wt3_207.headOid);
   assert.equal(res3.data.deletedBranches.length, 0);
+});
+
+test('regression (Judge Round 4): git worktree add is mutually exclusive with --delete-branches and pre-lock checkouts preserve reflog and HEAD', async (t) => {
+  // Case A: Concurrent `git worktree add` during `rev-parse --git-dir --git-common-dir` AND right before `update-ref -d` are both blocked by worktrees mutex;
+  // also verify empty `.git/worktrees` dir created for mutex is cleaned up when no linked worktrees remain.
+  const sbA = makeSandbox(t);
+  const wtA = sbA.addWorktree({ dir: 'work-issue-401/sample-repo', branch: 'work/issue-401', commitFile: 'f401.txt' });
+  sbA.mergeIntoOriginMain('work/issue-401');
+  const detachedA = path.join(sbA.baseDir, 'detached-401');
+  gitSync(sbA.primaryDir, ['worktree', 'add', '--detach', detachedA, sbA.baseSha]);
+  seedV8Db(sbA.dbPath, { items: [{ number: 401, state: 'closed' }] });
+
+  let blockedDuringRevParse = '';
+  let blockedBeforeDelete = '';
+  let hitRevParseAfterRemove = false;
+  const { execFn: execFnA } = sbA.createFakeExec(
+    { closedIssues: [{ number: 401, state: 'closed' }], issueByNumber: { 401: { number: 401, state: 'closed' } } },
+    {
+      gitOverride: async (args, opts) => {
+        if (args[0] === 'rev-parse' && args[1] === '--git-dir' && args[2] === '--git-common-dir'
+          && !fs.existsSync(wtA.path) && !hitRevParseAfterRemove) {
+          hitRevParseAfterRemove = true;
+          try {
+            gitSync(sbA.primaryDir, ['worktree', 'add', path.join(sbA.baseDir, 'race-revparse'), wtA.branch]);
+          } catch (err) {
+            blockedDuringRevParse = String(err?.stderr || err?.message);
+          }
+        }
+        if (args[0] === 'update-ref' && args[1] === '-d' && args[2] === `refs/heads/${wtA.branch}`) {
+          try {
+            gitSync(sbA.primaryDir, ['worktree', 'add', path.join(sbA.baseDir, 'race-updateref'), wtA.branch]);
+          } catch (err) {
+            blockedBeforeDelete = String(err?.stderr || err?.message);
+          }
+        }
+        return undefined;
+      },
+    }
+  );
+  const resA = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sbA.makeEnv(), cwd: sbA.baseDir, execFn: execFnA, configPath: sbA.configPath, secretsPath: sbA.secretsPath,
+  });
+  assert.equal(resA.exitCode, 0);
+  assert.equal(hitRevParseAfterRemove, true);
+  assert.match(blockedDuringRevParse, /Permission denied/i);
+  assert.match(blockedBeforeDelete, /Permission denied/i);
+  assert.equal(fs.existsSync(path.join(sbA.baseDir, 'race-revparse')), false);
+  assert.equal(fs.existsSync(path.join(sbA.baseDir, 'race-updateref')), false);
+  assert.deepEqual(resA.data.deletedBranches.map((b) => b.branch), ['work/issue-401']);
+  assert.equal(fs.existsSync(path.join(sbA.primaryDir, '.git', 'worktrees.lock')), false);
+  assert.equal((fs.statSync(path.join(sbA.primaryDir, '.git', 'worktrees')).mode & 0o200) !== 0, true);
+
+  // Case B: `git worktree add` runs BEFORE mutex acquisition (during `worktree remove`) -> detected before delete, preserves branch, original reflog, and continuous HEAD resolution.
+  const sbB = makeSandbox(t);
+  const wtB = sbB.addWorktree({ dir: 'work-issue-402/sample-repo', branch: 'work/issue-402', commitFile: 'f402.txt' });
+  sbB.mergeIntoOriginMain('work/issue-402');
+  const reflogB = gitSync(sbB.primaryDir, ['log', '-g', '--format=%H:%gs', `refs/heads/${wtB.branch}`]);
+  seedV8Db(sbB.dbPath, { items: [{ number: 402, state: 'closed' }] });
+
+  const newTreeB = path.join(sbB.baseDir, 'new-tree-402');
+  let addedBeforeMutex = false;
+  const { execFn: execFnB } = sbB.createFakeExec(
+    { closedIssues: [{ number: 402, state: 'closed' }], issueByNumber: { 402: { number: 402, state: 'closed' } } },
+    {
+      gitOverride: async (args, opts) => {
+        if (args[0] === 'worktree' && args[1] === 'remove' && args.some((a) => realIfExists(a) === wtB.path) && !addedBeforeMutex) {
+          const out = await execFileAsync(REAL_GIT, args, opts);
+          addedBeforeMutex = true;
+          gitSync(sbB.primaryDir, ['worktree', 'add', newTreeB, wtB.branch]);
+          return out;
+        }
+        return undefined;
+      },
+    }
+  );
+  const resB = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sbB.makeEnv(), cwd: sbB.baseDir, execFn: execFnB, configPath: sbB.configPath, secretsPath: sbB.secretsPath,
+  });
+  assert.equal(resB.exitCode, 0);
+  assert.equal(addedBeforeMutex, true);
+  assert.equal(resB.data.removed.length, 1);
+  assert.equal(resB.data.deletedBranches.length, 0);
+  assert.equal(findItemByPath(resB.data.items, wtB.path)?.branchDeleteSkipped, 'checked_out_in_worktree');
+  assert.equal(gitSync(newTreeB, ['symbolic-ref', 'HEAD']), `refs/heads/${wtB.branch}`);
+  assert.equal(gitSync(newTreeB, ['rev-parse', '--verify', 'HEAD']), wtB.headOid);
+  assert.equal(gitSync(sbB.primaryDir, ['log', '-g', '--format=%H:%gs', `refs/heads/${wtB.branch}`]), reflogB);
+
+  // Case C: Pre-existing `worktrees.lock` or read-only `.git/worktrees` cannot guarantee mutex -> fail-closed skips branch delete & preserves reflog;
+  // plus clean single-worktree delete removes temporary `.git/worktrees` dir cleanly.
+  const sbC = makeSandbox(t);
+  const wtC1 = sbC.addWorktree({ dir: 'work-issue-403/sample-repo', branch: 'work/issue-403', commitFile: 'f403.txt' });
+  sbC.mergeIntoOriginMain('work/issue-403');
+  const reflogC1 = gitSync(sbC.primaryDir, ['log', '-g', '--format=%H:%gs', `refs/heads/${wtC1.branch}`]);
+  seedV8Db(sbC.dbPath, { items: [{ number: 403, state: 'closed' }] });
+  const wtLockPath = path.join(sbC.primaryDir, '.git', 'worktrees.lock');
+  t.after(() => { try { fs.unlinkSync(wtLockPath); } catch (err) { if (err?.code !== 'ENOENT') throw err; } });
+  const { execFn: execFnC } = sbC.createFakeExec(
+    { closedIssues: [{ number: 403, state: 'closed' }], issueByNumber: { 403: { number: 403, state: 'closed' } } },
+    {
+      gitOverride: async (args, opts) => {
+        if (args[0] === 'worktree' && args[1] === 'remove' && args.some((a) => realIfExists(a) === wtC1.path)) {
+          const out = await execFileAsync(REAL_GIT, args, opts);
+          fs.writeFileSync(wtLockPath, 'other-prune\n', 'utf8');
+          return out;
+        }
+        return undefined;
+      },
+    }
+  );
+  const resC = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sbC.makeEnv(), cwd: sbC.baseDir, execFn: execFnC, configPath: sbC.configPath, secretsPath: sbC.secretsPath,
+  });
+  assert.equal(resC.exitCode, 0);
+  assert.equal(resC.data.deletedBranches.length, 0);
+  assert.equal(findItemByPath(resC.data.items, wtC1.path)?.branchDeleteSkipped, 'worktree_lock_active');
+  assert.equal(gitSync(sbC.primaryDir, ['rev-parse', '--verify', `refs/heads/${wtC1.branch}`]), wtC1.headOid);
+  assert.equal(gitSync(sbC.primaryDir, ['log', '-g', '--format=%H:%gs', `refs/heads/${wtC1.branch}`]), reflogC1);
+  assert.equal(fs.existsSync(wtLockPath), true, 'pre-existing worktrees.lock must not be deleted');
+
+  // Case D: Normal delete of sole linked worktree removes branch and leaves no stale `.git/worktrees` dir.
+  const sbD = makeSandbox(t);
+  const wtD = sbD.addWorktree({ dir: 'work-issue-404/sample-repo', branch: 'work/issue-404', commitFile: 'f404.txt' });
+  sbD.mergeIntoOriginMain('work/issue-404');
+  seedV8Db(sbD.dbPath, { items: [{ number: 404, state: 'closed' }] });
+  const resD = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sbD.makeEnv(), cwd: sbD.baseDir,
+    execFn: sbD.createFakeExec({ closedIssues: [{ number: 404, state: 'closed' }], issueByNumber: { 404: { number: 404, state: 'closed' } } }).execFn,
+    configPath: sbD.configPath, secretsPath: sbD.secretsPath,
+  });
+  assert.equal(resD.exitCode, 0);
+  assert.deepEqual(resD.data.deletedBranches.map((b) => b.branch), ['work/issue-404']);
+  assert.equal(fs.existsSync(path.join(sbD.primaryDir, '.git', 'worktrees')), false);
+  assert.equal(fs.existsSync(path.join(sbD.primaryDir, '.git', 'worktrees.lock')), false);
+  assert.equal(fs.existsSync(wtD.path), false);
+
+  // Case E: Pre-existing read-only `.git/worktrees` (0o555) -> skips branch delete (`worktree_lock_active`), keeps 0o555 and reflog.
+  const sbE = makeSandbox(t);
+  const wtE = sbE.addWorktree({ dir: 'work-issue-405/sample-repo', branch: 'work/issue-405', commitFile: 'f405.txt' });
+  sbE.mergeIntoOriginMain('work/issue-405');
+  const reflogE = gitSync(sbE.primaryDir, ['log', '-g', '--format=%H:%gs', `refs/heads/${wtE.branch}`]);
+  const detE = path.join(sbE.baseDir, 'detached-405');
+  gitSync(sbE.primaryDir, ['worktree', 'add', '--detach', detE, sbE.baseSha]);
+  const wtDirE = path.join(sbE.primaryDir, '.git', 'worktrees');
+  t.after(() => { try { fs.chmodSync(wtDirE, 0o755); } catch (err) { if (err?.code !== 'ENOENT') throw err; } });
+  seedV8Db(sbE.dbPath, { items: [{ number: 405, state: 'closed' }] });
+  const { execFn: execFnE } = sbE.createFakeExec(
+    { closedIssues: [{ number: 405, state: 'closed' }], issueByNumber: { 405: { number: 405, state: 'closed' } } },
+    {
+      gitOverride: async (args, opts) => {
+        if (args[0] === 'worktree' && args[1] === 'remove' && args.some((a) => realIfExists(a) === wtE.path)) {
+          const out = await execFileAsync(REAL_GIT, args, opts);
+          fs.chmodSync(wtDirE, 0o555);
+          return out;
+        }
+        return undefined;
+      },
+    }
+  );
+  const resE = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sbE.makeEnv(), cwd: sbE.baseDir, execFn: execFnE, configPath: sbE.configPath, secretsPath: sbE.secretsPath,
+  });
+  assert.equal(resE.exitCode, 0);
+  assert.equal(findItemByPath(resE.data.items, wtE.path)?.branchDeleteSkipped, 'worktree_lock_active');
+  assert.equal(resE.data.deletedBranches.length, 0);
+  assert.equal((fs.statSync(wtDirE).mode & 0o777), 0o555);
+  assert.equal(gitSync(sbE.primaryDir, ['log', '-g', '--format=%H:%gs', `refs/heads/${wtE.branch}`]), reflogE);
+  fs.chmodSync(wtDirE, 0o755);
+
+  // Case F: Unexpected half-created admin entry under `.git/worktrees/` -> skips branch delete (`worktree_list_changed`) & keeps reflog.
+  const sbF = makeSandbox(t);
+  const wtF = sbF.addWorktree({ dir: 'work-issue-406/sample-repo', branch: 'work/issue-406', commitFile: 'f406.txt' });
+  sbF.mergeIntoOriginMain('work/issue-406');
+  const reflogF = gitSync(sbF.primaryDir, ['log', '-g', '--format=%H:%gs', `refs/heads/${wtF.branch}`]);
+  seedV8Db(sbF.dbPath, { items: [{ number: 406, state: 'closed' }] });
+  const { execFn: execFnF } = sbF.createFakeExec(
+    { closedIssues: [{ number: 406, state: 'closed' }], issueByNumber: { 406: { number: 406, state: 'closed' } } },
+    {
+      gitOverride: async (args, opts) => {
+        if (args[0] === 'worktree' && args[1] === 'remove' && args.some((a) => realIfExists(a) === wtF.path)) {
+          const out = await execFileAsync(REAL_GIT, args, opts);
+          fs.mkdirSync(path.join(sbF.primaryDir, '.git', 'worktrees', 'half-baked'), { recursive: true });
+          return out;
+        }
+        return undefined;
+      },
+    }
+  );
+  const resF = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sbF.makeEnv(), cwd: sbF.baseDir, execFn: execFnF, configPath: sbF.configPath, secretsPath: sbF.secretsPath,
+  });
+  assert.equal(resF.exitCode, 0);
+  assert.equal(findItemByPath(resF.data.items, wtF.path)?.branchDeleteSkipped, 'worktree_list_changed');
+  assert.equal(resF.data.deletedBranches.length, 0);
+  assert.equal(gitSync(sbF.primaryDir, ['rev-parse', '--verify', `refs/heads/${wtF.branch}`]), wtF.headOid);
+  assert.equal(gitSync(sbF.primaryDir, ['log', '-g', '--format=%H:%gs', `refs/heads/${wtF.branch}`]), reflogF);
 });

@@ -27,33 +27,21 @@ export const IN_PROGRESS_GIT_OP_FILES = Object.freeze([
  */
 export function parseWorktreePruneArgs({ flags = {}, extraPos = [] } = {}) {
   for (const key of Object.keys(flags)) {
-    if (!ALLOWED_WORKTREE_PRUNE_FLAGS.has(key)) {
-      throw new Error(`Unknown option "--${key}" for worktree prune`);
-    }
+    if (!ALLOWED_WORKTREE_PRUNE_FLAGS.has(key)) throw new Error(`Unknown option "--${key}" for worktree prune`);
   }
-  if (extraPos.length > 0) {
-    throw new Error(`Unexpected positional arguments for worktree prune: ${extraPos.join(' ')}`);
-  }
+  if (extraPos.length > 0) throw new Error(`Unexpected positional arguments for worktree prune: ${extraPos.join(' ')}`);
 
   const wantsDryRun = flags['dry-run'] === true;
   const wantsApply = flags.apply === true;
-  if (wantsDryRun && wantsApply) {
-    throw new Error('Cannot specify both --dry-run and --apply');
-  }
-  if (flags['dry-run'] === false && !wantsApply) {
-    throw new Error('Invalid --dry-run=false without --apply');
-  }
+  if (wantsDryRun && wantsApply) throw new Error('Cannot specify both --dry-run and --apply');
+  if (flags['dry-run'] === false && !wantsApply) throw new Error('Invalid --dry-run=false without --apply');
 
   let filterIssue = null;
   if (flags.issue !== undefined) {
     const clean = String(flags.issue ?? '').trim();
-    if (!/^\d+$/.test(clean)) {
-      throw new Error(`Invalid integer for --issue: ${flags.issue}`);
-    }
+    if (!/^\d+$/.test(clean)) throw new Error(`Invalid integer for --issue: ${flags.issue}`);
     const num = Number(clean);
-    if (!Number.isSafeInteger(num) || num <= 0) {
-      throw new Error(`Invalid positive integer for --issue: ${flags.issue}`);
-    }
+    if (!Number.isSafeInteger(num) || num <= 0) throw new Error(`Invalid positive integer for --issue: ${flags.issue}`);
     filterIssue = num;
   }
 
@@ -76,12 +64,8 @@ export function parseWorktreePruneArgs({ flags = {}, extraPos = [] } = {}) {
  */
 export function resolveDbFilePath({ env = process.env, configPath = '' } = {}) {
   const explicitDataDir = String(env.GITHUB_TASK_DISPATCH_DATA_DIR || '').trim();
-  if (explicitDataDir) {
-    return path.join(path.resolve(explicitDataDir), 'dispatch.db');
-  }
-  if (configPath) {
-    return path.join(path.dirname(path.resolve(configPath)), 'dispatch.db');
-  }
+  if (explicitDataDir) return path.join(path.resolve(explicitDataDir), 'dispatch.db');
+  if (configPath) return path.join(path.dirname(path.resolve(configPath)), 'dispatch.db');
   return path.join(getDataDir({ env }), 'dispatch.db');
 }
 
@@ -127,30 +111,20 @@ export function openReadOnlyDispatchDb(dbPath) {
       conn = new DatabaseSync(absPath, { readOnly: true });
     }
   } catch (err) {
-    if (tempSnapshotDir) {
-      fs.rmSync(tempSnapshotDir, { recursive: true, force: true });
-    }
+    if (tempSnapshotDir) fs.rmSync(tempSnapshotDir, { recursive: true, force: true });
     throw err;
   }
 
   const close = () => {
-    try {
-      conn.close();
-    } finally {
-      if (tempSnapshotDir) {
-        fs.rmSync(tempSnapshotDir, { recursive: true, force: true });
-        tempSnapshotDir = '';
-      }
+    try { conn.close(); } finally {
+      if (tempSnapshotDir) { fs.rmSync(tempSnapshotDir, { recursive: true, force: true }); tempSnapshotDir = ''; }
     }
   };
 
   try {
     const tables = new Set(
-      conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-        .all()
-        .map((row) => String(row?.name || ''))
-        .filter(Boolean)
+      conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()
+        .map((row) => String(row?.name || '')).filter(Boolean)
     );
     if (!tables.has('worker_occupancy') || !tables.has('repo_items')) {
       throw new Error('Dispatch database schema missing required tables (worker_occupancy / repo_items)');
@@ -163,9 +137,7 @@ export function openReadOnlyDispatchDb(dbPath) {
         if (!tables.has('kv_store')) return fallback;
         const row = conn.prepare('SELECT value_json FROM kv_store WHERE key = ?').get(key);
         if (!row?.value_json) return fallback;
-        try {
-          return JSON.parse(row.value_json);
-        } catch (err) {
+        try { return JSON.parse(row.value_json); } catch (err) {
           if (err instanceof SyntaxError) return fallback;
           throw err;
         }
@@ -182,9 +154,7 @@ export function openReadOnlyDispatchDb(dbPath) {
  * Load cached `repo_items` state and active leases strictly filtered by `scopeKey`.
  */
 export function loadCachedRepoItems(conn, scopeKey) {
-  const rows = conn
-    .prepare('SELECT number, state, active_leases_json FROM repo_items WHERE scope_key = ?')
-    .all(scopeKey);
+  const rows = conn.prepare('SELECT number, state, active_leases_json FROM repo_items WHERE scope_key = ?').all(scopeKey);
   const byNumber = new Map();
   for (const row of rows) {
     const num = Number(row?.number);
@@ -194,15 +164,8 @@ export function loadCachedRepoItems(conn, scopeKey) {
     try {
       const parsed = JSON.parse(String(row?.active_leases_json || '{}'));
       activeLeases = parsed && typeof parsed === 'object' ? parsed : {};
-    } catch (err) {
-      parseError = Boolean(err);
-    }
-    byNumber.set(num, {
-      number: num,
-      state: String(row?.state || '').toLowerCase(),
-      activeLeases,
-      parseError,
-    });
+    } catch (err) { parseError = Boolean(err); }
+    byNumber.set(num, { number: num, state: String(row?.state || '').toLowerCase(), activeLeases, parseError });
   }
   return byNumber;
 }
@@ -256,6 +219,76 @@ export function acquireHeadLocks(gitDirs) {
     }
   }
   return { ok: true, reason: '', locks, lockedDirSet };
+}
+
+/**
+ * Restore `.git/worktrees` directory permissions and remove `worktrees.lock` acquired by `acquireWorktreesAddMutex`.
+ */
+export function releaseWorktreesAddMutex(mutex) {
+  const errors = [];
+  if (!mutex) return errors;
+  const runStep = (fn) => { try { fn(); } catch (err) { errors.push(err); } };
+  if (mutex.worktreesDir) {
+    runStep(() => fs.chmodSync(mutex.worktreesDir, mutex.origMode ?? 0o755));
+    if (mutex.createdDir) runStep(() => fs.rmdirSync(mutex.worktreesDir));
+  }
+  if (typeof mutex.fd === 'number') runStep(() => fs.closeSync(mutex.fd));
+  if (mutex.lockPath) runStep(() => fs.unlinkSync(mutex.lockPath));
+  return errors;
+}
+
+/**
+ * Serialize and block concurrent `git worktree add` during branch deletion; fail-closed if write exclusion cannot be verified.
+ */
+export function acquireWorktreesAddMutex(gitCommonDir) {
+  const lockPath = path.join(gitCommonDir, 'worktrees.lock');
+  const worktreesDir = path.join(gitCommonDir, 'worktrees');
+  let fd;
+  try { fd = fs.openSync(lockPath, 'wx'); } catch (err) {
+    return { ok: false, reason: err?.code === 'EEXIST' ? 'worktree_lock_active' : 'worktree_add_mutex_unavailable' };
+  }
+  let createdDir = false;
+  let chmodApplied = false;
+  let origMode = 0o755;
+  const fail = (reason, restoreDir = false) => {
+    releaseWorktreesAddMutex({ lockPath, fd, worktreesDir: restoreDir ? worktreesDir : '', createdDir, origMode });
+    return { ok: false, reason };
+  };
+  try {
+    let st = null;
+    try { st = fs.lstatSync(worktreesDir); } catch (err) { if (err?.code !== 'ENOENT') return fail('worktree_add_mutex_unavailable'); }
+    if (st) {
+      if (st.isSymbolicLink() || !st.isDirectory()) return fail('worktree_add_mutex_unavailable');
+      origMode = st.mode & 0o777;
+      if ((origMode & 0o200) === 0) return fail('worktree_lock_active');
+    } else {
+      fs.mkdirSync(worktreesDir, { mode: 0o755 });
+      createdDir = true;
+      origMode = fs.lstatSync(worktreesDir).mode & 0o777;
+    }
+    fs.chmodSync(worktreesDir, origMode & 0o555);
+    chmodApplied = true;
+    const probePath = path.join(worktreesDir, `.gtd-probe-${process.pid}-${Date.now()}`);
+    try {
+      fs.mkdirSync(probePath);
+      try { fs.rmdirSync(probePath); } catch (rmErr) { if (rmErr?.code !== 'ENOENT') return fail('worktree_add_mutex_unavailable', true); }
+      return fail('worktree_add_mutex_unavailable', true);
+    } catch (probeErr) {
+      if (probeErr?.code !== 'EACCES' && probeErr?.code !== 'EPERM') return fail('worktree_add_mutex_unavailable', true);
+    }
+    return { ok: true, reason: '', lockPath, fd, worktreesDir, createdDir, origMode };
+  } catch (err) {
+    return fail(err ? 'worktree_add_mutex_unavailable' : 'worktree_add_mutex_unavailable', createdDir || chmodApplied);
+  }
+}
+
+/**
+ * Return true if `<gitCommonDir>/worktrees` contains any entry missing from `expectedGitDirSet`.
+ */
+export function hasUnexpectedWorktreeAdminEntry(worktreesDir, expectedGitDirSet) {
+  let names;
+  try { names = fs.readdirSync(worktreesDir); } catch (err) { return err?.code !== 'ENOENT'; }
+  return names.some((name) => !expectedGitDirSet.has(realIfExists(path.join(worktreesDir, name))));
 }
 
 /**
@@ -499,11 +532,7 @@ export function hasActiveOrInvalidCommentLeases(comments = [], nowMs = Date.now(
     const nonceKey = rec.nonce ? `n:${rec.nonce}` : '__no_nonce__';
 
     if (rec.status === 'released' || rec.status === 'expired') {
-      if (rec.nonce) {
-        slotMap.delete(nonceKey);
-      } else {
-        slotMap.delete('__no_nonce__');
-      }
+      slotMap.delete(rec.nonce ? nonceKey : '__no_nonce__');
       continue;
     }
 
@@ -549,11 +578,8 @@ export function isWorktreeLocked(entry, gitDir = '') {
  * Check whether `wtPath` itself is a symbolic link via `lstatSync` (without following the final link).
  */
 export function isWorktreePathSymlink(wtPath = '') {
-  try {
-    return fs.lstatSync(wtPath).isSymbolicLink();
-  } catch (err) {
-    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return false;
-    return true;
+  try { return fs.lstatSync(wtPath).isSymbolicLink(); } catch (err) {
+    return err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR';
   }
 }
 
