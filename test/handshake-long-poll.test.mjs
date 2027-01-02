@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   DEFAULT_HANDSHAKE_WAIT_TIMEOUT_MS,
   MAX_HANDSHAKE_WAIT_TIMEOUT_MS,
@@ -15,6 +15,7 @@ import {
 import { registerRoleActions } from '../src/server/actions/role.mjs';
 import { createDefaultConfig, saveConfig, upsertRepo, upsertSubscription } from '../src/shared/config.mjs';
 import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
+import * as handshakeEvents from '../src/shared/handshake-events.mjs';
 import {
   HANDSHAKE_EVENT_NAME,
   HANDSHAKE_SIGNAL_FILENAME,
@@ -110,7 +111,25 @@ function startMcpStdioClient({ dataDir, extraEnv = {} }) {
   });
   let buf = '';
   let stderr = '';
+  let exited = false;
+  let exitInfo = '';
   const pending = new Map();
+
+  const rejectAllPending = (err) => {
+    for (const [id, entry] of pending.entries()) {
+      clearTimeout(entry.timer);
+      pending.delete(id);
+      entry.reject(err);
+    }
+  };
+
+  proc.once('exit', (code, signal) => {
+    exited = true;
+    exitInfo = `code=${code ?? 'null'}, signal=${signal ?? 'null'}`;
+    if (pending.size > 0) {
+      rejectAllPending(new Error(`MCP server exited early (${exitInfo}): ${stderr}`));
+    }
+  });
 
   proc.stdout.setEncoding('utf8');
   proc.stdout.on('data', (chunk) => {
@@ -128,9 +147,10 @@ function startMcpStdioClient({ dataDir, extraEnv = {} }) {
         continue;
       }
       if (msg.id !== undefined && pending.has(msg.id)) {
-        const { resolve } = pending.get(msg.id);
+        const entry = pending.get(msg.id);
+        clearTimeout(entry.timer);
         pending.delete(msg.id);
-        resolve(msg);
+        entry.resolve(msg);
       }
     }
   });
@@ -139,22 +159,32 @@ function startMcpStdioClient({ dataDir, extraEnv = {} }) {
     stderr += chunk;
   });
 
-  const rpc = (id, method, params = {}) =>
+  const rpc = (id, method, params = {}, { timeoutMs = 15_000 } = {}) =>
     new Promise((resolve, reject) => {
+      if (exited || proc.exitCode !== null || proc.signalCode !== null) {
+        reject(
+          new Error(
+            `MCP server already exited (${exitInfo || `code=${proc.exitCode ?? 'null'}, signal=${proc.signalCode ?? 'null'}`}): ${stderr}`
+          )
+        );
+        return;
+      }
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error(`MCP RPC timeout on ${method}: ${stderr}`));
-      }, 15_000);
-      pending.set(id, {
-        resolve: (msg) => {
+      }, timeoutMs);
+      pending.set(id, { timer, resolve, reject });
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`, (err) => {
+        if (err && pending.has(id)) {
           clearTimeout(timer);
-          resolve(msg);
-        },
+          pending.delete(id);
+          reject(err);
+        }
       });
-      proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
 
   return {
+    proc,
     rpc,
     async init() {
       const res = await rpc(1, 'initialize', {
@@ -166,6 +196,12 @@ function startMcpStdioClient({ dataDir, extraEnv = {} }) {
       return res;
     },
     async close() {
+      if (pending.size > 0) {
+        rejectAllPending(new Error('MCP stdio client closed while RPC was pending'));
+      }
+      if (exited || proc.exitCode !== null || proc.signalCode !== null) {
+        return;
+      }
       if (!proc.killed && proc.exitCode === null) {
         try {
           proc.kill('SIGTERM');
@@ -325,19 +361,26 @@ test('Handshake wait 3: cross-process atomic .handshake.seq update wakes stdio M
     }
 
     const t0 = Date.now();
-    const waitPromise = client.rpc(3, 'tools/call', {
-      name: 'ui_action',
-      arguments: {
-        action: 'ui_wait_handshake',
-        params: {
-          action: 'identify',
-          nonce: 'pane_cross_proc_1',
-          waitTimeoutMs: 20_000,
+    const waitPromise = client.rpc(
+      3,
+      'tools/call',
+      {
+        name: 'ui_action',
+        arguments: {
+          action: 'ui_wait_handshake',
+          params: {
+            action: 'identify',
+            nonce: 'pane_cross_proc_1',
+            waitTimeoutMs: 20_000,
+          },
         },
       },
-    });
+      { timeoutMs: 25_000 }
+    );
 
-    // Give MCP server a brief moment to enter ui_wait_handshake and arm fs.watch on dataDir
+    // Best-effort scheduling yield so the server typically enters ui_wait_handshake before the CLI runs;
+    // correctness does not rely on this delay (initialMatch and postCheck re-query SQLite), and deterministic
+    // polling fallback coverage lives in the dedicated direct-disk-write tests below.
     await new Promise((r) => setTimeout(r, 120));
 
     // Execute CLI identify in a separate child process so only .handshake.seq triggers wake-up
@@ -818,3 +861,819 @@ test('Handshake wait 8: bucketed concurrency isolates different nonces and ident
     env.cleanup();
   }
 });
+
+// --- Deterministic .handshake.seq polling fallback & client exit-guard tests (#471) ---
+
+function requirePollerCount() {
+  assert.equal(
+    typeof handshakeEvents.getHandshakePollerCount,
+    'function',
+    'handshake-events.mjs must export getHandshakePollerCount()'
+  );
+  return handshakeEvents.getHandshakePollerCount();
+}
+
+function createNoopFsWatch() {
+  let callback = null;
+  let watcher = null;
+  const fsWatchFn = (_dir, _opts, cb) => {
+    callback = cb;
+    watcher = {
+      closed: false,
+      on() {},
+      close() {
+        this.closed = true;
+      },
+    };
+    return watcher;
+  };
+  return {
+    fsWatchFn,
+    emitFs(eventType, filename) {
+      if (typeof callback === 'function') callback(eventType, filename);
+    },
+    getWatcher: () => watcher,
+  };
+}
+
+function atomicWriteSeqFile(dir, content) {
+  const seqPath = path.join(dir, HANDSHAKE_SIGNAL_FILENAME);
+  const tmpPath = path.join(
+    dir,
+    `${HANDSHAKE_SIGNAL_FILENAME}.manual.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`
+  );
+  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmpPath, seqPath);
+  return seqPath;
+}
+
+function overwriteSeqInPlace(seqPath, content) {
+  const fd = fs.openSync(seqPath, 'r+');
+  try {
+    const buf = Buffer.from(content, 'utf8');
+    fs.writeSync(fd, buf, 0, buf.length, 0);
+    fs.ftruncateSync(fd, buf.length);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+async function waitForCondition(predicate, timeoutMs = 1500, stepMs = 10) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+  return Boolean(predicate());
+}
+
+function createRecordedPollWatchSignalsFn({ getCoordinator, pollIntervalMs = 20 }) {
+  const transitions = [];
+  let innerWatcher = null;
+  const watchSignalsFn = ({ db, onSignal }) => {
+    innerWatcher = watchHandshakeSignals({
+      db,
+      onSignal: (info) => {
+        const coordinator = getCoordinator();
+        const closedBefore = innerWatcher ? innerWatcher.isClosed() : null;
+        const activeBefore = coordinator.hasActiveWait();
+        const pollersBefore = requirePollerCount();
+        onSignal(info);
+        transitions.push({
+          source: info?.source,
+          closedBefore,
+          closedAfter: innerWatcher ? innerWatcher.isClosed() : null,
+          activeBefore,
+          activeAfter: coordinator.hasActiveWait(),
+          pollersBefore,
+          pollersAfter: requirePollerCount(),
+        });
+      },
+      fsWatchFn: createNoopFsWatch().fsWatchFn,
+      pollIntervalMs,
+    });
+    return innerWatcher;
+  };
+  return {
+    watchSignalsFn,
+    transitions,
+    getWatcher: () => innerWatcher,
+  };
+}
+
+test('Handshake wait 9: silent no-op fs.watch still wakes watchHandshakeSignals and coordinator via .handshake.seq polling', async () => {
+  const env = makeTempHandshakeEnv('gtd-hs-poll-e2e-');
+  let handle = null;
+  try {
+    assert.equal(
+      handshakeEvents.DEFAULT_HANDSHAKE_POLL_INTERVAL_MS,
+      150,
+      'DEFAULT_HANDSHAKE_POLL_INTERVAL_MS must be 150'
+    );
+    assert.equal(requirePollerCount(), 0);
+
+    const noop = createNoopFsWatch();
+    const events = [];
+    handle = watchHandshakeSignals({
+      dataDir: env.dir,
+      fsWatchFn: noop.fsWatchFn,
+      pollIntervalMs: 20,
+      onSignal: (info) => events.push(info),
+    });
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 1 });
+    assert.equal(requirePollerCount(), 1);
+
+    // Bypass emitHandshakeSignal completely and write .handshake.seq directly on disk.
+    atomicWriteSeqFile(env.dir, 'manual-seq-1\n');
+    const wokeDirect = await waitForCondition(() => events.length >= 1, 1000);
+    assert.equal(wokeDirect, true, 'polling fallback must detect direct atomic .handshake.seq write');
+    assert.equal(events[0].source, 'poll');
+    assert.equal(events[0].dataDir, env.dir);
+    assert.equal(events[0].filename, HANDSHAKE_SIGNAL_FILENAME);
+
+    handle.close();
+    handle = null;
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+    assert.equal(requirePollerCount(), 0);
+
+    // End-to-end through createHandshakeWaitCoordinator with silent fs.watch.
+    let coordinator;
+    const pollProbe = createRecordedPollWatchSignalsFn({
+      getCoordinator: () => coordinator,
+      pollIntervalMs: 20,
+    });
+    coordinator = createHandshakeWaitCoordinator({
+      stateRuntime: makeMockStateRuntime(),
+      getDb: () => env.db,
+      getConfig: () => JSON.parse(fs.readFileSync(env.cfgPath, 'utf8')),
+      watchSignalsFn: pollProbe.watchSignalsFn,
+    });
+    const waitPromise = coordinator.waitForHandshake({
+      action: 'identify',
+      nonce: 'pane_poll_e2e_1',
+      waitTimeoutMs: 1500,
+    });
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 1 });
+    assert.equal(requirePollerCount(), 1);
+
+    env.db.setKv(
+      'identify_nonces',
+      {
+        pane_poll_e2e_1: {
+          nonce: 'pane_poll_e2e_1',
+          conversationId: 'conv-poll-e2e-1',
+          identifiedAt: Date.now(),
+        },
+      },
+      Date.now()
+    );
+    atomicWriteSeqFile(env.dir, 'manual-seq-2\n');
+
+    const res = await waitPromise;
+    assert.equal(res.structuredContent.matched, true);
+    assert.equal(res.structuredContent.timedOut, false);
+    assert.equal(res.structuredContent.conversationId, 'conv-poll-e2e-1');
+    assert.equal(pollProbe.transitions.length, 1, 'wait must settle via poll onSignal callback before timeout');
+    assert.deepEqual(pollProbe.transitions[0], {
+      source: 'poll',
+      closedBefore: false,
+      closedAfter: true,
+      activeBefore: true,
+      activeAfter: false,
+      pollersBefore: 1,
+      pollersAfter: 0,
+    });
+    assert.equal(pollProbe.getWatcher()?.isClosed(), true);
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+    assert.equal(requirePollerCount(), 0);
+  } finally {
+    if (handle) handle.close();
+    cancelAllActiveHandshakeWaits('test-cleanup');
+    env.cleanup();
+  }
+});
+
+test('Handshake wait 10: polling keeps running after watcher error event or synchronous fsWatchFn throw', async () => {
+  const env = makeTempHandshakeEnv('gtd-hs-poll-fserr-');
+  let handleA = null;
+  let handleB = null;
+  try {
+    // 10a. watcher.on('error') closes watcher, leaving { listeners: 1, watchers: 0 } while pollTimer stays active.
+    const errorHandlers = [];
+    const eventsA = [];
+    handleA = watchHandshakeSignals({
+      dataDir: env.dir,
+      pollIntervalMs: 20,
+      fsWatchFn: () => ({
+        on(evt, fn) {
+          if (evt === 'error') errorHandlers.push(fn);
+        },
+        close() {},
+      }),
+      onSignal: (info) => eventsA.push(info),
+    });
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 1 });
+    assert.equal(requirePollerCount(), 1);
+    assert.equal(errorHandlers.length, 1);
+
+    errorHandlers[0](new Error('FSEvents stream dropped'));
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 0 });
+    assert.equal(requirePollerCount(), 1);
+
+    atomicWriteSeqFile(env.dir, 'after-watcher-error\n');
+    const wokeA = await waitForCondition(() => eventsA.length >= 1, 1000);
+    assert.equal(wokeA, true, 'pollTimer must still wake after watcher error event');
+    assert.equal(eventsA[0].source, 'poll');
+
+    handleA.close();
+    handleA = null;
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+    assert.equal(requirePollerCount(), 0);
+
+    // 10b. Synchronous fsWatchFn throw still starts pollTimer outside the fs.watch try block.
+    const eventsB = [];
+    assert.doesNotThrow(() => {
+      handleB = watchHandshakeSignals({
+        dataDir: env.dir,
+        pollIntervalMs: 20,
+        fsWatchFn: () => {
+          throw new Error('EMFILE simulated watch failure');
+        },
+        onSignal: (info) => eventsB.push(info),
+      });
+    });
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 0 });
+    assert.equal(requirePollerCount(), 1);
+
+    atomicWriteSeqFile(env.dir, 'after-watch-throw\n');
+    const wokeB = await waitForCondition(() => eventsB.length >= 1, 1000);
+    assert.equal(wokeB, true, 'pollTimer must still wake after synchronous fsWatchFn throw');
+    assert.equal(eventsB[0].source, 'poll');
+
+    handleB.close();
+    handleB = null;
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+    assert.equal(requirePollerCount(), 0);
+  } finally {
+    if (handleA) handleA.close();
+    if (handleB) handleB.close();
+    env.cleanup();
+  }
+});
+
+test('Handshake wait 11: polling signature matrix covers ENOENT, in-place overwrite, same-content rename, unlink reset, and FS event non-suppression', async () => {
+  const env = makeTempHandshakeEnv('gtd-hs-poll-sig-');
+  let handle = null;
+  try {
+    const seqPath = path.join(env.dir, HANDSHAKE_SIGNAL_FILENAME);
+    const noop = createNoopFsWatch();
+    const events = [];
+    handle = watchHandshakeSignals({
+      dataDir: env.dir,
+      fsWatchFn: noop.fsWatchFn,
+      pollIntervalMs: 20,
+      onSignal: (info) => events.push(info),
+    });
+    assert.equal(requirePollerCount(), 1);
+
+    // 1. Initial ENOENT -> silent (no trigger)
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(events.length, 0);
+
+    // 2. ENOENT -> write 'aaaa' triggers once
+    fs.writeFileSync(seqPath, 'aaaa', { encoding: 'utf8', mode: 0o600 });
+    const ino1 = fs.statSync(seqPath, { bigint: true }).ino;
+    assert.equal(await waitForCondition(() => events.filter((e) => e.source === 'poll').length === 1, 1000), true);
+
+    // 3. In-place overwrite, same inode & same length, different content ('aaaa' -> 'bbbb') triggers
+    overwriteSeqInPlace(seqPath, 'bbbb');
+    const ino2 = fs.statSync(seqPath, { bigint: true }).ino;
+    assert.equal(ino2, ino1, 'in-place overwrite test must preserve inode');
+    assert.equal(await waitForCondition(() => events.filter((e) => e.source === 'poll').length === 2, 1000), true);
+
+    // 4. Atomic renameSync with identical content 'bbbb' but new inode triggers
+    atomicWriteSeqFile(env.dir, 'bbbb');
+    const ino3 = fs.statSync(seqPath, { bigint: true }).ino;
+    assert.notEqual(ino3, ino2, 'atomic rename test must produce a new inode');
+    assert.equal(await waitForCondition(() => events.filter((e) => e.source === 'poll').length === 3, 1000), true);
+
+    // 5. unlinkSync must NOT trigger and must reset baseline so recreating 'bbbb' triggers again
+    fs.unlinkSync(seqPath);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(events.filter((e) => e.source === 'poll').length, 3, 'unlinkSync must not emit poll signal');
+
+    atomicWriteSeqFile(env.dir, 'bbbb');
+    assert.equal(
+      await waitForCondition(() => events.filter((e) => e.source === 'poll').length === 4, 1000),
+      true,
+      'recreating .handshake.seq after unlinkSync must trigger even with identical content'
+    );
+
+    // 6. fs.watch callback must NOT update lastSeqSignature or swallow the subsequent poll notification
+    atomicWriteSeqFile(env.dir, 'cccc');
+    noop.emitFs('rename', HANDSHAKE_SIGNAL_FILENAME);
+    assert.equal(events.some((e) => e.source === 'fs'), true);
+    assert.equal(
+      await waitForCondition(() => events.filter((e) => e.source === 'poll').length === 5, 1000),
+      true,
+      'fs.watch callback must not suppress polling notification'
+    );
+
+    handle.close();
+    handle = null;
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+    assert.equal(requirePollerCount(), 0);
+  } finally {
+    if (handle) handle.close();
+    env.cleanup();
+  }
+});
+
+test('Handshake wait 12: polling is fully disabled for fsWatchFn: null and invalid/non-positive pollIntervalMs values', async () => {
+  const env = makeTempHandshakeEnv('gtd-hs-poll-off-');
+  const handles = [];
+  try {
+    const cases = [
+      { label: 'fsWatchFn: null with pollIntervalMs: 20', fsWatchFn: null, pollIntervalMs: 20, watchers: 0 },
+      { label: 'pollIntervalMs: 0', fsWatchFn: createNoopFsWatch().fsWatchFn, pollIntervalMs: 0, watchers: 1 },
+      { label: 'pollIntervalMs: -1', fsWatchFn: createNoopFsWatch().fsWatchFn, pollIntervalMs: -1, watchers: 1 },
+      { label: 'pollIntervalMs: null', fsWatchFn: createNoopFsWatch().fsWatchFn, pollIntervalMs: null, watchers: 1 },
+      { label: 'pollIntervalMs: false', fsWatchFn: createNoopFsWatch().fsWatchFn, pollIntervalMs: false, watchers: 1 },
+      { label: 'pollIntervalMs: NaN', fsWatchFn: createNoopFsWatch().fsWatchFn, pollIntervalMs: Number.NaN, watchers: 1 },
+      {
+        label: 'pollIntervalMs: Infinity',
+        fsWatchFn: createNoopFsWatch().fsWatchFn,
+        pollIntervalMs: Number.POSITIVE_INFINITY,
+        watchers: 1,
+      },
+      { label: 'pollIntervalMs: empty string', fsWatchFn: createNoopFsWatch().fsWatchFn, pollIntervalMs: '', watchers: 1 },
+    ];
+
+    for (let i = 0; i < cases.length; i += 1) {
+      const tc = cases[i];
+      let readCalls = 0;
+      const signals = [];
+      const h = watchHandshakeSignals({
+        dataDir: env.dir,
+        fsWatchFn: tc.fsWatchFn,
+        pollIntervalMs: tc.pollIntervalMs,
+        readSignalSignatureFn: () => {
+          readCalls += 1;
+          return { ok: true, sig: `sig-${readCalls}` };
+        },
+        onSignal: (info) => signals.push(info),
+      });
+      handles.push(h);
+
+      assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: tc.watchers }, tc.label);
+      assert.equal(requirePollerCount(), 0, `${tc.label}: poller count must be 0`);
+
+      atomicWriteSeqFile(env.dir, `disabled-${i}\n`);
+      await new Promise((r) => setTimeout(r, 80));
+
+      assert.equal(readCalls, 0, `${tc.label}: must make 0 readSignalSignatureFn calls`);
+      assert.equal(signals.length, 0, `${tc.label}: must emit 0 signals`);
+
+      h.close();
+      handles.pop();
+      assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 }, tc.label);
+      assert.equal(requirePollerCount(), 0, tc.label);
+    }
+  } finally {
+    while (handles.length > 0) handles.pop().close();
+    env.cleanup();
+  }
+});
+
+test('Handshake wait 13: non-ENOENT read errors preserve baseline on poll ticks and fall back to null on baseline failure', async () => {
+  const env = makeTempHandshakeEnv('gtd-hs-poll-err-');
+  let handleA = null;
+  let handleB = null;
+  try {
+    // 13a. Transient EACCES/EIO during poll ticks preserve lastSeqSignature without throwing or spurious triggers.
+    const sequenceA = [
+      () => ({ ok: true, sig: 'sig-1' }),
+      () => {
+        throw Object.assign(new Error('EACCES denied'), { code: 'EACCES' });
+      },
+      () => {
+        throw Object.assign(new Error('EIO read error'), { code: 'EIO' });
+      },
+      () => ({ ok: true, sig: 'sig-1' }),
+      () => ({ ok: true, sig: 'sig-2' }),
+    ];
+    let idxA = 0;
+    const eventsA = [];
+    handleA = watchHandshakeSignals({
+      dataDir: env.dir,
+      fsWatchFn: createNoopFsWatch().fsWatchFn,
+      pollIntervalMs: 20,
+      readSignalSignatureFn: () => {
+        const step = sequenceA[Math.min(idxA, sequenceA.length - 1)];
+        idxA += 1;
+        return step();
+      },
+      onSignal: (info) => eventsA.push(info),
+    });
+    assert.equal(requirePollerCount(), 1);
+    assert.equal(await waitForCondition(() => idxA >= 5 && eventsA.length >= 1, 1500), true);
+    assert.equal(eventsA.length, 1, 'same sig-1 after EACCES/EIO must not spuriously trigger');
+    assert.equal(eventsA[0].source, 'poll');
+    handleA.close();
+    handleA = null;
+    assert.equal(requirePollerCount(), 0);
+
+    // 13b. Baseline non-ENOENT error falls back to lastSeqSignature = null and fires on first readable signal.
+    const sequenceB = [
+      () => {
+        throw Object.assign(new Error('EACCES baseline'), { code: 'EACCES' });
+      },
+      () => ({ ok: true, sig: 'sig-after-baseline-err' }),
+    ];
+    let idxB = 0;
+    const eventsB = [];
+    assert.doesNotThrow(() => {
+      handleB = watchHandshakeSignals({
+        dataDir: env.dir,
+        fsWatchFn: createNoopFsWatch().fsWatchFn,
+        pollIntervalMs: 20,
+        readSignalSignatureFn: () => {
+          const step = sequenceB[Math.min(idxB, sequenceB.length - 1)];
+          idxB += 1;
+          return step();
+        },
+        onSignal: (info) => eventsB.push(info),
+      });
+    });
+    assert.equal(requirePollerCount(), 1);
+    assert.equal(await waitForCondition(() => eventsB.length >= 1, 1000), true);
+    assert.equal(eventsB[0].source, 'poll');
+    handleB.close();
+    handleB = null;
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+    assert.equal(requirePollerCount(), 0);
+  } finally {
+    if (handleA) handleA.close();
+    if (handleB) handleB.close();
+    env.cleanup();
+  }
+});
+
+test('Handshake wait 14: poll-triggered onSignal getConfig() throw settles as reason error with zero handle leaks', async () => {
+  const env = makeTempHandshakeEnv('gtd-hs-poll-cfgerr-');
+  try {
+    let failConfig = false;
+    let configThrows = 0;
+    let coordinator;
+    const pollProbe = createRecordedPollWatchSignalsFn({
+      getCoordinator: () => coordinator,
+      pollIntervalMs: 20,
+    });
+    coordinator = createHandshakeWaitCoordinator({
+      stateRuntime: makeMockStateRuntime(),
+      getDb: () => env.db,
+      getConfig: () => {
+        if (failConfig) {
+          configThrows += 1;
+          throw new Error('corrupt config during poll');
+        }
+        return JSON.parse(fs.readFileSync(env.cfgPath, 'utf8'));
+      },
+      watchSignalsFn: pollProbe.watchSignalsFn,
+    });
+
+    const waitPromise = coordinator.waitForHandshake({
+      action: 'bind',
+      subscriptionId: env.subId,
+      waitTimeoutMs: 1500,
+    });
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 1 });
+    assert.equal(requirePollerCount(), 1);
+
+    failConfig = true;
+    atomicWriteSeqFile(env.dir, 'trigger-config-error\n');
+
+    const res = await waitPromise;
+    assert.equal(res.structuredContent.matched, false);
+    assert.equal(res.structuredContent.cancelled, true);
+    assert.equal(res.structuredContent.reason, 'error');
+    assert.match(res.structuredContent.error, /corrupt config during poll/);
+    assert.equal(configThrows, 1, 'getConfig throw must happen once inside poll callback, not timeout recheck');
+    assert.equal(pollProbe.transitions.length, 1, 'poll callback must settle coordinator wait before timeout');
+    assert.deepEqual(pollProbe.transitions[0], {
+      source: 'poll',
+      closedBefore: false,
+      closedAfter: true,
+      activeBefore: true,
+      activeAfter: false,
+      pollersBefore: 1,
+      pollersAfter: 0,
+    });
+    assert.equal(pollProbe.getWatcher()?.isClosed(), true);
+    assert.equal(coordinator.hasActiveWait(), false);
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+    assert.equal(requirePollerCount(), 0);
+  } finally {
+    cancelAllActiveHandshakeWaits('test-cleanup');
+    env.cleanup();
+  }
+});
+
+test('Handshake wait 15: startMcpStdioClient rejects pending RPC immediately when child process exits early', async () => {
+  const env = makeTempHandshakeEnv('gtd-hs-early-exit-');
+  const client = startMcpStdioClient({ dataDir: env.dir });
+  try {
+    await client.init();
+    const t0 = Date.now();
+    const pendingRpc = client.rpc(
+      99,
+      'tools/call',
+      {
+        name: 'ui_action',
+        arguments: {
+          action: 'ui_wait_handshake',
+          params: {
+            action: 'identify',
+            nonce: 'pane_early_exit_1',
+            waitTimeoutMs: 20_000,
+          },
+        },
+      },
+      { timeoutMs: 25_000 }
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    client.proc.kill('SIGKILL');
+    await assert.rejects(pendingRpc, /exited early/i);
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 2000, `Pending RPC must reject immediately on early child exit, took ${elapsed}ms`);
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});
+
+test('Handshake wait 16: idempotent close, undefined pollIntervalMs fallback to 150ms, >256-byte and non-regular .handshake.seq handling', async () => {
+  const env = makeTempHandshakeEnv('gtd-hs-poll-bounds-');
+  let handle = null;
+  const origSetInterval = globalThis.setInterval;
+  try {
+    // 16a. Multiple close() calls are idempotent and prevent further readSignalSignatureFn or onSignal calls.
+    let readCalls = 0;
+    const signals = [];
+    handle = watchHandshakeSignals({
+      dataDir: env.dir,
+      fsWatchFn: createNoopFsWatch().fsWatchFn,
+      pollIntervalMs: 20,
+      readSignalSignatureFn: () => {
+        readCalls += 1;
+        return { ok: true, sig: `sig-${readCalls}` };
+      },
+      onSignal: (info) => signals.push(info),
+    });
+    assert.equal(requirePollerCount(), 1);
+    handle.close();
+    assert.doesNotThrow(() => {
+      handle.close();
+      handle.close();
+    });
+    handle = null;
+    const callsAfterClose = readCalls;
+    const signalsAfterClose = signals.length;
+    atomicWriteSeqFile(env.dir, 'after-close\n');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(readCalls, callsAfterClose, 'no readSignalSignatureFn calls after close()');
+    assert.equal(signals.length, signalsAfterClose, 'no onSignal calls after close()');
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+    assert.equal(requirePollerCount(), 0);
+
+    // 16b. pollIntervalMs: undefined falls back to DEFAULT_HANDSHAKE_POLL_INTERVAL_MS (150).
+    assert.equal(handshakeEvents.DEFAULT_HANDSHAKE_POLL_INTERVAL_MS, 150);
+    const capturedDelays = [];
+    globalThis.setInterval = (fn, delay, ...args) => {
+      capturedDelays.push(delay);
+      return origSetInterval(fn, delay, ...args);
+    };
+    try {
+      handle = watchHandshakeSignals({
+        dataDir: env.dir,
+        fsWatchFn: createNoopFsWatch().fsWatchFn,
+        pollIntervalMs: undefined,
+        onSignal: () => {},
+      });
+    } finally {
+      globalThis.setInterval = origSetInterval;
+    }
+    assert.equal(requirePollerCount(), 1);
+    assert.deepEqual(capturedDelays, [150], 'undefined pollIntervalMs must schedule 150ms interval');
+    handle.close();
+    handle = null;
+    assert.equal(requirePollerCount(), 0);
+
+    // 16c. >256-byte file still computes a valid stat signature and triggers on change without error.
+    const seqPath = atomicWriteSeqFile(env.dir, 'x'.repeat(512));
+    const bigEvents = [];
+    handle = watchHandshakeSignals({
+      dataDir: env.dir,
+      fsWatchFn: createNoopFsWatch().fsWatchFn,
+      pollIntervalMs: 20,
+      onSignal: (info) => bigEvents.push(info),
+    });
+    assert.equal(requirePollerCount(), 1);
+    atomicWriteSeqFile(env.dir, 'y'.repeat(600));
+    assert.equal(await waitForCondition(() => bigEvents.length >= 1, 1000), true);
+    assert.equal(bigEvents[0].source, 'poll');
+    handle.close();
+    handle = null;
+
+    // 16d. Non-regular file (directory at .handshake.seq) does not error and detects replacement by regular file.
+    fs.unlinkSync(seqPath);
+    fs.mkdirSync(seqPath);
+    const dirEvents = [];
+    assert.doesNotThrow(() => {
+      handle = watchHandshakeSignals({
+        dataDir: env.dir,
+        fsWatchFn: createNoopFsWatch().fsWatchFn,
+        pollIntervalMs: 20,
+        onSignal: (info) => dirEvents.push(info),
+      });
+    });
+    assert.equal(requirePollerCount(), 1);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(dirEvents.length, 0);
+    fs.rmdirSync(seqPath);
+    atomicWriteSeqFile(env.dir, 'regular-again\n');
+    assert.equal(await waitForCondition(() => dirEvents.length >= 1, 1000), true);
+    assert.equal(dirEvents[0].source, 'poll');
+    handle.close();
+    handle = null;
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+    assert.equal(requirePollerCount(), 0);
+  } finally {
+    globalThis.setInterval = origSetInterval;
+    if (handle) handle.close();
+    env.cleanup();
+  }
+});
+
+test(
+  'Handshake wait 17: writerless FIFO at .handshake.seq never blocks registration or polling and recovers cleanly in timed child process',
+  { skip: process.platform === 'win32' },
+  async () => {
+    const handshakeEventsUrl = pathToFileURL(
+      path.join(PROJECT_ROOT, 'src/shared/handshake-events.mjs')
+    ).href;
+    const childScript = `
+      import assert from 'node:assert/strict';
+      import { execFileSync } from 'node:child_process';
+      import fs from 'node:fs';
+      import os from 'node:os';
+      import path from 'node:path';
+      import {
+        HANDSHAKE_SIGNAL_FILENAME,
+        getHandshakePollerCount,
+        getHandshakeWatcherStats,
+        watchHandshakeSignals,
+      } from ${JSON.stringify(handshakeEventsUrl)};
+
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-hs-fifo-child-'));
+      let readSyncCalls = 0;
+      const origReadSync = fs.readSync.bind(fs);
+      fs.readSync = (...args) => {
+        readSyncCalls += 1;
+        return origReadSync(...args);
+      };
+
+      const atomicWrite = (dir, content) => {
+        const seqPath = path.join(dir, HANDSHAKE_SIGNAL_FILENAME);
+        const tmpPath = path.join(dir, HANDSHAKE_SIGNAL_FILENAME + '.tmp.' + Math.random().toString(36).slice(2, 8));
+        fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+        fs.renameSync(tmpPath, seqPath);
+        return seqPath;
+      };
+
+      const waitUntil = async (pred, timeoutMs = 1000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (pred()) return true;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        return Boolean(pred());
+      };
+
+      try {
+        // 17a. Pre-existing writerless FIFO before registration (with default 150ms and 20ms poll intervals).
+        const dirA = path.join(root, 'pre-fifo');
+        fs.mkdirSync(dirA, { recursive: true });
+        const seqA = path.join(dirA, HANDSHAKE_SIGNAL_FILENAME);
+        execFileSync('mkfifo', [seqA]);
+
+        const defaultHandle = watchHandshakeSignals({
+          dataDir: dirA,
+          fsWatchFn: () => null,
+          onSignal: () => {},
+        });
+        assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 0 });
+        assert.equal(getHandshakePollerCount(), 1);
+        assert.equal(readSyncCalls, 0);
+        defaultHandle.close();
+        assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+        assert.equal(getHandshakePollerCount(), 0);
+
+        const eventsA = [];
+        const handleA = watchHandshakeSignals({
+          dataDir: dirA,
+          fsWatchFn: () => null,
+          pollIntervalMs: 20,
+          onSignal: (info) => eventsA.push(info),
+        });
+        assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 0 });
+        assert.equal(getHandshakePollerCount(), 1);
+        await new Promise((r) => setTimeout(r, 70));
+        assert.equal(eventsA.length, 0);
+        assert.equal(readSyncCalls, 0, 'FIFO baseline and poll ticks must read metadata only');
+
+        atomicWrite(dirA, 'regular-after-pre-fifo\\n');
+        assert.equal(await waitUntil(() => eventsA.some((e) => e.source === 'poll')), true);
+        assert.ok(readSyncCalls >= 1);
+        handleA.close();
+        assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+        assert.equal(getHandshakePollerCount(), 0);
+
+        // 17b. Regular file replaced at runtime by writerless FIFO, then restored to regular file, then closed.
+        const dirB = path.join(root, 'runtime-fifo');
+        fs.mkdirSync(dirB, { recursive: true });
+        const seqB = atomicWrite(dirB, 'initial-regular\\n');
+        const eventsB = [];
+        const handleB = watchHandshakeSignals({
+          dataDir: dirB,
+          fsWatchFn: () => null,
+          pollIntervalMs: 20,
+          onSignal: (info) => eventsB.push(info),
+        });
+        assert.equal(getHandshakePollerCount(), 1);
+
+        const tmpFifo = path.join(dirB, '.handshake.seq.fifo.tmp');
+        execFileSync('mkfifo', [tmpFifo]);
+        fs.renameSync(tmpFifo, seqB);
+        readSyncCalls = 0;
+
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(readSyncCalls, 0, 'runtime writerless FIFO must never call readSync or block event loop');
+
+        const countBeforeRestore = eventsB.length;
+        atomicWrite(dirB, 'restored-regular\\n');
+        assert.equal(await waitUntil(() => eventsB.length > countBeforeRestore), true);
+        assert.equal(eventsB[eventsB.length - 1].source, 'poll');
+        assert.ok(readSyncCalls >= 1);
+
+        handleB.close();
+        assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+        assert.equal(getHandshakePollerCount(), 0);
+      } finally {
+        fs.readSync = origReadSync;
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    `;
+
+    const timeoutMs = 2500;
+    const result = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', childScript], {
+        cwd: PROJECT_ROOT,
+        env: buildIsolatedEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill('SIGKILL');
+      }, timeoutMs);
+      child.stdout.on('data', (d) => {
+        stdout += d.toString();
+      });
+      child.stderr.on('data', (d) => {
+        stderr += d.toString();
+      });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on('exit', (code, signal) => {
+        clearTimeout(timer);
+        resolve({ code, signal, timedOut, stdout, stderr });
+      });
+    });
+
+    assert.equal(
+      result.timedOut,
+      false,
+      `FIFO child test timed out after ${timeoutMs}ms (stdout=${result.stdout}, stderr=${result.stderr})`
+    );
+    assert.equal(
+      result.code,
+      0,
+      `FIFO child test failed (code=${result.code}, signal=${result.signal}, stderr=${result.stderr})`
+    );
+  }
+);
