@@ -1426,15 +1426,20 @@ test('Issue #420 unit: probe eligibility, TTL eviction, 409 drop, stop generatio
   );
   await waitFor(() => acks.some((a) => a.eventKey === 'e:probe-409' && a.status === 'sent'));
 
-  // Probe 2 at +9m: probe-409 is gone; ttl-missing is still alive (TTL >= 10m)
+  // Probe 2 at +9m30s: probe-409 is gone; ttl-missing is still alive
   nextProbeImpl = async () => new Map();
   await clock.fireDue(9 * 60_000);
   await waitFor(() => probeCalls.length >= 2);
   assert.deepEqual(probeCalls[1].map((item) => item.deliveryId), ['gtd-ttl-missing']);
 
-  // Probe 3 at +20m total: ttl-missing must be evicted by TTL (no leak / infinite polling)
+  // Probe 3 at +44m30s total: ttl-missing remains alive across the 45m foreign Codex review window
+  await clock.fireDue(35 * 60_000);
+  await waitFor(() => probeCalls.length >= 3);
+  assert.deepEqual(probeCalls[2].map((item) => item.deliveryId), ['gtd-ttl-missing']);
+
+  // Probe 4 at +47m30s total: ttl-missing must be evicted by DEFAULT_PROBE_TTL_MS (no leak / infinite polling)
   const callsBeforeEvict = probeCalls.length;
-  await clock.fireDue(12 * 60_000);
+  await clock.fireDue(3 * 60_000);
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(probeCalls.length, callsBeforeEvict, 'expired probe entry must be evicted without calling checkDeliveries');
 

@@ -3,7 +3,7 @@ import { normalizeConversationId } from './config.mjs';
 import { FOREIGN_RECEIPT_TIMEOUT_MS, RECEIPT_TIMEOUT_MS } from './host-delivery.mjs';
 
 const OWNER_NODE_EXPR = "CASE WHEN d.claimed_node_id <> '' THEN d.claimed_node_id ELSE d.target_node_id END";
-const OWNER_HOST_EXPR = "CASE WHEN d.claimed_host_id <> '' THEN d.claimed_host_id ELSE d.target_host_id END";
+const OWNER_HOST_EXPR = "LOWER(CASE WHEN d.claimed_host_id <> '' THEN d.claimed_host_id ELSE d.target_host_id END)";
 const ACTIVE_DISPATCH_FILTER_SQL = `(
   d.status IN ('pending_pane', 'pane_claimed', 'claimed')
   OR (
@@ -89,7 +89,7 @@ export function isBindingTargetBusy({
   // RECEIPT_TIMEOUT_MS, while pane-*/remote/cross-host/Codex rows align with FOREIGN_RECEIPT_TIMEOUT_MS)
   const effectiveNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
   const cleanCenterNode = String(centerNodeId || '').trim();
-  const cleanCenterHost = String(centerHostId || '').trim();
+  const cleanCenterHost = String(centerHostId || '').trim().toLowerCase();
   const freshForeignReceiptAfter = effectiveNowMs - FOREIGN_RECEIPT_TIMEOUT_MS;
   const freshLocalReceiptAfter = effectiveNowMs - RECEIPT_TIMEOUT_MS;
   const activeDispatchParams = [

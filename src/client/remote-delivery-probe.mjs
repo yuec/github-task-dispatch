@@ -1,4 +1,7 @@
-export const DEFAULT_PROBE_TTL_MS = 12 * 60_000;
+// Align with the 45m foreign receipt window (FOREIGN_RECEIPT_TIMEOUT_MS) plus a 2m grace buffer
+// so long Codex reviews without a live completion promise (queued or resumed started) are not
+// prematurely evicted at 12m while truly lost deliveries still expire cleanly.
+export const DEFAULT_PROBE_TTL_MS = 47 * 60_000;
 export const DEFAULT_PROBE_INTERVAL_MS = 30_000;
 export const DEFAULT_MAX_PENDING_PROBES = 500;
 
