@@ -585,9 +585,18 @@ test('localConversations runState triggers early dead-session recovery after gra
     });
     assert.equal(graceRes.dispatched.length, 0);
 
-    // 5) Beyond 120s grace period, idle, with NO progress -> SHOULD trigger early recovery!
-    const deadRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+    // 5) Under default 10m soft-idle grace, 160s idle (t0 + 350_000) MUST NOT trigger early recovery!
+    const softIdleAliveRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
       nowMs: t0 + 350_000,
+      execFn,
+      secretsPath,
+      localConversations: [{ id: 'conv-live-1', runState: 'idle', updateTime: new Date(t0 + 190_000).toISOString() }],
+    });
+    assert.equal(softIdleAliveRes.dispatched.length, 0);
+
+    // 5b) Reaching >= 600s soft-idle grace with NO progress -> SHOULD trigger recovery!
+    const deadRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0 + 790_000,
       execFn,
       secretsPath,
       localConversations: [{ id: 'conv-live-1', runState: 'idle', updateTime: new Date(t0 + 190_000).toISOString() }],
@@ -597,6 +606,7 @@ test('localConversations runState triggers early dead-session recovery after gra
     assert.equal(deadRes.dispatched[0].watchdogAction, 'retry');
     assert.equal(deadRes.dispatched[0].conversationId, 'conv-live-2');
     assert.match(execCalls.at(-1).at(-1), /上次租约超时\/中断，先检查遗留 worktree 与未提交改动/);
+    assert.match(execCalls.at(-1).at(-1), /软空闲超时/);
 
     // 6) For conv-live-2 with active lease live-n2: if a PR referencing #25 is opened, MUST NOT kill even if stopped!
     db.upsertRepoEvents('github.com|default|acme/watchdog-repo', 25, [
@@ -605,8 +615,8 @@ test('localConversations runState triggers early dead-session recovery after gra
         slot: 'default',
         unit: 'Sensor',
         nonce: 'live-n2',
-        acquiredAt: new Date(t0 + 355_000).toISOString(),
-        expiresAt: new Date(t0 + 90 * 60_000).toISOString(),
+        acquiredAt: new Date(t0 + 795_000).toISOString(),
+        expiresAt: new Date(t0 + 120 * 60_000).toISOString(),
         status: 'active',
       }, 202),
     ]);
@@ -619,16 +629,16 @@ test('localConversations runState triggers early dead-session recovery after gra
         title: 'test(sensor): add red tests for #25',
         body: 'Implements tests for #25',
         state: 'open',
-        updated_at_ms: t0 + 400_000,
+        updated_at_ms: t0 + 840_000,
       },
-      t0 + 400_000
+      t0 + 840_000
     );
     const prProgressRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
-      nowMs: t0 + 700_000,
+      nowMs: t0 + 1_140_000,
       execFn,
       secretsPath,
       localConversations: [
-        { id: 'conv-live-2', runState: 'stopped', updateTime: new Date(t0 + 450_000).toISOString() },
+        { id: 'conv-live-2', runState: 'stopped', updateTime: new Date(t0 + 890_000).toISOString() },
       ],
     });
     assert.equal(prProgressRes.dispatched.length, 0);
@@ -902,8 +912,23 @@ test('pool session_dead handoff extracts nested conversationId accurately, relea
     assert.equal(occ52Running[0].unit, 'Worker-B');
     assert.equal(occ52Running[0].conversation_id, workerBUuid52);
 
-    // Worker-B goes IDLE past graceMs -> watchdog session_dead hands off to Worker-A
-    const tDead = t0 + 310_000;
+    // Worker-B at 180s IDLE under default 10m soft-idle grace MUST NOT be killed
+    const tickSoftAlive = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0 + 310_000,
+      execFn,
+      secretsPath,
+      localConversations: [
+        {
+          id: workerBUuid52,
+          runState: 'RUN_STATE_IDLE',
+          updateTime: new Date(t0 + 130_000).toISOString(),
+        },
+      ],
+    });
+    assert.equal(tickSoftAlive.dispatched.length, 0);
+
+    // Worker-B goes IDLE past 600s soft-idle grace -> watchdog session_dead hands off to Worker-A
+    const tDead = t0 + 730_000;
     const tickDead = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
       nowMs: tDead,
       execFn,
@@ -1048,8 +1073,23 @@ test('handleWatchdogRecovery logs lightweight warning when GitHub lease release 
       ),
     ]);
 
-    // First session dies -> hands off to sibling while gh comment fails
-    const tDead = t0 + 310_000;
+    // 190s RUN_STATE_IDLE under default 10m soft-idle grace -> MUST NOT trigger handoff
+    const tickSoftAlive = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0 + 310_000,
+      execFn,
+      secretsPath,
+      localConversations: [
+        {
+          id: oldConv,
+          runState: 'RUN_STATE_IDLE',
+          updateTime: new Date(t0 + 120_000).toISOString(),
+        },
+      ],
+    });
+    assert.equal(tickSoftAlive.dispatched.length, 0);
+
+    // First session exceeds 600s soft-idle grace -> hands off to sibling while gh comment fails
+    const tDead = t0 + 720_000;
     const tickDead = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
       nowMs: tDead,
       execFn,
