@@ -1069,6 +1069,220 @@ test('continuous polling after busy->inactive transition without updateTime hono
   assert.equal(neverBusyAt.dispatched.length, 1);
 });
 
+test('continuous polling after re-busy resists frozen, delayed-stale, and disappearing updateTime across soft and hard states', async (t) => {
+  const modes = [
+    {
+      name: 'RUN_STATE_IDLE',
+      runState: 'RUN_STATE_IDLE',
+      graceMs: 600_000,
+      rebusyOffsetMs: 600_000,
+      inactiveOffsetMs: 610_000,
+      expectedHandoffMs: 1_210_000,
+    },
+    {
+      name: 'STOPPED_IDLE',
+      runState: 'STOPPED_IDLE',
+      graceMs: 120_000,
+      rebusyOffsetMs: 120_000,
+      inactiveOffsetMs: 130_000,
+      expectedHandoffMs: 250_000,
+    },
+  ];
+
+  const sequences = [
+    {
+      key: 'frozen-old',
+      // 1) updateTime frozen at 10s even after session ran again at 600s/120s
+      buildSteps: ({ t0, runState, rebusyOffsetMs, inactiveOffsetMs }) => [
+        [6_000, 'RUN_STATE_RUNNING', undefined],
+        [10_000, runState, new Date(t0 + 10_000).toISOString()],
+        [rebusyOffsetMs, 'RUN_STATE_RUNNING', new Date(t0 + 10_000).toISOString()],
+        [inactiveOffsetMs, runState, new Date(t0 + 10_000).toISOString()],
+        [inactiveOffsetMs + 20_000, runState, new Date(t0 + 10_000).toISOString()],
+      ],
+      preBoundaryUpdateTime: ({ t0 }) => new Date(t0 + 10_000).toISOString(),
+    },
+    {
+      key: 'missing-then-stale',
+      // 2) inactive transition starts with missing updateTime, 20s later returns stale 10s
+      buildSteps: ({ t0, runState, rebusyOffsetMs, inactiveOffsetMs }) => [
+        [6_000, 'RUN_STATE_RUNNING', undefined],
+        [10_000, runState, new Date(t0 + 10_000).toISOString()],
+        [rebusyOffsetMs, 'RUN_STATE_RUNNING', undefined],
+        [inactiveOffsetMs, runState, undefined],
+        [inactiveOffsetMs + 20_000, runState, new Date(t0 + 10_000).toISOString()],
+      ],
+      preBoundaryUpdateTime: ({ t0 }) => new Date(t0 + 10_000).toISOString(),
+    },
+    {
+      key: 'accurate-then-missing',
+      // 3) first inactive poll has accurate updateTime, 20s later updateTime disappears
+      buildSteps: ({ t0, runState, rebusyOffsetMs, inactiveOffsetMs }) => [
+        [6_000, 'RUN_STATE_RUNNING', undefined],
+        [10_000, runState, new Date(t0 + 10_000).toISOString()],
+        [rebusyOffsetMs, 'RUN_STATE_RUNNING', new Date(t0 + 10_000).toISOString()],
+        [inactiveOffsetMs, runState, new Date(t0 + inactiveOffsetMs).toISOString()],
+        [inactiveOffsetMs + 20_000, runState, undefined],
+      ],
+      preBoundaryUpdateTime: () => undefined,
+    },
+  ];
+
+  let issueSeq = 700;
+  for (const mode of modes) {
+    for (const seq of sequences) {
+      issueSeq += 1;
+      const issueNumber = issueSeq;
+      const { dir, db, secretsPath } = makeTempEnv(t, `gtd-wd-seq-${issueNumber}-`);
+      const { cfg, repoCfg, sub, scopeKey } = makeRepoAndCfg({
+        dir,
+        repo: `acme/seq-${issueNumber}`,
+      });
+      const t0 = Date.parse('2027-01-02T05:30:00.000Z');
+      const convId = `conv-seq-${issueNumber}`;
+      seedIssueAndActiveLease(db, {
+        scopeKey,
+        repo: repoCfg.repo,
+        subId: sub.id,
+        number: issueNumber,
+        nonce: `seq-n-${issueNumber}`,
+        convId,
+        dispatchedAtMs: t0,
+        acquiredAtMs: t0 + 5_000,
+        expiresAtMs: t0 + 90 * 60_000,
+      });
+      let nextConvSeq = 0;
+      const execFn = async (_bin, args) => {
+        if (args[0] === 'new-conversation') {
+          nextConvSeq += 1;
+          return { stdout: JSON.stringify({ conversationId: `conv-seq-next-${issueNumber}-${nextConvSeq}` }), stderr: '' };
+        }
+        if (args[0] === 'auth') return { stdout: 'Logged in to github.com account octocat', stderr: '' };
+        return { stdout: JSON.stringify({ login: 'octocat' }), stderr: '' };
+      };
+      const hostAdapter = createMockHostAdapter({ id: 'antigravity' });
+
+      const steps = seq.buildSteps({ t0, ...mode });
+      for (const [offset, runState, updateTime] of steps) {
+        const res = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+          nowMs: t0 + offset,
+          execFn,
+          secretsPath,
+          hostAdapter,
+          localConversations: [{ id: convId, runState, ...(updateTime ? { updateTime } : {}) }],
+        });
+        assert.equal(
+          res.dispatched.length,
+          0,
+          `${mode.name}/${seq.key}: must NOT hand off at +${offset}ms`
+        );
+      }
+
+      const tailUpdateTime = seq.preBoundaryUpdateTime({ t0, ...mode });
+      const convTail = {
+        id: convId,
+        runState: mode.runState,
+        ...(tailUpdateTime ? { updateTime: tailUpdateTime } : {}),
+      };
+
+      // 1ms before boundary -> MUST NOT dispatch
+      const beforeRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+        nowMs: t0 + mode.expectedHandoffMs - 1,
+        execFn,
+        secretsPath,
+        hostAdapter,
+        localConversations: [convTail],
+      });
+      assert.equal(
+        beforeRes.dispatched.length,
+        0,
+        `${mode.name}/${seq.key}: must NOT hand off 1ms before boundary (+${mode.expectedHandoffMs - 1}ms)`
+      );
+
+      // Exactly at boundary -> MUST dispatch once
+      const atRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+        nowMs: t0 + mode.expectedHandoffMs,
+        execFn,
+        secretsPath,
+        hostAdapter,
+        localConversations: [convTail],
+      });
+      assert.equal(
+        atRes.dispatched.length,
+        1,
+        `${mode.name}/${seq.key}: must hand off once at +${mode.expectedHandoffMs}ms`
+      );
+      assert.equal(atRes.dispatched[0].watchdogReason, 'session_dead');
+
+      // Subsequent poll -> MUST NOT dispatch again
+      const afterRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+        nowMs: t0 + mode.expectedHandoffMs + 10_000,
+        execFn,
+        secretsPath,
+        hostAdapter,
+        localConversations: [convTail],
+      });
+      assert.equal(
+        afterRes.dispatched.length,
+        0,
+        `${mode.name}/${seq.key}: must hand off only once`
+      );
+    }
+  }
+
+  // Control: never observed busy with accurate updateTime that later disappears still honors the accurate updateTime
+  const { dir: cDir, db: cDb, secretsPath: cSecrets } = makeTempEnv(t, 'gtd-wd-neverbusy-disappear-');
+  const { cfg: cCfg, repoCfg: cRepoCfg, sub: cSub, scopeKey: cScopeKey } = makeRepoAndCfg({
+    dir: cDir,
+    repo: 'acme/neverbusy-disappear',
+  });
+  const t0 = Date.parse('2027-01-02T05:45:00.000Z');
+  seedIssueAndActiveLease(cDb, {
+    scopeKey: cScopeKey,
+    repo: cRepoCfg.repo,
+    subId: cSub.id,
+    number: 720,
+    nonce: 'nb-disappear-n1',
+    convId: 'conv-nb-disappear-720',
+    dispatchedAtMs: t0,
+    acquiredAtMs: t0 + 5_000,
+    expiresAtMs: t0 + 90 * 60_000,
+  });
+  const cExecFn = async (_bin, args) => {
+    if (args[0] === 'new-conversation') {
+      return { stdout: JSON.stringify({ conversationId: 'conv-nb-disappear-next' }), stderr: '' };
+    }
+    if (args[0] === 'auth') return { stdout: 'Logged in to github.com account octocat', stderr: '' };
+    return { stdout: JSON.stringify({ login: 'octocat' }), stderr: '' };
+  };
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity' });
+  const accurate10s = new Date(t0 + 10_000).toISOString();
+  const c1 = await evaluateAndDispatchRepo(cDb, cCfg, cRepoCfg, {
+    nowMs: t0 + 15_000,
+    execFn: cExecFn,
+    secretsPath: cSecrets,
+    hostAdapter,
+    localConversations: [{ id: 'conv-nb-disappear-720', runState: 'RUN_STATE_IDLE', updateTime: accurate10s }],
+  });
+  assert.equal(c1.dispatched.length, 0);
+  const c2Before = await evaluateAndDispatchRepo(cDb, cCfg, cRepoCfg, {
+    nowMs: t0 + 609_999,
+    execFn: cExecFn,
+    secretsPath: cSecrets,
+    hostAdapter,
+    localConversations: [{ id: 'conv-nb-disappear-720', runState: 'RUN_STATE_IDLE' }],
+  });
+  assert.equal(c2Before.dispatched.length, 0);
+  const c2At = await evaluateAndDispatchRepo(cDb, cCfg, cRepoCfg, {
+    nowMs: t0 + 610_000,
+    execFn: cExecFn,
+    secretsPath: cSecrets,
+    hostAdapter,
+    localConversations: [{ id: 'conv-nb-disappear-720', runState: 'RUN_STATE_IDLE' }],
+  });
+  assert.equal(c2At.dispatched.length, 1);
+});
+
 test('antigravity probe rejects symlinked session directory and intermediate subdirectories via evaluateAndDispatchRepo', async (t) => {
   const { dir, db, secretsPath } = makeTempEnv(t, 'gtd-wd-dirlink-');
   const { cfg, repoCfg, sub, scopeKey } = makeRepoAndCfg({ dir, repo: 'acme/symlink-dir-repo' });

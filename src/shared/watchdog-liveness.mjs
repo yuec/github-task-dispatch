@@ -286,15 +286,26 @@ export function detectStalledActiveLeasesForItem(
       continue;
     }
 
-    const updateTimeMs = parseLivenessTimestampMs(conv.updateTime);
-    let firstInactiveAt = 0;
-    if (updateTimeMs <= 0 && prevObs && Number(prevObs.lastBusyAt || 0) > 0) {
-      // Record the first busy->inactive transition before grace-window early returns so polling never double-waits.
-      firstInactiveAt =
-        Number(prevObs.firstInactiveAt || 0) > 0 ? Number(prevObs.firstInactiveAt) : nowMs;
+    const lastBusyAt = Number(prevObs?.lastBusyAt || 0);
+    const prevFirstInactiveAt = Number(prevObs?.firstInactiveAt || 0);
+    const rawUpdateTimeMs = parseLivenessTimestampMs(conv.updateTime);
+    const validUpdateTimeMs =
+      rawUpdateTimeMs > 0 && (lastBusyAt <= 0 || rawUpdateTimeMs >= lastBusyAt)
+        ? rawUpdateTimeMs
+        : 0;
+
+    let episodeInactiveAt = prevFirstInactiveAt;
+    if (validUpdateTimeMs > 0) {
+      episodeInactiveAt = Math.max(prevFirstInactiveAt, validUpdateTimeMs);
+    } else if (episodeInactiveAt <= 0 && lastBusyAt > 0) {
+      episodeInactiveAt = nowMs;
+    }
+
+    if (episodeInactiveAt > 0 || lastBusyAt > 0) {
+      // Persist the active episode's effective inactive start before grace early-returns so polling never regresses or double-waits.
       observations[obsKey] = {
-        lastBusyAt: Number(prevObs.lastBusyAt),
-        firstInactiveAt,
+        lastBusyAt,
+        firstInactiveAt: episodeInactiveAt,
         updatedAt: nowMs,
       };
     }
@@ -310,10 +321,8 @@ export function detectStalledActiveLeasesForItem(
     }
 
     let inactiveSinceMs = dispatchedAtMs;
-    if (updateTimeMs > 0) {
-      inactiveSinceMs = Math.max(dispatchedAtMs, updateTimeMs);
-    } else if (firstInactiveAt > 0) {
-      inactiveSinceMs = Math.max(dispatchedAtMs, firstInactiveAt);
+    if (episodeInactiveAt > 0) {
+      inactiveSinceMs = Math.max(dispatchedAtMs, episodeInactiveAt);
     }
 
     const activityMs = resolveSessionActivityMs({
