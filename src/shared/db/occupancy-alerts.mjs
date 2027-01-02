@@ -1,3 +1,8 @@
+import {
+  SLOT_LIFECYCLE_STATES,
+  buildLifecycleSlotKey,
+  classifySlotLifecycle,
+} from '../slot-lifecycle.mjs';
 import { getKv, setKv } from './coordination.mjs';
 
 export const EXPIRED_OCCUPANCY_ALERTS_KV = 'expired_occupancy_alerts';
@@ -61,13 +66,58 @@ function evictOldestExpiredAlerts(store, maxEntries = MAX_EXPIRED_OCCUPANCY_ALER
   return store;
 }
 
+const DEFAULT_EXPIRED_SUPPRESS_ACTIVITY_MS = 30 * 60_000;
+
+function lookupLifecycleForExpiredRow(lifecycleBySlot, row) {
+  if (!(lifecycleBySlot instanceof Map) || lifecycleBySlot.size === 0) return null;
+  const entry = lifecycleBySlot.get(buildLifecycleSlotKey(row)) || null;
+  if (!entry) return null;
+  const rowDeliv = String(row?.delivery_id || '').trim();
+  const entryDeliv = String(entry?.occ?.delivery_id || '').trim();
+  if (rowDeliv && entryDeliv && rowDeliv !== entryDeliv) return null;
+  const rowAcq = Number(row?.acquired_at || 0);
+  const entryAcq = Number(entry?.occ?.acquired_at || 0);
+  if (rowAcq > 0 && entryAcq > 0 && rowAcq !== entryAcq) return null;
+  return entry;
+}
+
+function shouldSuppressExpiredLifecycleEntry(lifecycle, row, ts, suppressActivityMs) {
+  if (lifecycle.state !== SLOT_LIFECYCLE_STATES.EXPIRED_EXECUTION) return true;
+  if (lifecycle.specialistDeferred) return true;
+  const livenessState = String(lifecycle.liveness?.state || '').trim();
+  if (livenessState === 'busy' || livenessState === 'grace') return true;
+  const lastBusyAt = Number(lifecycle.lastBusyAt || 0);
+  if (lastBusyAt > 0 && ts - lastBusyAt < suppressActivityMs) return true;
+  const acquiredAt = Number(row?.acquired_at || 0);
+  const activityMs = Number(lifecycle.activityMs || 0);
+  if (activityMs > acquiredAt && ts - activityMs < suppressActivityMs) return true;
+  return false;
+}
+
+function getRepoItemLookupStmt(conn, itemStmtRef) {
+  if (itemStmtRef.stmt === undefined) {
+    const hasTable = conn
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'repo_items'")
+      .get();
+    itemStmtRef.stmt = hasTable
+      ? conn.prepare('SELECT * FROM repo_items WHERE scope_key = ? AND number = ?')
+      : null;
+  }
+  return itemStmtRef.stmt;
+}
+
 /**
  * Capture expired busy occupancy rows into KV atomically via SAVEPOINT before deleting them.
- * Released rows are deleted without emitting expired occupancy alerts.
+ * Released rows and waiting/closed/done/finished rows are deleted without emitting expired occupancy alerts.
  */
 export function reapExpiredOccupancyWithAlerts(conn, nowMs = Date.now(), opts = {}) {
   const ts = Number(nowMs) || Date.now();
   const cleanScopeKey = normalizeScopeKey(opts?.scopeKey ?? opts?.scope_key ?? '');
+  const lifecycleBySlot = opts?.lifecycleBySlot instanceof Map ? opts.lifecycleBySlot : null;
+  const suppressActivityMs =
+    Number(opts?.noProgressAlertMs) > 0
+      ? Number(opts.noProgressAlertMs)
+      : DEFAULT_EXPIRED_SUPPRESS_ACTIVITY_MS;
   return runInSavepoint(conn, 'gtd_reap_expired_occ', () => {
     const expiredBusyRows = cleanScopeKey
       ? conn
@@ -87,12 +137,36 @@ export function reapExpiredOccupancyWithAlerts(conn, nowMs = Date.now(), opts = 
           )
           .all(ts);
 
-    if (expiredBusyRows.length > 0) {
+    const itemStmtRef = { stmt: undefined };
+    const eligibleRows = [];
+    for (const row of expiredBusyRows) {
+      const lifecycle = lookupLifecycleForExpiredRow(lifecycleBySlot, row);
+      if (lifecycle) {
+        if (shouldSuppressExpiredLifecycleEntry(lifecycle, row, ts, suppressActivityMs)) continue;
+      } else {
+        const stmt = getRepoItemLookupStmt(conn, itemStmtRef);
+        const itemRow = stmt
+          ? stmt.get(String(row.scope_key || '').trim(), Number(row.number || 0))
+          : null;
+        if (itemRow) {
+          const decision = classifySlotLifecycle({
+            occ: row,
+            item: itemRow,
+            sub: { id: String(row.subscription_id || '').trim() || 'unknown', role: 'worker', enabled: true, rules: {} },
+            nowMs: ts,
+          });
+          if (decision.state !== SLOT_LIFECYCLE_STATES.EXPIRED_EXECUTION) continue;
+        }
+      }
+      eligibleRows.push({ row, lifecycle });
+    }
+
+    if (eligibleRows.length > 0) {
       const rawStore = getKv(conn, EXPIRED_OCCUPANCY_ALERTS_KV, {});
       const nextStore =
         rawStore && typeof rawStore === 'object' && !Array.isArray(rawStore) ? { ...rawStore } : {};
 
-      for (const row of expiredBusyRows) {
+      for (const { row, lifecycle } of eligibleRows) {
         const scopeKey = String(row.scope_key || '').trim();
         const number = Number(row.number || 0);
         const subscriptionId = String(row.subscription_id || '').trim();
@@ -109,9 +183,10 @@ export function reapExpiredOccupancyWithAlerts(conn, nowMs = Date.now(), opts = 
           subscription_id: subscriptionId,
           memberId: String(row.member_id || '').trim(),
           slot,
-          unit: String(row.unit || '').trim() || 'unknown',
+          unit: String(row.unit || '').trim(),
           conversationId: String(row.conversation_id || '').trim(),
           deliveryId: String(row.delivery_id || '').trim(),
+          ...(lifecycle?.dispatchLogStatus ? { dispatchLogStatus: lifecycle.dispatchLogStatus } : {}),
           acquiredAt,
           acquired_at: acquiredAt,
           expiresAt,

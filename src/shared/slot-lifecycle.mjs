@@ -1,9 +1,14 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { evaluateRepoDagFromDb, isDagDependencyGated, resolveItemStageValue } from './dag.mjs';
 import {
   listBusyOccupancyForScope,
   reapExpiredOccupancyWithAlerts,
   silentlyReleaseOccupancyRows,
 } from './db/occupancy-alerts.mjs';
+import { isEphemeralSpecialist } from './ephemeral-specialist.mjs';
+import { shouldDeferCandidateBySpecialist } from './ephemeral-specialist-runner.mjs';
 import { extractItemSignals, normalizeLabels } from './factory-protocol.mjs';
 import { buildWatchdogDedupKey, resolveLeaseNonce } from './rework-watchdog.mjs';
 import {
@@ -12,7 +17,9 @@ import {
   matchesLabelCompoundRule,
 } from './rule-engine.mjs';
 import {
+  buildSessionObservationKey,
   evaluateConversationLiveness,
+  isConversationHostMatch,
   queryCurrentRoundDispatchLogs,
   resolveRoundDispatchLogs,
 } from './watchdog-liveness.mjs';
@@ -295,6 +302,49 @@ function listQueuedBusyForScope(db, scopeKey, subs = []) {
   return rows;
 }
 
+export function resolveLifecycleSessionActivityMs(opts = {}) {
+  const { convId = '', conv = null, sub = null, occ = null, item = null, lease = null, dispatchLog = null, slot = 'default', hostAdapter = null, getSessionActivityMs } = opts;
+  const cid = String(convId || occ?.conversation_id || dispatchLog?.target_conversation_id || '').trim();
+  if (!cid || !isConversationHostMatch({ hostAdapter, occ, dispatchLog, sub, conv })) return 0;
+  if (typeof getSessionActivityMs === 'function') {
+    try { const v = Number(getSessionActivityMs(cid, { conv, sub, item, lease, slot, hostAdapter })); return Number.isFinite(v) && v > 0 ? v : 0; } catch { return 0; }
+  }
+  const hostId = String(hostAdapter?.id || sub?.hostId || '').trim().toLowerCase();
+  if (hostId !== 'antigravity' || !/^[A-Za-z0-9_-]{1,128}$/.test(cid)) return 0;
+  const base = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', cid);
+  const dirs = [base, path.join(base, '.system_generated'), path.join(base, '.system_generated', 'logs')];
+  try {
+    for (const d of dirs) { const s = fs.lstatSync(d); if (s.isSymbolicLink() || !s.isDirectory()) return 0; }
+    const s = fs.lstatSync(path.join(dirs[2], 'transcript.jsonl'));
+    return !s.isSymbolicLink() && s.isFile() && Number.isFinite(s.mtimeMs) && s.mtimeMs > 0 ? s.mtimeMs : 0;
+  } catch { return 0; }
+}
+
+export function resolveLifecycleLastBusyAt({ liveness = null, observations = null, occ = null, sub = null, item = null, lease = null, dispatchLog = null, hostAdapter = null, nowMs = Date.now() } = {}) {
+  if (liveness?.state === 'busy') return nowMs;
+  if (!observations || typeof observations !== 'object') return 0;
+  const obsKey = String(liveness?.obsKey || '').trim();
+  if (obsKey) return Number(observations?.[obsKey]?.lastBusyAt || 0);
+  if (['host_mismatch', 'pending_pane_uninjected'].includes(liveness?.reason)) return 0;
+  const convId = String(occ?.conversation_id || dispatchLog?.target_conversation_id || '').trim();
+  if (!convId || !isConversationHostMatch({ hostAdapter, occ, dispatchLog, sub, conv: liveness?.conv || null })) return 0;
+  const base = { convId, subscriptionId: sub?.id || occ?.subscription_id || '', number: item?.number || occ?.number || 0, slot: String(occ?.slot || 'default').trim() || 'default', acquiredAt: occ?.acquired_at || 0 };
+  const nonce = lease ? resolveLeaseNonce(lease) : '';
+  const k1 = buildSessionObservationKey({ ...base, nonce });
+  const k2 = nonce ? buildSessionObservationKey({ ...base, nonce: '' }) : '';
+  return Math.max(Number(observations?.[k1]?.lastBusyAt || 0), Number((k2 && observations?.[k2]?.lastBusyAt) || 0));
+}
+
+export function buildLifecycleSlotKey(occ) {
+  if (!occ || typeof occ !== 'object') return '';
+  const scopeKey = String(occ.scope_key || occ.scopeKey || '').trim();
+  const num = Number(occ.number || 0);
+  const subId = String(occ.subscription_id || occ.subscriptionId || '').trim();
+  const slot = String(occ.slot || 'default').trim() || 'default';
+  const memberId = String(occ.member_id || occ.memberId || '').trim();
+  return `${scopeKey}#${num}:${subId}:${slot}:${memberId}`;
+}
+
 /**
  * Reconcile all busy occupancies (including expired rows) and stale queued_busy dispatch logs
  * before reapExpiredOccupancy runs so closed/waiting/finished slots release silently.
@@ -320,14 +370,12 @@ export function reconcileSlotLifecycle(
   } = {}
 ) {
   if (!db || !scopeKey) {
-    return { classifications: [], releasedCount: 0, clearedQueuedBusyCount: 0 };
+    return { classifications: [], lifecycleBySlot: new Map(), releasedCount: 0, clearedQueuedBusyCount: 0 };
   }
 
-  const subsById = new Map(
-    (Array.isArray(subs) ? subs : [])
-      .filter(Boolean)
-      .map((s) => [String(s.id || '').trim(), s])
-  );
+  const subsList = (Array.isArray(subs) ? subs : []).filter(Boolean);
+  const subsById = new Map(subsList.map((s) => [String(s.id || '').trim(), s]));
+  const specialistSubs = subsList.filter((s) => isEphemeralSpecialist(s));
 
   const busyRows =
     typeof db?.conn?.prepare === 'function'
@@ -366,6 +414,7 @@ export function reconcileSlotLifecycle(
 
   const toReleaseSilently = [];
   const classifications = [];
+  const lifecycleBySlot = new Map();
 
   for (const occ of busyRows) {
     const num = Number(occ.number || 0);
@@ -394,31 +443,45 @@ export function reconcileSlotLifecycle(
         })
       : null;
 
+    const effectiveDispatchLog = preResolvedWakeLog || roundInfo.dispatchLog || null;
+    const specialistDeferred = Boolean(
+      sub && item && specialistSubs.length > 0 &&
+      shouldDeferCandidateBySpecialist({ subscription: sub, item }, null, { db, specialistSubs, nowMs })
+    );
     const preliminary = classifySlotLifecycle({
       occ, item, sub, signals, dagMeta, prevActive, stageRuleEpoch, liveness: null,
-      dispatchLog: preResolvedWakeLog || roundInfo.dispatchLog, dispatchEnabled, nowMs,
+      dispatchLog: effectiveDispatchLog, dispatchEnabled, nowMs,
     });
 
     const shouldProbeUnbackedLeasedOffStage =
       isOffStageUncommitted && !roundInfo.dispatchLog && !roundInfo.pendingUninjected && Boolean(activeLease);
     let finalDecision = preliminary;
+    let liveness = null;
     if (
       preliminary.state !== SLOT_LIFECYCLE_STATES.WAITING_EXTERNAL ||
       shouldProbeUnbackedLeasedOffStage
     ) {
       const occConvId = String(occ.conversation_id || '').trim();
-      const liveness = evaluateConversationLiveness(db, {
+      liveness = evaluateConversationLiveness(db, {
         convId: occConvId, convById, sub, occ, item, lease: activeLease,
         dispatchLog: roundInfo.dispatchLog, slot, observations, nowMs, graceMs, idleGraceSec,
         hostAdapter, getSessionActivityMs, pendingUninjected: roundInfo.pendingUninjected,
       });
       finalDecision = classifySlotLifecycle({
         occ, item, sub, signals, dagMeta, prevActive, stageRuleEpoch, liveness,
-        dispatchLog: preResolvedWakeLog || roundInfo.dispatchLog, dispatchEnabled, nowMs,
+        dispatchLog: effectiveDispatchLog, dispatchEnabled, nowMs,
       });
     }
 
-    classifications.push({ occ, ...finalDecision });
+    const lastBusyAt = resolveLifecycleLastBusyAt({
+      liveness, observations, occ, sub, item, lease: activeLease, dispatchLog: roundInfo.dispatchLog, hostAdapter, nowMs,
+    });
+    const activityMs = Number(liveness?.activityMs || 0) || (roundInfo.pendingUninjected ? 0 : resolveLifecycleSessionActivityMs({
+      convId: occ.conversation_id, conv: liveness?.conv || null, sub, occ, item, lease: activeLease, dispatchLog: roundInfo.dispatchLog, slot, hostAdapter, getSessionActivityMs,
+    }));
+    const entry = { occ, ...finalDecision, specialistDeferred, liveness, lastBusyAt, activityMs, dispatchLog: effectiveDispatchLog, dispatchLogStatus: String(effectiveDispatchLog?.status || '').trim() };
+    classifications.push(entry);
+    lifecycleBySlot.set(buildLifecycleSlotKey(occ), entry);
     if (
       finalDecision.state === SLOT_LIFECYCLE_STATES.WAITING_EXTERNAL ||
       finalDecision.state === SLOT_LIFECYCLE_STATES.FINISHED_IDLE
@@ -469,15 +532,15 @@ export function reconcileSlotLifecycle(
     }
   }
 
-  return { classifications, releasedCount, clearedQueuedBusyCount };
+  return { classifications, lifecycleBySlot, releasedCount, clearedQueuedBusyCount };
 }
 
 /**
  * Reap expired occupancy rows strictly scoped to `scopeKey` when SQLite conn is available.
  */
-export function reapScopedExpiredOccupancy(db, scopeKey, nowMs = Date.now()) {
+export function reapScopedExpiredOccupancy(db, scopeKey, nowMs = Date.now(), { lifecycleBySlot = null, noProgressAlertMs = undefined } = {}) {
   if (typeof db?.conn?.prepare === 'function') {
-    return reapExpiredOccupancyWithAlerts(db.conn, nowMs, { scopeKey });
+    return reapExpiredOccupancyWithAlerts(db.conn, nowMs, { scopeKey, lifecycleBySlot, noProgressAlertMs });
   }
   return typeof db?.reapExpiredOccupancy === 'function' ? db.reapExpiredOccupancy(nowMs) : 0;
 }

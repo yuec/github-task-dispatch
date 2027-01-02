@@ -1048,3 +1048,369 @@ test('routeMode ownership: pool only matches enabled poolMembers, per-role/ephem
     }
   }
 });
+
+test('Issue #478 AC-Neg-2: same cross-stage stale lease anomaly does not double-alert across evaluateStaleCrossStageLeases and evaluateStallAndOccupancyAlerts', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t, 'gtd-478-dedup-');
+  const guardMod = await loadStaleLeaseGuard();
+  const { reapExpiredOccupancyWithAlerts } = await import('../src/shared/db/occupancy-alerts.mjs');
+
+  // Preserve all scheduling and alert exports on stale-lease-guard.mjs
+  for (const name of [
+    'STALE_LEASE_ALERT_GRACE_MS',
+    'STALE_LEASE_ALERT_KV',
+    'resolveLeaseNonce',
+    'classifyLeaseForSubscription',
+    'shouldIgnoreStaleLease',
+    'evaluateStaleCrossStageLeases',
+  ]) {
+    assert.ok(name in guardMod, `stale-lease-guard.mjs must keep export ${name}`);
+  }
+
+  const workerSub = makeWorkerPoolSub();
+  const judgeSub = makeJudgeSub();
+  const controlSub = makeControlSub();
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    repos: [{ scopeKey: SCOPE_KEY, repo: REPO, enabled: true }],
+    subscriptions: [workerSub, judgeSub, controlSub],
+  });
+  setChannelSecret('acct-ctrl-454', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const slackPosts = [];
+  const execFn = async (_bin, args) => ({
+    stdout: JSON.stringify({ conversationId: `conv-j-${args.length}` }),
+    stderr: '',
+  });
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity', execFn });
+  const fetchFn = async (url, init = {}) => {
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : {};
+    if (String(url).endsWith('/chat.postMessage')) {
+      slackPosts.push(body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, channel: body.channel || 'C_CTRL_454', ts: `2500.0${slackPosts.length}` }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+
+  // Sub-case A: #47850 already reaped into expired_occupancy_alerts AND has stale Worker-A lease on stage:judge
+  seedIssue(db, { number: 47850, labels: ['stage:judge', 'P1'], updatedAtMs: T0 });
+  db.setLabelEpoch(judgeSub.id, SCOPE_KEY, 47850, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+  db.upsertRepoEvents(SCOPE_KEY, 47850, [
+    makeLeaseComment({
+      eventUid: 'c47850',
+      number: 47850,
+      slot: 'default',
+      unit: 'Worker-A',
+      subscriptionId: workerSub.id,
+      nonce: 'n-dedup-47850',
+      acquiredAtMs: T0,
+      expiresAtMs: T0 + 90 * 60_000,
+      createdAtMs: T0,
+    }),
+  ]);
+  db.acquireOccupancy({
+    memberId: 'worker-a',
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    number: 47850,
+    slot: 'default',
+    conversationId: 'conv-w-47850',
+    deliveryId: 'deliv-47850',
+    unit: 'Worker-A',
+    ttlMs: 60_000,
+    nowMs: T0,
+  });
+  reapExpiredOccupancyWithAlerts(db.conn, T0 + 61_000, { scopeKey: SCOPE_KEY });
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 61_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 181_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 241_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+
+  const alerts47850 = slackPosts.filter((p) => {
+    const text = String(p.text || '');
+    return text.includes('47850') && /停滞预警|占用超时|跨阶段遗留租约/.test(text);
+  });
+  assert.equal(
+    alerts47850.length,
+    1,
+    `expected exactly 1 unified alert for #47850 cross-stage stale lease + expired occupancy (got ${alerts47850.length})`
+  );
+  assert.ok(String(alerts47850[0].text || '').includes('n-dedup-47850'));
+
+  // Sub-case B: #47851 active cross-stage wake Worker-A occupancy expires while stale_cross_stage_lease is already tracked
+  seedIssue(db, { number: 47851, labels: ['stage:judge', 'P1'], updatedAtMs: T0 });
+  db.setLabelEpoch(judgeSub.id, SCOPE_KEY, 47851, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+  db.upsertRepoEvents(SCOPE_KEY, 47851, [
+    makeLeaseComment({
+      eventUid: 'c47851',
+      number: 47851,
+      slot: 'default',
+      unit: 'Worker-A',
+      subscriptionId: workerSub.id,
+      nonce: 'n-dedup-47851',
+      acquiredAtMs: T0,
+      expiresAtMs: T0 + 90 * 60_000,
+      createdAtMs: T0,
+    }),
+  ]);
+  db.claimDispatchEvent({
+    eventKey: `wake:${workerSub.id}:${SCOPE_KEY}#47851:c47851`,
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    gitHost: 'github.com',
+    accountId: 'default',
+    repo: REPO,
+    number: 47851,
+    unit: 'Worker-A',
+    slot: 'default',
+    routeMode: 'pool',
+    ruleReason: 'wake:worker:ping',
+    modelRequested: 'pro',
+    promptPreview: 'wake worker',
+    nowMs: T0,
+  });
+  db.updateDispatchStatus(
+    `wake:${workerSub.id}:${SCOPE_KEY}#47851:c47851`,
+    'sent',
+    { targetConversationId: 'conv-w-47851', deliveryId: 'deliv-47851', detail: 'sent' },
+    T0
+  );
+  db.acquireOccupancy({
+    memberId: 'worker-a',
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    number: 47851,
+    slot: 'default',
+    conversationId: 'conv-w-47851',
+    deliveryId: 'deliv-47851',
+    unit: 'Worker-A',
+    ttlMs: 45 * 60_000,
+    nowMs: T0,
+  });
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 2 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 46 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+
+  const alerts47851 = slackPosts.filter((p) => {
+    const text = String(p.text || '');
+    return text.includes('47851') && /停滞预警|占用超时|跨阶段遗留租约/.test(text);
+  });
+  assert.equal(
+    alerts47851.length,
+    1,
+    `expected exactly 1 unified alert for #47851 cross-stage stale lease + expiring wake occupancy (got ${alerts47851.length})`
+  );
+  assert.ok(String(alerts47851[0].text || '').includes('n-dedup-47851'));
+
+  // Sub-case C (Judge-5): empty-unit legacy occupancy with same memberId='worker-a' deduplicates cleanly,
+  // while a different member ('worker-b' with empty unit) is NOT falsely suppressed!
+  seedIssue(db, { number: 47852, labels: ['stage:judge', 'P1'], updatedAtMs: T0 });
+  db.setLabelEpoch(judgeSub.id, SCOPE_KEY, 47852, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+  db.upsertRepoEvents(SCOPE_KEY, 47852, [
+    makeLeaseComment({
+      eventUid: 'c47852',
+      number: 47852,
+      slot: 'default',
+      unit: 'Worker-A',
+      subscriptionId: workerSub.id,
+      nonce: 'n-dedup-47852',
+      acquiredAtMs: T0,
+      expiresAtMs: T0 + 90 * 60_000,
+      createdAtMs: T0,
+    }),
+  ]);
+  db.claimDispatchEvent({
+    eventKey: `wake:${workerSub.id}:${SCOPE_KEY}#47852:c47852`,
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    gitHost: 'github.com',
+    accountId: 'default',
+    repo: REPO,
+    number: 47852,
+    unit: 'Worker-A',
+    slot: 'default',
+    routeMode: 'pool',
+    ruleReason: 'wake:worker:ping',
+    modelRequested: 'pro',
+    promptPreview: 'wake worker-a',
+    nowMs: T0,
+  });
+  db.updateDispatchStatus(
+    `wake:${workerSub.id}:${SCOPE_KEY}#47852:c47852`,
+    'sent',
+    { targetConversationId: 'conv-w-47852a', deliveryId: 'deliv-47852a', detail: 'sent' },
+    T0
+  );
+  db.acquireOccupancy({
+    memberId: 'worker-a',
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    number: 47852,
+    slot: 'default',
+    conversationId: 'conv-w-47852a',
+    deliveryId: 'deliv-47852a',
+    unit: '',
+    ttlMs: 45 * 60_000,
+    nowMs: T0,
+  });
+
+  // Separate issue #47853: Worker-A holds stale lease, while DIFFERENT member worker-b (empty unit) expires
+  seedIssue(db, { number: 47853, labels: ['stage:judge', 'P1'], updatedAtMs: T0 });
+  db.setLabelEpoch(judgeSub.id, SCOPE_KEY, 47853, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+  db.upsertRepoEvents(SCOPE_KEY, 47853, [
+    makeLeaseComment({
+      eventUid: 'c47853',
+      number: 47853,
+      slot: 'default',
+      unit: 'Worker-A',
+      subscriptionId: workerSub.id,
+      nonce: 'n-dedup-47853',
+      acquiredAtMs: T0,
+      expiresAtMs: T0 + 90 * 60_000,
+      createdAtMs: T0,
+    }),
+  ]);
+  db.claimDispatchEvent({
+    eventKey: `wake:${workerSub.id}:${SCOPE_KEY}#47853:c47853`,
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    gitHost: 'github.com',
+    accountId: 'default',
+    repo: REPO,
+    number: 47853,
+    unit: 'Worker-B',
+    slot: 'default',
+    routeMode: 'pool',
+    ruleReason: 'wake:worker:ping',
+    modelRequested: 'pro',
+    promptPreview: 'wake worker-b',
+    nowMs: T0,
+  });
+  db.updateDispatchStatus(
+    `wake:${workerSub.id}:${SCOPE_KEY}#47853:c47853`,
+    'sent',
+    { targetConversationId: 'conv-w-47853b', deliveryId: 'deliv-47853b', detail: 'sent' },
+    T0
+  );
+  db.acquireOccupancy({
+    memberId: 'worker-b',
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    number: 47853,
+    slot: 'default',
+    conversationId: 'conv-w-47853b',
+    deliveryId: 'deliv-47853b',
+    unit: '',
+    ttlMs: 45 * 60_000,
+    nowMs: T0,
+  });
+
+  for (const min of [0, 2, 46]) {
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + min * 60_000,
+      execFn,
+      fetchFn,
+      secretsPath,
+      hostAdapter,
+    });
+  }
+  const alerts47852 = slackPosts.filter((p) => {
+    const text = String(p.text || '');
+    return text.includes('47852') && /停滞预警|占用超时|跨阶段遗留租约/.test(text);
+  });
+  assert.equal(
+    alerts47852.length,
+    1,
+    `empty-unit worker-a occupancy must deduplicate with Worker-A stale lease (got ${alerts47852.length})`
+  );
+  assert.ok(String(alerts47852[0].text || '').includes('n-dedup-47852'));
+
+  const alerts47853 = slackPosts.filter((p) => {
+    const text = String(p.text || '');
+    return text.includes('47853') && /停滞预警|占用超时|跨阶段遗留租约/.test(text);
+  });
+  assert.equal(
+    alerts47853.length,
+    2,
+    `other member worker-b (empty unit) MUST NOT be suppressed by Worker-A stale lease (got ${alerts47853.length})`
+  );
+  assert.ok(alerts47853.some((p) => String(p.text || '').includes('占用超时') && String(p.text || '').includes('Worker-B')));
+
+  // Sub-case D: evaluateStaleCrossStageLeases consumes lifecycleBySlot when matching sub slot is WAITING_EXTERNAL
+  const { evaluateStaleCrossStageLeases } = guardMod;
+  const { SLOT_LIFECYCLE_STATES } = await import('../src/shared/slot-lifecycle.mjs');
+  const waitItem = makeItem({ number: 47854, labels: ['stage:judge', 'P1'] });
+  const waitSig = extractItemSignals(
+    waitItem,
+    [makeLeaseComment({ eventUid: 'c47854', number: 47854, slot: 'default', unit: 'Worker-A', subscriptionId: workerSub.id, nonce: 'n-wait-47854', acquiredAtMs: T0, expiresAtMs: T0 + 90 * 60_000 })],
+    T0
+  );
+  const waitLifecycle = new Map([
+    [
+      `${SCOPE_KEY}#47854:${judgeSub.id}:default:judge`,
+      {
+        occ: { scope_key: SCOPE_KEY, number: 47854, subscription_id: judgeSub.id, slot: 'default', member_id: 'judge' },
+        state: SLOT_LIFECYCLE_STATES.WAITING_EXTERNAL,
+        reason: 'dag_dependency_waiting',
+      },
+    ],
+  ]);
+  const waitAlerts = [];
+  await evaluateStaleCrossStageLeases({
+    db,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    items: [waitItem],
+    signalsByNumber: new Map([[47854, waitSig]]),
+    subs: [workerSub, judgeSub],
+    lifecycleBySlot: waitLifecycle,
+    nowMs: T0 + 5 * 60_000,
+    onAlert: async (p) => waitAlerts.push(p),
+  });
+  assert.equal(waitAlerts.length, 0, 'WAITING_EXTERNAL downstream slot in lifecycleBySlot must suppress stale lease alert');
+});

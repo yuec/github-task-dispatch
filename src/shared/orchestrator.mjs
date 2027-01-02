@@ -70,7 +70,7 @@ import {
   skipDuplicateSameSlotCandidate,
   syncControlBlockedStageEpoch,
 } from './slot-lifecycle.mjs';
-import { evaluateStallAndOccupancyAlerts } from './stall-alerts.mjs';
+import { evaluateStallAndOccupancyAlerts, resolveNoProgressAlertMs } from './stall-alerts.mjs';
 
 function resolveOrchScope(itemOrConfig, fallbackRepo = null) {
   return (
@@ -1632,10 +1632,10 @@ export async function evaluateAndDispatchRepo(
     const id = String(c?.id || c?.conversationId || '').trim();
     if (id) convById.set(id, c);
   }
+  const rawObservations = db.getKv(LIVENESS_OBSERVATIONS_KV, {});
+  const hasObservations = Boolean(rawObservations && typeof rawObservations === 'object' && Object.keys(rawObservations).length > 0);
   const observations =
-    convById.size > 0
-      ? pruneLivenessObservations(db.getKv(LIVENESS_OBSERVATIONS_KV, {}), nowMs)
-      : null;
+    convById.size > 0 || hasObservations ? pruneLivenessObservations(rawObservations, nowMs) : null;
 
   const allRepoItems = db.listRepoItems({ scopeKey, limit: 300 });
   const itemsByNumber = new Map(allRepoItems.map((it) => [Number(it.number), it]));
@@ -1702,12 +1702,15 @@ export async function evaluateAndDispatchRepo(
   }
 
   const dag = evaluateRepoDagFromDb(db, scopeKey, allRepoItems);
-  reconcileSlotLifecycle(db, {
+  const { lifecycleBySlot } = reconcileSlotLifecycle(db, {
     scopeKey, subs: rawRepoSubs, itemsByNumber, eventsByNumber, signalsByNumber, dag, convById,
     observations, dispatchEnabled: cfg.dispatchEnabled === true, nowMs, graceMs: explicitGraceMs, idleGraceSec: cfg?.leaseIdleGraceSec, hostAdapter,
     buildTakeoverOpts: (it) => buildOrchTakeoverOpts(it, rawRepoSubs, nowMs),
   });
-  reapScopedExpiredOccupancy(db, scopeKey, nowMs);
+  reapScopedExpiredOccupancy(db, scopeKey, nowMs, {
+    lifecycleBySlot,
+    noProgressAlertMs: resolveNoProgressAlertMs(cfg),
+  });
 
   const activeOccupanciesForRepo = db.listActiveOccupancy({ scopeKey, nowMs });
   const activeOccupancyByNumber = new Map();
@@ -2638,8 +2641,15 @@ export async function evaluateAndDispatchRepo(
       alertTitle, alertText, nowMs, execFn, fetchFn, secretsPath, env,
       hostAdapter, hostRegistry, slackOnly: true, extra: { number },
     });
-  await evaluateStaleCrossStageLeases({ db, scopeKey, repo, items: allRepoItems, signalsByNumber, subs, nowMs, onAlert: sendSlackOnlyAlert });
-  await evaluateStallAndOccupancyAlerts({ db, cfg, scopeKey, repo, items: allRepoItems, eventsByNumber, subs, nowMs, onAlert: sendSlackOnlyAlert });
+  await evaluateStaleCrossStageLeases({
+    db, scopeKey, repo, items: allRepoItems, signalsByNumber, subs, lifecycleBySlot, nowMs, onAlert: sendSlackOnlyAlert,
+  });
+  await evaluateStallAndOccupancyAlerts({
+    db, cfg, scopeKey, repo, items: allRepoItems, eventsByNumber, signalsByNumber, subs,
+    lifecycleBySlot, specialistGateResult, specialistSubs, dag, convById, observations,
+    graceMs: explicitGraceMs, idleGraceSec: cfg?.leaseIdleGraceSec, hostAdapter,
+    dispatchEnabled: cfg.dispatchEnabled === true, nowMs, onAlert: sendSlackOnlyAlert,
+  });
 
   const escalations = await pushControlEscalationsForRepo(db, cfg, repoConfig, {
     allRepoItems,
