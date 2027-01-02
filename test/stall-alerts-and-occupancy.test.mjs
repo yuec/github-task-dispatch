@@ -1966,7 +1966,26 @@ test('Issue #478 AC-Pos-2a: specialist-deferred Judge emits zero stall_30m and z
   setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
 
   const T0 = 1_799_100_000_000;
-  const execFn = async () => ({ stdout: '{}', stderr: '' });
+  const SHA_47811 = 'a'.repeat(40);
+  const execFn = async (_bin, args) => {
+    const joined = Array.isArray(args) ? args.join(' ') : '';
+    if (joined.includes('/pulls')) {
+      return {
+        stdout: JSON.stringify([
+          {
+            number: 478110,
+            title: 'WIP #47811',
+            body: 'Closes #47811',
+            state: 'open',
+            head: { sha: SHA_47811 },
+            headRefOid: SHA_47811,
+          },
+        ]),
+        stderr: '',
+      };
+    }
+    return { stdout: '{}', stderr: '' };
+  };
   const hostAdapter = createMockHostAdapter({ id: 'antigravity', execFn });
   const { slackPosts, fetchFn } = createSlackCapture();
 
@@ -1976,11 +1995,11 @@ test('Issue #478 AC-Pos-2a: specialist-deferred Judge emits zero stall_30m and z
   db.setKv(
     EPHEMERAL_SPECIALIST_ROUNDS_KV,
     {
-      [buildSpecialistRoundKey(SCOPE_A, 47811, challengerSub.id, 'sha-47811')]: {
+      [buildSpecialistRoundKey(SCOPE_A, 47811, challengerSub.id, SHA_47811)]: {
         scopeKey: SCOPE_A,
         issueNumber: 47811,
         subscriptionId: challengerSub.id,
-        headSha: 'sha-47811',
+        headSha: SHA_47811,
         status: 'in_flight',
         deadlineMs: T0 + 120 * 60_000,
         sessionId: 'conv-chal-47811',
@@ -2567,4 +2586,488 @@ test('Issue #478 AC-Boundary: stall-alerts consumes lifecycleBySlot and orchestr
   assert.ok(countFileLines(occSrc) <= 800, 'occupancy-alerts.mjs must be <= 800 lines');
   assert.ok(countFileLines(guardSrc) <= 800, 'stale-lease-guard.mjs must be <= 800 lines');
   assert.ok(countFileLines(orchSrc) <= 3510, `orchestrator.mjs (${countFileLines(orchSrc)}) must be <= 3510 lines`);
+});
+
+test('Issue #478 Judge-1: specialist-deferred RUNNING Judge stays WORKING (releasedCount=0) in reconcileSlotLifecycle while suppressing alerts', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t, 'gtd-478-judge1-');
+  const { reconcileSlotLifecycle, SLOT_LIFECYCLE_STATES } = await import('../src/shared/slot-lifecycle.mjs');
+  const workerSub = makeWorkerSub();
+  const judgeSub = makeJudgeSub();
+  const challengerSub = makeChallengerSub();
+  const controlSub = makeControlSub();
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    repos: [{ scopeKey: SCOPE_A, repo: REPO_A, enabled: true }],
+    subscriptions: [workerSub, judgeSub, challengerSub, controlSub],
+  });
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const T0 = 1_799_400_000_000;
+  const SHA = 'b'.repeat(40);
+  const execFn = async (_bin, args) => {
+    const joined = Array.isArray(args) ? args.join(' ') : '';
+    if (joined.includes('/pulls')) {
+      return {
+        stdout: JSON.stringify([
+          { number: 478610, title: 'WIP #47861', body: 'Closes #47861', state: 'open', head: { sha: SHA }, headRefOid: SHA },
+        ]),
+        stderr: '',
+      };
+    }
+    return { stdout: '{}', stderr: '' };
+  };
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity', execFn });
+  const { slackPosts, fetchFn } = createSlackCapture();
+
+  seedItem(db, { number: 47861, labels: ['stage:judge', 'P1'], updatedAtMs: T0 });
+  db.setLabelEpoch(judgeSub.id, SCOPE_A, 47861, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+  db.setKv(
+    EPHEMERAL_SPECIALIST_ROUNDS_KV,
+    {
+      [buildSpecialistRoundKey(SCOPE_A, 47861, challengerSub.id, SHA)]: {
+        scopeKey: SCOPE_A,
+        issueNumber: 47861,
+        subscriptionId: challengerSub.id,
+        headSha: SHA,
+        status: 'in_flight',
+        deadlineMs: T0 + 120 * 60_000,
+        sessionId: 'conv-chal-47861',
+        startedAtMs: T0,
+        updatedAtMs: T0,
+      },
+    },
+    T0
+  );
+  db.acquireOccupancy({
+    memberId: 'judge-47861',
+    subscriptionId: judgeSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 47861,
+    slot: 'default',
+    conversationId: 'conv-judge-47861',
+    deliveryId: 'deliv-judge-47861',
+    unit: 'Judge',
+    ttlMs: 60 * 60_000,
+    nowMs: T0,
+  });
+
+  const localConversations = [
+    { id: 'conv-judge-47861', runState: 'RUN_STATE_RUNNING', updateTime: new Date(T0 + 35 * 60_000).toISOString() },
+  ];
+  const convById = new Map(localConversations.map((c) => [c.id, c]));
+  const direct = reconcileSlotLifecycle(db, {
+    scopeKey: SCOPE_A,
+    subs: [workerSub, judgeSub, challengerSub, controlSub],
+    itemsByNumber: new Map([[47861, db.getRepoItem(SCOPE_A, 47861)]]),
+    convById,
+    dispatchEnabled: true,
+    nowMs: T0 + 35 * 60_000,
+    hostAdapter,
+  });
+  assert.equal(direct.releasedCount, 0, 'specialist-deferred RUNNING Judge must NOT be released early');
+  assert.equal(direct.classifications[0]?.state, SLOT_LIFECYCLE_STATES.WORKING);
+  assert.equal(direct.classifications[0]?.specialistDeferred, true);
+  assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 47861, nowMs: T0 + 35 * 60_000 }).length, 1);
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 35 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+    localConversations,
+  });
+  assert.equal(filterStallOrExpiredPosts(slackPosts, 47861).length, 0);
+  assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 47861, nowMs: T0 + 35 * 60_000 }).length, 1);
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 65 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+    localConversations,
+  });
+  assert.equal(filterStallOrExpiredPosts(slackPosts, 47861).length, 0);
+});
+
+test('Issue #478 Judge-2: STALLED_OR_DEAD at 45m TTL and buildUiState-before-tick FINISHED_IDLE emit zero false expired_occupancy', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t, 'gtd-478-judge2-');
+  const workerSub = makeWorkerSub();
+  const controlSub = makeControlSub();
+  const cfg = normalizeConfig({
+    dispatchEnabled: false,
+    notifyDesktop: false,
+    repos: [{ scopeKey: SCOPE_A, repo: REPO_A, enabled: true }],
+    subscriptions: [workerSub, controlSub],
+  });
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const T0 = 1_799_420_000_000;
+  const execFn = async () => ({ stdout: '{}', stderr: '' });
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity', execFn });
+  const { slackPosts, fetchFn } = createSlackCapture();
+  const stateRuntime = createStateRuntime({
+    hostAdapter,
+    sidecarWatch: { health: (_db, _cfg, h) => h },
+    slackOAuthManager: { getStatus: () => ({ status: 'idle' }) },
+    server: {},
+  });
+
+  // Case A: 90m lease, 45m TTL, ERROR updated at 25m -> 30m stalls once, 45m/46m must NOT emit expired_occupancy
+  seedItem(db, { number: 47862, labels: ['stage:work', 'P1'], updatedAtMs: T0 });
+  db.setLabelEpoch(workerSub.id, SCOPE_A, 47862, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+  db.upsertRepoEvents(SCOPE_A, 47862, [
+    makeLeaseComment478({
+      eventUid: 'lease:47862',
+      number: 47862,
+      unit: 'Worker-A',
+      subscriptionId: workerSub.id,
+      nonce: 'n-47862',
+      acquiredAtMs: T0,
+      expiresAtMs: T0 + 90 * 60_000,
+    }),
+  ]);
+  db.acquireOccupancy({
+    memberId: 'worker-a',
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 47862,
+    slot: 'default',
+    conversationId: 'conv-err-47862',
+    deliveryId: 'deliv-47862',
+    unit: 'Worker-A',
+    ttlMs: 45 * 60_000,
+    nowMs: T0,
+  });
+  const localConversations = [
+    { id: 'conv-err-47862', runState: 'RUN_STATE_ERROR', updateTime: new Date(T0 + 25 * 60_000).toISOString() },
+    { id: 'conv-err-47863', runState: 'RUN_STATE_ERROR', updateTime: new Date(T0 + 2 * 60_000).toISOString() },
+    { id: 'conv-err-47864', runState: 'RUN_STATE_ERROR', updateTime: new Date(T0 + 2 * 60_000).toISOString() },
+  ];
+
+  for (const min of [29, 30, 31, 44, 45, 46]) {
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + min * 60_000,
+      execFn,
+      fetchFn,
+      secretsPath,
+      hostAdapter,
+      localConversations,
+    });
+    const posts = filterStallOrExpiredPosts(slackPosts, 47862);
+    if (min < 30) {
+      assert.equal(posts.length, 0, 'below 30m must emit 0 alerts');
+    } else {
+      assert.equal(posts.length, 1, `at ${min}m STALLED_OR_DEAD must emit only the 1 no_progress_warning (not expired_occupancy)`);
+      assert.equal(String(posts[0].text || '').includes('停滞预警'), true);
+    }
+  }
+  assert.equal(
+    Object.keys(db.getKv(EXPIRED_OCC_KV, {})).some((k) => k.includes('#47862:')),
+    false,
+    'STALLED_OR_DEAD must NOT be queued in expired_occupancy_alerts'
+  );
+
+  // Case B: no lease, ERROR updated at 2m -> direct tick at 46m silent, AND buildUiState-before-tick at 46m also silent
+  for (const [num, convId] of [[47863, 'conv-err-47863'], [47864, 'conv-err-47864']]) {
+    seedItem(db, { number: num, labels: ['stage:work', 'P1'], updatedAtMs: T0 });
+    db.setLabelEpoch(workerSub.id, SCOPE_A, num, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+    db.acquireOccupancy({
+      memberId: `worker-${num}`,
+      subscriptionId: workerSub.id,
+      scopeKey: SCOPE_A,
+      repo: REPO_A,
+      number: num,
+      slot: 'default',
+      conversationId: convId,
+      deliveryId: `deliv-${num}`,
+      unit: 'Worker-B',
+      ttlMs: 45 * 60_000,
+      nowMs: T0,
+    });
+  }
+  // Direct tick on #47863 (delete #47864 temporarily? No, run #47863 directly then reap #47864 via buildUiState)
+  const realNowSaved = Date.now;
+  // Direct orchestrator run at T0+46m cleans both silently
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 46 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+    localConversations,
+  });
+  assert.equal(filterStallOrExpiredPosts(slackPosts, 47863).length, 0);
+
+  // Re-seed #47864 with past timestamps relative to Date.now() so buildUiState(db, cfg, {}) reaps it first!
+  const nowBase = realNowSaved();
+  const tOld = nowBase - 46 * 60_000;
+  seedItem(db, { number: 47864, labels: ['stage:work', 'P1'], updatedAtMs: tOld });
+  db.acquireOccupancy({
+    memberId: 'worker-47864b',
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 47864,
+    slot: 'default',
+    conversationId: 'conv-err-47864b',
+    deliveryId: 'deliv-47864b',
+    unit: 'Worker-B',
+    ttlMs: 45 * 60_000,
+    nowMs: tOld,
+  });
+  stateRuntime.buildUiState(db, cfg, {});
+  assert.equal(
+    db.conn.prepare('SELECT COUNT(*) AS cnt FROM worker_occupancy WHERE number = 47864').get().cnt,
+    0,
+    'precondition: buildUiState reaped expired #47864 before orchestrator tick'
+  );
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: nowBase,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+    localConversations: [
+      { id: 'conv-err-47864b', runState: 'RUN_STATE_ERROR', updateTime: new Date(tOld + 2 * 60_000).toISOString() },
+    ],
+  });
+  assert.equal(filterStallOrExpiredPosts(slackPosts, 47864).length, 0, 'buildUiState before tick must NOT emit false expired_occupancy for FINISHED_IDLE');
+  assert.equal(Object.keys(db.getKv(EXPIRED_OCC_KV, {})).some((k) => k.includes('#47864:')), false);
+});
+
+test('Issue #478 Judge-3: snapshot-gap lastBusyAt/transcript, IDLE grace WORKING, and continuous RUNNING across 45m TTL suppress false alerts', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t, 'gtd-478-judge3-');
+  const workerSub = makeWorkerSub();
+  const controlSub = makeControlSub();
+  const cfg = normalizeConfig({
+    dispatchEnabled: false,
+    notifyDesktop: false,
+    repos: [{ scopeKey: SCOPE_A, repo: REPO_A, enabled: true }],
+    subscriptions: [workerSub, controlSub],
+  });
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const T0 = 1_799_440_000_000;
+  const execFn = async () => ({ stdout: '{}', stderr: '' });
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity', execFn });
+  const { slackPosts, fetchFn } = createSlackCapture();
+
+  // #47865: 29m RUNNING -> 30m missing host snapshot
+  // #47866: transcript.jsonl updated at 29m -> 30m missing host snapshot
+  // #47867: 29m IDLE -> 30m IDLE (within 10m grace -> WORKING)
+  // #47868: continuous RUNNING at 44m and 45m with 45m TTL (releases TTL, 0 expired alert)
+  for (const [num, memberId, convId, unit, ttlMin] of [
+    [47865, 'm-65', 'conv-j3-65', 'Worker-A', 90],
+    [47866, 'm-66', 'conv-j3-66', 'Worker-B', 90],
+    [47867, 'm-67', 'conv-j3-67', 'Worker-A', 90],
+    [47868, 'm-68', 'conv-j3-68', 'Worker-B', 45],
+  ]) {
+    seedItem(db, { number: num, labels: ['stage:work', 'P1'], updatedAtMs: T0 });
+    db.setLabelEpoch(workerSub.id, SCOPE_A, num, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+    db.upsertRepoEvents(SCOPE_A, num, [
+      makeLeaseComment478({
+        eventUid: `lease:${num}`,
+        number: num,
+        unit,
+        subscriptionId: workerSub.id,
+        nonce: `n-${num}`,
+        acquiredAtMs: T0,
+        expiresAtMs: T0 + 120 * 60_000,
+      }),
+    ]);
+    db.acquireOccupancy({
+      memberId,
+      subscriptionId: workerSub.id,
+      scopeKey: SCOPE_A,
+      repo: REPO_A,
+      number: num,
+      slot: 'default',
+      conversationId: convId,
+      deliveryId: `deliv-${num}`,
+      unit,
+      ttlMs: ttlMin * 60_000,
+      nowMs: T0,
+    });
+  }
+  writeAntigravityTranscript478('conv-j3-66', T0 + 29 * 60_000);
+
+  // Tick at 29m: #47865 RUNNING, #47867 IDLE, #47868 RUNNING
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 29 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+    localConversations: [
+      { id: 'conv-j3-65', runState: 'RUN_STATE_RUNNING', updateTime: new Date(T0 + 29 * 60_000).toISOString() },
+      { id: 'conv-j3-67', runState: 'RUN_STATE_IDLE', updateTime: new Date(T0 + 29 * 60_000).toISOString() },
+      { id: 'conv-j3-68', runState: 'RUN_STATE_RUNNING', updateTime: new Date(T0 + 29 * 60_000).toISOString() },
+    ],
+  });
+
+  // Tick at 30m: host snapshot MISSING for #47865 & #47866, IDLE grace WORKING for #47867
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 30 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+    localConversations: [
+      { id: 'conv-j3-67', runState: 'RUN_STATE_IDLE', updateTime: new Date(T0 + 29 * 60_000).toISOString() },
+      { id: 'conv-j3-68', runState: 'RUN_STATE_RUNNING', updateTime: new Date(T0 + 30 * 60_000).toISOString() },
+    ],
+  });
+  for (const num of [47865, 47866, 47867, 47868]) {
+    assert.equal(filterStallOrExpiredPosts(slackPosts, num).length, 0, `#${num} must emit 0 false stall alerts at 30m`);
+  }
+
+  // Ticks at 44m and 45m: #47868 continuously RUNNING -> releases 45m TTL with 0 expired_occupancy alerts
+  for (const min of [44, 45]) {
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + min * 60_000,
+      execFn,
+      fetchFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [
+        { id: 'conv-j3-68', runState: 'RUN_STATE_RUNNING', updateTime: new Date(T0 + min * 60_000).toISOString() },
+      ],
+    });
+  }
+  assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 47868, nowMs: T0 + 45 * 60_000 }).length, 0, '45m TTL must still be released');
+  assert.equal(filterStallOrExpiredPosts(slackPosts, 47868).length, 0, 'continuous RUNNING at 45m TTL must emit 0 expired_occupancy alerts');
+});
+
+test('Issue #478 Judge-4: unconfirmed status never leaks across missing deliveryId or cross-round reap-then-consume', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t, 'gtd-478-judge4-');
+  const { reapExpiredOccupancyWithAlerts } = await loadOccupancyAlerts();
+  const workerSub = makeWorkerSub();
+  const controlSub = makeControlSub();
+  const cfg = normalizeConfig({
+    dispatchEnabled: false,
+    notifyDesktop: false,
+    repos: [{ scopeKey: SCOPE_A, repo: REPO_A, enabled: true }],
+    subscriptions: [workerSub, controlSub],
+  });
+  setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+
+  const T0 = 1_799_460_000_000;
+  const execFn = async () => ({ stdout: '{}', stderr: '' });
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity', execFn });
+  const { slackPosts, fetchFn } = createSlackCapture();
+
+  // Case A: #47870 has occupancy deliv='da' (no matching dispatch_log), while 2h earlier 'd-old' was unconfirmed
+  seedItem(db, { number: 47870, labels: ['stage:work', 'P1'], updatedAtMs: T0 });
+  seedDispatchLog478(db, {
+    eventKey: `rule:${workerSub.id}:${SCOPE_A}#47870:old`,
+    subscriptionId: workerSub.id,
+    number: 47870,
+    unit: 'Worker-B',
+    status: 'unconfirmed',
+    targetConversationId: 'conv-old-47870',
+    deliveryId: 'd-old-47870',
+    createdAt: T0 - 120 * 60_000,
+  });
+  db.acquireOccupancy({
+    memberId: 'worker-a',
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 47870,
+    slot: 'default',
+    conversationId: 'conv-da-47870',
+    deliveryId: 'da-47870',
+    unit: 'Worker-A',
+    ttlMs: 45 * 60_000,
+    nowMs: T0,
+  });
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 30 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  const warn47870 = filterStallOrExpiredPosts(slackPosts, 47870);
+  assert.equal(warn47870.length, 1);
+  assert.equal(String(warn47870[0].text || '').includes('投递待确认'), false, 'missing dispatch_log for da must NOT borrow 2h-old unconfirmed');
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 45 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  const exp47870 = slackPosts.filter((p) => String(p.text || '').includes('47870') && String(p.text || '').includes('占用超时'));
+  assert.equal(exp47870.length, 1);
+  assert.equal(String(exp47870[0].text || '').includes('投递待确认'), false, 'expired da must NOT borrow 2h-old unconfirmed');
+
+  // Case B: #47871 da was 'sent', reaped at 45m, then db='unconfirmed' arrives at 46m before 47m consumption
+  seedItem(db, { number: 47871, labels: ['stage:work', 'P1'], updatedAtMs: T0 });
+  seedDispatchLog478(db, {
+    eventKey: `rule:${workerSub.id}:${SCOPE_A}#47871:da`,
+    subscriptionId: workerSub.id,
+    number: 47871,
+    unit: 'Worker-A',
+    status: 'sent',
+    targetConversationId: 'conv-da-47871',
+    deliveryId: 'da-47871',
+    createdAt: T0,
+  });
+  db.acquireOccupancy({
+    memberId: 'worker-a',
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 47871,
+    slot: 'default',
+    conversationId: 'conv-da-47871',
+    deliveryId: 'da-47871',
+    unit: 'Worker-A',
+    ttlMs: 45 * 60_000,
+    nowMs: T0,
+  });
+  reapExpiredOccupancyWithAlerts(db.conn, T0 + 45 * 60_000, { scopeKey: SCOPE_A });
+
+  seedDispatchLog478(db, {
+    eventKey: `rule:${workerSub.id}:${SCOPE_A}#47871:db`,
+    subscriptionId: workerSub.id,
+    number: 47871,
+    unit: 'Worker-B',
+    status: 'unconfirmed',
+    targetConversationId: 'conv-db-47871',
+    deliveryId: 'db-47871',
+    createdAt: T0 + 46 * 60_000,
+  });
+  db.acquireOccupancy({
+    memberId: 'worker-b',
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_A,
+    repo: REPO_A,
+    number: 47871,
+    slot: 'default',
+    conversationId: 'conv-db-47871',
+    deliveryId: 'db-47871',
+    unit: 'Worker-B',
+    ttlMs: 60 * 60_000,
+    nowMs: T0 + 46 * 60_000,
+  });
+
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 47 * 60_000,
+    execFn,
+    fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  const exp47871 = slackPosts.filter((p) => String(p.text || '').includes('47871') && String(p.text || '').includes('占用超时'));
+  assert.equal(exp47871.length, 1);
+  assert.equal(String(exp47871[0].text || '').includes('投递待确认'), false, 'old sent da consumed at 47m must NOT inherit new db unconfirmed');
 });

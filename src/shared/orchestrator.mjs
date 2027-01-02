@@ -70,7 +70,7 @@ import {
   skipDuplicateSameSlotCandidate,
   syncControlBlockedStageEpoch,
 } from './slot-lifecycle.mjs';
-import { evaluateStallAndOccupancyAlerts } from './stall-alerts.mjs';
+import { evaluateStallAndOccupancyAlerts, resolveNoProgressAlertMs } from './stall-alerts.mjs';
 
 function resolveOrchScope(itemOrConfig, fallbackRepo = null) {
   return (
@@ -1707,7 +1707,10 @@ export async function evaluateAndDispatchRepo(
     observations, dispatchEnabled: cfg.dispatchEnabled === true, nowMs, graceMs: explicitGraceMs, idleGraceSec: cfg?.leaseIdleGraceSec, hostAdapter,
     buildTakeoverOpts: (it) => buildOrchTakeoverOpts(it, rawRepoSubs, nowMs),
   });
-  reapScopedExpiredOccupancy(db, scopeKey, nowMs);
+  reapScopedExpiredOccupancy(db, scopeKey, nowMs, {
+    lifecycleBySlot,
+    noProgressAlertMs: resolveNoProgressAlertMs(cfg),
+  });
 
   const activeOccupanciesForRepo = db.listActiveOccupancy({ scopeKey, nowMs });
   const activeOccupancyByNumber = new Map();
@@ -2643,7 +2646,9 @@ export async function evaluateAndDispatchRepo(
   });
   await evaluateStallAndOccupancyAlerts({
     db, cfg, scopeKey, repo, items: allRepoItems, eventsByNumber, signalsByNumber, subs,
-    lifecycleBySlot, specialistGateResult, specialistSubs, dag, nowMs, onAlert: sendSlackOnlyAlert,
+    lifecycleBySlot, specialistGateResult, specialistSubs, dag, convById, observations,
+    graceMs: explicitGraceMs, idleGraceSec: cfg?.leaseIdleGraceSec, hostAdapter,
+    dispatchEnabled: cfg.dispatchEnabled === true, nowMs, onAlert: sendSlackOnlyAlert,
   });
 
   const escalations = await pushControlEscalationsForRepo(db, cfg, repoConfig, {

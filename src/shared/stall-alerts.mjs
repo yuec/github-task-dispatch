@@ -1,13 +1,20 @@
 import { extractLinkedIssueNumbers } from './channels/engine/anchoring.mjs';
 import { isEphemeralSpecialist } from './ephemeral-specialist.mjs';
 import { shouldDeferCandidateBySpecialist } from './ephemeral-specialist-runner.mjs';
+import { extractItemSignals } from './factory-protocol.mjs';
 import {
   SLOT_LIFECYCLE_STATES,
   buildLifecycleSlotKey,
   classifySlotLifecycle,
+  resolveLifecycleLastBusyAt,
+  resolveLifecycleSessionActivityMs,
 } from './slot-lifecycle.mjs';
 import { STALE_LEASE_ALERT_KV } from './stale-lease-guard.mjs';
-import { queryCurrentRoundDispatchLogs } from './watchdog-liveness.mjs';
+import {
+  evaluateConversationLiveness,
+  queryCurrentRoundDispatchLogs,
+  resolveRoundDispatchLogs,
+} from './watchdog-liveness.mjs';
 
 export const DEFAULT_NO_PROGRESS_ALERT_MS = 30 * 60_000;
 export const NO_PROGRESS_ALERT_DEDUP_KV = 'no_progress_alert_dedup';
@@ -100,26 +107,73 @@ function normalizeOccRow(occ, scopeKey) {
   };
 }
 
+function isSameOccupancyRound(occA, occB) {
+  const delivA = String(occA?.delivery_id ?? occA?.deliveryId ?? '').trim();
+  const delivB = String(occB?.delivery_id ?? occB?.deliveryId ?? '').trim();
+  if (delivA !== delivB) return false;
+  const acqA = Number(occA?.acquired_at ?? occA?.acquiredAt ?? 0);
+  const acqB = Number(occB?.acquired_at ?? occB?.acquiredAt ?? 0);
+  if (acqA > 0 && acqB > 0 && acqA !== acqB) return false;
+  return true;
+}
+
 function lookupLifecycleEntry(lifecycleBySlot, occ, scopeKey) {
   if (!(lifecycleBySlot instanceof Map) || lifecycleBySlot.size === 0) return null;
   const normalized = normalizeOccRow(occ, scopeKey);
-  const fullKey = buildLifecycleSlotKey(normalized);
-  if (lifecycleBySlot.has(fullKey)) return lifecycleBySlot.get(fullKey);
+  if (normalized.member_id) {
+    const entry = lifecycleBySlot.get(buildLifecycleSlotKey(normalized)) || null;
+    return entry && isSameOccupancyRound(normalized, entry.occ) ? entry : null;
+  }
   const prefix = `${normalized.scope_key}#${normalized.number}:${normalized.subscription_id}:${normalized.slot}:`;
   for (const [k, v] of lifecycleBySlot.entries()) {
-    if (k.startsWith(prefix)) return v;
+    if (k.startsWith(prefix) && isSameOccupancyRound(normalized, v?.occ)) return v;
   }
   return null;
 }
 
-function hasActiveStaleLeaseAlert(staleLeaseKv, scopeKey, number, slot, unit) {
+function resolveOccupancyMemberIdentity(occ, subsById) {
+  const subscriptionId = String(occ?.subscription_id ?? occ?.subscriptionId ?? '').trim();
+  const memberId = String(occ?.member_id ?? occ?.memberId ?? '').trim();
+  const rawUnit = String(occ?.unit || '').trim();
+  let unit = rawUnit.toLowerCase() === 'unknown' ? '' : rawUnit;
+  if (!unit && subscriptionId && subsById instanceof Map) {
+    const sub = subsById.get(subscriptionId);
+    if (sub) {
+      if (String(sub.routeMode || 'per-role').trim() === 'pool' && memberId) {
+        const member = (Array.isArray(sub.poolMembers) ? sub.poolMembers : []).find(
+          (m) => String(m?.memberId || '').trim().toLowerCase() === memberId.toLowerCase()
+        );
+        if (member?.unit) unit = String(member.unit).trim();
+      } else if (sub.routeMode === 'per-role' || sub.routeMode === 'ephemeral') {
+        unit = String(sub.unit || '').trim();
+      }
+    }
+  }
+  return { subscriptionId, memberId, unit };
+}
+
+function hasActiveStaleLeaseAlert(staleLeaseKv, scopeKey, number, slot, occ, subsById) {
   if (!staleLeaseKv || typeof staleLeaseKv !== 'object') return false;
   const prefix = `${scopeKey}#${number}:${slot}:`;
-  const cleanUnit = String(unit || '').trim().toLowerCase();
+  const occIdentity = resolveOccupancyMemberIdentity(occ, subsById);
+  const occUnit = occIdentity.unit.toLowerCase();
+  const occMemberId = occIdentity.memberId.toLowerCase();
+  const occSubId = occIdentity.subscriptionId;
+
   for (const [key, entry] of Object.entries(staleLeaseKv)) {
     if (!key.startsWith(prefix) || !entry || typeof entry !== 'object') continue;
-    const entryUnit = String(entry.unit || '').trim().toLowerCase();
-    if (!cleanUnit || !entryUnit || entryUnit === cleanUnit) {
+    const entrySubId = String(entry.subscriptionId || '').trim();
+    if (entrySubId && occSubId && entrySubId !== occSubId) continue;
+
+    const rawEntryUnit = String(entry.unit || '').trim();
+    const entryUnit = rawEntryUnit.toLowerCase() === 'unknown' ? '' : rawEntryUnit.toLowerCase();
+    const entryMemberId = String(entry.memberId || '').trim().toLowerCase();
+
+    if (occMemberId && entryMemberId) {
+      if (occMemberId === entryMemberId) return true;
+      continue;
+    }
+    if (occUnit && entryUnit && occUnit === entryUnit) {
       return true;
     }
   }
@@ -129,44 +183,53 @@ function hasActiveStaleLeaseAlert(staleLeaseKv, scopeKey, number, slot, unit) {
 function resolveLatestDispatchStatus(db, scopeKey, occ) {
   const num = Number(occ?.number || 0);
   if (!db || !scopeKey || !Number.isInteger(num) || num <= 0) return '';
-  const subId = String(occ?.subscription_id ?? occ?.subscriptionId ?? '').trim();
-  const slot = String(occ?.slot || 'default').trim() || 'default';
-  const deliveryId = String(occ?.delivery_id ?? occ?.deliveryId ?? '').trim();
-  const unit = String(occ?.unit || '').trim();
+  const normalized = normalizeOccRow(occ, scopeKey);
+  const subId = normalized.subscription_id;
+  const slot = normalized.slot;
+  const deliveryId = normalized.delivery_id;
+  const unit = normalized.unit;
 
-  if (typeof db?.conn?.prepare === 'function') {
-    if (deliveryId) {
-      const byDeliv = db.conn
-        .prepare(
-          `SELECT status FROM dispatch_log
-           WHERE scope_key = ? AND number = ? AND TRIM(COALESCE(delivery_id, '')) = ?
-           ORDER BY updated_at DESC, id DESC LIMIT 1`
-        )
-        .get(scopeKey, num, deliveryId);
-      if (byDeliv?.status) return String(byDeliv.status).trim();
+  if (deliveryId) {
+    if (typeof db?.conn?.prepare === 'function') {
+      const row = subId
+        ? db.conn
+            .prepare(
+              `SELECT status FROM dispatch_log
+               WHERE subscription_id = ? AND scope_key = ? AND number = ?
+                 AND TRIM(COALESCE(delivery_id, '')) = ?
+               ORDER BY updated_at DESC, id DESC LIMIT 1`
+            )
+            .get(subId, scopeKey, num, deliveryId)
+        : db.conn
+            .prepare(
+              `SELECT status FROM dispatch_log
+               WHERE scope_key = ? AND number = ? AND TRIM(COALESCE(delivery_id, '')) = ?
+               ORDER BY updated_at DESC, id DESC LIMIT 1`
+            )
+            .get(scopeKey, num, deliveryId);
+      return row?.status ? String(row.status).trim() : '';
     }
-    if (subId) {
-      const bySub = db.conn
-        .prepare(
-          `SELECT status FROM dispatch_log
-           WHERE subscription_id = ? AND scope_key = ? AND number = ?
-             AND COALESCE(NULLIF(TRIM(slot), ''), 'default') = ?
-           ORDER BY updated_at DESC, id DESC LIMIT 1`
-        )
-        .get(subId, scopeKey, num, slot);
-      if (bySub?.status) return String(bySub.status).trim();
-    }
+    const rows = queryCurrentRoundDispatchLogs(db, {
+      subscriptionId: subId, scopeKey, number: num, slot, leaseUnit: unit, occ: normalized,
+    });
+    return String(rows[0]?.status || '').trim();
   }
 
   const rows = queryCurrentRoundDispatchLogs(db, {
-    subscriptionId: subId,
-    scopeKey,
-    number: num,
-    slot,
-    leaseUnit: unit,
-    occ: normalizeOccRow(occ, scopeKey),
+    subscriptionId: subId, scopeKey, number: num, slot, leaseUnit: unit, occ: normalized,
   });
-  return String(rows[0]?.status || '').trim();
+  const expiredUpperBound = Math.max(
+    Number(occ?.expires_at ?? occ?.expiresAt ?? 0),
+    Number(occ?.expiredAt ?? 0)
+  );
+  const boundedRows =
+    expiredUpperBound > 0
+      ? rows.filter((r) => {
+          const created = Number(r?.created_at || r?.updated_at || 0);
+          return created <= 0 || created <= expiredUpperBound;
+        })
+      : rows;
+  return String(boundedRows[0]?.status || '').trim();
 }
 
 function isOccupancyUnconfirmed(db, scopeKey, occ, lifecycleEntry, signalsByNumber) {
@@ -180,9 +243,9 @@ function isOccupancyUnconfirmed(db, scopeKey, occ, lifecycleEntry, signalsByNumb
   return resolveLatestDispatchStatus(db, scopeKey, occ) === 'unconfirmed';
 }
 
-function buildExpiredOccupancyPayload(occ, scopeKey, repo, ts, { unconfirmed = false } = {}) {
+function buildExpiredOccupancyPayload(occ, scopeKey, repo, ts, { unconfirmed = false, resolvedUnit = '' } = {}) {
   const num = Number(occ.number || 0);
-  const unit = String(occ.unit || '').trim() || 'unknown';
+  const unit = String(resolvedUnit || occ.unit || '').trim() || 'unknown';
   const slot = String(occ.slot || 'default').trim() || 'default';
   const subId = String(occ.subscriptionId || occ.subscription_id || '').trim();
   const acquiredAt = Number(occ.acquiredAt || occ.acquired_at || 0);
@@ -226,6 +289,125 @@ function buildNoProgressDedupKey(scopeKey, number, occ) {
   return `${scopeKey}#${number}:${subId}:${slot}:${acquiredAt}${deliveryId ? `:${deliveryId}` : ''}`;
 }
 
+function hasActiveExecutionSuppression(entry, occ, nowMs, thresholdMs) {
+  if (!entry) return false;
+  if (entry.specialistDeferred) return true;
+  const livenessState = String(entry.liveness?.state || '').trim();
+  if (livenessState === 'busy' || livenessState === 'grace') return true;
+  const lastBusyAt = Number(entry.lastBusyAt || 0);
+  if (lastBusyAt > 0 && nowMs - lastBusyAt < thresholdMs) return true;
+  const acquiredAt = Number(occ?.acquired_at ?? occ?.acquiredAt ?? 0);
+  const activityMs = Number(entry.activityMs || 0);
+  if (activityMs > acquiredAt && nowMs - activityMs < thresholdMs) return true;
+  return false;
+}
+
+function evaluateFallbackLifecycleForOcc({
+  db,
+  scopeKey,
+  occ,
+  item,
+  sub,
+  eventsByNumber,
+  signalsByNumber,
+  dag,
+  convById,
+  observations,
+  graceMs,
+  idleGraceSec,
+  hostAdapter,
+  getSessionActivityMs,
+  dispatchEnabled,
+  ts,
+}) {
+  const num = Number(occ?.number || 0);
+  const normalizedOcc = normalizeOccRow(occ, scopeKey);
+  const slot = normalizedOcc.slot;
+  const signals =
+    signalsByNumber?.get(num) ||
+    (item ? extractItemSignals(item, eventsByNumber?.get(num) || [], ts) : null);
+  const effectiveSub = sub || {
+    id: normalizedOcc.subscription_id || 'unknown',
+    role: 'worker',
+    enabled: true,
+    rules: {},
+  };
+  const epochRow = sub && item ? db.getLabelEpoch?.(sub.id, scopeKey, num, 'stage_rule') : null;
+  const prevActive = Boolean(epochRow?.is_active);
+  const stageRuleEpoch = Number(epochRow?.epoch || 0);
+  const roundInfo = sub
+    ? resolveRoundDispatchLogs(db, sub.id, scopeKey, num, slot, normalizedOcc.unit, {
+        occ: normalizedOcc,
+      })
+    : { pendingUninjected: false, dispatchLog: null };
+  const activeLease = signals?.activeLeases?.[slot] || null;
+  const liveness = evaluateConversationLiveness(db, {
+    convId: normalizedOcc.conversation_id,
+    convById,
+    sub: effectiveSub,
+    occ: normalizedOcc,
+    item,
+    lease: activeLease,
+    dispatchLog: roundInfo.dispatchLog,
+    slot,
+    observations,
+    nowMs: ts,
+    graceMs,
+    idleGraceSec,
+    hostAdapter,
+    getSessionActivityMs,
+    pendingUninjected: roundInfo.pendingUninjected,
+  });
+  const decision = classifySlotLifecycle({
+    occ: normalizedOcc,
+    item,
+    sub: sub || (item ? null : effectiveSub),
+    signals,
+    dagMeta: dag?.metaByNumber?.get(num) || null,
+    prevActive,
+    stageRuleEpoch,
+    liveness,
+    dispatchLog: roundInfo.dispatchLog,
+    dispatchEnabled,
+    nowMs: ts,
+  });
+  const lastBusyAt = resolveLifecycleLastBusyAt({
+    liveness,
+    observations,
+    occ: normalizedOcc,
+    sub: effectiveSub,
+    item,
+    lease: activeLease,
+    dispatchLog: roundInfo.dispatchLog,
+    hostAdapter,
+    nowMs: ts,
+  });
+  const activityMs =
+    Number(liveness?.activityMs || 0) ||
+    (roundInfo.pendingUninjected
+      ? 0
+      : resolveLifecycleSessionActivityMs({
+          convId: normalizedOcc.conversation_id,
+          conv: liveness?.conv || null,
+          sub: effectiveSub,
+          occ: normalizedOcc,
+          item,
+          lease: activeLease,
+          dispatchLog: roundInfo.dispatchLog,
+          slot,
+          hostAdapter,
+          getSessionActivityMs,
+        }));
+  return {
+    ...decision,
+    liveness,
+    lastBusyAt,
+    activityMs,
+    dispatchLog: roundInfo.dispatchLog,
+    dispatchLogStatus: String(roundInfo.dispatchLog?.status || '').trim(),
+  };
+}
+
 function shouldSuppressPendingExpiredAlert({
   db,
   scopeKey,
@@ -234,72 +416,57 @@ function shouldSuppressPendingExpiredAlert({
   sub,
   subsById,
   lifecycleEntry,
+  eventsByNumber,
   signalsByNumber,
   dag,
+  convById,
+  observations,
+  graceMs,
+  idleGraceSec,
+  hostAdapter,
+  getSessionActivityMs,
+  dispatchEnabled,
   specialistGateResult,
   effectiveSpecialistSubs,
   staleLeaseKv,
+  thresholdMs,
   ts,
 }) {
   const num = Number(occ.number || 0);
   const slot = String(occ.slot || 'default').trim() || 'default';
-  const unit = String(occ.unit || '').trim();
 
-  if (hasActiveStaleLeaseAlert(staleLeaseKv, scopeKey, num, slot, unit)) {
+  if (hasActiveStaleLeaseAlert(staleLeaseKv, scopeKey, num, slot, occ, subsById)) {
     return true;
   }
 
-  if (lifecycleEntry) {
-    if (
-      lifecycleEntry.state === SLOT_LIFECYCLE_STATES.WAITING_EXTERNAL ||
-      lifecycleEntry.state === SLOT_LIFECYCLE_STATES.FINISHED_IDLE
-    ) {
+  let effectiveEntry = lifecycleEntry;
+  if (!effectiveEntry && (item || subsById.size > 0)) {
+    effectiveEntry = evaluateFallbackLifecycleForOcc({
+      db,
+      scopeKey,
+      occ,
+      item,
+      sub,
+      eventsByNumber,
+      signalsByNumber,
+      dag,
+      convById,
+      observations,
+      graceMs,
+      idleGraceSec,
+      hostAdapter,
+      getSessionActivityMs,
+      dispatchEnabled,
+      ts,
+    });
+  }
+
+  if (effectiveEntry) {
+    if (effectiveEntry.state !== SLOT_LIFECYCLE_STATES.EXPIRED_EXECUTION) {
       return true;
     }
-  } else if (item) {
-    const normalizedOcc = normalizeOccRow(occ, scopeKey);
-    if (sub) {
-      const epochRow = db.getLabelEpoch?.(sub.id, scopeKey, num, 'stage_rule');
-      const prevActive = Boolean(epochRow?.is_active);
-      const stageRuleEpoch = Number(epochRow?.epoch || 0);
-      const roundLogs = queryCurrentRoundDispatchLogs(db, {
-        subscriptionId: sub.id,
-        scopeKey,
-        number: num,
-        slot,
-        leaseUnit: unit,
-        occ: normalizedOcc,
-        wakeOrMentionOnly: true,
-      });
-      const decision = classifySlotLifecycle({
-        occ: normalizedOcc,
-        item,
-        sub,
-        signals: signalsByNumber?.get(num) || null,
-        dagMeta: dag?.metaByNumber?.get(num) || null,
-        prevActive,
-        stageRuleEpoch,
-        dispatchLog: roundLogs[0] || null,
-        nowMs: ts,
-      });
-      if (
-        decision.state === SLOT_LIFECYCLE_STATES.WAITING_EXTERNAL ||
-        decision.state === SLOT_LIFECYCLE_STATES.FINISHED_IDLE
-      ) {
-        return true;
-      }
-    } else if (subsById.size > 0) {
+    if (hasActiveExecutionSuppression(effectiveEntry, occ, ts, thresholdMs)) {
       return true;
-    } else {
-      const stageCheck = classifySlotLifecycle({
-        occ: normalizedOcc,
-        item,
-        sub: { id: normalizedOcc.subscription_id || 'unknown', role: 'worker', enabled: true, rules: {} },
-        nowMs: ts,
-      });
-      if (stageCheck.state === SLOT_LIFECYCLE_STATES.WAITING_EXTERNAL && stageCheck.reason !== 'off_stage') {
-        return true;
-      }
     }
   }
 
@@ -334,11 +501,19 @@ export async function evaluateStallAndOccupancyAlerts({
   specialistGateResult = null,
   specialistSubs = null,
   dag = null,
+  convById = null,
+  observations = null,
+  graceMs = undefined,
+  idleGraceSec = undefined,
+  hostAdapter = null,
+  getSessionActivityMs = undefined,
+  dispatchEnabled = true,
   nowMs = Date.now(),
   onAlert = null,
 } = {}) {
   if (!db || !scopeKey) return { expiredAlerts: [], noProgressAlerts: [] };
   const ts = Number(nowMs) || Date.now();
+  const thresholdMs = resolveNoProgressAlertMs(cfg);
   const expiredAlerts = [];
   const noProgressAlerts = [];
 
@@ -385,11 +560,20 @@ export async function evaluateStallAndOccupancyAlerts({
             sub,
             subsById,
             lifecycleEntry,
+            eventsByNumber,
             signalsByNumber,
             dag,
+            convById,
+            observations,
+            graceMs,
+            idleGraceSec,
+            hostAdapter,
+            getSessionActivityMs,
+            dispatchEnabled,
             specialistGateResult,
             effectiveSpecialistSubs,
             staleLeaseKv,
+            thresholdMs,
             ts,
           })
         ) {
@@ -398,7 +582,11 @@ export async function evaluateStallAndOccupancyAlerts({
         }
 
         const unconfirmed = isOccupancyUnconfirmed(db, scopeKey, occ, lifecycleEntry, signalsByNumber);
-        const payload = buildExpiredOccupancyPayload(occ, scopeKey, repo, ts, { unconfirmed });
+        const resolvedUnit = resolveOccupancyMemberIdentity(occ, subsById).unit;
+        const payload = buildExpiredOccupancyPayload(occ, scopeKey, repo, ts, {
+          unconfirmed,
+          resolvedUnit,
+        });
         let alertOk = true;
         if (typeof onAlert === 'function') {
           const alertRes = await onAlert(payload);
@@ -416,7 +604,6 @@ export async function evaluateStallAndOccupancyAlerts({
     }
   }
 
-  const thresholdMs = resolveNoProgressAlertMs(cfg);
   const maxLinkedPrUpdatedByNumber =
     activeOccupancies.length > 0 ? buildLinkedPrUpdatedMap(db, scopeKey, itemsList) : new Map();
 
@@ -441,13 +628,23 @@ export async function evaluateStallAndOccupancyAlerts({
     const lifecycleEntry =
       lifecycleBySlot instanceof Map
         ? lookupLifecycleEntry(lifecycleBySlot, occ, scopeKey)
-        : classifySlotLifecycle({
+        : evaluateFallbackLifecycleForOcc({
+            db,
+            scopeKey,
             occ,
             item,
             sub,
-            signals: signalsByNumber?.get(num) || null,
-            dagMeta: dag?.metaByNumber?.get(num) || null,
-            nowMs: ts,
+            eventsByNumber,
+            signalsByNumber,
+            dag,
+            convById,
+            observations,
+            graceMs,
+            idleGraceSec,
+            hostAdapter,
+            getSessionActivityMs,
+            dispatchEnabled,
+            ts,
           });
     if (!lifecycleEntry) continue;
 
@@ -458,10 +655,7 @@ export async function evaluateStallAndOccupancyAlerts({
     ) {
       continue;
     }
-    if (
-      lifecycleEntry.state === SLOT_LIFECYCLE_STATES.WORKING &&
-      (lifecycleEntry.reason === 'host_busy' || lifecycleEntry.liveness?.state === 'busy')
-    ) {
+    if (hasActiveExecutionSuppression(lifecycleEntry, occ, ts, thresholdMs)) {
       continue;
     }
     if (
@@ -475,10 +669,10 @@ export async function evaluateStallAndOccupancyAlerts({
     }
 
     const slot = String(occ.slot || 'default').trim() || 'default';
-    const unit = String(occ.unit || sub.unit || '').trim() || 'unknown';
-    if (hasActiveStaleLeaseAlert(staleLeaseKv, scopeKey, num, slot, unit)) {
+    if (hasActiveStaleLeaseAlert(staleLeaseKv, scopeKey, num, slot, occ, subsById)) {
       continue;
     }
+    const unit = resolveOccupancyMemberIdentity(occ, subsById).unit || 'unknown';
 
     const dedupKey = buildNoProgressDedupKey(scopeKey, num, occ);
     activeKeys.add(dedupKey);

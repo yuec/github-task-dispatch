@@ -1,16 +1,8 @@
-import { resolveItemStageValue } from './dag.mjs';
-import { normalizeLabels } from './factory-protocol.mjs';
 import { matchesLabelCompoundRule } from './rule-engine.mjs';
-import { SLOT_LIFECYCLE_STATES } from './slot-lifecycle.mjs';
+import { SLOT_LIFECYCLE_STATES, classifySlotLifecycle } from './slot-lifecycle.mjs';
 
 export const STALE_LEASE_ALERT_GRACE_MS = 120_000;
 export const STALE_LEASE_ALERT_KV = 'stale_cross_stage_lease_alerts';
-const NON_EXECUTING_STALE_LEASE_STAGES = new Set([
-  'stage:blocked',
-  'stage:human-gate',
-  'stage:done',
-  '叫停',
-]);
 
 /**
  * Resolve deterministic nonce fallback chain for a lease record.
@@ -147,6 +139,60 @@ export function shouldIgnoreStaleLease(lease, ctx = {}) {
   );
 }
 
+function resolveLeaseOwnerIdentity(lease, item, subs = []) {
+  const leaseUnitLower = String(lease?.unit || '').trim().toLowerCase();
+  const leaseSubId = String(lease?.subscriptionId || '').trim();
+  const scopedSubs = (Array.isArray(subs) ? subs : []).filter((s) => s && isSameScopeSub(s, item, null));
+  const candidates = leaseSubId
+    ? scopedSubs.filter((s) => String(s.id || '').trim() === leaseSubId)
+    : scopedSubs;
+  for (const sub of candidates) {
+    if (String(sub.routeMode || 'per-role').trim() === 'pool') {
+      const members = Array.isArray(sub.poolMembers) ? sub.poolMembers : [];
+      const member = leaseUnitLower
+        ? members.find((m) => String(m?.unit || '').trim().toLowerCase() === leaseUnitLower)
+        : null;
+      if (member) {
+        return {
+          subscriptionId: String(sub.id || '').trim(),
+          memberId: String(member.memberId || '').trim(),
+        };
+      }
+      if (leaseSubId) {
+        return { subscriptionId: leaseSubId, memberId: '' };
+      }
+    } else if (
+      leaseSubId ||
+      (leaseUnitLower && String(sub.unit || '').trim().toLowerCase() === leaseUnitLower)
+    ) {
+      return {
+        subscriptionId: String(sub.id || '').trim(),
+        memberId: '',
+      };
+    }
+  }
+  return { subscriptionId: leaseSubId, memberId: '' };
+}
+
+function isSlotWaitingInLifecycle(lifecycleBySlot, scopeKey, number, slot, matchingSubs) {
+  if (!(lifecycleBySlot instanceof Map) || lifecycleBySlot.size === 0) return false;
+  const matchingSubIds = new Set(matchingSubs.map((s) => String(s.id || '').trim()).filter(Boolean));
+  const prefix = `${scopeKey}#${number}:`;
+  const matchedEntries = [];
+  for (const [k, entry] of lifecycleBySlot.entries()) {
+    if (!k.startsWith(prefix)) continue;
+    const entrySlot = String(entry?.occ?.slot || 'default').trim() || 'default';
+    const entrySubId = String(entry?.occ?.subscription_id || '').trim();
+    if (entrySlot === slot && matchingSubIds.has(entrySubId)) {
+      matchedEntries.push(entry);
+    }
+  }
+  return (
+    matchedEntries.length > 0 &&
+    matchedEntries.every((entry) => entry?.state === SLOT_LIFECYCLE_STATES.WAITING_EXTERNAL)
+  );
+}
+
 /**
  * Track stale cross-stage leases in KV, emit a single alert after 2m grace, and prune cleared keys.
  */
@@ -177,12 +223,12 @@ export async function evaluateStaleCrossStageLeases({
     if (!item || item.state !== 'open') continue;
     const num = Number(item.number);
     if (!Number.isInteger(num) || num <= 0) continue;
-    const itemLabels = new Set(normalizeLabels(item.labels ?? item.labels_json));
-    const itemStage = resolveItemStageValue(item);
-    if (
-      NON_EXECUTING_STALE_LEASE_STAGES.has(itemStage) ||
-      Array.from(itemLabels).some((lbl) => NON_EXECUTING_STALE_LEASE_STAGES.has(lbl))
-    ) {
+    const itemLifecycle = classifySlotLifecycle({
+      item,
+      sub: { id: 'stale-lease-guard', role: 'worker', enabled: true, rules: {} },
+      nowMs,
+    });
+    if (itemLifecycle.state === SLOT_LIFECYCLE_STATES.WAITING_EXTERNAL) {
       continue;
     }
 
@@ -196,6 +242,9 @@ export async function evaluateStaleCrossStageLeases({
 
     for (const [slot, lease] of Object.entries(activeLeases)) {
       if (!lease || typeof lease !== 'object') continue;
+      if (isSlotWaitingInLifecycle(lifecycleBySlot, scopeKey, num, slot, matchingSubs)) {
+        continue;
+      }
       const isStale = matchingSubs.some(
         (sub) => classifyLeaseForSubscription(lease, sub, item, subs, matchFn) === 'stale_cross_stage'
       );
@@ -208,6 +257,7 @@ export async function evaluateStaleCrossStageLeases({
       const existing = nextStore[kvKey];
       const unitText = String(lease.unit || '').trim() || 'unknown';
       const expiresAtText = String(lease.expiresAt || '').trim() || 'unknown';
+      const ownerIdentity = resolveLeaseOwnerIdentity(lease, item, subs);
 
       if (!existing || typeof existing !== 'object') {
         nextStore[kvKey] = {
@@ -216,6 +266,8 @@ export async function evaluateStaleCrossStageLeases({
           number: num,
           slot,
           unit: unitText,
+          ...(ownerIdentity.subscriptionId ? { subscriptionId: ownerIdentity.subscriptionId } : {}),
+          ...(ownerIdentity.memberId ? { memberId: ownerIdentity.memberId } : {}),
           nonce,
           expiresAt: expiresAtText,
         };
