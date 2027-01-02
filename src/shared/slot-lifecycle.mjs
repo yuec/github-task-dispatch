@@ -11,7 +11,96 @@ import {
   matchesAssigneeRule,
   matchesLabelCompoundRule,
 } from './rule-engine.mjs';
-import { evaluateConversationLiveness, findDispatchedSessionLog } from './watchdog-liveness.mjs';
+import {
+  evaluateConversationLiveness,
+  findDispatchedSessionLog,
+  isConversationHostMatch,
+} from './watchdog-liveness.mjs';
+
+const UNINJECTED_WAKE_LOG_STATUSES = new Set(['pending_pane', 'pane_claimed', 'claimed']);
+const ACTIVE_CROSS_STAGE_WAKE_STATUSES = new Set([
+  'sent',
+  'started',
+  'queued',
+  'pending_pane',
+  'pane_claimed',
+  'claimed',
+]);
+const WAKE_ROUND_MATCH_SKEW_MS = 5_000;
+
+function isWakeOrMentionRow(row) {
+  if (!row) return false;
+  const reason = String(row.rule_reason || '').trim();
+  const evKey = String(row.event_key || '').trim();
+  return (
+    reason.startsWith('wake:') ||
+    reason.startsWith('mention:') ||
+    evKey.startsWith('wake:') ||
+    evKey.startsWith('mention:')
+  );
+}
+
+function isCrossStageWakeDispatchLog(row, { stageRuleEpoch = 0 } = {}) {
+  if (!row || !ACTIVE_CROSS_STAGE_WAKE_STATUSES.has(String(row.status || '').trim())) {
+    return false;
+  }
+  if (!isWakeOrMentionRow(row)) return false;
+  const reason = String(row.rule_reason || '').trim();
+  const evKey = String(row.event_key || '').trim();
+  const isRework = reason.endsWith(':rework') || evKey.endsWith(':rework');
+  if (isRework && Number(stageRuleEpoch || 0) > 0) return false;
+  return true;
+}
+
+function findActiveCrossStageWakeLog(
+  db,
+  { sub, scopeKey, number, slot, occ, hostAdapter, stageRuleEpoch = 0, dispatchLog = null } = {}
+) {
+  if (isCrossStageWakeDispatchLog(dispatchLog, { stageRuleEpoch })) {
+    return dispatchLog;
+  }
+  if (!sub || typeof db?.listDispatchLogs !== 'function') return null;
+
+  const logs = db.listDispatchLogs({ subscriptionId: sub.id, scopeKey, number, limit: 40 });
+  const targetSlot = String(slot || 'default').trim() || 'default';
+  const cleanUnit = String(occ?.unit || '').trim().toLowerCase();
+  const occConvId = String(occ?.conversation_id || '').trim();
+  const occDelivId = String(occ?.delivery_id || '').trim();
+  const occAcquiredAt = Number(occ?.acquired_at || 0);
+
+  const scoped = logs.filter((l) => {
+    if (!l) return false;
+    if ((String(l.slot || 'default').trim() || 'default') !== targetSlot) return false;
+    if (cleanUnit) {
+      const normalized = String(l.unit || '').trim().toLowerCase();
+      if (normalized !== cleanUnit && normalized !== '') return false;
+    }
+    return isConversationHostMatch({ hostAdapter, dispatchLog: l, sub });
+  });
+  const exactUnit = cleanUnit
+    ? scoped.filter((l) => String(l.unit || '').trim().toLowerCase() === cleanUnit)
+    : scoped;
+  const byUnit =
+    exactUnit.length > 0
+      ? exactUnit
+      : scoped.filter((l) => !String(l.unit || '').trim());
+
+  return (
+    byUnit.find((l) => {
+      if (!UNINJECTED_WAKE_LOG_STATUSES.has(String(l.status || '').trim())) return false;
+      const logConvId = String(l.target_conversation_id || '').trim();
+      const logDelivId = String(l.delivery_id || '').trim();
+      if (occDelivId) {
+        if (logDelivId !== occDelivId) return false;
+      } else {
+        if (occConvId && logConvId && logConvId !== occConvId) return false;
+        const logTs = Math.max(Number(l.updated_at || 0), Number(l.created_at || 0));
+        if (occAcquiredAt > 0 && logTs < occAcquiredAt - WAKE_ROUND_MATCH_SKEW_MS) return false;
+      }
+      return isCrossStageWakeDispatchLog(l, { stageRuleEpoch });
+    }) || null
+  );
+}
 
 export const SLOT_LIFECYCLE_STATES = Object.freeze({
   WORKING: 'WORKING',
@@ -52,7 +141,9 @@ export function classifySlotLifecycle({
   signals = null,
   dagMeta = null,
   prevActive = false,
+  stageRuleEpoch = 0,
   liveness = null,
+  dispatchLog = null,
   dispatchEnabled = true,
   nowMs = Date.now(),
 } = {}) {
@@ -95,6 +186,10 @@ export function classifySlotLifecycle({
     };
   }
 
+  const slot = String(occ?.slot || 'default').trim() || 'default';
+  const activeLease = signals?.activeLeases?.[slot] || null;
+  const hasActiveLease = Boolean(activeLease);
+
   const occAcquiredAt = Number(occ?.acquired_at || 0);
   const occExpiresAt = Number(occ?.expires_at || 0);
   const pausedFreshGrace =
@@ -102,16 +197,17 @@ export function classifySlotLifecycle({
     occAcquiredAt > 0 &&
     nowMs - occAcquiredAt < 60_000 &&
     !(Number.isFinite(occExpiresAt) && occExpiresAt > 0 && occExpiresAt <= nowMs);
-  if (!pausedFreshGrace && isStageOwningSubscription(sub) && !matchesLabelCompoundRule(item, sub.rules)) {
+  const isOffStage = isStageOwningSubscription(sub) && !matchesLabelCompoundRule(item, sub.rules);
+  const activeCrossStageWake =
+    !prevActive &&
+    (isCrossStageWakeDispatchLog(dispatchLog, { stageRuleEpoch }) ||
+      (!dispatchLog && hasActiveLease && liveness?.state === 'busy'));
+  if (!pausedFreshGrace && isOffStage && !activeCrossStageWake) {
     return {
       state: SLOT_LIFECYCLE_STATES.WAITING_EXTERNAL,
       reason: 'off_stage',
     };
   }
-
-  const slot = String(occ?.slot || 'default').trim() || 'default';
-  const activeLease = signals?.activeLeases?.[slot] || null;
-  const hasActiveLease = Boolean(activeLease);
 
   if (dagMeta && dagMeta.dependencyState !== 'ready') {
     const gated = isDagDependencyGated({
@@ -163,7 +259,7 @@ export function classifySlotLifecycle({
 
 function isQueuedBusyRowStale(
   ql,
-  { sub, item, dagMeta = null, prevActive = false, hasActiveLease = false }
+  { sub, item, dagMeta = null, prevActive = false, hasActiveLease = false, stageRuleEpoch = 0 }
 ) {
   if (!sub || sub.enabled === false) return true;
   if (!item || item.state !== 'open') return true;
@@ -183,12 +279,9 @@ function isQueuedBusyRowStale(
   if (subRole !== 'control' && isStageOwningSubscription(sub) && !matchesLabelCompoundRule(item, sub.rules)) {
     const reason = String(ql?.rule_reason || '').trim();
     const evKey = String(ql?.event_key || '').trim();
-    const isWakeOrMention =
-      reason.startsWith('wake:') ||
-      reason.startsWith('mention:') ||
-      evKey.startsWith('wake:') ||
-      evKey.startsWith('mention:');
-    if (!isWakeOrMention || reason.endsWith(':rework')) {
+    const isWakeOrMention = isWakeOrMentionRow(ql);
+    const isRework = reason.endsWith(':rework') || evKey.endsWith(':rework');
+    if (!isWakeOrMention || (isRework && Number(stageRuleEpoch || 0) > 0)) {
       return true;
     }
   }
@@ -274,28 +367,22 @@ export function reconcileSlotLifecycle(
     const sub = subsById.get(subId) || null;
     const signals = signalsByNumber.get(num) || null;
     const dagMeta = dag?.metaByNumber?.get(num) || null;
-    const prevActive = Boolean(
-      sub && item && db.getLabelEpoch?.(sub.id, scopeKey, num, 'stage_rule')?.is_active
-    );
-
-    const preliminary = classifySlotLifecycle({
-      occ,
-      item,
-      sub,
-      signals,
-      dagMeta,
-      prevActive,
-      liveness: null,
-      dispatchEnabled,
-      nowMs,
-    });
-
-    let finalDecision = preliminary;
-    if (preliminary.state !== SLOT_LIFECYCLE_STATES.WAITING_EXTERNAL) {
-      const slot = String(occ.slot || 'default').trim() || 'default';
-      const activeLease = signals?.activeLeases?.[slot] || null;
-      const occConvId = String(occ.conversation_id || '').trim();
-      const dispatchLog = findDispatchedSessionLog(
+    const epochRow =
+      sub && item ? db.getLabelEpoch?.(sub.id, scopeKey, num, 'stage_rule') : null;
+    const prevActive = Boolean(epochRow?.is_active);
+    const stageRuleEpoch = Number(epochRow?.epoch || 0);
+    const slot = String(occ.slot || 'default').trim() || 'default';
+    const activeLease = signals?.activeLeases?.[slot] || null;
+    const isOffStageUncommitted =
+      Boolean(sub && sub.enabled !== false && item && item.state === 'open') &&
+      !prevActive &&
+      String(sub.role || '').trim().toLowerCase() !== 'control' &&
+      isStageOwningSubscription(sub) &&
+      !matchesLabelCompoundRule(item, sub.rules);
+    let preResolvedDispatchLog = null;
+    let preResolvedWakeLog = null;
+    if (isOffStageUncommitted) {
+      preResolvedDispatchLog = findDispatchedSessionLog(
         db,
         sub.id,
         scopeKey,
@@ -304,6 +391,51 @@ export function reconcileSlotLifecycle(
         occ.unit || '',
         { occ, hostAdapter, sub }
       );
+      preResolvedWakeLog = findActiveCrossStageWakeLog(db, {
+        sub,
+        scopeKey,
+        number: num,
+        slot,
+        occ,
+        hostAdapter,
+        stageRuleEpoch,
+        dispatchLog: preResolvedDispatchLog,
+      });
+    }
+
+    const preliminary = classifySlotLifecycle({
+      occ,
+      item,
+      sub,
+      signals,
+      dagMeta,
+      prevActive,
+      stageRuleEpoch,
+      liveness: null,
+      dispatchLog: preResolvedWakeLog || preResolvedDispatchLog,
+      dispatchEnabled,
+      nowMs,
+    });
+
+    const shouldProbeUnbackedLeasedOffStage =
+      isOffStageUncommitted && !preResolvedDispatchLog && Boolean(activeLease);
+    let finalDecision = preliminary;
+    if (
+      preliminary.state !== SLOT_LIFECYCLE_STATES.WAITING_EXTERNAL ||
+      shouldProbeUnbackedLeasedOffStage
+    ) {
+      const occConvId = String(occ.conversation_id || '').trim();
+      const dispatchLog = isOffStageUncommitted
+        ? preResolvedDispatchLog
+        : findDispatchedSessionLog(
+            db,
+            sub.id,
+            scopeKey,
+            num,
+            slot,
+            occ.unit || '',
+            { occ, hostAdapter, sub }
+          );
       const liveness = evaluateConversationLiveness(db, {
         convId: occConvId,
         convById,
@@ -327,7 +459,9 @@ export function reconcileSlotLifecycle(
         signals,
         dagMeta,
         prevActive,
+        stageRuleEpoch,
         liveness,
+        dispatchLog: preResolvedWakeLog || dispatchLog,
         dispatchEnabled,
         nowMs,
       });
@@ -373,10 +507,11 @@ export function reconcileSlotLifecycle(
     const signals = signalsByNumber.get(num) || null;
     const qlSlot = String(ql.slot || 'default').trim() || 'default';
     const hasActiveLease = Boolean(signals?.activeLeases?.[qlSlot]);
-    const prevActive = Boolean(
-      sub && item && db.getLabelEpoch?.(sub.id, scopeKey, num, 'stage_rule')?.is_active
-    );
-    if (isQueuedBusyRowStale(ql, { sub, item, dagMeta, prevActive, hasActiveLease })) {
+    const epochRow =
+      sub && item ? db.getLabelEpoch?.(sub.id, scopeKey, num, 'stage_rule') : null;
+    const prevActive = Boolean(epochRow?.is_active);
+    const stageRuleEpoch = Number(epochRow?.epoch || 0);
+    if (isQueuedBusyRowStale(ql, { sub, item, dagMeta, prevActive, hasActiveLease, stageRuleEpoch })) {
       db.updateDispatchStatus(
         ql.event_key,
         'skipped',
