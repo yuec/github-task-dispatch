@@ -183,7 +183,7 @@ export function isConversationHostMatch({
 
 const ROUND_MATCH_SKEW_MS = 5_000;
 const UNINJECTED_LOG_STATUSES = new Set(['pending_pane', 'pane_claimed', 'claimed']);
-const INJECTED_LOG_STATUSES = new Set(['sent', 'started', 'queued']);
+const INJECTED_LOG_STATUSES = new Set(['sent', 'started', 'queued', 'unconfirmed']);
 
 function matchesUnitName(rowUnit, cleanUnit) {
   if (!cleanUnit) return true;
@@ -236,15 +236,95 @@ export function findMatchingBusyOccupancy(
       .sort((a, b) => Number(b?.acquired_at || 0) - Number(a?.acquired_at || 0));
   }
 
-  const slotAndHost = rows.filter(
-    (o) =>
-      o &&
-      (String(o.slot || 'default').trim() || 'default') === targetSlot &&
-      (!hostAdapter || isConversationHostMatch({ hostAdapter, occ: o, sub }))
+  const bySlot = rows.filter(
+    (o) => o && (String(o.slot || 'default').trim() || 'default') === targetSlot
   );
-  if (slotAndHost.length === 0) return null;
-  const preferred = selectByUnitPreference(slotAndHost, cleanUnit, (o) => o.unit);
+  if (bySlot.length === 0) return null;
+  const preferred = selectByUnitPreference(bySlot, cleanUnit, (o) => o.unit);
   return preferred[0] || null;
+}
+
+/**
+ * Resolve current-round dispatch state across all hosts before applying local host liveness probes.
+ */
+export function resolveRoundDispatchLogs(
+  db,
+  subscriptionId,
+  scopeKey,
+  number,
+  slot,
+  leaseUnit = '',
+  { occ = null } = {}
+) {
+  if (typeof db?.listDispatchLogs !== 'function') {
+    return { pendingUninjected: false, dispatchLog: null };
+  }
+  const logs = db.listDispatchLogs({ subscriptionId, scopeKey, number, limit: 40 });
+  const targetSlot = String(slot || 'default').trim() || 'default';
+  const cleanUnit = String(leaseUnit || '').trim().toLowerCase();
+  const scoped = logs.filter(
+    (l) =>
+      l &&
+      (String(l.slot || 'default').trim() || 'default') === targetSlot &&
+      matchesUnitName(l.unit, cleanUnit)
+  );
+  const byUnit = selectByUnitPreference(scoped, cleanUnit, (l) => l.unit);
+  if (byUnit.length === 0) return { pendingUninjected: false, dispatchLog: null };
+
+  const occConvId = String(occ?.conversation_id || '').trim();
+  const occDelivId = String(occ?.delivery_id || '').trim();
+  const occAcquiredAt = Number(occ?.acquired_at || 0);
+  const occHostId = String(occ?.target_host_id || '').trim().toLowerCase();
+  const matchesOccHost = (l) => {
+    const logHostId = String(l?.target_host_id || '').trim().toLowerCase();
+    return !occHostId || !logHostId || occHostId === logHostId;
+  };
+  const logTsMs = (l) => Math.max(Number(l?.updated_at || 0), Number(l?.created_at || 0));
+
+  if (occ) {
+    const hasPendingUninjected = byUnit.some((l) => {
+      if (!UNINJECTED_LOG_STATUSES.has(l.status) || !matchesOccHost(l)) return false;
+      const logDelivId = String(l.delivery_id || '').trim();
+      const logConvId = String(l.target_conversation_id || '').trim();
+      if (occDelivId) return logDelivId === occDelivId;
+      if (occConvId && logConvId && logConvId !== occConvId) return false;
+      return occAcquiredAt <= 0 || logTsMs(l) >= occAcquiredAt - ROUND_MATCH_SKEW_MS;
+    });
+    if (hasPendingUninjected) return { pendingUninjected: true, dispatchLog: null };
+
+    const injected =
+      byUnit.find((l) => {
+        if (!INJECTED_LOG_STATUSES.has(l.status) || !matchesOccHost(l)) return false;
+        const logDelivId = String(l.delivery_id || '').trim();
+        const logConvId = String(l.target_conversation_id || '').trim();
+        if (occDelivId) return logDelivId === occDelivId && Boolean(logConvId);
+        if (occConvId) {
+          return (
+            logConvId === occConvId &&
+            (occAcquiredAt <= 0 || logTsMs(l) >= occAcquiredAt - ROUND_MATCH_SKEW_MS)
+          );
+        }
+        return (
+          Boolean(logConvId) &&
+          (occAcquiredAt <= 0 || logTsMs(l) >= occAcquiredAt - ROUND_MATCH_SKEW_MS)
+        );
+      }) || null;
+    return { pendingUninjected: false, dispatchLog: injected };
+  }
+
+  const newestActive = byUnit.find(
+    (l) => UNINJECTED_LOG_STATUSES.has(l.status) || INJECTED_LOG_STATUSES.has(l.status)
+  );
+  if (!newestActive || UNINJECTED_LOG_STATUSES.has(newestActive.status)) {
+    return {
+      pendingUninjected: Boolean(newestActive && UNINJECTED_LOG_STATUSES.has(newestActive.status)),
+      dispatchLog: null,
+    };
+  }
+  return {
+    pendingUninjected: false,
+    dispatchLog: String(newestActive.target_conversation_id || '').trim() ? newestActive : null,
+  };
 }
 
 export function findDispatchedSessionLog(
@@ -254,76 +334,9 @@ export function findDispatchedSessionLog(
   number,
   slot,
   leaseUnit = '',
-  { occ = null, hostAdapter = null, sub = null } = {}
+  opts = {}
 ) {
-  if (typeof db?.listDispatchLogs !== 'function') return null;
-  const logs = db.listDispatchLogs({ subscriptionId, scopeKey, number, limit: 40 });
-  const targetSlot = String(slot || 'default').trim() || 'default';
-  const cleanUnit = String(leaseUnit || '').trim().toLowerCase();
-
-  const scoped = logs.filter(
-    (l) =>
-      l &&
-      (String(l.slot || 'default').trim() || 'default') === targetSlot &&
-      matchesUnitName(l.unit, cleanUnit) &&
-      (!hostAdapter || isConversationHostMatch({ hostAdapter, dispatchLog: l, sub }))
-  );
-  const byUnit = selectByUnitPreference(scoped, cleanUnit, (l) => l.unit);
-  if (byUnit.length === 0) return null;
-
-  const occConvId = String(occ?.conversation_id || '').trim();
-  const occDelivId = String(occ?.delivery_id || '').trim();
-  const occAcquiredAt = Number(occ?.acquired_at || 0);
-
-  if (occConvId) {
-    return (
-      byUnit.find((l) => {
-        if (!INJECTED_LOG_STATUSES.has(l.status)) return false;
-        const logConvId = String(l.target_conversation_id || '').trim();
-        if (logConvId === occConvId) return true;
-        return Boolean(occDelivId && String(l.delivery_id || '').trim() === occDelivId && logConvId);
-      }) || null
-    );
-  }
-
-  if (occ) {
-    const hasPendingUninjected = byUnit.some((l) => {
-      if (!UNINJECTED_LOG_STATUSES.has(l.status)) return false;
-      if (String(l.target_conversation_id || '').trim()) return false;
-      if (occDelivId && String(l.delivery_id || '').trim() === occDelivId) return true;
-      const logTs = Math.max(Number(l.updated_at || 0), Number(l.created_at || 0));
-      return occAcquiredAt <= 0 || logTs >= occAcquiredAt - ROUND_MATCH_SKEW_MS;
-    });
-    if (hasPendingUninjected) return null;
-
-    return (
-      byUnit.find((l) => {
-        if (!INJECTED_LOG_STATUSES.has(l.status)) return false;
-        if (!String(l.target_conversation_id || '').trim()) return false;
-        if (occDelivId) return String(l.delivery_id || '').trim() === occDelivId;
-        if (occAcquiredAt > 0) {
-          const logTs = Math.max(Number(l.updated_at || 0), Number(l.created_at || 0));
-          return logTs >= occAcquiredAt - ROUND_MATCH_SKEW_MS;
-        }
-        return true;
-      }) || null
-    );
-  }
-
-  const newest = byUnit[0];
-  if (
-    newest &&
-    UNINJECTED_LOG_STATUSES.has(newest.status) &&
-    !String(newest.target_conversation_id || '').trim()
-  ) {
-    return null;
-  }
-
-  return (
-    byUnit.find(
-      (l) => INJECTED_LOG_STATUSES.has(l.status) && Boolean(String(l.target_conversation_id || '').trim())
-    ) || null
-  );
+  return resolveRoundDispatchLogs(db, subscriptionId, scopeKey, number, slot, leaseUnit, opts).dispatchLog;
 }
 
 export function evaluateConversationLiveness(
@@ -344,11 +357,26 @@ export function evaluateConversationLiveness(
     idleGraceSec = undefined,
     hostAdapter = null,
     getSessionActivityMs = undefined,
+    pendingUninjected = false,
   } = {}
 ) {
   const effectiveConvId = String(
     convId || occ?.conversation_id || dispatchLog?.target_conversation_id || ''
   ).trim();
+  if (pendingUninjected) {
+    return {
+      state: 'unknown',
+      reason: 'pending_pane_uninjected',
+      convId: effectiveConvId,
+      conv: null,
+      obsKey: '',
+      itemGraceMs: 0,
+      dispatchedAtMs: 0,
+      activityMs: 0,
+      inactiveSinceMs: 0,
+      stalled: false,
+    };
+  }
   const hasConvMap = convById instanceof Map && convById.size > 0;
   if (!effectiveConvId || (!conv && !hasConvMap)) {
     return {
@@ -658,15 +686,18 @@ export function detectStalledActiveLeasesForItem(
       sub,
       nowMs,
     });
-    const dispatchLog = findDispatchedSessionLog(
+    const { pendingUninjected, dispatchLog } = resolveRoundDispatchLogs(
       db,
       sub.id,
       itemScope.scopeKey,
       item.number,
       slot,
       lease.unit || '',
-      { occ, hostAdapter, sub }
+      { occ }
     );
+    if (pendingUninjected || !isConversationHostMatch({ hostAdapter, occ, dispatchLog, sub })) {
+      continue;
+    }
     const effectiveConvId = String(
       occ?.conversation_id || dispatchLog?.target_conversation_id || ''
     ).trim();
@@ -687,6 +718,7 @@ export function detectStalledActiveLeasesForItem(
       idleGraceSec,
       hostAdapter,
       getSessionActivityMs,
+      pendingUninjected,
     });
     if (!liveness.stalled || !liveness.conv) continue;
 

@@ -66,6 +66,7 @@ import {
   reapScopedExpiredOccupancy,
   reconcileSlotLifecycle,
   recordEffectiveSlotDispatch,
+  shouldTrackDispatchOccupancy,
   skipDuplicateSameSlotCandidate,
   syncControlBlockedStageEpoch,
 } from './slot-lifecycle.mjs';
@@ -1702,8 +1703,9 @@ export async function evaluateAndDispatchRepo(
 
   const dag = evaluateRepoDagFromDb(db, scopeKey, allRepoItems);
   reconcileSlotLifecycle(db, {
-    scopeKey, subs: rawRepoSubs, itemsByNumber, signalsByNumber, dag, convById,
+    scopeKey, subs: rawRepoSubs, itemsByNumber, eventsByNumber, signalsByNumber, dag, convById,
     observations, dispatchEnabled: cfg.dispatchEnabled === true, nowMs, graceMs: explicitGraceMs, idleGraceSec: cfg?.leaseIdleGraceSec, hostAdapter,
+    buildTakeoverOpts: (it) => buildOrchTakeoverOpts(it, rawRepoSubs, nowMs),
   });
   reapScopedExpiredOccupancy(db, scopeKey, nowMs);
 
@@ -2218,7 +2220,7 @@ export async function evaluateAndDispatchRepo(
         triggerReason: cand.triggerReason,
         eventKey: evKey,
         summary: cand.summary,
-        trackOccupancy: String(cand.subscription?.role || '').trim().toLowerCase() !== 'control',
+        trackOccupancy: shouldTrackDispatchOccupancy(cand.subscription, freshItem, freshSignals),
         secretsPath,
         beforeDispatch: async ({ subscription: subArg, target: targetArg, item: itemArg, nowMs: ts }) => {
           const scopedAuth = await verifyTargetScopedGithubAuth(db, cfg, {
@@ -2821,7 +2823,7 @@ export async function processDueRetries(
         triggerReason: row.rule_reason || 'retry',
         eventKey: row.event_key,
         ignoreCooldown: true,
-        trackOccupancy: subRole !== 'control',
+        trackOccupancy: shouldTrackDispatchOccupancy(sub, item, signals),
         secretsPath,
         beforeDispatch: async ({ subscription: subArg, target: targetArg, item: itemArg, nowMs: ts }) => {
           const scopedAuth = await verifyTargetScopedGithubAuth(db, cfg, { repo: row.repo, subscription: subArg, target: targetArg, secretsPath, execFn, nowMs: ts });
