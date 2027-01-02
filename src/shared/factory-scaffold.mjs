@@ -100,7 +100,7 @@ export function renderControlPlaybook(repo, cliCommand) {
 ## 触发范围
 
 - 标签命中：\`stage:spec\` / \`stage:human-gate\` / \`stage:blocked\` / \`stage:merge-queue\`
-- 显式唤醒：\`<!-- wake:control:... -->\`
+- 显式唤醒：非阶段类定向 \`wake:*\` 显式唤醒标记（阶段流转以关联 Issue 的 \`stage:*\` 标签为准）
 
 ## 准入与拆单阈值
 
@@ -119,8 +119,8 @@ export function renderControlPlaybook(repo, cliCommand) {
 
 ## 状态机单一实体契约
 
-- **唯一载体规则**：任务生命周期标签（\`stage:*\` / \`rc:*\`）与 \`<!-- wake:worker:... -->\` / \`<!-- wake:planner:... -->\` 等上游返工标记，**一律以关联 Issue 为唯一真相源**；PR 仅承载评审正文、CI 检查与合并状态，严禁仅在 PR 上打回 \`stage:work\`。
-- **PR 错贴告警处置**：若收到引擎发出的 PR 错贴 \`stage:work\` / \`wake:worker\` 告警（\`pr_misplaced_work\`），须将 \`stage:work\` 与返工标记移至关联 Issue，并移除 PR 上的 \`stage:work\`。
+- **唯一载体规则**：任务生命周期标签（\`stage:*\` / \`rc:*\`）与各类上游返工标记，**一律以关联 Issue 为唯一真相源**；PR 仅承载评审正文、CI 检查与合并状态，严禁仅在 PR 上打回 \`stage:work\`，**也禁止在 PR 正文/评审/评论中粘贴或用反引号引用任何 \`wake:*\` 注释字面量（统一使用「返工标记」文字说明）**。
+- **PR 错贴告警处置**：若收到引擎发出的 PR 错贴 \`stage:work\` / \`wake:*\` 告警（\`pr_misplaced_work\`），须将 \`stage:work\` 与返工标记移至关联 Issue，并移除 PR 上的 \`stage:work\`。
 
 ${renderApprovalModeGuidanceSection()}
 
@@ -163,7 +163,7 @@ function renderPlannerPlaybook(repo, cliCommand) {
 ## 触发范围
 
 - 标签命中：\`stage:plan\`（且未标记 \`stage:blocked\` / \`叫停\`）
-- 显式唤醒：\`<!-- wake:planner:... -->\`
+- 显式唤醒：非阶段类定向 \`wake:*\` 显式唤醒标记（阶段流转以关联 Issue 的 \`stage:*\` 标签为准）
 
 ## 准入与拆单阈值
 
@@ -189,7 +189,7 @@ function renderPlannerPlaybook(repo, cliCommand) {
 
 ## 状态机单一实体契约
 
-- **唯一载体规则**：任务生命周期标签（\`stage:*\` / \`rc:*\`）与 \`<!-- wake:worker:... -->\` / \`<!-- wake:planner:... -->\` 等上游返工标记，**一律以关联 Issue 为唯一真相源**；PR 仅承载评审正文、CI 检查与合并状态，严禁在 PR 上流转或打回 \`stage:work\`。
+- **唯一载体规则**：任务生命周期标签（\`stage:*\` / \`rc:*\`）与各类上游返工标记，**一律以关联 Issue 为唯一真相源**；PR 仅承载评审正文、CI 检查与合并状态，严禁在 PR 上流转或打回 \`stage:work\`，**也禁止在 PR 正文/评审/评论中粘贴或用反引号引用任何 \`wake:*\` 注释字面量（统一使用「返工标记」文字说明）**。
 `;
 }
 
@@ -201,7 +201,11 @@ function renderSensorPlaybook(repo) {
 ## 触发范围
 
 - 标签命中：\`stage:sensor\`（且未标记 \`stage:blocked\` / \`叫停\`）
-- 显式唤醒：\`<!-- wake:sensor:... -->\`
+- 显式唤醒：非阶段类定向 \`wake:*\` 显式唤醒标记（阶段流转以关联 Issue 的 \`stage:*\` 标签为准）
+
+## 状态机单一实体契约
+
+- **唯一载体规则**：任务生命周期标签（\`stage:*\` / \`rc:*\`）与各类上游返工标记，**一律以关联 Issue 为唯一真相源**；PR 仅承载评审正文、CI 检查与合并状态，严禁在 PR 上流转或打回 \`stage:work\`，**也禁止在 PR 正文/评审/评论中粘贴或用反引号引用任何 \`wake:*\` 注释字面量（统一使用「返工标记」文字说明）**。
 
 ## 标准动作
 
@@ -224,7 +228,7 @@ export function renderWorkerPlaybook(repo) {
 
 ## 状态机单一实体契约
 
-- **唯一载体规则**：Worker 仅认领并流转 **Issue**（\`itemKinds: ['issue']\`）；任务生命周期标签（\`stage:*\` / \`rc:*\`）与 \`<!-- wake:worker:... -->\` / \`<!-- wake:planner:... -->\` 等上游返工标记，**一律以关联 Issue 为唯一真相源**；PR 仅承载评审正文（须在正文关联 \`Closes #<N>\`）、CI 检查与合并状态，严禁在 PR 上贴 \`stage:work\`。
+- **唯一载体规则**：Worker 仅认领并流转 **Issue**（\`itemKinds: ['issue']\`）；任务生命周期标签（\`stage:*\` / \`rc:*\`）与各类上游返工标记，**一律以关联 Issue 为唯一真相源**；PR 仅承载评审正文（须在正文关联 \`Closes #<N>\`）、CI 检查与合并状态，严禁在 PR 上贴 \`stage:work\`，**也禁止在 PR 正文/评审/评论中粘贴或用反引号引用任何 \`wake:*\` 注释字面量（统一使用「返工标记」文字说明）**。
 
 ## 标准动作
 
@@ -251,7 +255,7 @@ export function renderJudgePlaybook(repo) {
 ## 触发范围
 
 - 标签命中：\`stage:judge\`（且未标记 \`stage:blocked\` / \`叫停\`）
-- 显式唤醒：\`<!-- wake:judge:... -->\`
+- 显式唤醒：非阶段类定向 \`wake:*\` 显式唤醒标记（阶段流转以关联 Issue 的 \`stage:*\` 标签为准）
 
 ## 对抗分层
 
@@ -260,7 +264,7 @@ export function renderJudgePlaybook(repo) {
 
 ## 状态机单一实体契约
 
-- **唯一载体规则**：任务生命周期标签（\`stage:*\` / \`rc:*\`）与 \`<!-- wake:worker:... -->\` / \`<!-- wake:planner:... -->\` 等上游返工标记，**一律以关联 Issue 为唯一真相源**（先从 PR 正文 \`Closes/Fixes/Resolves #N\` 或标题 \`(#N)\` 定位关联 Issue）；PR 仅承载评审正文、CI 检查与合并状态，**严禁仅在 PR 上打回 \`stage:work\`，也禁止在 PR 正文/评审/评论中粘贴或用反引号引用任何 \`wake:*\` 注释字面量（统一使用「返工标记」文字说明）**。
+- **唯一载体规则**：任务生命周期标签（\`stage:*\` / \`rc:*\`）与各类上游返工标记，**一律以关联 Issue 为唯一真相源**（先从 PR 正文 \`Closes/Fixes/Resolves #N\` 或标题 \`(#N)\` 定位关联 Issue）；PR 仅承载评审正文、CI 检查与合并状态，**严禁仅在 PR 上打回 \`stage:work\`，也禁止在 PR 正文/评审/评论中粘贴或用反引号引用任何 \`wake:*\` 注释字面量（统一使用「返工标记」文字说明）**。
 
 ${renderApprovalModeGuidanceSection()}
 
@@ -280,8 +284,8 @@ ${renderApprovalModeGuidanceSection()}
      - 擅自弱化/跳过断言以凑绿灯。
 3. 输出结构化评审意见与 **\`rc:*\` 上游分流**：
    - **全部通过**：签批意见并将关联 Issue 推进到 \`stage:merge-queue\`（高风险或 UI 变更可先交 \`stage:human-gate\`；**但凡人工已明确批准或关联 PR 已合并的事项严禁再挂 \`stage:human-gate\`**，直接流转 \`stage:judge\` / \`stage:merge-queue\`；确需留痕配合通知抑制时使用标准 \`<!-- gtd:approved ... -->\` 注释标记，且评审讨论引用字面量时严禁放到反引号外误用），并在真实 PR Review 正文写入结构化裁决标记 \`<!-- factory:judge {"verdict":"pass","issue":<N>,"commit":"<40-char-sha>","specRev":"rN","unit":"Judge"} -->\`。
-   - **存在缺陷（精准归因并上游分流）**：明确列出阻断项，在真实 PR Review 正文写入 \`"verdict":"rework"\` 结构化裁决标记 \`<!-- factory:judge {"verdict":"rework","issue":<N>,"commit":"<40-char-sha>","specRev":"rN","unit":"Judge"} -->\`，并将主因 \`rc:*\` 标签、目标 \`stage:*\` 标签与唤醒注释打在**关联 Issue** 上（并同步清理 PR 上误贴的 \`stage:*\`）：
-     - \`rc:code\` / \`rc:ui\` / \`rc:ci-ops\` -> 在关联 Issue 上打回 \`stage:work\`（在关联 Issue 评论附上 \`<!-- wake:worker:rework from=Judge -->\` 方便精确唤醒；PR 评审正文严禁粘贴或反引号引用 \`wake:*\` 注释字面量，统一以「返工标记」说明）
+   - **存在缺陷（精准归因并上游分流）**：明确列出阻断项，在真实 PR Review 正文写入 \`"verdict":"rework"\` 结构化裁决标记 \`<!-- factory:judge {"verdict":"rework","issue":<N>,"commit":"<40-char-sha>","specRev":"rN","unit":"Judge"} -->\`，并将主因 \`rc:*\` 标签与目标 \`stage:*\` 标签打在**关联 Issue** 上（并同步清理 PR 上误贴的 \`stage:*\`）：
+     - \`rc:code\` / \`rc:ui\` / \`rc:ci-ops\` -> 在关联 Issue 上打回 \`stage:work\`（在关联 Issue 贴回 \`stage:work\` 即为唯一返工唤醒源，无需额外发布返工唤醒注释；PR 评审正文严禁粘贴或反引号引用 \`wake:*\` 注释字面量，统一以「返工标记」说明）
      - \`rc:spec\` -> 在关联 Issue 上打回 \`stage:spec\`（交由 Control 澄清需求口径，不直接打回 Worker）
      - \`rc:split\` -> 在关联 Issue 上打回 \`stage:plan\`（交由 Planner 重拆切片与热区边界，不让 Worker 空转）
    - **结构化裁决标记契约（\`factory:judge\`）**：每次裁决均须将 \`<!-- factory:judge {"verdict":"pass"|"rework","issue":<N>,"commit":"<40-char-sha>","specRev":"rN","unit":"Judge"} -->\` 写入真实 PR Review 正文（通过用 \`"pass"\`，打回用 \`"rework"\`；\`commit\` 为当前 PR HEAD 的 40 位 SHA）；讨论引用示例必须置于反引号或代码块内；后续 \`merge-queue\` 确定性门禁上线后仅认此结构化标记（无猜测兼容旁路）。
