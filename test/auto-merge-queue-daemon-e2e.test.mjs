@@ -418,7 +418,7 @@ function startRunner(t, env, cfg, { execFn, fetchFn, adapter, controlHost, socke
   return runner;
 }
 
-test('structural gates: hotspot line budgets, ESCALATION_STAGES=3, CLI_COMMANDS=56, 3 prod deps, zero U+00B7', () => {
+test('structural gates: hotspot line budgets, ESCALATION_STAGES=3, CLI_COMMANDS=57, 3 prod deps, zero U+00B7', () => {
   const daemonLines = readLines('src/sidecar/daemon.mjs');
   const notifLines = readLines('src/shared/channels/engine/notifications.mjs');
   const orchLines = readLines('src/shared/orchestrator.mjs');
@@ -427,7 +427,7 @@ test('structural gates: hotspot line budgets, ESCALATION_STAGES=3, CLI_COMMANDS=
   assert.ok(orchLines <= 3634, `src/shared/orchestrator.mjs (${orchLines}) must stay <= 3634`);
 
   assert.deepEqual(Array.from(ESCALATION_STAGES).sort(), ['stage:blocked', 'stage:done', 'stage:human-gate']);
-  assert.equal(CLI_COMMANDS.length, 56, `CLI_COMMANDS must stay 56 (got ${CLI_COMMANDS.length})`);
+  assert.equal(CLI_COMMANDS.length, 57, `CLI_COMMANDS must stay 57 (got ${CLI_COMMANDS.length})`);
 
   const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
   assert.deepEqual(Object.keys(pkg.dependencies || {}).sort(), [

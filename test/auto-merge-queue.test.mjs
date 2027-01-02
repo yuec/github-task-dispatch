@@ -687,7 +687,7 @@ test('auto-merge-queue: staleInFlightMs recovery and concurrent runImmediateKvTx
 });
 
 test('Slice 1 line budgets, CLI count, and static hygiene hold', () => {
-  assert.equal(CLI_COMMANDS.length, 56);
+  assert.equal(CLI_COMMANDS.length, 57);
   const budgets = [
     ['src/shared/config.mjs', 1429],
     ['src/shared/merge-queue-gates.mjs', 800],

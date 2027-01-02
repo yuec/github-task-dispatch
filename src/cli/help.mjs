@@ -42,6 +42,7 @@ export const COMMAND_HELP = {
     '  db prune-orphans [--data-dir <dir>] [flags]  Inspect (--dry-run) or prune orphan DB rows safely',
     '  control init|claim|pair|peers|daemon|scope-map Manage Control Plane identity, claim, pairing, peers, daemon, and scope mappings',
     '  merge-queue run --repo <r> --number <n>    Verify gates, squash merge PR, sync main & hosts, notify',
+  '  worktree prune --repo <r> [flags]            Inspect (--dry-run) or safely prune merged worktrees',
     '',
     'Run "dispatch <command> --help" for command details.',
   ].join('\n'),
@@ -137,5 +138,9 @@ export const COMMAND_HELP = {
   'merge-queue': [
     'merge-queue commands:',
     '  merge-queue run --repo <owner/repo> --number <n> [--parent <m>] [--sub <id>] [--account <id>] [--local-path <dir>] [--dry-run] [--no-sync] [--no-notify]',
+  ].join('\n'),
+  worktree: [
+    'worktree commands:',
+    '  worktree prune --repo <owner/repo> [--scope-key <k>] [--local-path <dir>] [--issue <n>] [--dry-run | --apply] [--delete-branches] [--account <id> | --gh-account <id>] [--sub <id> | --subscription <id>]',
   ].join('\n'),
 };

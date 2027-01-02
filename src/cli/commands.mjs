@@ -55,6 +55,7 @@ export const CLI_COMMANDS = Object.freeze([
   'control scope-map remove',
   'control scope-map check',
   'merge-queue run',
+  'worktree prune',
 ]);
 
 export const SINGLE_LEVEL_COMMANDS = new Set(['status', 'sync']);
@@ -101,6 +102,7 @@ export const BOOLEAN_FLAGS = new Set([
   'apply',
   'allow-pending-inbox',
   'write-md',
+  'delete-branches',
   'help',
 ]);
 

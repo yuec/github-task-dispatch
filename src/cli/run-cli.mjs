@@ -43,6 +43,7 @@ import { runDbPruneCommand } from './db-prune.mjs';
 import { runMergeQueueCliCommand } from './merge-queue.mjs';
 import { runFactorySyncPlaybooks } from './playbook-sync.mjs';
 import { runTaskSyncSpec } from './spec-sync.mjs';
+import { runWorktreePruneCommand } from './worktree-prune.mjs';
 
 export { CLI_COMMANDS };
 import {
@@ -263,6 +264,7 @@ export async function runCli(
   const { flags } = parsedFirst;
   const extraPos = parsedFirst.positionals.slice(restPositionalOffset);
   if (commandKey === 'db prune-orphans') return runDbPruneCommand({ flags, extraPos, env, configPath });
+  if (commandKey === 'worktree prune') return runWorktreePruneCommand({ flags, extraPos, cwd, env, execFn, configPath, secretsPath });
   if (commandKey.startsWith('control ')) return runControlCliCommand(commandKey, { flags, extraPos, env, configPath });
   const db = getSharedDb();
   const targetConfigPath = configPath || getConfigPath();
