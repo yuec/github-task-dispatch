@@ -2322,3 +2322,295 @@ test('Issue #484: resolveHostAvailability recognizes online Center centerHostId 
   assert.ok(fnMatch, 'Expected resolveHostAvailability source');
   assert.equal(/challenger|antigravity/i.test(fnMatch[0]), false, 'resolveHostAvailability must not hardcode Challenger or antigravity');
 });
+
+test('Issue #484 Judge regressions: expired/explicitly offline local Center rows, same-hostId remote isolation & case-insensitivity, and empty hostRuntimes vs omitted', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-center-host-484-reg-' });
+  const ui = await harness.loadBundle({
+    entryCode: `
+      export { TooltipProvider } from '@/components/ui/tooltip';
+      export { TeamOffice } from '@/components/TeamOffice';
+      export { TeamSheet } from '@/components/TeamSheet';
+      export { RoleDetailSheet } from '@/components/RoleDetailSheet';
+      export { describeRoleBindingDisplay, resolveHostAvailability, resolveRoleHostAvailability } from '@/lib/role-binding-display';
+      export { getRoleReadiness, isTargetHostOffline } from '@/lib/binding-status';
+    `,
+  });
+
+  const hbAt = 1_700_000_000_000;
+  const freshLocalRow = {
+    nodeId: NODE_CENTER,
+    hostId: 'antigravity',
+    online: true,
+    status: 'online',
+    runtimeAvailable: true,
+    lastHeartbeatAt: hbAt,
+    ttlMs: 90_000,
+  };
+  const baseCtx = { centerNodeId: NODE_CENTER, centerHostId: 'antigravity', controlOnline: true };
+
+  // 1. Expired (90000ms, 90001ms) and explicitly offline (status='offline' or online=false) local Center entries must NOT be forced online when target nodeId is empty
+  assert.equal(
+    ui.resolveHostAvailability({ nodeId: '', hostId: 'antigravity' }, [freshLocalRow], { ...baseCtx, nowMs: hbAt + 89_999 }).state,
+    'online'
+  );
+  for (const expiredOffset of [90_000, 90_001]) {
+    const expiredRes = ui.resolveHostAvailability(
+      { nodeId: '', hostId: 'antigravity' },
+      [freshLocalRow],
+      { ...baseCtx, nowMs: hbAt + expiredOffset }
+    );
+    assert.equal(expiredRes.state, 'offline', `Expected offline at TTL+${expiredOffset}ms`);
+    assert.equal(expiredRes.offline, true);
+    assert.equal(expiredRes.lastHeartbeatAt, hbAt);
+  }
+  const statusOfflineRes = ui.resolveHostAvailability(
+    { nodeId: '', hostId: 'antigravity' },
+    [{ ...freshLocalRow, status: 'offline' }],
+    { ...baseCtx, nowMs: hbAt + 1_000 }
+  );
+  assert.equal(statusOfflineRes.state, 'offline');
+  assert.equal(statusOfflineRes.offline, true);
+
+  const onlineFalseRes = ui.resolveHostAvailability(
+    { nodeId: '', hostId: 'antigravity' },
+    [{ ...freshLocalRow, online: false }],
+    { ...baseCtx, nowMs: hbAt + 1_000 }
+  );
+  assert.equal(onlineFalseRes.state, 'offline');
+  assert.equal(onlineFalseRes.offline, true);
+
+  // Preserve compatibility: explicit nodeId bound to online Center remains online after TTL
+  assert.equal(
+    ui.resolveHostAvailability(
+      { nodeId: NODE_CENTER, hostId: 'antigravity' },
+      [freshLocalRow],
+      { ...baseCtx, nowMs: hbAt + 95_000 }
+    ).offline,
+    false
+  );
+
+  // 2. Same-hostId remote peer must NOT override local evidence, and case-insensitive matching applies to heartbeat rows too
+  const localUnavailPlusRemoteOnline = [
+    { ...freshLocalRow, online: false, runtimeAvailable: false },
+    { nodeId: NODE_PEER, hostId: 'antigravity', online: true, status: 'online', runtimeAvailable: true, lastHeartbeatAt: hbAt, ttlMs: 90_000 },
+  ];
+  assert.equal(
+    ui.resolveHostAvailability({ nodeId: '', hostId: 'antigravity' }, localUnavailPlusRemoteOnline, { ...baseCtx, nowMs: hbAt + 1_000 }).state,
+    'runtime_unavailable',
+    'Online remote peer with same hostId must not override local runtime_unavailable'
+  );
+  assert.equal(
+    ui.resolveHostAvailability({ nodeId: '', hostId: 'Antigravity' }, [{ ...freshLocalRow, online: false, runtimeAvailable: false }], { ...baseCtx, nowMs: hbAt + 1_000 }).state,
+    'runtime_unavailable',
+    'Mixed-case target hostId must still match local runtime_unavailable row'
+  );
+
+  const remoteUnavailOnly = [
+    { nodeId: NODE_PEER, hostId: 'antigravity', online: false, status: 'online', runtimeAvailable: false, lastHeartbeatAt: hbAt, ttlMs: 90_000 },
+  ];
+  assert.equal(
+    ui.resolveHostAvailability({ nodeId: '', hostId: 'antigravity' }, remoteUnavailOnly, { ...baseCtx, nowMs: hbAt + 1_000 }).state,
+    'online',
+    'Remote-only runtime_unavailable with same hostId must not poison online Center when local row is absent'
+  );
+  assert.equal(
+    ui.resolveHostAvailability({ nodeId: NODE_PEER, hostId: 'antigravity' }, remoteUnavailOnly, { ...baseCtx, nowMs: hbAt + 1_000 }).state,
+    'runtime_unavailable',
+    'Explicit remote nodeId must still follow that remote node heartbeat'
+  );
+  assert.equal(
+    ui.resolveHostAvailability({ nodeId: NODE_PEER, hostId: 'Antigravity' }, localUnavailPlusRemoteOnline, { ...baseCtx, nowMs: hbAt + 1_000 }).state,
+    'online',
+    'Explicit remote nodeId with healthy remote heartbeat remains online'
+  );
+
+  // 3. Empty hostRuntimes ([]) vs omitted (undefined) vs empty target ({ nodeId: '', hostId: '' })
+  const unrelatedRemote = [
+    { nodeId: NODE_PEER, hostId: 'codex', online: true, status: 'online', runtimeAvailable: true, lastHeartbeatAt: hbAt, ttlMs: 90_000 },
+  ];
+  for (const runtimes of [[], unrelatedRemote]) {
+    const otherTarget = ui.resolveHostAvailability(
+      { nodeId: '', hostId: 'deepseek-harness' },
+      runtimes,
+      { ...baseCtx, nowMs: hbAt + 1_000 }
+    );
+    assert.equal(otherTarget.state, 'offline', `Unregistered host must be offline for runtimes length=${runtimes.length}`);
+    assert.equal(otherTarget.offline, true);
+
+    const centerOffline = ui.resolveHostAvailability(
+      { nodeId: '', hostId: 'antigravity' },
+      runtimes,
+      { centerNodeId: NODE_CENTER, centerHostId: 'antigravity', controlOnline: false, nowMs: hbAt + 1_000 }
+    );
+    assert.equal(centerOffline.state, 'offline', `controlOnline=false must be offline for runtimes length=${runtimes.length}`);
+    assert.equal(centerOffline.offline, true);
+  }
+  assert.equal(
+    ui.resolveHostAvailability({ nodeId: '', hostId: 'antigravity' }, [], { ...baseCtx, nowMs: hbAt + 1_000 }).state,
+    'online'
+  );
+  assert.equal(
+    ui.resolveHostAvailability({ nodeId: '', hostId: '' }, [], { centerNodeId: NODE_CENTER, centerHostId: 'antigravity', controlOnline: false, nowMs: hbAt + 1_000 }).state,
+    'online'
+  );
+  assert.equal(
+    ui.resolveHostAvailability({ nodeId: '', hostId: 'deepseek-harness' }, undefined, { ...baseCtx, nowMs: hbAt + 1_000 }).state,
+    'online'
+  );
+
+  // UI regression across TeamOffice, TeamSheet, and RoleDetailSheet when local Center heartbeat is expired vs local CLI unavailable
+  const challengerSub = makeSub({
+    id: 'sub:challenger-484-reg',
+    name: 'Challenger',
+    unit: 'Challenger',
+    role: 'custom',
+    routeMode: 'ephemeral',
+    lifecycle: 'ephemeral',
+    nodeId: '',
+    hostId: 'antigravity',
+    model: 'pro',
+    specialist: {
+      readOnly: true,
+      triggerStage: 'stage:judge',
+      cleanupPolicy: 'archive',
+      maxRounds: 2,
+      builtinTemplate: 'challenger',
+    },
+  });
+  const expiredCtx = {
+    thisWindowConvId: SECRET_CONV_THIS,
+    localNodeId: NODE_CENTER,
+    localHostId: 'antigravity',
+    centerNodeId: NODE_CENTER,
+    centerHostId: 'antigravity',
+    hostRuntimes: [freshLocalRow],
+    controlOnline: true,
+    isThinClient: false,
+    nowMs: hbAt + 90_001,
+  };
+  assert.equal(ui.resolveRoleHostAvailability({ sub: challengerSub, ...expiredCtx }).state, 'offline');
+
+  const officeExpired = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamOffice, p)),
+    {
+      agents: [makeAgent(challengerSub)],
+      blocked: new Set(),
+      subscriptions: new Map([[challengerSub.id, challengerSub]]),
+      ephemeralSpecialists: [
+        {
+          subscriptionId: challengerSub.id,
+          scopeKey: challengerSub.scopeKey,
+          repo: challengerSub.repo,
+          name: challengerSub.name,
+          unit: challengerSub.unit,
+          enabled: true,
+          model: 'pro',
+          nodeId: '',
+          hostId: 'antigravity',
+          specialist: challengerSub.specialist,
+          isTemplate: false,
+          activeGuest: {
+            active: true,
+            issueNumber: 484,
+            round: 1,
+            maxRounds: 2,
+            deadlineMs: hbAt + 120_000,
+          },
+        },
+      ],
+      channelAccountAvatars: {},
+      pendingRebinds: [],
+      thisWindow: { convId: SECRET_CONV_THIS, source: 'host', identifiedAt: 1 },
+      ...expiredCtx,
+      conversationTitles: {},
+      onInspect: () => {},
+      onQueue: () => {},
+      onOpenRoleDetail: () => {},
+      onOpenBindDialog: () => {},
+    }
+  );
+  const expiredDesk = officeExpired.findAll((el) => el.tag === 'button' && el.props?.['data-desk'] === challengerSub.id)[0];
+  assert.equal(expiredDesk.props['data-host-offline'], 'true');
+  assert.ok(officeExpired.textOf(expiredDesk).includes('离线'));
+  assert.equal(officeExpired.textOf(expiredDesk).includes('忙碌'), false);
+  officeExpired.unmount();
+
+  const teamExpired = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamSheet, p)),
+    {
+      open: true,
+      onOpenChange: () => {},
+      subscriptions: [challengerSub],
+      bindingWait: null,
+      thisWindow: { convId: SECRET_CONV_THIS, source: 'host', identifiedAt: 1 },
+      thisWindowHasRole: true,
+      conversationTitles: {},
+      ...expiredCtx,
+      pendingRebinds: [],
+      onBindThisWindow: () => {},
+      onOpenBindDialog: () => {},
+      onOpenRoleDetail: () => {},
+      onOpenCreateCustom: () => {},
+    }
+  );
+  const expiredRow = teamExpired.findAll((el) => el.props?.role === 'button').find((r) => teamExpired.textOf(r).includes('Challenger'));
+  assert.ok(expiredRow && teamExpired.textOf(expiredRow).includes('目标离线'));
+  assert.equal(teamExpired.textOf(expiredRow).includes('已就绪'), false);
+  teamExpired.unmount();
+
+  const detailExpired = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleDetailSheet, p)),
+    {
+      sub: challengerSub,
+      repos: ['acme/app'],
+      occupancies: [],
+      conversationTitles: {},
+      bindingWait: null,
+      hostInfo: { id: 'antigravity', name: 'Antigravity' },
+      ...expiredCtx,
+      pendingRebinds: [],
+      activeTab: 'overview',
+      onTabChange: () => {},
+      onClose: () => {},
+      onOpenBindDialog: () => {},
+      onUnbind: () => {},
+      onOpenHumanChannel: () => {},
+      onSaveSub: async () => {},
+      onDeleteSub: async () => {},
+    }
+  );
+  const detailExpiredText = detailExpired.textOf();
+  assert.ok(detailExpiredText.includes('目标离线'));
+  assert.equal(detailExpiredText.includes('已就绪'), false);
+  detailExpired.unmount();
+
+  // TeamSheet and TeamOffice fallback to localHostId when centerHostId is omitted on non-Thin-Client
+  const fallbackTeam = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamSheet, p)),
+    {
+      open: true,
+      onOpenChange: () => {},
+      subscriptions: [challengerSub],
+      bindingWait: null,
+      thisWindow: { convId: SECRET_CONV_THIS, source: 'host', identifiedAt: 1 },
+      thisWindowHasRole: true,
+      conversationTitles: {},
+      localNodeId: NODE_CENTER,
+      localHostId: 'antigravity',
+      centerNodeId: NODE_CENTER,
+      centerHostId: '',
+      hostRuntimes: unrelatedRemote,
+      controlOnline: true,
+      isThinClient: false,
+      pendingRebinds: [],
+      onBindThisWindow: () => {},
+      onOpenBindDialog: () => {},
+      onOpenRoleDetail: () => {},
+      onOpenCreateCustom: () => {},
+    }
+  );
+  const fallbackRow = fallbackTeam.findAll((el) => el.props?.role === 'button').find((r) => fallbackTeam.textOf(r).includes('Challenger'));
+  assert.ok(fallbackRow && fallbackTeam.textOf(fallbackRow).includes('已就绪'));
+  assert.equal(fallbackTeam.textOf(fallbackRow).includes('目标离线'), false);
+  fallbackTeam.unmount();
+});
