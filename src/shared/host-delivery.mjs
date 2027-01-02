@@ -133,6 +133,12 @@ export function classifyDeliveryError(err, errText = '') {
 
 const watching = new Set();
 export const RECEIPT_TIMEOUT_MS = 10 * 60_000;
+export const FOREIGN_RECEIPT_TIMEOUT_MS = 45 * 60_000;
+
+function normalizePositiveTimeoutMs(value, fallback) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? Math.floor(num) : fallback;
+}
 
 export function trackHostDelivery(db, receipt) {
   if (!receipt?.completion) return;
@@ -146,6 +152,8 @@ export function trackHostDelivery(db, receipt) {
 }
 
 function isCenterOwnedDelivery(item, centerNodeId, adapterId) {
+  const deliveryId = String(item?.deliveryId || '').trim();
+  if (deliveryId.startsWith('pane-')) return false;
   const ownerNodeId = String(item?.claimedNodeId || item?.targetNodeId || '').trim();
   const isLocalNode = !ownerNodeId || (Boolean(centerNodeId) && ownerNodeId === centerNodeId);
   const ownerHostId = String(item?.claimedHostId || item?.targetHostId || '').trim();
@@ -164,23 +172,34 @@ export async function refreshHostDeliveries(db, adapter, nowMs = Date.now(), opt
   const pending = db.listPendingDeliveries().filter((row) => !watching.has(row.deliveryId));
   if (!pending.length) return;
 
+  const localTimeoutMs = normalizePositiveTimeoutMs(opts?.receiptTimeoutMs, RECEIPT_TIMEOUT_MS);
+  const foreignTimeoutMs = normalizePositiveTimeoutMs(
+    opts?.foreignReceiptTimeoutMs,
+    FOREIGN_RECEIPT_TIMEOUT_MS
+  );
   const isApiProbe =
     adapter?.capabilities?.receiptProbe === 'api' && typeof adapter?.checkDeliveries === 'function';
   const centerNodeId = String(opts?.centerNodeId || db?.getClusterState?.()?.centerNodeId || '').trim();
   const adapterId = String(adapter?.id || '').trim();
+  const localIds = new Set(
+    pending
+      .filter((item) => isCenterOwnedDelivery(item, centerNodeId, adapterId))
+      .map((item) => item.deliveryId)
+  );
   const localPending = isApiProbe
-    ? pending.filter((item) => isCenterOwnedDelivery(item, centerNodeId, adapterId))
+    ? pending.filter((item) => localIds.has(item.deliveryId))
     : [];
-  const localIds = new Set(localPending.map((item) => item.deliveryId));
   const results = localPending.length
     ? await adapter.checkDeliveries(localPending).catch(() => new Map())
     : new Map();
 
   for (const item of pending) {
-    const observed = localIds.has(item.deliveryId) ? results.get(item.deliveryId) : undefined;
+    const isLocal = localIds.has(item.deliveryId);
+    const observed = isApiProbe && isLocal ? results.get(item.deliveryId) : undefined;
+    const effectiveTimeoutMs = isLocal ? localTimeoutMs : foreignTimeoutMs;
     const status = observed && observed !== item.status
       ? observed
-      : nowMs - item.updatedAt >= RECEIPT_TIMEOUT_MS ? 'unconfirmed' : null;
+      : nowMs - item.updatedAt >= effectiveTimeoutMs ? 'unconfirmed' : null;
     if (status) db.settleDelivery(item.deliveryId, status, DELIVERY_DETAILS[status], nowMs);
   }
 }

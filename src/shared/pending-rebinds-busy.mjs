@@ -1,9 +1,26 @@
 import { isConversationRunStateBusy } from './agent-state.mjs';
 import { normalizeConversationId } from './config.mjs';
-import { RECEIPT_TIMEOUT_MS } from './host-delivery.mjs';
+import { FOREIGN_RECEIPT_TIMEOUT_MS, RECEIPT_TIMEOUT_MS } from './host-delivery.mjs';
 
-const ACTIVE_DISPATCH_FILTER_SQL =
-  "(d.status IN ('pending_pane', 'pane_claimed', 'claimed') OR (d.status IN ('queued', 'started') AND d.updated_at > ?))";
+const OWNER_NODE_EXPR = "CASE WHEN d.claimed_node_id <> '' THEN d.claimed_node_id ELSE d.target_node_id END";
+const OWNER_HOST_EXPR = "LOWER(CASE WHEN d.claimed_host_id <> '' THEN d.claimed_host_id ELSE d.target_host_id END)";
+const ACTIVE_DISPATCH_FILTER_SQL = `(
+  d.status IN ('pending_pane', 'pane_claimed', 'claimed')
+  OR (
+    d.status IN ('queued', 'started')
+    AND (
+      CASE
+        WHEN (
+          d.delivery_id LIKE 'pane-%'
+          OR (${OWNER_NODE_EXPR} <> '' AND (? = '' OR ${OWNER_NODE_EXPR} <> ?))
+          OR (${OWNER_HOST_EXPR} <> '' AND ((? <> '' AND ${OWNER_HOST_EXPR} <> ?) OR (? = '' AND ${OWNER_HOST_EXPR} = 'codex')))
+        )
+        THEN d.updated_at > ?
+        ELSE d.updated_at > ?
+      END
+    )
+  )
+)`;
 const NOT_REVOKED_PEER_DISPATCH_SQL = `NOT EXISTS (
   SELECT 1 FROM trusted_peers tp
   WHERE tp.revoked_at IS NOT NULL
@@ -26,6 +43,7 @@ export function isBindingTargetBusy({
   subscription,
   member = null,
   centerNodeId = '',
+  centerHostId = '',
   nowMs = Date.now(),
   livenessProbe = 'none',
   livenessAvailable = true,
@@ -67,9 +85,22 @@ export function isBindingTargetBusy({
     if (occHit) return true;
   }
 
-  // (2) Active dispatch_log rows (strictly scoped by subscription_id; queued/started expire at RECEIPT_TIMEOUT_MS)
+  // (2) Active dispatch_log rows (strictly scoped by subscription_id; local queued/started expire at
+  // RECEIPT_TIMEOUT_MS, while pane-*/remote/cross-host/Codex rows align with FOREIGN_RECEIPT_TIMEOUT_MS)
   const effectiveNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
-  const freshReceiptAfter = effectiveNowMs - RECEIPT_TIMEOUT_MS;
+  const cleanCenterNode = String(centerNodeId || '').trim();
+  const cleanCenterHost = String(centerHostId || '').trim().toLowerCase();
+  const freshForeignReceiptAfter = effectiveNowMs - FOREIGN_RECEIPT_TIMEOUT_MS;
+  const freshLocalReceiptAfter = effectiveNowMs - RECEIPT_TIMEOUT_MS;
+  const activeDispatchParams = [
+    cleanCenterNode,
+    cleanCenterNode,
+    cleanCenterHost,
+    cleanCenterHost,
+    cleanCenterHost,
+    freshForeignReceiptAfter,
+    freshLocalReceiptAfter,
+  ];
   if (isPool) {
     if (cleanMemberUnit && currentConvId) {
       const hit = dbConn
@@ -79,7 +110,7 @@ export function isBindingTargetBusy({
              AND ${NOT_REVOKED_PEER_DISPATCH_SQL}
              AND (LOWER(d.unit) = LOWER(?) OR (d.target_conversation_id <> '' AND d.target_conversation_id = ?)) LIMIT 1`
         )
-        .get(subId, freshReceiptAfter, cleanMemberUnit, currentConvId);
+        .get(subId, ...activeDispatchParams, cleanMemberUnit, currentConvId);
       if (hit) return true;
     } else if (cleanMemberUnit) {
       const hit = dbConn
@@ -89,7 +120,7 @@ export function isBindingTargetBusy({
              AND ${NOT_REVOKED_PEER_DISPATCH_SQL}
              AND LOWER(d.unit) = LOWER(?) LIMIT 1`
         )
-        .get(subId, freshReceiptAfter, cleanMemberUnit);
+        .get(subId, ...activeDispatchParams, cleanMemberUnit);
       if (hit) return true;
     } else if (currentConvId) {
       const hit = dbConn
@@ -99,7 +130,7 @@ export function isBindingTargetBusy({
              AND ${NOT_REVOKED_PEER_DISPATCH_SQL}
              AND d.target_conversation_id <> '' AND d.target_conversation_id = ? LIMIT 1`
         )
-        .get(subId, freshReceiptAfter, currentConvId);
+        .get(subId, ...activeDispatchParams, currentConvId);
       if (hit) return true;
     }
   } else {
@@ -110,7 +141,7 @@ export function isBindingTargetBusy({
            AND ${NOT_REVOKED_PEER_DISPATCH_SQL}
          LIMIT 1`
       )
-      .get(subId, freshReceiptAfter);
+      .get(subId, ...activeDispatchParams);
     if (hit) return true;
   }
 

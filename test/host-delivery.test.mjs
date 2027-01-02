@@ -10,6 +10,7 @@ import { drainChannelInbox } from '../src/shared/channels/index.mjs';
 import { buildChannelInboxSummary } from '../src/shared/operations.mjs';
 import {
   DELIVERY_OUTCOMES,
+  FOREIGN_RECEIPT_TIMEOUT_MS,
   RECEIPT_TIMEOUT_MS,
   classifyDeliveryError,
   classifyDeliveryResult,
@@ -296,9 +297,9 @@ test('AC-3: refreshHostDeliveries reconciles expired remote & non-api queued/sta
 
   // Seed 1 fresh local, 1 expired remote queued, 1 expired remote started (with channel_inbox), and 1 fresh remote queued
   seed('evt:local-fresh', { status: 'queued', deliveryId: 'deliv-local-1', targetNodeId: centerNodeId, targetHostId: 'codex', updatedAt: baseMs - 60_000 });
-  seed('evt:remote-expired-q', { status: 'queued', deliveryId: 'deliv-rem-exp-q', targetNodeId: peerNodeId, targetHostId: 'codex', claimedNodeId: peerNodeId, claimedHostId: 'codex', updatedAt: baseMs - RECEIPT_TIMEOUT_MS });
-  seed('evt:remote-expired-s', { status: 'started', deliveryId: 'deliv-rem-exp-s', targetNodeId: peerNodeId, targetHostId: 'codex', claimedNodeId: peerNodeId, claimedHostId: 'codex', updatedAt: baseMs - RECEIPT_TIMEOUT_MS - 5000 });
-  seed('evt:remote-fresh-q', { status: 'queued', deliveryId: 'deliv-rem-fresh', targetNodeId: peerNodeId, targetHostId: 'codex', claimedNodeId: peerNodeId, claimedHostId: 'codex', updatedAt: baseMs - RECEIPT_TIMEOUT_MS + 1 });
+  seed('evt:remote-expired-q', { status: 'queued', deliveryId: 'deliv-rem-exp-q', targetNodeId: peerNodeId, targetHostId: 'codex', claimedNodeId: peerNodeId, claimedHostId: 'codex', updatedAt: baseMs - FOREIGN_RECEIPT_TIMEOUT_MS });
+  seed('evt:remote-expired-s', { status: 'started', deliveryId: 'deliv-rem-exp-s', targetNodeId: peerNodeId, targetHostId: 'codex', claimedNodeId: peerNodeId, claimedHostId: 'codex', updatedAt: baseMs - FOREIGN_RECEIPT_TIMEOUT_MS - 5000 });
+  seed('evt:remote-fresh-q', { status: 'queued', deliveryId: 'deliv-rem-fresh', targetNodeId: peerNodeId, targetHostId: 'codex', claimedNodeId: peerNodeId, claimedHostId: 'codex', updatedAt: baseMs - FOREIGN_RECEIPT_TIMEOUT_MS + 1 });
 
   db.enqueueChannelInbox({
     eventKey: 'evt:remote-expired-s',
@@ -309,7 +310,7 @@ test('AC-3: refreshHostDeliveries reconciles expired remote & non-api queued/sta
     messageId: 'm1',
     prompt: 'hi',
     status: 'started',
-  }, baseMs - RECEIPT_TIMEOUT_MS - 5000);
+  }, baseMs - FOREIGN_RECEIPT_TIMEOUT_MS - 5000);
 
   // 1) Local api-probe adapter MUST ONLY receive local pending delivery, never remote deliveries
   const probedIds = [];
@@ -333,6 +334,7 @@ test('AC-3: refreshHostDeliveries reconciles expired remote & non-api queued/sta
   let nonApiCheckCalled = false;
   const nonApiAdapter = {
     ...antigravityAdapter,
+    id: 'codex',
     checkDeliveries: async () => { nonApiCheckCalled = true; return new Map(); },
   };
   await refreshHostDeliveries(db, nonApiAdapter, baseMs + 1);
