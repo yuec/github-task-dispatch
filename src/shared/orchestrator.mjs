@@ -1632,10 +1632,10 @@ export async function evaluateAndDispatchRepo(
     const id = String(c?.id || c?.conversationId || '').trim();
     if (id) convById.set(id, c);
   }
+  const rawObservations = db.getKv(LIVENESS_OBSERVATIONS_KV, {});
+  const hasObservations = Boolean(rawObservations && typeof rawObservations === 'object' && Object.keys(rawObservations).length > 0);
   const observations =
-    convById.size > 0
-      ? pruneLivenessObservations(db.getKv(LIVENESS_OBSERVATIONS_KV, {}), nowMs)
-      : null;
+    convById.size > 0 || hasObservations ? pruneLivenessObservations(rawObservations, nowMs) : null;
 
   const allRepoItems = db.listRepoItems({ scopeKey, limit: 300 });
   const itemsByNumber = new Map(allRepoItems.map((it) => [Number(it.number), it]));

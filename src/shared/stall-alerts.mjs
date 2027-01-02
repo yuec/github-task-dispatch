@@ -12,6 +12,7 @@ import {
 import { STALE_LEASE_ALERT_KV } from './stale-lease-guard.mjs';
 import {
   evaluateConversationLiveness,
+  pruneLivenessObservations,
   queryCurrentRoundDispatchLogs,
   resolveRoundDispatchLogs,
 } from './watchdog-liveness.mjs';
@@ -513,6 +514,12 @@ export async function evaluateStallAndOccupancyAlerts({
 } = {}) {
   if (!db || !scopeKey) return { expiredAlerts: [], noProgressAlerts: [] };
   const ts = Number(nowMs) || Date.now();
+  const effectiveObservations =
+    observations && typeof observations === 'object'
+      ? observations
+      : typeof db.getKv === 'function'
+        ? pruneLivenessObservations(db.getKv('lease_liveness_observations', {}), ts)
+        : null;
   const thresholdMs = resolveNoProgressAlertMs(cfg);
   const expiredAlerts = [];
   const noProgressAlerts = [];
@@ -564,7 +571,7 @@ export async function evaluateStallAndOccupancyAlerts({
             signalsByNumber,
             dag,
             convById,
-            observations,
+            observations: effectiveObservations,
             graceMs,
             idleGraceSec,
             hostAdapter,
@@ -638,7 +645,7 @@ export async function evaluateStallAndOccupancyAlerts({
             signalsByNumber,
             dag,
             convById,
-            observations,
+            observations: effectiveObservations,
             graceMs,
             idleGraceSec,
             hostAdapter,

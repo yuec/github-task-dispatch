@@ -3071,3 +3071,219 @@ test('Issue #478 Judge-4: unconfirmed status never leaks across missing delivery
   assert.equal(exp47871.length, 1);
   assert.equal(String(exp47871[0].text || '').includes('投递待确认'), false, 'old sent da consumed at 47m must NOT inherit new db unconfirmed');
 });
+
+test('Issue #478 Judge-R2: empty localConversations ([]) preserves lastBusyAt across 30m/45m/pre-reap while alerting once evidence expires', async (t) => {
+  const T0 = 1_799_470_000_000;
+  const execFn = async () => ({ stdout: '{}', stderr: '' });
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity', execFn });
+
+  const seedSingleWorkCase = ({ prefix, num, ttlMin = 45, withLease = false, dispatchEnabled = false }) => {
+    const { db, secretsPath } = makeTempEnv(t, prefix);
+    const workerSub = makeWorkerSub({ respectLeases: true });
+    const controlSub = makeControlSub();
+    const cfg = normalizeConfig({
+      dispatchEnabled,
+      notifyDesktop: false,
+      repos: [{ scopeKey: SCOPE_A, repo: REPO_A, enabled: true }],
+      subscriptions: [workerSub, controlSub],
+    });
+    setChannelSecret('acct-ctrl-a', { botToken: MOCK_SLACK_BOT_TOKEN }, secretsPath);
+    const { slackPosts, fetchFn } = createSlackCapture();
+    const convId = `conv-empty-${num}`;
+    seedItem(db, { number: num, labels: ['stage:work', 'P1'], updatedAtMs: T0 });
+    db.setLabelEpoch(workerSub.id, SCOPE_A, num, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+    if (withLease) {
+      db.upsertRepoEvents(SCOPE_A, num, [
+        makeLeaseComment478({
+          eventUid: `lease:${num}`,
+          number: num,
+          unit: 'Worker-A',
+          subscriptionId: workerSub.id,
+          nonce: `n-${num}`,
+          acquiredAtMs: T0,
+          expiresAtMs: T0 + 90 * 60_000,
+        }),
+      ]);
+    }
+    db.acquireOccupancy({
+      memberId: `worker-${num}`,
+      subscriptionId: workerSub.id,
+      scopeKey: SCOPE_A,
+      repo: REPO_A,
+      number: num,
+      slot: 'default',
+      conversationId: convId,
+      deliveryId: `deliv-${num}`,
+      unit: 'Worker-A',
+      ttlMs: ttlMin * 60_000,
+      nowMs: T0,
+    });
+    return { db, cfg, secretsPath, slackPosts, fetchFn, convId };
+  };
+
+  // Row 1: 29m RUNNING -> 30m empty localConversations ([]) (both without lease & with 90m lease)
+  for (const [idx, withLease, dispatchEnabled] of [[1, false, false], [2, true, true]]) {
+    const num = 47880 + idx;
+    const { db, cfg, secretsPath, slackPosts, fetchFn, convId } = seedSingleWorkCase({
+      prefix: `gtd-478-jr2-30m-${idx}-`,
+      num,
+      ttlMin: 45,
+      withLease,
+      dispatchEnabled,
+    });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + 29 * 60_000,
+      execFn,
+      fetchFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [
+        { id: convId, runState: 'RUN_STATE_RUNNING', updateTime: new Date(T0 + 29 * 60_000).toISOString() },
+      ],
+    });
+    assert.ok(Object.keys(db.getKv('lease_liveness_observations', {})).length > 0, `#${num} must persist lastBusyAt at 29m`);
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + 30 * 60_000,
+      execFn,
+      fetchFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [],
+    });
+    assert.equal(filterStallOrExpiredPosts(slackPosts, num).length, 0, `#${num} 29m RUNNING -> 30m [] must emit 0 false stall alerts`);
+    assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: num, nowMs: T0 + 30 * 60_000 }).length, 1);
+  }
+
+  // Row 2: 44m RUNNING -> 45m empty localConversations ([]) releases 45m TTL with 0 expired_occupancy alerts
+  for (const [idx, withLease, dispatchEnabled] of [[1, false, false], [2, true, true]]) {
+    const num = 47882 + idx;
+    const { db, cfg, secretsPath, slackPosts, fetchFn, convId } = seedSingleWorkCase({
+      prefix: `gtd-478-jr2-45m-${idx}-`,
+      num,
+      ttlMin: 45,
+      withLease,
+      dispatchEnabled,
+    });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + 44 * 60_000,
+      execFn,
+      fetchFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [
+        { id: convId, runState: 'RUN_STATE_RUNNING', updateTime: new Date(T0 + 44 * 60_000).toISOString() },
+      ],
+    });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + 45 * 60_000,
+      execFn,
+      fetchFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [],
+    });
+    assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: num, nowMs: T0 + 45 * 60_000 }).length, 0, `#${num} 45m TTL must release normally`);
+    assert.equal(filterStallOrExpiredPosts(slackPosts, num).length, 0, `#${num} 44m RUNNING -> 45m [] must emit 0 false expired_occupancy alerts`);
+    assert.equal(Object.keys(db.getKv(EXPIRED_OCC_KV, {})).some((k) => k.includes(`#${num}:`)), false);
+  }
+
+  // Row 3: 44m RUNNING -> 45m reapExpiredOccupancy first -> then 45m empty localConversations ([])
+  for (const [idx, withLease, dispatchEnabled] of [[1, false, false], [2, true, true]]) {
+    const num = 47884 + idx;
+    const { db, cfg, secretsPath, slackPosts, fetchFn, convId } = seedSingleWorkCase({
+      prefix: `gtd-478-jr2-prereap-${idx}-`,
+      num,
+      ttlMin: 45,
+      withLease,
+      dispatchEnabled,
+    });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + 44 * 60_000,
+      execFn,
+      fetchFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [
+        { id: convId, runState: 'RUN_STATE_RUNNING', updateTime: new Date(T0 + 44 * 60_000).toISOString() },
+      ],
+    });
+    db.reapExpiredOccupancy(T0 + 45 * 60_000);
+    assert.equal(db.conn.prepare('SELECT COUNT(*) AS cnt FROM worker_occupancy WHERE number = ?').get(num).cnt, 0);
+    assert.equal(Object.keys(db.getKv(EXPIRED_OCC_KV, {})).some((k) => k.includes(`#${num}:`)), true);
+
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + 45 * 60_000,
+      execFn,
+      fetchFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [],
+    });
+    assert.equal(filterStallOrExpiredPosts(slackPosts, num).length, 0, `#${num} pre-reap + [] must emit 0 false expired_occupancy alerts`);
+    assert.equal(Object.keys(db.getKv(EXPIRED_OCC_KV, {})).some((k) => k.includes(`#${num}:`)), false, `#${num} pending alert must drain silently`);
+  }
+
+  // Positive control: once activity evidence is >= 30m old, empty localConversations ([]) still emits single warning / expired alert
+  {
+    const num = 47887;
+    const { db, cfg, secretsPath, slackPosts, fetchFn, convId } = seedSingleWorkCase({
+      prefix: 'gtd-478-jr2-expired-stall-',
+      num,
+      ttlMin: 45,
+      withLease: true,
+      dispatchEnabled: false,
+    });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0,
+      execFn,
+      fetchFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [
+        { id: convId, runState: 'RUN_STATE_RUNNING', updateTime: new Date(T0).toISOString() },
+      ],
+    });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + 30 * 60_000,
+      execFn,
+      fetchFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [],
+    });
+    const warns = filterStallOrExpiredPosts(slackPosts, num);
+    assert.equal(warns.length, 1, 'expired 30m evidence with [] must still emit 1 no_progress_warning');
+    assert.equal(String(warns[0].text || '').includes('停滞预警'), true);
+  }
+  {
+    const num = 47888;
+    const { db, cfg, secretsPath, slackPosts, fetchFn, convId } = seedSingleWorkCase({
+      prefix: 'gtd-478-jr2-expired-ttl-',
+      num,
+      ttlMin: 45,
+      withLease: false,
+      dispatchEnabled: false,
+    });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0,
+      execFn,
+      fetchFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [
+        { id: convId, runState: 'RUN_STATE_RUNNING', updateTime: new Date(T0).toISOString() },
+      ],
+    });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + 45 * 60_000,
+      execFn,
+      fetchFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [],
+    });
+    const exps = filterStallOrExpiredPosts(slackPosts, num);
+    assert.equal(exps.length, 1, 'expired 45m TTL with stale evidence and [] must still emit 1 expired_occupancy');
+    assert.equal(String(exps[0].text || '').includes('占用超时'), true);
+  }
+});
