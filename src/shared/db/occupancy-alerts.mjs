@@ -1,3 +1,4 @@
+import { normalizeLabels } from '../factory-protocol.mjs';
 import { getKv, setKv } from './coordination.mjs';
 
 export const EXPIRED_OCCUPANCY_ALERTS_KV = 'expired_occupancy_alerts';
@@ -61,13 +62,49 @@ function evictOldestExpiredAlerts(store, maxEntries = MAX_EXPIRED_OCCUPANCY_ALER
   return store;
 }
 
+const SILENT_EXPIRED_STAGES = new Set(['stage:blocked', 'stage:human-gate', 'stage:done', '叫停']);
+
+function isItemWaitingOrClosedForExpiredAlert(conn, scopeKey, number, itemStmtRef) {
+  if (!scopeKey || !Number.isInteger(number) || number <= 0) return false;
+  if (itemStmtRef.stmt === undefined) {
+    try {
+      const hasTable = conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'repo_items'")
+        .get();
+      itemStmtRef.stmt = hasTable
+        ? conn.prepare('SELECT state, stage, labels_json FROM repo_items WHERE scope_key = ? AND number = ?')
+        : null;
+    } catch {
+      itemStmtRef.stmt = null;
+    }
+  }
+  if (!itemStmtRef.stmt) return false;
+  const itemRow = itemStmtRef.stmt.get(scopeKey, number);
+  if (!itemRow) return false;
+  if (String(itemRow.state || '').trim() !== 'open') return true;
+  const stage = String(itemRow.stage || '').trim();
+  if (SILENT_EXPIRED_STAGES.has(stage)) return true;
+  return normalizeLabels(itemRow.labels_json).some((name) => SILENT_EXPIRED_STAGES.has(name));
+}
+
+function lookupLifecycleForExpiredRow(lifecycleBySlot, row) {
+  if (!(lifecycleBySlot instanceof Map) || lifecycleBySlot.size === 0) return null;
+  const scopeKey = String(row.scope_key || '').trim();
+  const number = Number(row.number || 0);
+  const subId = String(row.subscription_id || '').trim();
+  const slot = String(row.slot || 'default').trim() || 'default';
+  const memberId = String(row.member_id || '').trim();
+  return lifecycleBySlot.get(`${scopeKey}#${number}:${subId}:${slot}:${memberId}`) || null;
+}
+
 /**
  * Capture expired busy occupancy rows into KV atomically via SAVEPOINT before deleting them.
- * Released rows are deleted without emitting expired occupancy alerts.
+ * Released rows and waiting/closed/done/finished rows are deleted without emitting expired occupancy alerts.
  */
 export function reapExpiredOccupancyWithAlerts(conn, nowMs = Date.now(), opts = {}) {
   const ts = Number(nowMs) || Date.now();
   const cleanScopeKey = normalizeScopeKey(opts?.scopeKey ?? opts?.scope_key ?? '');
+  const lifecycleBySlot = opts?.lifecycleBySlot instanceof Map ? opts.lifecycleBySlot : null;
   return runInSavepoint(conn, 'gtd_reap_expired_occ', () => {
     const expiredBusyRows = cleanScopeKey
       ? conn
@@ -87,12 +124,24 @@ export function reapExpiredOccupancyWithAlerts(conn, nowMs = Date.now(), opts = 
           )
           .all(ts);
 
-    if (expiredBusyRows.length > 0) {
+    const itemStmtRef = { stmt: undefined };
+    const eligibleRows = [];
+    for (const row of expiredBusyRows) {
+      const lifecycle = lookupLifecycleForExpiredRow(lifecycleBySlot, row);
+      if (lifecycle) {
+        if (lifecycle.state !== 'EXPIRED_EXECUTION') continue;
+      } else if (isItemWaitingOrClosedForExpiredAlert(conn, String(row.scope_key || '').trim(), Number(row.number || 0), itemStmtRef)) {
+        continue;
+      }
+      eligibleRows.push({ row, lifecycle });
+    }
+
+    if (eligibleRows.length > 0) {
       const rawStore = getKv(conn, EXPIRED_OCCUPANCY_ALERTS_KV, {});
       const nextStore =
         rawStore && typeof rawStore === 'object' && !Array.isArray(rawStore) ? { ...rawStore } : {};
 
-      for (const row of expiredBusyRows) {
+      for (const { row, lifecycle } of eligibleRows) {
         const scopeKey = String(row.scope_key || '').trim();
         const number = Number(row.number || 0);
         const subscriptionId = String(row.subscription_id || '').trim();
@@ -112,6 +161,7 @@ export function reapExpiredOccupancyWithAlerts(conn, nowMs = Date.now(), opts = 
           unit: String(row.unit || '').trim() || 'unknown',
           conversationId: String(row.conversation_id || '').trim(),
           deliveryId: String(row.delivery_id || '').trim(),
+          ...(lifecycle?.dispatchLogStatus ? { dispatchLogStatus: lifecycle.dispatchLogStatus } : {}),
           acquiredAt,
           acquired_at: acquiredAt,
           expiresAt,

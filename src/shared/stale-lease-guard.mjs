@@ -1,7 +1,16 @@
+import { resolveItemStageValue } from './dag.mjs';
+import { normalizeLabels } from './factory-protocol.mjs';
 import { matchesLabelCompoundRule } from './rule-engine.mjs';
+import { SLOT_LIFECYCLE_STATES } from './slot-lifecycle.mjs';
 
 export const STALE_LEASE_ALERT_GRACE_MS = 120_000;
 export const STALE_LEASE_ALERT_KV = 'stale_cross_stage_lease_alerts';
+const NON_EXECUTING_STALE_LEASE_STAGES = new Set([
+  'stage:blocked',
+  'stage:human-gate',
+  'stage:done',
+  '叫停',
+]);
 
 /**
  * Resolve deterministic nonce fallback chain for a lease record.
@@ -148,6 +157,7 @@ export async function evaluateStaleCrossStageLeases({
   items = [],
   signalsByNumber = new Map(),
   subs = [],
+  lifecycleBySlot = null,
   nowMs = Date.now(),
   onAlert = null,
   matchRuleFn = matchesLabelCompoundRule,
@@ -167,6 +177,14 @@ export async function evaluateStaleCrossStageLeases({
     if (!item || item.state !== 'open') continue;
     const num = Number(item.number);
     if (!Number.isInteger(num) || num <= 0) continue;
+    const itemLabels = new Set(normalizeLabels(item.labels ?? item.labels_json));
+    const itemStage = resolveItemStageValue(item);
+    if (
+      NON_EXECUTING_STALE_LEASE_STAGES.has(itemStage) ||
+      Array.from(itemLabels).some((lbl) => NON_EXECUTING_STALE_LEASE_STAGES.has(lbl))
+    ) {
+      continue;
+    }
 
     const matchingSubs = (Array.isArray(subs) ? subs : []).filter(
       (s) => s && s.enabled !== false && s.rules?.respectLeases !== false && matchFn(item, s.rules || {})
@@ -217,6 +235,7 @@ export async function evaluateStaleCrossStageLeases({
           '下游已忽略放行，但若任务退回原阶段仍须先释锁或等待过期。',
         ].join('\n');
         const payload = {
+          kind: 'stale_cross_stage_lease',
           scopeKey,
           repo,
           number: num,
