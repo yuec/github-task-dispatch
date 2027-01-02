@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { withCodexStdio } from './codex-stdio.mjs';
+import { DEFAULT_TURN_TIMEOUT_MS, withCodexStdio } from './codex-stdio.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { resolveBinary } from '../cli-runtime.mjs';
@@ -257,10 +257,41 @@ function classifyCodexCleanupError(err) {
   return { ok: false, status: 'error', error: String(err?.message || err || 'Codex cleanup failed') };
 }
 
-function runtime(env, timeoutMs) {
+const CODEX_SECRET_KV_RE =
+  /((?:token|password|secret|api_?key|private_?key|csrf|credential|auth_?key|botToken|appToken|clientSecret|userToken|refreshToken)["']?\s*[:=]\s*)(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s"',;}\]]+)/gi;
+const CODEX_POSIX_PATH_RE =
+  /(^|[\s"'=(:`\[{<,|)\]}])(\/(?:Users|home|private|var|tmp|opt|Volumes|etc|root)\/[^\s"':;,)>`\]}|]+)/g;
+const CODEX_WIN_PATH_RE =
+  /(^|[\s"'=(:`\[{<,|)\]}])([A-Za-z]:[\\/][^\s"',;)>`\]}|]+)/g;
+const CODEX_UNC_PATH_RE =
+  /(^|[\s"'=(:`\[{<,|)\]}])(\\\\[A-Za-z0-9._-]+\\[^\s"',;)>`\]}|]+)/g;
+
+function sanitizeCodexFailureDetail(err) {
+  const raw = String(err?.message || err || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return 'Codex delivery outcome unconfirmed';
+  let out = raw
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY[\s\S]*/gi, '[REDACTED_KEY]')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[a-zA-Z]-[A-Za-z0-9-]{6,}|xapp-[A-Za-z0-9-]{6,})\b/g, '[REDACTED_TOKEN]')
+    .replace(/(https?:\/\/)([^\s/@?#"'<>]+)@/gi, '$1[REDACTED_TOKEN]@')
+    .replace(/\bBearer\s+(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s"',;}\]]+)/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(CODEX_SECRET_KV_RE, '$1[REDACTED_TOKEN]')
+    .replace(/file:\/\/[^\s"',;)>`\]}|]+/gi, '[REDACTED_PATH]');
+  for (const prefix of [os.homedir(), os.tmpdir(), process.cwd()].filter((p) => p && p.length >= 3)) {
+    out = out.split(prefix).join('[REDACTED_PATH]');
+  }
+  out = out
+    .replace(CODEX_UNC_PATH_RE, '$1[REDACTED_PATH]')
+    .replace(CODEX_WIN_PATH_RE, '$1[REDACTED_PATH]')
+    .replace(CODEX_POSIX_PATH_RE, '$1[REDACTED_PATH]')
+    .trim()
+    .slice(0, 240);
+  return out || 'Codex delivery outcome unconfirmed';
+}
+
+function runtime(env, timeoutMs, turnTimeoutMs = DEFAULT_TURN_TIMEOUT_MS) {
   const { bin, found } = codexAdapter.getRuntimeStatus({ env });
   if (!found) throw new Error('找不到 Codex CLI，请检查 GITHUB_TASK_DISPATCH_CODEX_BIN');
-  return { bin, env, timeoutMs };
+  return { bin, env, timeoutMs, turnTimeoutMs };
 }
 
 const MAX_TURN_PAGES = 5;
@@ -316,13 +347,13 @@ async function lookupDelivery(request, threadId, deliveryId) {
 
 async function deliver({
   conversationId, prompt, eventKey, model, title, cwd, env = process.env, timeoutMs = 30_000,
-  recovering = false,
+  turnTimeoutMs = DEFAULT_TURN_TIMEOUT_MS, recovering = false,
 }) {
   const slug = normalizeCodexModel(model);
   const override = slug ? { model: slug } : {};
   const deliveryId = 'gtd-' + createHash('sha256')
     .update(JSON.stringify([conversationId, eventKey || randomUUID()])).digest('hex').slice(0, 32);
-  return withCodexStdio(runtime(env, timeoutMs), async ({ request, waitForTurn }) => {
+  return withCodexStdio(runtime(env, timeoutMs, turnTimeoutMs), async ({ request, waitForTurn }) => {
     let threadId = conversationId;
     let busy = false;
     if (threadId) {
@@ -343,8 +374,13 @@ async function deliver({
     }
 
     const result = (status, extra = {}) => ({
-      sessionId: threadId, deliveryId, status, stderr: '',
-      stdout: JSON.stringify({ threadId, status }), ...extra,
+      sessionId: threadId,
+      deliveryId,
+      ...((status === 'queued' || status === 'started') ? { adapterDeliveryId: deliveryId } : {}),
+      status,
+      stderr: '',
+      stdout: JSON.stringify({ threadId, status }),
+      ...extra,
     });
     if (busy || recovering) {
       const previous = await lookupDelivery(request, threadId, deliveryId);
@@ -366,7 +402,7 @@ async function deliver({
     } catch (err) {
       // Only explicit rejections can safely enter the model fallback/retry chain.
       if (err.rejected) throw err;
-      return result('unconfirmed');
+      return result('unconfirmed', { detail: sanitizeCodexFailureDetail(err) });
     }
   });
 }

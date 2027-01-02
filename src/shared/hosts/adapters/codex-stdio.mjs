@@ -2,9 +2,20 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { isQuotaOrCapacityError } from '../cli-runtime.mjs';
 
+export const DEFAULT_TURN_TIMEOUT_MS = 45 * 60_000;
+
+function resolvePositiveMs(value, fallback) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? Math.floor(num) : fallback;
+}
+
 // One serial JSONL stream per operation. No listening socket, background server,
 // polling timer or prompt in argv. The process owns a direct turn until it ends.
-export async function withCodexStdio({ bin, env, timeoutMs = 30_000 }, run) {
+export async function withCodexStdio(
+  { bin, env, timeoutMs = 30_000, turnTimeoutMs = DEFAULT_TURN_TIMEOUT_MS },
+  run
+) {
+  const effectiveTurnTimeoutMs = resolvePositiveMs(turnTimeoutMs, DEFAULT_TURN_TIMEOUT_MS);
   const childEnv = { ...env };
   delete childEnv.CODEX_THREAD_ID;
   for (const key of Object.keys(childEnv)) {
@@ -109,9 +120,9 @@ export async function withCodexStdio({ bin, env, timeoutMs = 30_000 }, run) {
 
   // Continue draining notifications after turn/start returns without blocking
   // the scheduler. Only a matching terminal event can confirm completion.
-  async function waitForTurn(threadId, turnId) {
+  async function waitForTurn(threadId, turnId, overrideTimeoutMs) {
     watching = true;
-    arm(10 * 60_000);
+    arm(resolvePositiveMs(overrideTimeoutMs, effectiveTurnTimeoutMs));
     try {
       for (;;) {
         const { method, params } = await nextMessage();

@@ -2,6 +2,7 @@ export const DEFAULT_PROBE_TTL_MS = 12 * 60_000;
 export const DEFAULT_PROBE_INTERVAL_MS = 30_000;
 export const DEFAULT_MAX_PENDING_PROBES = 500;
 
+const ENQUEUEABLE_PROBE_STATUSES = new Set(['queued', 'started']);
 const VALID_PROBE_STATUSES = new Set(['started', 'sent', 'failed']);
 const TERMINAL_PROBE_STATUSES = new Set(['sent', 'failed']);
 
@@ -11,7 +12,7 @@ function normalizePositiveMs(value, fallback) {
 }
 
 /**
- * Bounded in-memory receipt probe queue for remote `queued` deliveries that
+ * Bounded in-memory receipt probe queue for remote `queued` or `started` deliveries that
  * have no live completion promise and must be polled via `hostAdapter.checkDeliveries`.
  */
 export function createRemoteDeliveryProbe({
@@ -43,7 +44,7 @@ export function createRemoteDeliveryProbe({
   }
 
   function enqueue({ ackBase, adapterDeliveryId, probeConvId, status } = {}) {
-    if (!canProbeAdapter || status !== 'queued') return false;
+    if (!canProbeAdapter || !ENQUEUEABLE_PROBE_STATUSES.has(status)) return false;
     const cleanAdapterId = String(adapterDeliveryId || '').trim();
     const cleanConvId = String(probeConvId || '').trim();
     const eventKey = String(ackBase?.eventKey || '').trim();
@@ -62,7 +63,7 @@ export function createRemoteDeliveryProbe({
       ackBase,
       adapterDeliveryId: cleanAdapterId,
       probeConvId: cleanConvId,
-      lastStatus: 'queued',
+      lastStatus: status,
       createdAt: now,
       nextProbeAt: now + effectiveIntervalMs,
     });
