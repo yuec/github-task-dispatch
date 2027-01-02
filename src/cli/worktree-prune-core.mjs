@@ -64,10 +64,10 @@ export function parseWorktreePruneArgs({ flags = {}, extraPos = [] } = {}) {
  */
 export function resolveDbFilePath({ env = process.env, configPath = '', dbPath = '' } = {}) {
   if (dbPath && dbPath !== ':memory:') return path.resolve(String(dbPath).trim());
+  if (configPath) return path.join(path.dirname(path.resolve(configPath)), 'dispatch.db');
   const explicitDataDir = String(env.GITHUB_TASK_DISPATCH_DATA_DIR || '').trim();
   if (explicitDataDir) return path.join(path.resolve(explicitDataDir), 'dispatch.db');
-  if (configPath) return path.join(path.dirname(path.resolve(configPath)), 'dispatch.db');
-  return path.join(getDataDir({ env }), 'dispatch.db');
+  return path.join(getDataDir({ env, create: false }), 'dispatch.db');
 }
 
 function isSqliteWalHeader(dbPath) {

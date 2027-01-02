@@ -551,7 +551,7 @@ export async function runWorktreePruneCommand({
   const runner = typeof execFn === 'function' ? execFn : execFileAsync;
   const ghBin = getGhResolution({ env }).bin;
   const gitBin = getGitResolution({ env }).bin;
-  const cfg = injectedCfg || loadConfig(configPath || path.join(getDataDir({ env }), 'config.json'));
+  const cfg = injectedCfg || loadConfig(configPath || path.join(getDataDir({ env, create: !dryRun }), 'config.json'));
   let explicitSub = null;
   if (explicitSubId.trim()) {
     explicitSub = (cfg?.subscriptions || []).find((s) => s && s.id === explicitSubId.trim()) || null;

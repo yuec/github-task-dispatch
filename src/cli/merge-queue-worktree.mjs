@@ -1,7 +1,121 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { loadConfig } from '../shared/config.mjs';
+import { DispatchDb } from '../shared/db.mjs';
+import { getRepoItem } from '../shared/db/layer1-repos.mjs';
+import { getTaskChannelThread } from '../shared/db/task-threads.mjs';
 import { redactGithubSecrets } from '../shared/github-accounts.mjs';
+import { getDataDir } from '../shared/paths.mjs';
+import { openReadOnlyDispatchDb, resolveDbFilePath } from './worktree-prune-core.mjs';
 import { runWorktreePruneCommand } from './worktree-prune.mjs';
 
 export const MERGE_QUEUE_WORKTREE_FLAGS = Object.freeze(['prune-worktree', 'delete-branches']);
+
+function makeNullReadOnlyDb(dbPath = '') {
+  return {
+    dbPath,
+    getKv: () => null,
+    getRepoItem: () => null,
+    getTaskChannelThread: () => null,
+  };
+}
+
+/**
+ * Resolve config and DB handle for `merge-queue run` without creating or mutating DBs during `--dry-run`.
+ */
+export function openMergeQueueRuntime({
+  db = null,
+  cfg = null,
+  configPath = '',
+  env = process.env,
+  dryRun = false,
+} = {}) {
+  const targetConfigPath = configPath
+    ? path.resolve(String(configPath).trim())
+    : path.join(getDataDir({ env, create: !dryRun }), 'config.json');
+  const effectiveCfg = cfg || loadConfig(targetConfigPath);
+
+  if (db) {
+    const rawDbPath = String(db?.dbPath || '').trim();
+    const inMemoryDb = !rawDbPath || rawDbPath === ':memory:';
+    const targetDbPath = inMemoryDb ? '' : path.resolve(rawDbPath);
+    const dbExistedBefore = !inMemoryDb && fs.existsSync(targetDbPath);
+    return {
+      cfg: effectiveCfg,
+      configPath: targetConfigPath,
+      db,
+      dbPath: targetDbPath,
+      dbExistedBefore,
+      inMemoryDb,
+      roInitError: '',
+      close: () => {},
+    };
+  }
+
+  const targetDbPath = resolveDbFilePath({ env, configPath });
+  const dbExistedBefore = fs.existsSync(targetDbPath);
+
+  if (dryRun) {
+    if (!dbExistedBefore) {
+      return {
+        cfg: effectiveCfg,
+        configPath: targetConfigPath,
+        db: makeNullReadOnlyDb(targetDbPath),
+        dbPath: targetDbPath,
+        dbExistedBefore: false,
+        inMemoryDb: false,
+        roInitError: '',
+        close: () => {},
+      };
+    }
+    try {
+      const ro = openReadOnlyDispatchDb(targetDbPath);
+      const tables = new Set(
+        ro.conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()
+          .map((row) => String(row?.name || ''))
+          .filter(Boolean)
+      );
+      return {
+        cfg: effectiveCfg,
+        configPath: targetConfigPath,
+        db: {
+          dbPath: targetDbPath,
+          getKv: ro.roDb.getKv,
+          getRepoItem: (sk, n) => (tables.has('repo_items') ? getRepoItem(ro.conn, sk, n) : null),
+          getTaskChannelThread: (opts) => (tables.has('task_channel_threads') ? getTaskChannelThread(ro.conn, opts) : null),
+        },
+        dbPath: targetDbPath,
+        dbExistedBefore: true,
+        inMemoryDb: false,
+        roInitError: '',
+        close: () => ro.close(),
+      };
+    } catch (err) {
+      return {
+        cfg: effectiveCfg,
+        configPath: targetConfigPath,
+        db: makeNullReadOnlyDb(targetDbPath),
+        dbPath: targetDbPath,
+        dbExistedBefore: true,
+        inMemoryDb: false,
+        roInitError: err?.message || String(err),
+        close: () => {},
+      };
+    }
+  }
+
+  const ownedDb = new DispatchDb(targetDbPath, { configPath: targetConfigPath });
+  return {
+    cfg: effectiveCfg,
+    configPath: targetConfigPath,
+    db: ownedDb,
+    dbPath: targetDbPath,
+    dbExistedBefore,
+    inMemoryDb: false,
+    roInitError: '',
+    close: () => ownedDb.close(),
+  };
+}
 
 /**
  * Parse and validate worktree-prune flags for `merge-queue run`.
@@ -26,6 +140,7 @@ function buildPruneInvocationOptions({
   explicitSubId = '',
   cfg,
   db,
+  dbPath = '',
   auth,
   cwd,
   env,
@@ -33,6 +148,7 @@ function buildPruneInvocationOptions({
   configPath = '',
   secretsPath = '',
 }) {
+  const resolvedDbPath = dbPath || (db?.dbPath && db.dbPath !== ':memory:' ? db.dbPath : '');
   return {
     flags: {
       repo: rawRepoFlag || slug,
@@ -49,127 +165,104 @@ function buildPruneInvocationOptions({
     configPath,
     secretsPath,
     cfg,
-    dbPath: db?.dbPath || '',
+    dbPath: resolvedDbPath,
     accountId: auth?.account?.id || '',
   };
+}
+
+async function executeMergeQueueWorktreePrune({
+  dryRun = false,
+  noSync = false,
+  pruneWorktree = true,
+  deleteBranches = false,
+  rawRepoFlag = '',
+  slug,
+  issueNumber,
+  localMain = null,
+  scopeKey = '',
+  explicitSubId = '',
+  cfg,
+  db,
+  dbPath = '',
+  dbExistedBefore = true,
+  inMemoryDb = false,
+  auth,
+  cwd,
+  env,
+  runner,
+  configPath = '',
+  secretsPath = '',
+  knownSecrets = [],
+}) {
+  if (noSync) return { ok: true, skipped: true, reason: 'no_sync_flag' };
+  if (!pruneWorktree) return { ok: true, skipped: true, reason: 'no_prune_worktree_flag' };
+  if (!localMain?.localPath) return { ok: true, skipped: true, reason: 'no_local_path' };
+  if (inMemoryDb) {
+    return {
+      ok: true,
+      skipped: true,
+      reason: 'in_memory_db_unsupported',
+      detail: 'Cannot verify worker_occupancy from in-memory dispatch db',
+    };
+  }
+  const effectiveDbPath = dbPath || (db?.dbPath && db.dbPath !== ':memory:' ? db.dbPath : '');
+  if (!dbExistedBefore || (effectiveDbPath && !fs.existsSync(effectiveDbPath))) {
+    return {
+      ok: true,
+      skipped: true,
+      reason: 'dispatch_db_not_found',
+      detail: `Dispatch database not found: ${effectiveDbPath || '(unknown)'}`,
+    };
+  }
+
+  try {
+    const res = await runWorktreePruneCommand(
+      buildPruneInvocationOptions({
+        rawRepoFlag,
+        slug,
+        issueNumber,
+        dryRun,
+        deleteBranches,
+        localMain,
+        scopeKey,
+        explicitSubId,
+        cfg,
+        db,
+        dbPath: effectiveDbPath,
+        auth,
+        cwd,
+        env,
+        runner,
+        configPath,
+        secretsPath,
+      })
+    );
+    if (res?.data) return { ...res.data };
+    return dryRun
+      ? { ok: res?.ok !== false, dryRun: true }
+      : { ok: res?.ok !== false, removed: [], skipped: [], failed: [] };
+  } catch (err) {
+    return {
+      ok: false,
+      skipped: false,
+      reason: dryRun ? 'prune_plan_failed' : 'prune_failed',
+      error: redactGithubSecrets(err?.message || String(err), { knownSecrets }),
+    };
+  }
 }
 
 /**
  * Plan single-issue worktree prune during `merge-queue run --dry-run` with zero side effects.
  */
-export async function planMergeQueueWorktreePrune({
-  noSync = false,
-  pruneWorktree = true,
-  deleteBranches = false,
-  rawRepoFlag = '',
-  slug,
-  issueNumber,
-  localMain = null,
-  scopeKey = '',
-  explicitSubId = '',
-  cfg,
-  db,
-  auth,
-  cwd,
-  env,
-  runner,
-  configPath = '',
-  secretsPath = '',
-  knownSecrets = [],
-}) {
-  if (noSync) return { ok: true, skipped: true, reason: 'no_sync_flag' };
-  if (!pruneWorktree) return { ok: true, skipped: true, reason: 'no_prune_worktree_flag' };
-  if (!localMain?.localPath) return { ok: true, skipped: true, reason: 'no_local_path' };
-
-  try {
-    const res = await runWorktreePruneCommand(
-      buildPruneInvocationOptions({
-        rawRepoFlag,
-        slug,
-        issueNumber,
-        dryRun: true,
-        deleteBranches,
-        localMain,
-        scopeKey,
-        explicitSubId,
-        cfg,
-        db,
-        auth,
-        cwd,
-        env,
-        runner,
-        configPath,
-        secretsPath,
-      })
-    );
-    return res?.data ? { ...res.data } : { ok: res?.ok !== false, dryRun: true };
-  } catch (err) {
-    return {
-      ok: false,
-      skipped: false,
-      reason: 'prune_plan_failed',
-      error: redactGithubSecrets(err?.message || String(err), { knownSecrets }),
-    };
-  }
+export function planMergeQueueWorktreePrune(opts = {}) {
+  return executeMergeQueueWorktreePrune({ ...opts, dryRun: true });
 }
 
 /**
  * Execute non-fatal post-sync single-issue worktree prune for `merge-queue run`.
  */
-export async function runPostMergeWorktreePrune({
-  noSync = false,
-  pruneWorktree = true,
-  deleteBranches = false,
-  rawRepoFlag = '',
-  slug,
-  issueNumber,
-  localMain = null,
-  scopeKey = '',
-  explicitSubId = '',
-  cfg,
-  db,
-  auth,
-  cwd,
-  env,
-  runner,
-  configPath = '',
-  secretsPath = '',
-  knownSecrets = [],
-}) {
-  if (noSync) return { ok: true, skipped: true, reason: 'no_sync_flag' };
-  if (!pruneWorktree) return { ok: true, skipped: true, reason: 'no_prune_worktree_flag' };
-  if (!localMain?.localPath) return { ok: true, skipped: true, reason: 'no_local_path' };
-
-  try {
-    const res = await runWorktreePruneCommand(
-      buildPruneInvocationOptions({
-        rawRepoFlag,
-        slug,
-        issueNumber,
-        dryRun: false,
-        deleteBranches,
-        localMain,
-        scopeKey,
-        explicitSubId,
-        cfg,
-        db,
-        auth,
-        cwd,
-        env,
-        runner,
-        configPath,
-        secretsPath,
-      })
-    );
-    return res?.data ? { ...res.data } : { ok: res?.ok !== false, removed: [], skipped: [], failed: [] };
-  } catch (err) {
-    return {
-      ok: false,
-      skipped: false,
-      reason: 'prune_failed',
-      error: redactGithubSecrets(err?.message || String(err), { knownSecrets }),
-    };
-  }
+export function runPostMergeWorktreePrune(opts = {}) {
+  return executeMergeQueueWorktreePrune({ ...opts, dryRun: false });
 }
 
 /**
@@ -193,21 +286,27 @@ export function formatWorktreePruneSummaryLine(worktreePrune, knownSecrets = [])
   const removedCount = worktreePrune.summary?.removed ?? removed.length;
   const deletedCount = worktreePrune.summary?.deletedBranches ?? deletedBranches.length;
 
+  const parts = [];
   if (removedCount > 0) {
     const branchNote = deletedCount > 0
       ? `，已 CAS 删除 ${deletedCount} 个分支 (${deletedBranches.map((b) => b.branch).filter(Boolean).join(', ')})`
       : '（保留本地分支）';
-    return `- worktree 清理: 已移除 ${removedCount} 个${branchNote}`;
-  }
-  if (failedItems.length > 0) {
-    const errText = failedItems.map((f) => redact(f?.error || 'failed')).join('; ');
-    return `- worktree 清理: 失败 (non-fatal: ${errText})`;
+    parts.push(`已移除 ${removedCount} 个${branchNote}`);
   }
   if (skippedItems.length > 0) {
     const reasons = skippedItems.map((s) => `${s.branch || `#${s.issueNumber || '?'}`}: ${s.reason || 'skipped'}`).join(', ');
-    return `- worktree 清理: 已跳过 (${reasons})`;
+    parts.push(`已跳过 ${skippedItems.length} 个 (${reasons})`);
   }
-  return '- worktree 清理: 无匹配的已合入 worktree';
+  if (failedItems.length > 0) {
+    const errText = failedItems
+      .map((f) => `${f?.branch || `#${f?.issueNumber || '?'}`}: ${redact(f?.error || 'failed')}`)
+      .join('; ');
+    parts.push(`失败 ${failedItems.length} 个 (non-fatal: ${errText})`);
+  }
+  if (parts.length === 0) {
+    return '- worktree 清理: 无匹配的已合入 worktree';
+  }
+  return `- worktree 清理: ${parts.join(' | ')}`;
 }
 
 /**

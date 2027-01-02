@@ -18,7 +18,9 @@ export function getPluginRoot() {
 
 const PLUGIN_DIR_NAME = 'github-task-dispatch';
 
-export function getDataDir({ homeDir = os.homedir(), env = process.env } = {}) {
+export function getDataDir({ homeDir = '', env = process.env, create = true } = {}) {
+  const effectiveHomeDir =
+    homeDir || String(env?.HOME || env?.USERPROFILE || '').trim() || os.homedir();
   const hostAdapter = resolveActiveHostAdapter(env);
   const explicitOverride = env.GITHUB_TASK_DISPATCH_DATA_DIR?.trim() || '';
   const rawPluginData = typeof env.PLUGIN_DATA === 'string' ? env.PLUGIN_DATA : '';
@@ -34,7 +36,7 @@ export function getDataDir({ homeDir = os.homedir(), env = process.env } = {}) {
     } catch {
       realHome = '';
     }
-    if (!realHome || path.resolve(homeDir) === path.resolve(realHome)) {
+    if (!realHome || path.resolve(effectiveHomeDir) === path.resolve(realHome)) {
       throw new Error(
         'Refusing to resolve live user plugin_data directory during node --test without GITHUB_TASK_DISPATCH_DATA_DIR or an isolated homeDir'
       );
@@ -43,9 +45,9 @@ export function getDataDir({ homeDir = os.homedir(), env = process.env } = {}) {
 
   const dir = override
     ? path.resolve(override)
-    : hostAdapter.resolveDataDir({ homeDir, env, pluginDirName: PLUGIN_DIR_NAME });
+    : hostAdapter.resolveDataDir({ homeDir: effectiveHomeDir, env, pluginDirName: PLUGIN_DIR_NAME });
 
-  if (!fs.existsSync(dir)) {
+  if (create && !fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
   return dir;
