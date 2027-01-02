@@ -372,27 +372,43 @@ test('detectStalledActiveLeasesForItem splits soft-idle (10m) vs hard/compound (
     assert.equal(stalled.length, 1, `${runState} must stall at 120000ms`);
   }
 
-  // Missing updateTime exercises the dispatchedAtMs check with itemGraceMs
+  // Missing updateTime with lastBusyAt=0 anchors episodeInactiveAt once initial grace is reached (>= itemGraceMs)
   const softNoUpdate = new Map([['conv-tier-1', { id: 'conv-tier-1', runState: 'RUN_STATE_IDLE' }]]);
+  const softObs = {};
   assert.equal(
     detectStalledActiveLeasesForItem(
-      db, sub, seeded.item, seeded.signals, seeded.events, [seeded.item], softNoUpdate, {},
+      db, sub, seeded.item, seeded.signals, seeded.events, [seeded.item], softNoUpdate, softObs,
       { nowMs: t0 + 5_000 + 350_000 }
     ).length,
     0
   );
   assert.equal(
     detectStalledActiveLeasesForItem(
-      db, sub, seeded.item, seeded.signals, seeded.events, [seeded.item], softNoUpdate, {},
+      db, sub, seeded.item, seeded.signals, seeded.events, [seeded.item], softNoUpdate, softObs,
       { nowMs: t0 + 5_000 + 600_000 }
+    ).length,
+    0
+  );
+  assert.equal(
+    detectStalledActiveLeasesForItem(
+      db, sub, seeded.item, seeded.signals, seeded.events, [seeded.item], softNoUpdate, softObs,
+      { nowMs: t0 + 5_000 + 1_200_000 }
     ).length,
     1
   );
   const hardNoUpdate = new Map([['conv-tier-1', { id: 'conv-tier-1', runState: 'STOPPED_IDLE' }]]);
+  const hardObs = {};
   assert.equal(
     detectStalledActiveLeasesForItem(
-      db, sub, seeded.item, seeded.signals, seeded.events, [seeded.item], hardNoUpdate, {},
+      db, sub, seeded.item, seeded.signals, seeded.events, [seeded.item], hardNoUpdate, hardObs,
       { nowMs: t0 + 5_000 + 120_000 }
+    ).length,
+    0
+  );
+  assert.equal(
+    detectStalledActiveLeasesForItem(
+      db, sub, seeded.item, seeded.signals, seeded.events, [seeded.item], hardNoUpdate, hardObs,
+      { nowMs: t0 + 5_000 + 240_000 }
     ).length,
     1
   );
@@ -1038,7 +1054,7 @@ test('continuous polling after busy->inactive transition without updateTime hono
 
   rDb.releaseOccupancy({ subscriptionId: rSub.id, scopeKey: rScopeKey, number: 411, slot: 'default' });
 
-  // Case C (control): never observed busy + no updateTime triggers at dispatchedAt + 600s = 605s
+  // Case C (control): never observed busy + no updateTime anchors episodeInactiveAt at dispatchedAt + 600s = 605s, then triggers at +1205s
   seedIssueAndActiveLease(rDb, {
     scopeKey: rScopeKey,
     repo: rRepoCfg.repo,
@@ -1058,8 +1074,16 @@ test('continuous polling after busy->inactive transition without updateTime hono
     localConversations: [{ id: 'conv-neverbusy-412', runState: 'RUN_STATE_IDLE' }],
   });
   assert.equal(neverBusyBefore.dispatched.length, 0);
-  const neverBusyAt = await evaluateAndDispatchRepo(rDb, rCfg, rRepoCfg, {
+  const neverBusyAnchor = await evaluateAndDispatchRepo(rDb, rCfg, rRepoCfg, {
     nowMs: t0 + 605_000,
+    execFn: rExecFn,
+    secretsPath: rSecrets,
+    hostAdapter,
+    localConversations: [{ id: 'conv-neverbusy-412', runState: 'RUN_STATE_IDLE' }],
+  });
+  assert.equal(neverBusyAnchor.dispatched.length, 0);
+  const neverBusyAt = await evaluateAndDispatchRepo(rDb, rCfg, rRepoCfg, {
+    nowMs: t0 + 1_205_000,
     execFn: rExecFn,
     secretsPath: rSecrets,
     hostAdapter,

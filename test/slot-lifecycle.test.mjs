@@ -8,6 +8,11 @@ import { registerPaneActions } from '../src/server/actions/pane.mjs';
 import { setChannelSecret } from '../src/shared/channels/secret-store.mjs';
 import { normalizeConfig, saveConfig } from '../src/shared/config.mjs';
 import { DispatchDb, closeSharedDb, getSharedDb } from '../src/shared/db.mjs';
+import {
+  listBusyOccupancyForScope,
+  silentlyReleaseOccupancyRows,
+} from '../src/shared/db/occupancy-alerts.mjs';
+import { syncOccupancyOnPaneAck } from '../src/shared/db/pane-dispatch.mjs';
 import { buildSpecialistRoundKey } from '../src/shared/ephemeral-specialist-state.mjs';
 import { EPHEMERAL_SPECIALIST_ROUNDS_KV } from '../src/shared/ephemeral-specialist-projection.mjs';
 import { githubSecretKey } from '../src/shared/github-accounts.mjs';
@@ -1081,6 +1086,644 @@ test('Issue #477 AC-5: local pane ui_complete_pending_dispatch writes back deliv
   assert.equal(occs.length, 1, 'sent ACK must NOT delete worker_occupancy');
   assert.equal(occs[0].delivery_id, deliveryId, 'local pane ack must write delivery_id back to worker_occupancy');
   assert.equal(occs[0].conversation_id, 'conv-pane-701', 'local pane ack must write conversation_id back to worker_occupancy');
+});
+
+test('Issue #477 Judge-1: same-slot queued_busy and expired lease arbitrate to one dispatch across ticks while distinct slots proceed independently', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t);
+  const workerSub = makeWorkerSub({ maxConcurrent: 2, respectLeases: true });
+  const cfg = makeCfg({ subscriptions: [workerSub] });
+  const { calls, execFn } = createRecordingExec('conv-arb');
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity', execFn });
+
+  // Fill 2/2 slots with #11 and #12
+  for (const num of [11, 12]) {
+    seedIssue(db, { number: num, labels: ['stage:work', 'P1'], updatedAtMs: T0 - 5 * MIN_MS });
+    db.setLabelEpoch(workerSub.id, SCOPE_KEY, num, 'stage_rule', { isActive: true, epoch: 1 }, T0 - 5 * MIN_MS);
+    db.acquireOccupancy({
+      memberId: `ephemeral:${workerSub.id}`,
+      subscriptionId: workerSub.id,
+      scopeKey: SCOPE_KEY,
+      repo: REPO,
+      number: num,
+      slot: 'default',
+      conversationId: `conv-busy-${num}`,
+      unit: 'Worker-A',
+      ttlMs: 45 * MIN_MS,
+      nowMs: T0 - 5 * MIN_MS,
+    });
+  }
+
+  // #10 enters stage:work while pool is full -> real queued_busy on default
+  seedIssue(db, { number: 10, labels: ['stage:work', 'P1'], updatedAtMs: T0 - MIN_MS });
+  const tick1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0,
+    execFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(tick1.dispatched.find((d) => d.number === 10)?.status, 'queued_busy');
+  assert.equal(calls.length, 0);
+
+  // Release #11 and #12, and attach an expired lease on #10's same default slot
+  db.releaseOccupancy({ subscriptionId: workerSub.id, scopeKey: SCOPE_KEY, number: 11 });
+  db.releaseOccupancy({ subscriptionId: workerSub.id, scopeKey: SCOPE_KEY, number: 12 });
+  db.upsertRepoEvents(SCOPE_KEY, 10, [
+    makeLeaseComment(
+      {
+        issue: 10,
+        slot: 'default',
+        unit: 'Worker-A',
+        nonce: 'exp-same-10',
+        acquiredAt: new Date(T0 - 50 * MIN_MS).toISOString(),
+        expiresAt: new Date(T0 - MIN_MS).toISOString(),
+        status: 'active',
+      },
+      1001
+    ),
+  ]);
+
+  const tick2 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 10_000,
+    execFn,
+    secretsPath,
+    hostAdapter,
+  });
+  const sent10 = tick2.dispatched.filter((d) => d.number === 10 && d.status === 'sent');
+  assert.equal(sent10.length, 1, `Same-slot queued_busy + expired lease must arbitrate to 1 dispatch; got ${JSON.stringify(tick2.dispatched)}`);
+  assert.equal(calls.length, 1, 'Host must be called exactly once');
+
+  // Next tick must not emit a duplicate recovery dispatch
+  const tick3 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0 + 20_000,
+    execFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(tick3.dispatched.filter((d) => d.number === 10).length, 0);
+  assert.equal(calls.length, 1, 'Subsequent tick must not fire a second dispatch');
+});
+
+test('Issue #477 Judge-2: reapExpiredOccupancy is strictly repo-scoped and paused dispatch still silently cleans off_stage occupancies', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t);
+  const repoA = 'acme/repo-alpha';
+  const scopeA = `github.com|default|${repoA}`;
+  const repoB = 'acme/repo-beta';
+  const scopeB = `github.com|default|${repoB}`;
+  const subA = makeWorkerSub({ repo: repoA, scopeKey: scopeA });
+  const subB = makeWorkerSub({ repo: repoB, scopeKey: scopeB });
+  const ctrlB = makeControlSub({ repo: repoB, scopeKey: scopeB, withSlack: true });
+  setChannelSecret('acct-ctrl', { botToken: 'mock-slack-bot-token' }, secretsPath);
+  const slack = createSlackCapture();
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    defaultOccupancyTtlMin: 45,
+    repos: [
+      { repo: repoA, scopeKey: scopeA, enabled: true },
+      { repo: repoB, scopeKey: scopeB, enabled: true },
+    ],
+    subscriptions: [subA, subB, ctrlB],
+  });
+  const { execFn } = createRecordingExec('conv-xscope');
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity', execFn });
+
+  // Seed 4 expired (50m) rows in Repo B: closed, blocked, human-gate, and active stage:work
+  seedIssue(db, { scopeKey: scopeB, repo: repoB, number: 801, state: 'closed', labels: ['stage:work', 'P1'] });
+  seedIssue(db, { scopeKey: scopeB, repo: repoB, number: 802, state: 'open', labels: ['stage:blocked', 'P1'] });
+  seedIssue(db, { scopeKey: scopeB, repo: repoB, number: 803, state: 'open', labels: ['stage:human-gate', 'P1'] });
+  seedIssue(db, { scopeKey: scopeB, repo: repoB, number: 804, state: 'open', labels: ['stage:work', 'P1'] });
+  db.setLabelEpoch(subB.id, scopeB, 804, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+  for (const num of [801, 802, 803, 804]) {
+    db.acquireOccupancy({
+      memberId: `ephemeral:${subB.id}`,
+      subscriptionId: subB.id,
+      scopeKey: scopeB,
+      repo: repoB,
+      number: num,
+      slot: 'default',
+      conversationId: `conv-b-${num}`,
+      unit: 'Worker-A',
+      ttlMs: 45 * MIN_MS,
+      nowMs: T0,
+    });
+  }
+
+  // Patrolling Repo A at T0 + 50m must NOT touch Repo B's rows
+  const wakeMs = T0 + 50 * MIN_MS;
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: wakeMs,
+    execFn,
+    fetchFn: slack.fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(listBusyOccupancyForScope(db.conn, scopeB).length, 4, 'Patrolling Repo A must not reap Repo B rows');
+  assert.equal(db.peekExpiredOccupancyAlerts(scopeB).length, 0);
+
+  // Patrolling Repo B releases 801/802/803 silently and alerts ONLY 804
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[1], {
+    nowMs: wakeMs,
+    execFn,
+    fetchFn: slack.fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  const expiredPostsText = slack.posts
+    .map((p) => String(p.text || ''))
+    .filter((txt) => txt.includes('占用超时'))
+    .join('\n');
+  assert.equal(expiredPostsText.includes('#804'), true, 'Active #804 must emit expired_occ');
+  for (const n of [801, 802, 803]) {
+    assert.equal(expiredPostsText.includes(`#${n}`), false, `Non-executing #${n} must not emit expired_occ`);
+  }
+
+  // Paused dispatch (dispatchEnabled=false): prevActive=false residual moved to stage:judge releases silently
+  const pausedCfg = { ...cfg, dispatchEnabled: false };
+  seedIssue(db, { scopeKey: scopeA, repo: repoA, number: 805, state: 'open', labels: ['stage:judge', 'P1'] });
+  db.acquireOccupancy({
+    memberId: `ephemeral:${subA.id}`,
+    subscriptionId: subA.id,
+    scopeKey: scopeA,
+    repo: repoA,
+    number: 805,
+    slot: 'default',
+    conversationId: 'conv-paused-805',
+    unit: 'Worker-A',
+    ttlMs: 45 * MIN_MS,
+    nowMs: T0,
+  });
+  await evaluateAndDispatchRepo(db, pausedCfg, pausedCfg.repos[0], {
+    nowMs: T0 + 5 * MIN_MS,
+    execFn,
+    fetchFn: slack.fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(listBusyOccupancyForScope(db.conn, scopeA).length, 0, 'Paused tick must still silently clean off_stage residual');
+  await evaluateAndDispatchRepo(db, pausedCfg, pausedCfg.repos[0], {
+    nowMs: T0 + 50 * MIN_MS,
+    execFn,
+    fetchFn: slack.fetchFn,
+    secretsPath,
+    hostAdapter,
+  });
+  assert.equal(db.peekExpiredOccupancyAlerts(scopeA).length, 0);
+});
+
+test('Issue #477 Judge-3: occupancy session alignment prevents old ERROR dispatch_log from poisoning new RUNNING session or un-injected pending_pane, and detects occ-only ERROR', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t);
+  const workerSub = makeWorkerSub({ respectLeases: true });
+  const cfg = makeCfg({ subscriptions: [workerSub] });
+  const { calls, execFn } = createRecordingExec('conv-j3');
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity', execFn });
+
+  // Case 3a: current occupancy points to RUNNING new session, old sent log points to ERROR -> must NOT fire session_dead
+  seedIssue(db, { number: 811, labels: ['stage:work', 'P1'], updatedAtMs: T0 - 20 * MIN_MS });
+  db.setLabelEpoch(workerSub.id, SCOPE_KEY, 811, 'stage_rule', { isActive: true, epoch: 1 }, T0 - 20 * MIN_MS);
+  seedDispatchLog(db, {
+    eventKey: `rule:${workerSub.id}:${SCOPE_KEY}#811:e0`,
+    subscriptionId: workerSub.id,
+    number: 811,
+    status: 'sent',
+    targetConversationId: 'conv-old-err-811',
+    createdAt: T0 - 20 * MIN_MS,
+  });
+  db.acquireOccupancy({
+    memberId: `ephemeral:${workerSub.id}`,
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    number: 811,
+    slot: 'default',
+    conversationId: 'conv-new-run-811',
+    unit: 'Worker-A',
+    ttlMs: 45 * MIN_MS,
+    nowMs: T0 - 5 * MIN_MS,
+  });
+  db.upsertRepoEvents(SCOPE_KEY, 811, [
+    makeLeaseComment(
+      {
+        issue: 811,
+        slot: 'default',
+        unit: 'Worker-A',
+        nonce: 'n811',
+        acquiredAt: new Date(T0 - 5 * MIN_MS).toISOString(),
+        expiresAt: new Date(T0 + 40 * MIN_MS).toISOString(),
+        status: 'active',
+      },
+      8111
+    ),
+  ]);
+
+  // Case 3b: occupancy-only ERROR session past grace with NO dispatch_log -> MUST detect session_dead
+  const item812 = seedIssue(db, { number: 812, labels: ['stage:work', 'P1'], updatedAtMs: T0 - 10 * MIN_MS });
+  db.acquireOccupancy({
+    memberId: `ephemeral:${workerSub.id}`,
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    number: 812,
+    slot: 'default',
+    conversationId: 'conv-occ-only-err-812',
+    unit: 'Worker-A',
+    ttlMs: 45 * MIN_MS,
+    nowMs: T0 - 10 * MIN_MS,
+  });
+  const lease812 = {
+    issue: 812,
+    slot: 'default',
+    unit: 'Worker-A',
+    nonce: 'n812',
+    acquiredAt: new Date(T0 - 10 * MIN_MS).toISOString(),
+    expiresAt: new Date(T0 + 35 * MIN_MS).toISOString(),
+    status: 'active',
+  };
+
+  // Case 3c: current round pending_pane (empty occ.conversation_id + pending_pane log) + old sent ERROR log -> must protect pending_pane occupancy
+  seedIssue(db, { number: 813, labels: ['stage:work', 'P1'], updatedAtMs: T0 - 5 * MIN_MS });
+  db.setLabelEpoch(workerSub.id, SCOPE_KEY, 813, 'stage_rule', { isActive: true, epoch: 1 }, T0 - 5 * MIN_MS);
+  seedDispatchLog(db, {
+    eventKey: `rule:${workerSub.id}:${SCOPE_KEY}#813:e0`,
+    subscriptionId: workerSub.id,
+    number: 813,
+    status: 'sent',
+    targetConversationId: 'conv-old-err-813',
+    createdAt: T0 - 20 * MIN_MS,
+  });
+  seedDispatchLog(db, {
+    eventKey: `rule:${workerSub.id}:${SCOPE_KEY}#813:e1`,
+    subscriptionId: workerSub.id,
+    number: 813,
+    status: 'pending_pane',
+    targetConversationId: '',
+    createdAt: T0 - 5 * MIN_MS,
+  });
+  db.acquireOccupancy({
+    memberId: `ephemeral:${workerSub.id}`,
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    number: 813,
+    slot: 'default',
+    conversationId: '',
+    unit: 'Worker-A',
+    ttlMs: 45 * MIN_MS,
+    nowMs: T0 - 5 * MIN_MS,
+  });
+
+  const convList = [
+    { id: 'conv-old-err-811', runState: 'RUN_STATE_ERROR', updateTime: new Date(T0 - 15 * MIN_MS).toISOString() },
+    { id: 'conv-new-run-811', runState: 'RUN_STATE_RUNNING' },
+    { id: 'conv-occ-only-err-812', runState: 'RUN_STATE_ERROR', updateTime: new Date(T0 - 5 * MIN_MS).toISOString() },
+    { id: 'conv-old-err-813', runState: 'RUN_STATE_ERROR', updateTime: new Date(T0 - 15 * MIN_MS).toISOString() },
+  ];
+
+  // Put active lease + stage_rule on #812 only when directly testing detectStalledActiveLeasesForItem after tick,
+  // or keep #812 in stage:judge during evaluateAndDispatchRepo for #811/#813 so #812 doesn't trigger stage_enter.
+  db.setLabelEpoch(workerSub.id, SCOPE_KEY, 812, 'stage_rule', { isActive: true, epoch: 1 }, T0 - 10 * MIN_MS);
+  db.upsertRepoEvents(SCOPE_KEY, 812, [makeLeaseComment(lease812, 8121)]);
+
+  const tick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0,
+    execFn,
+    secretsPath,
+    hostAdapter,
+    localConversations: convList,
+  });
+  assert.equal(tick.watchdog.filter((w) => w.number === 811).length, 0, 'Active RUNNING occupancy must not trigger session_dead from old ERROR log');
+  assert.equal(tick.watchdog.filter((w) => w.number === 812).length, 1, 'Occupancy-only ERROR session without dispatch_log must trigger session_dead');
+  assert.equal(calls.length, 1, 'Only #812 occupancy-only ERROR must dispatch watchdog recovery');
+  assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_KEY, number: 813, nowMs: T0 }).length, 1, 'Un-injected pending_pane occupancy must not be deleted by old round ERROR log');
+
+  // Direct unit check on detectStalledActiveLeasesForItem for occupancy-only ERROR without any dispatch_log
+  const item814 = seedIssue(db, { number: 814, labels: ['stage:work', 'P1'], updatedAtMs: T0 - 10 * MIN_MS });
+  db.acquireOccupancy({
+    memberId: `ephemeral:${workerSub.id}`,
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    number: 814,
+    slot: 'default',
+    conversationId: 'conv-occ-only-err-812',
+    unit: 'Worker-A',
+    ttlMs: 45 * MIN_MS,
+    nowMs: T0 - 10 * MIN_MS,
+  });
+  const stalled814 = detectStalledActiveLeasesForItem(
+    db,
+    workerSub,
+    item814,
+    { activeLeases: { default: { ...lease812, issue: 814, nonce: 'n814-direct' } } },
+    [],
+    [item814],
+    new Map(convList.map((c) => [c.id, c])),
+    {},
+    { nowMs: T0, hostAdapter }
+  );
+  assert.equal(stalled814.length, 1, 'Occupancy-only ERROR session without dispatch_log must be detected by watchdog');
+});
+
+test('Issue #477 Judge-4: DAG unmet residual queued_busy and FINISHED_IDLE do not emit false inflight_dependency_added while active running task still alerts', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t);
+  const controlSub = makeControlSub({ withSlack: true });
+  const workerSub = makeWorkerSub();
+  const cfg = makeCfg({ subscriptions: [controlSub, workerSub] });
+  setChannelSecret('slack:acct-ctrl', { botToken: 'mock-slack-bot-token' }, secretsPath);
+  const slack = createSlackCapture();
+  const { execFn } = createRecordingExec('conv-dag');
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity', execFn });
+
+  seedIssue(db, { number: 820, state: 'open', labels: ['stage:work', 'P1'] });
+  // #821: prevActive=false + unmet blocked_by + residual occ + queued_busy
+  seedIssue(db, { number: 821, state: 'open', labels: ['stage:work', 'P1'] });
+  db.replaceIssueDependencies(SCOPE_KEY, 821, [{ repo: REPO, number: 820, state: 'open', stage: 'stage:work', title: 'Blocker' }], T0);
+  db.acquireOccupancy({
+    memberId: `ephemeral:${workerSub.id}`,
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    number: 821,
+    slot: 'default',
+    conversationId: 'conv-dag-821',
+    unit: 'Worker-A',
+    ttlMs: 45 * MIN_MS,
+    nowMs: T0,
+  });
+  seedDispatchLog(db, {
+    eventKey: `rule:${workerSub.id}:${SCOPE_KEY}#821:e1`,
+    subscriptionId: workerSub.id,
+    number: 821,
+    ruleReason: 'stage_enter',
+    status: 'queued_busy',
+    createdAt: T0 - MIN_MS,
+  });
+
+  // #822: prevActive=true + unmet blocked_by + FINISHED_IDLE (>2m ERROR, no lease) -> must release silently and NOT emit inflight_dependency_added
+  seedIssue(db, { number: 822, state: 'open', labels: ['stage:work', 'P1'], updatedAtMs: T0 - 10 * MIN_MS });
+  db.setLabelEpoch(workerSub.id, SCOPE_KEY, 822, 'stage_rule', { isActive: true, epoch: 1 }, T0 - 10 * MIN_MS);
+  db.replaceIssueDependencies(SCOPE_KEY, 822, [{ repo: REPO, number: 820, state: 'open', stage: 'stage:work', title: 'Blocker' }], T0);
+  db.acquireOccupancy({
+    memberId: `ephemeral:${workerSub.id}`,
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    number: 822,
+    slot: 'default',
+    conversationId: 'conv-fin-822',
+    unit: 'Worker-A',
+    ttlMs: 45 * MIN_MS,
+    nowMs: T0 - 10 * MIN_MS,
+  });
+
+  // #823: genuinely active WORKING Worker (prevActive=true, RUNNING) with dynamically added blocker -> MUST emit inflight_dependency_added
+  seedIssue(db, { number: 823, state: 'open', labels: ['stage:work', 'P1'], updatedAtMs: T0 - 5 * MIN_MS });
+  db.setLabelEpoch(workerSub.id, SCOPE_KEY, 823, 'stage_rule', { isActive: true, epoch: 1 }, T0 - 5 * MIN_MS);
+  db.replaceIssueDependencies(SCOPE_KEY, 823, [{ repo: REPO, number: 820, state: 'open', stage: 'stage:work', title: 'Blocker' }], T0);
+  db.acquireOccupancy({
+    memberId: `ephemeral:${workerSub.id}`,
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    number: 823,
+    slot: 'default',
+    conversationId: 'conv-run-823',
+    unit: 'Worker-A',
+    ttlMs: 45 * MIN_MS,
+    nowMs: T0 - 5 * MIN_MS,
+  });
+
+  const tick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+    nowMs: T0,
+    execFn,
+    fetchFn: slack.fetchFn,
+    secretsPath,
+    hostAdapter,
+    localConversations: [
+      { id: 'conv-fin-822', runState: 'RUN_STATE_ERROR', updateTime: new Date(T0 - 5 * MIN_MS).toISOString() },
+      { id: 'conv-run-823', runState: 'RUN_STATE_RUNNING' },
+    ],
+  });
+
+  assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_KEY, number: 821, nowMs: T0 }).length, 0);
+  assert.notEqual(db.getDispatchByEventKey(`rule:${workerSub.id}:${SCOPE_KEY}#821:e1`)?.status, 'queued_busy', 'Unmet DAG queued_busy with prevActive=false must be cleared');
+  assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_KEY, number: 822, nowMs: T0 }).length, 0);
+  assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_KEY, number: 823, nowMs: T0 }).length, 1);
+
+  const inflightNums = tick.dependencyAlerts.filter((a) => a.kind === 'inflight_dependency_added').map((a) => a.number);
+  assert.deepEqual(inflightNums, [823], `Only genuinely running #823 should emit inflight_dependency_added; got ${JSON.stringify(inflightNums)}`);
+});
+
+test('Issue #477 Judge-5: simple matchAllOpen Worker retries are blocked on stage:blocked/stage:done while Control and cross-stage wake retries remain intact', async (t) => {
+  const { db, secretsPath } = makeTempEnv(t);
+  const simpleWorker = {
+    id: `sub:${REPO.replace('/', '__')}:coder`,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    name: 'Coder',
+    unit: 'Coder',
+    role: 'worker',
+    enabled: true,
+    routeMode: 'ephemeral',
+    cooldownSec: 0,
+    rules: {
+      itemKinds: ['issue'],
+      matchAllOpen: true,
+      allLabels: [],
+      anyLabels: [],
+      excludeLabels: ['blocked', 'wontfix', '叫停'],
+      wakeAgentIds: ['coder', 'worker'],
+      respectLeases: false,
+    },
+  };
+  const controlSub = makeControlSub();
+  const cfg = makeCfg({ subscriptions: [simpleWorker, controlSub] });
+  const { execFn } = createRecordingExec('conv-simple-retry');
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity', execFn });
+
+  seedIssue(db, { number: 831, labels: ['stage:blocked', 'P1'] });
+  seedIssue(db, { number: 832, labels: ['stage:done', 'P1'] });
+  seedIssue(db, { number: 833, labels: ['stage:blocked', 'P1'] });
+  seedIssue(db, { number: 834, labels: ['stage:judge', 'P1'] });
+
+  seedDispatchLog(db, {
+    eventKey: `rule:${simpleWorker.id}:${SCOPE_KEY}#831:e1`,
+    subscriptionId: simpleWorker.id,
+    number: 831,
+    ruleReason: 'stage_enter',
+    status: 'failed',
+    retryCount: 1,
+    nextRetryAt: T0 - 1000,
+    createdAt: T0 - 2 * MIN_MS,
+  });
+  seedDispatchLog(db, {
+    eventKey: `rule:${simpleWorker.id}:${SCOPE_KEY}#832:e1`,
+    subscriptionId: simpleWorker.id,
+    number: 832,
+    ruleReason: 'stage_enter',
+    status: 'failed',
+    retryCount: 1,
+    nextRetryAt: T0 - 1000,
+    createdAt: T0 - 2 * MIN_MS,
+  });
+  seedDispatchLog(db, {
+    eventKey: `rule:${controlSub.id}:${SCOPE_KEY}#833:e1`,
+    subscriptionId: controlSub.id,
+    number: 833,
+    routeMode: 'per-role',
+    ruleReason: 'stage_enter',
+    status: 'failed',
+    retryCount: 1,
+    nextRetryAt: T0 - 1000,
+    createdAt: T0 - 2 * MIN_MS,
+  });
+  seedDispatchLog(db, {
+    eventKey: `wake:${simpleWorker.id}:${SCOPE_KEY}#834:comment:834:worker:rework`,
+    subscriptionId: simpleWorker.id,
+    number: 834,
+    ruleReason: 'wake:worker:rework',
+    status: 'failed',
+    retryCount: 1,
+    nextRetryAt: T0 - 1000,
+    createdAt: T0 - 2 * MIN_MS,
+  });
+
+  const results = await processDueRetries(db, cfg, { nowMs: T0, execFn, secretsPath, hostAdapter });
+  assert.equal(results.some((r) => r.number === 831), false, 'simple Worker retry on stage:blocked must be blocked');
+  assert.equal(results.some((r) => r.number === 832), false, 'simple Worker retry on stage:done must be blocked');
+  assert.equal(db.getDispatchByEventKey(`rule:${simpleWorker.id}:${SCOPE_KEY}#831:e1`)?.status, 'skipped');
+  assert.equal(db.getDispatchByEventKey(`rule:${simpleWorker.id}:${SCOPE_KEY}#832:e1`)?.status, 'skipped');
+  assert.equal(results.find((r) => r.number === 833)?.status, 'sent', 'Control retry on stage:blocked must remain allowed');
+  assert.equal(results.find((r) => r.number === 834)?.status, 'sent', '#476 cross-stage wake retry in stage:judge must remain allowed');
+});
+
+test('Issue #477 Judge-6: exact 119s/120s/121s hard and 599s/600s/601s soft grace boundaries anchor consistently on first sighting', async (t) => {
+  const { db } = makeTempEnv(t);
+  const workerSub = makeWorkerSub();
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity' });
+
+  const checkBoundary = (num, convId, runState, graceSec) => {
+    const item = seedIssue(db, { number: num, labels: ['stage:work', 'P1'], updatedAtMs: T0 });
+    seedDispatchLog(db, {
+      eventKey: `rule:${workerSub.id}:${SCOPE_KEY}#${num}:e1`,
+      subscriptionId: workerSub.id,
+      number: num,
+      status: 'sent',
+      targetConversationId: convId,
+      createdAt: T0,
+    });
+    const lease = {
+      issue: num,
+      slot: 'default',
+      unit: 'Worker-A',
+      nonce: `nb-${num}`,
+      acquiredAt: new Date(T0).toISOString(),
+      expiresAt: new Date(T0 + 90 * MIN_MS).toISOString(),
+      status: 'active',
+    };
+    const convById = new Map([[convId, { id: convId, runState, updateTime: '' }]]);
+    const obsAtExact = {};
+    assert.equal(
+      detectStalledActiveLeasesForItem(db, workerSub, item, { activeLeases: { default: lease } }, [], [item], convById, {}, { nowMs: T0 + (graceSec - 1) * 1000, hostAdapter }).length,
+      0,
+      `#${num} must keep at ${graceSec - 1}s`
+    );
+    assert.equal(
+      detectStalledActiveLeasesForItem(db, workerSub, item, { activeLeases: { default: lease } }, [], [item], convById, obsAtExact, { nowMs: T0 + graceSec * 1000, hostAdapter }).length,
+      0,
+      `#${num} must anchor and keep at exact ${graceSec}s`
+    );
+    assert.equal(obsAtExact[`${convId}:nb-${num}`]?.firstInactiveAt, T0 + graceSec * 1000);
+    assert.equal(
+      detectStalledActiveLeasesForItem(db, workerSub, item, { activeLeases: { default: lease } }, [], [item], convById, obsAtExact, { nowMs: T0 + (graceSec + 1) * 1000, hostAdapter }).length,
+      0,
+      `#${num} must keep at ${graceSec + 1}s`
+    );
+    assert.equal(
+      detectStalledActiveLeasesForItem(db, workerSub, item, { activeLeases: { default: lease } }, [], [item], convById, obsAtExact, { nowMs: T0 + graceSec * 2 * 1000, hostAdapter }).length,
+      1,
+      `#${num} must trigger at ${graceSec * 2}s after anchoring at ${graceSec}s`
+    );
+  };
+
+  checkBoundary(841, 'conv-b-hard-841', 'RUN_STATE_ERROR', 120);
+  checkBoundary(842, 'conv-b-soft-842', 'RUN_STATE_IDLE', 600);
+});
+
+test('Issue #477 Judge-7: silentlyReleaseOccupancyRows refuses to delete re-acquired rounds or concurrently updated delivery rows', (t) => {
+  const { db } = makeTempEnv(t);
+  const workerSub = makeWorkerSub();
+
+  // 7a: re-acquired session with same member/scope/number/slot must NOT be deleted by stale snapshot
+  db.acquireOccupancy({
+    memberId: `ephemeral:${workerSub.id}`,
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    number: 851,
+    slot: 'default',
+    conversationId: 'conv-round-1',
+    deliveryId: 'deliv-1',
+    unit: 'Worker-A',
+    ttlMs: 45 * MIN_MS,
+    nowMs: T0,
+  });
+  const staleSnap1 = listBusyOccupancyForScope(db.conn, SCOPE_KEY).filter((r) => r.number === 851);
+  assert.equal(staleSnap1.length, 1);
+
+  db.acquireOccupancy({
+    memberId: `ephemeral:${workerSub.id}`,
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    number: 851,
+    slot: 'default',
+    conversationId: 'conv-round-2',
+    deliveryId: 'deliv-2',
+    unit: 'Worker-A',
+    ttlMs: 45 * MIN_MS,
+    nowMs: T0 + 1000,
+  });
+  const deleted1 = silentlyReleaseOccupancyRows(db.conn, staleSnap1);
+  assert.equal(deleted1, 0, 'Stale snapshot must not delete re-acquired occupancy round');
+  const after1 = listBusyOccupancyForScope(db.conn, SCOPE_KEY).filter((r) => r.number === 851);
+  assert.equal(after1.length, 1);
+  assert.equal(after1[0].conversation_id, 'conv-round-2');
+
+  // 7b: concurrent delivery_id/conversation_id update on pending_pane row must NOT be deleted by pre-update snapshot
+  db.acquireOccupancy({
+    memberId: `ephemeral:${workerSub.id}`,
+    subscriptionId: workerSub.id,
+    scopeKey: SCOPE_KEY,
+    repo: REPO,
+    number: 852,
+    slot: 'default',
+    conversationId: '',
+    deliveryId: '',
+    unit: 'Worker-A',
+    ttlMs: 45 * MIN_MS,
+    nowMs: T0,
+  });
+  const staleSnap2 = listBusyOccupancyForScope(db.conn, SCOPE_KEY).filter((r) => r.number === 852);
+  syncOccupancyOnPaneAck(
+    db.conn,
+    {
+      status: 'sent',
+      route_mode: 'ephemeral',
+      subscription_id: workerSub.id,
+      scope_key: SCOPE_KEY,
+      number: 852,
+      slot: 'default',
+      created_at: T0,
+      delivery_id: 'pane-deliv-852',
+      target_conversation_id: 'conv-pane-852',
+    },
+    { conversationId: 'conv-pane-852', sessionId: 'conv-pane-852', deliveryId: 'pane-deliv-852' }
+  );
+  const deleted2 = silentlyReleaseOccupancyRows(db.conn, staleSnap2);
+  assert.equal(deleted2, 0, 'Pre-ACK snapshot must not delete occupancy row updated by concurrent pane ACK');
+  const after2 = listBusyOccupancyForScope(db.conn, SCOPE_KEY).filter((r) => r.number === 852);
+  assert.equal(after2.length, 1);
+  assert.equal(after2[0].delivery_id, 'pane-deliv-852');
 });
 
 test('Issue #477 module & line-budget contract: slot-lifecycle.mjs exports required API and hot-zone files stay within limits', async () => {

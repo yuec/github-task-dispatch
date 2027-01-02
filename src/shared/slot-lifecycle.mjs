@@ -1,6 +1,11 @@
 import { isDagDependencyGated, resolveItemStageValue } from './dag.mjs';
-import { listBusyOccupancyForScope, silentlyReleaseOccupancyRows } from './db/occupancy-alerts.mjs';
+import {
+  listBusyOccupancyForScope,
+  reapExpiredOccupancyWithAlerts,
+  silentlyReleaseOccupancyRows,
+} from './db/occupancy-alerts.mjs';
 import { normalizeLabels } from './factory-protocol.mjs';
+import { buildWatchdogDedupKey, resolveLeaseNonce } from './rework-watchdog.mjs';
 import {
   isStageOwningSubscription,
   matchesAssigneeRule,
@@ -90,7 +95,14 @@ export function classifySlotLifecycle({
     };
   }
 
-  if (dispatchEnabled !== false && isStageOwningSubscription(sub) && !matchesLabelCompoundRule(item, sub.rules)) {
+  const occAcquiredAt = Number(occ?.acquired_at || 0);
+  const occExpiresAt = Number(occ?.expires_at || 0);
+  const pausedFreshGrace =
+    dispatchEnabled === false &&
+    occAcquiredAt > 0 &&
+    nowMs - occAcquiredAt < 60_000 &&
+    !(Number.isFinite(occExpiresAt) && occExpiresAt > 0 && occExpiresAt <= nowMs);
+  if (!pausedFreshGrace && isStageOwningSubscription(sub) && !matchesLabelCompoundRule(item, sub.rules)) {
     return {
       state: SLOT_LIFECYCLE_STATES.WAITING_EXTERNAL,
       reason: 'off_stage',
@@ -108,7 +120,12 @@ export function classifySlotLifecycle({
       role: subRole,
       customTargetsStageWork: subscriptionTargetsStageWork(sub),
     });
-    if (gated && !prevActive && !hasActiveLease) {
+    if (
+      gated &&
+      !prevActive &&
+      !hasActiveLease &&
+      (subRole === 'worker' || subscriptionTargetsStageWork(sub))
+    ) {
       return {
         state: SLOT_LIFECYCLE_STATES.WAITING_EXTERNAL,
         reason: 'dag_dependency_waiting',
@@ -144,7 +161,10 @@ export function classifySlotLifecycle({
   };
 }
 
-function isQueuedBusyRowStale(ql, { sub, item }) {
+function isQueuedBusyRowStale(
+  ql,
+  { sub, item, dagMeta = null, prevActive = false, hasActiveLease = false }
+) {
   if (!sub || sub.enabled === false) return true;
   if (!item || item.state !== 'open') return true;
   if (!matchesAssigneeRule(item, sub.rules)) return true;
@@ -169,6 +189,17 @@ function isQueuedBusyRowStale(ql, { sub, item }) {
       evKey.startsWith('wake:') ||
       evKey.startsWith('mention:');
     if (!isWakeOrMention || reason.endsWith(':rework')) {
+      return true;
+    }
+  }
+  if (dagMeta && dagMeta.dependencyState !== 'ready') {
+    const gated = isDagDependencyGated({
+      kind: item.kind === 'pr' ? 'pr' : 'issue',
+      stage,
+      role: subRole,
+      customTargetsStageWork: subscriptionTargetsStageWork(sub),
+    });
+    if (gated && !prevActive && !hasActiveLease) {
       return true;
     }
   }
@@ -231,17 +262,6 @@ export function reconcileSlotLifecycle(
         ? db.listActiveOccupancy({ scopeKey, nowMs })
         : [];
 
-  const preReconcileOccByNumber = new Map();
-  for (const occ of busyRows) {
-    const exp = Number(occ?.expires_at || 0);
-    if (Number.isFinite(exp) && exp > 0 && exp <= nowMs) continue;
-    const n = Number(occ?.number || 0);
-    if (!Number.isInteger(n) || n <= 0) continue;
-    const list = preReconcileOccByNumber.get(n) || [];
-    list.push(occ);
-    preReconcileOccByNumber.set(n, list);
-  }
-
   const toReleaseSilently = [];
   const classifications = [];
 
@@ -275,10 +295,15 @@ export function reconcileSlotLifecycle(
       const slot = String(occ.slot || 'default').trim() || 'default';
       const activeLease = signals?.activeLeases?.[slot] || null;
       const occConvId = String(occ.conversation_id || '').trim();
-      const dispatchLog =
-        !occConvId && sub
-          ? findDispatchedSessionLog(db, sub.id, scopeKey, num, slot, occ.unit || '')
-          : null;
+      const dispatchLog = findDispatchedSessionLog(
+        db,
+        sub.id,
+        scopeKey,
+        num,
+        slot,
+        occ.unit || '',
+        { occ, hostAdapter, sub }
+      );
       const liveness = evaluateConversationLiveness(db, {
         convId: occConvId,
         convById,
@@ -344,7 +369,14 @@ export function reconcileSlotLifecycle(
     const item =
       itemsByNumber.get(num) ||
       (typeof db.getRepoItem === 'function' && num > 0 ? db.getRepoItem(scopeKey, num) : null);
-    if (isQueuedBusyRowStale(ql, { sub, item })) {
+    const dagMeta = dag?.metaByNumber?.get(num) || null;
+    const signals = signalsByNumber.get(num) || null;
+    const qlSlot = String(ql.slot || 'default').trim() || 'default';
+    const hasActiveLease = Boolean(signals?.activeLeases?.[qlSlot]);
+    const prevActive = Boolean(
+      sub && item && db.getLabelEpoch?.(sub.id, scopeKey, num, 'stage_rule')?.is_active
+    );
+    if (isQueuedBusyRowStale(ql, { sub, item, dagMeta, prevActive, hasActiveLease })) {
       db.updateDispatchStatus(
         ql.event_key,
         'skipped',
@@ -355,7 +387,182 @@ export function reconcileSlotLifecycle(
     }
   }
 
-  return { classifications, releasedCount, clearedQueuedBusyCount, preReconcileOccByNumber };
+  return { classifications, releasedCount, clearedQueuedBusyCount };
+}
+
+/**
+ * Reap expired occupancy rows strictly scoped to `scopeKey` when SQLite conn is available.
+ */
+export function reapScopedExpiredOccupancy(db, scopeKey, nowMs = Date.now()) {
+  if (typeof db?.conn?.prepare === 'function') {
+    return reapExpiredOccupancyWithAlerts(db.conn, nowMs, { scopeKey });
+  }
+  return typeof db?.reapExpiredOccupancy === 'function' ? db.reapExpiredOccupancy(nowMs) : 0;
+}
+
+/**
+ * Record an effective same-slot dispatch and supersede any remaining queued_busy rows on that slot.
+ */
+export function recordEffectiveSlotDispatch(
+  db,
+  dispatchedSlotKeys,
+  { subscriptionId, scopeKey, number, slot = 'default', res, triggerReason = '', eventKey = '', nowMs = Date.now() } = {}
+) {
+  const effective =
+    res?.dispatched === true ||
+    ['sent', 'notified', 'pending_pane', 'unconfirmed'].includes(res?.status);
+  if (!effective) return false;
+  const targetSlot = String(slot || 'default').trim() || 'default';
+  const slotKey = `${subscriptionId}::${scopeKey}::${number}::${targetSlot}`;
+  dispatchedSlotKeys?.set(slotKey, {
+    triggerReason,
+    conversationId: res?.conversationId || '',
+    eventKey,
+  });
+  supersedeSameSlotQueuedBusy(db, {
+    subscriptionId,
+    scopeKey,
+    number,
+    slot: targetSlot,
+    excludeEventKey: eventKey,
+    detail: `Superseded by same-slot dispatch (${triggerReason || 'dispatch'})`,
+    nowMs,
+  });
+  return true;
+}
+
+/**
+ * Check if a queued_busy candidate targets a slot already dispatched this tick; if so, mark it skipped.
+ */
+export function skipDuplicateSameSlotCandidate(
+  db,
+  dispatchedSlotKeys,
+  { subscriptionId, scopeKey, number, slot = 'default', exactEventKey = '', nowMs = Date.now() } = {}
+) {
+  if (!exactEventKey || !dispatchedSlotKeys) return false;
+  const targetSlot = String(slot || 'default').trim() || 'default';
+  const slotKey = `${subscriptionId}::${scopeKey}::${number}::${targetSlot}`;
+  if (!dispatchedSlotKeys.has(slotKey)) return false;
+  db.updateDispatchStatus(
+    exactEventKey,
+    'skipped',
+    { detail: 'Superseded by same-slot dispatch in same tick', nextRetryAt: 0 },
+    nowMs
+  );
+  return true;
+}
+
+/**
+ * If a same-slot dispatch already occurred this tick, record the watchdog task as superseded and skip it.
+ */
+export function arbitrateSameSlotWatchdog(
+  db,
+  dispatchedSlotKeys,
+  { task, scope, nowMs = Date.now() } = {}
+) {
+  if (!dispatchedSlotKeys || !task?.sub || !task?.item || !scope?.scopeKey) return false;
+  const taskSlot = String(task.slot || 'default').trim() || 'default';
+  const slotKey = `${task.sub.id}::${scope.scopeKey}::${task.item.number}::${taskSlot}`;
+  if (!dispatchedSlotKeys.has(slotKey)) return false;
+  markWatchdogSupersededByDispatch(db, {
+    task,
+    scope,
+    slot: taskSlot,
+    dispatchInfo: dispatchedSlotKeys.get(slotKey),
+    nowMs,
+  });
+  return true;
+}
+export function supersedeSameSlotQueuedBusy(
+  db,
+  { subscriptionId = '', scopeKey = '', number = 0, slot = 'default', excludeEventKey = '', detail = '', nowMs = Date.now() } = {}
+) {
+  const cleanSub = String(subscriptionId || '').trim();
+  const cleanScope = String(scopeKey || '').trim();
+  const num = Number(number || 0);
+  const targetSlot = String(slot || 'default').trim() || 'default';
+  if (!db || !cleanSub || !cleanScope || !Number.isFinite(num) || num <= 0) return 0;
+
+  let rows = [];
+  if (typeof db?.conn?.prepare === 'function') {
+    rows = db.conn
+      .prepare(
+        `SELECT event_key, slot FROM dispatch_log
+         WHERE subscription_id = ? AND scope_key = ? AND number = ? AND status = 'queued_busy'`
+      )
+      .all(cleanSub, cleanScope, num);
+  } else if (typeof db?.listQueuedBusyDispatches === 'function') {
+    rows = db
+      .listQueuedBusyDispatches(cleanSub, 100)
+      .filter((r) => (!r.scope_key || r.scope_key === cleanScope) && Number(r.number) === num);
+  }
+
+  let cleared = 0;
+  for (const r of rows) {
+    if (!r?.event_key || r.event_key === excludeEventKey) continue;
+    const rowSlot = String(r.slot || 'default').trim() || 'default';
+    if (rowSlot !== targetSlot) continue;
+    db.updateDispatchStatus(
+      r.event_key,
+      'skipped',
+      { detail: detail || 'Superseded by same-slot dispatch', nextRetryAt: 0 },
+      nowMs
+    );
+    cleared += 1;
+  }
+  return cleared;
+}
+
+/**
+ * Record an arbitrated same-slot watchdog task as superseded without consuming retry budget,
+ * so subsequent ticks do not fire a duplicate recovery for the same expired lease nonce.
+ */
+export function markWatchdogSupersededByDispatch(
+  db,
+  { task, scope, slot = 'default', dispatchInfo = null, nowMs = Date.now() } = {}
+) {
+  if (!db || !task?.sub || !task?.item || !scope?.scopeKey) return false;
+  const targetSlot = String(slot || task.slot || 'default').trim() || 'default';
+  const unit = String(task.lease?.unit || task.sub.unit || '').trim() || task.sub.unit;
+  const nonce = resolveLeaseNonce(task.lease);
+  const dedupKey = buildWatchdogDedupKey({
+    scopeKey: scope.scopeKey,
+    repo: scope.repo,
+    number: task.item.number,
+    subscriptionId: task.sub.id,
+    unit,
+    nonce,
+  });
+  const recorded = db.recordLeaseWatchdog?.(
+    {
+      dedupKey,
+      scopeKey: scope.scopeKey,
+      gitHost: scope.gitHost,
+      accountId: scope.accountId,
+      repo: scope.repo,
+      number: task.item.number,
+      subscriptionId: task.sub.id,
+      unit,
+      slot: targetSlot,
+      nonce,
+      reason: task.reason || 'lease_expired',
+      action: 'superseded_by_dispatch',
+      retryAttempt: 0,
+      conversationId: String(dispatchInfo?.conversationId || ''),
+      detail: `Arbitrated in favor of same-slot dispatch (${dispatchInfo?.triggerReason || 'dispatch'})`,
+    },
+    nowMs
+  );
+  supersedeSameSlotQueuedBusy(db, {
+    subscriptionId: task.sub.id,
+    scopeKey: scope.scopeKey,
+    number: task.item.number,
+    slot: targetSlot,
+    excludeEventKey: String(dispatchInfo?.eventKey || ''),
+    detail: `Superseded by same-slot dispatch (${dispatchInfo?.triggerReason || 'dispatch'})`,
+    nowMs,
+  });
+  return Boolean(recorded);
 }
 
 /**
@@ -397,7 +604,15 @@ export function evaluateRetryRowEligibility(db, { row, sub, item, rowScopeKey })
   if (Boolean(cbBlocked?.is_active)) {
     return { eligible: false, detail: 'Retry skipped (circuit_break_blocked)' };
   }
+  const subRole = String(sub.role || '').trim().toLowerCase();
   const itemLabels = new Set(normalizeLabels(item.labels ?? item.labels_json));
+  const stage = resolveItemStageValue(item);
+  if (subRole !== 'control' && isWaitingOrClosedStage(stage, itemLabels)) {
+    return {
+      eligible: false,
+      detail: `Retry skipped (non-executing stage: ${stage || 'waiting'})`,
+    };
+  }
   const retryReason = String(row.rule_reason || '');
   const isEventTrigger =
     retryReason.startsWith('wake:') ||
@@ -407,7 +622,7 @@ export function evaluateRetryRowEligibility(db, { row, sub, item, rowScopeKey })
   if (isEventTrigger) {
     if (
       (sub.rules?.excludeLabels || []).some((ex) => itemLabels.has(ex)) ||
-      item.stage === 'stage:done' ||
+      stage === 'stage:done' ||
       itemLabels.has('stage:done')
     ) {
       return { eligible: false, detail: 'Retry skipped (excluded or done)' };

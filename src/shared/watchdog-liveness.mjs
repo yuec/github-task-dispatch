@@ -181,28 +181,149 @@ export function isConversationHostMatch({
   return true;
 }
 
-export function findDispatchedSessionLog(db, subscriptionId, scopeKey, number, slot, leaseUnit = '') {
+const ROUND_MATCH_SKEW_MS = 5_000;
+const UNINJECTED_LOG_STATUSES = new Set(['pending_pane', 'pane_claimed', 'claimed']);
+const INJECTED_LOG_STATUSES = new Set(['sent', 'started', 'queued']);
+
+function matchesUnitName(rowUnit, cleanUnit) {
+  if (!cleanUnit) return true;
+  const normalized = String(rowUnit || '').trim().toLowerCase();
+  return normalized === cleanUnit || normalized === '';
+}
+
+function selectByUnitPreference(rows, cleanUnit, getUnit) {
+  if (!cleanUnit) return rows;
+  const exact = rows.filter((r) => String(getUnit(r) || '').trim().toLowerCase() === cleanUnit);
+  if (exact.length > 0) return exact;
+  return rows.filter((r) => !String(getUnit(r) || '').trim());
+}
+
+/**
+ * Find the current-round busy worker_occupancy row matching subscription, scope, issue, slot, host, and unit.
+ */
+export function findMatchingBusyOccupancy(
+  db,
+  {
+    subscriptionId = '',
+    scopeKey = '',
+    number = 0,
+    slot = 'default',
+    unit = '',
+    hostAdapter = null,
+    sub = null,
+    nowMs = Date.now(),
+  } = {}
+) {
+  const cleanSub = String(subscriptionId || '').trim();
+  const cleanScope = String(scopeKey || '').trim();
+  const num = Number(number || 0);
+  const targetSlot = String(slot || 'default').trim() || 'default';
+  const cleanUnit = String(unit || '').trim().toLowerCase();
+  if (!db || !cleanSub || !cleanScope || !Number.isFinite(num) || num <= 0) return null;
+
+  let rows = [];
+  if (typeof db?.conn?.prepare === 'function') {
+    rows = db.conn
+      .prepare(
+        `SELECT * FROM worker_occupancy
+         WHERE subscription_id = ? AND scope_key = ? AND number = ? AND status = 'busy'
+         ORDER BY acquired_at DESC`
+      )
+      .all(cleanSub, cleanScope, num);
+  } else if (typeof db?.listActiveOccupancy === 'function') {
+    rows = db
+      .listActiveOccupancy({ subscriptionId: cleanSub, scopeKey: cleanScope, number: num, nowMs })
+      .sort((a, b) => Number(b?.acquired_at || 0) - Number(a?.acquired_at || 0));
+  }
+
+  const slotAndHost = rows.filter(
+    (o) =>
+      o &&
+      (String(o.slot || 'default').trim() || 'default') === targetSlot &&
+      (!hostAdapter || isConversationHostMatch({ hostAdapter, occ: o, sub }))
+  );
+  if (slotAndHost.length === 0) return null;
+  const preferred = selectByUnitPreference(slotAndHost, cleanUnit, (o) => o.unit);
+  return preferred[0] || null;
+}
+
+export function findDispatchedSessionLog(
+  db,
+  subscriptionId,
+  scopeKey,
+  number,
+  slot,
+  leaseUnit = '',
+  { occ = null, hostAdapter = null, sub = null } = {}
+) {
   if (typeof db?.listDispatchLogs !== 'function') return null;
   const logs = db.listDispatchLogs({ subscriptionId, scopeKey, number, limit: 40 });
   const targetSlot = String(slot || 'default').trim() || 'default';
-  const matching = logs.filter(
+  const cleanUnit = String(leaseUnit || '').trim().toLowerCase();
+
+  const scoped = logs.filter(
     (l) =>
       l &&
-      ['sent', 'started', 'queued'].includes(l.status) &&
-      Boolean(String(l.target_conversation_id || '').trim()) &&
-      (String(l.slot || 'default').trim() || 'default') === targetSlot
+      (String(l.slot || 'default').trim() || 'default') === targetSlot &&
+      matchesUnitName(l.unit, cleanUnit) &&
+      (!hostAdapter || isConversationHostMatch({ hostAdapter, dispatchLog: l, sub }))
   );
-  if (matching.length === 0) return null;
-  const cleanUnit = String(leaseUnit || '').trim().toLowerCase();
-  if (cleanUnit) {
-    const byUnit = matching.find(
-      (l) => String(l.unit || '').trim().toLowerCase() === cleanUnit
+  const byUnit = selectByUnitPreference(scoped, cleanUnit, (l) => l.unit);
+  if (byUnit.length === 0) return null;
+
+  const occConvId = String(occ?.conversation_id || '').trim();
+  const occDelivId = String(occ?.delivery_id || '').trim();
+  const occAcquiredAt = Number(occ?.acquired_at || 0);
+
+  if (occConvId) {
+    return (
+      byUnit.find((l) => {
+        if (!INJECTED_LOG_STATUSES.has(l.status)) return false;
+        const logConvId = String(l.target_conversation_id || '').trim();
+        if (logConvId === occConvId) return true;
+        return Boolean(occDelivId && String(l.delivery_id || '').trim() === occDelivId && logConvId);
+      }) || null
     );
-    if (byUnit) return byUnit;
-    // Never cross-match a different pool member's session to this lease unit
-    return matching.find((l) => !String(l.unit || '').trim()) || null;
   }
-  return matching[0];
+
+  if (occ) {
+    const hasPendingUninjected = byUnit.some((l) => {
+      if (!UNINJECTED_LOG_STATUSES.has(l.status)) return false;
+      if (String(l.target_conversation_id || '').trim()) return false;
+      if (occDelivId && String(l.delivery_id || '').trim() === occDelivId) return true;
+      const logTs = Math.max(Number(l.updated_at || 0), Number(l.created_at || 0));
+      return occAcquiredAt <= 0 || logTs >= occAcquiredAt - ROUND_MATCH_SKEW_MS;
+    });
+    if (hasPendingUninjected) return null;
+
+    return (
+      byUnit.find((l) => {
+        if (!INJECTED_LOG_STATUSES.has(l.status)) return false;
+        if (!String(l.target_conversation_id || '').trim()) return false;
+        if (occDelivId) return String(l.delivery_id || '').trim() === occDelivId;
+        if (occAcquiredAt > 0) {
+          const logTs = Math.max(Number(l.updated_at || 0), Number(l.created_at || 0));
+          return logTs >= occAcquiredAt - ROUND_MATCH_SKEW_MS;
+        }
+        return true;
+      }) || null
+    );
+  }
+
+  const newest = byUnit[0];
+  if (
+    newest &&
+    UNINJECTED_LOG_STATUSES.has(newest.status) &&
+    !String(newest.target_conversation_id || '').trim()
+  ) {
+    return null;
+  }
+
+  return (
+    byUnit.find(
+      (l) => INJECTED_LOG_STATUSES.has(l.status) && Boolean(String(l.target_conversation_id || '').trim())
+    ) || null
+  );
 }
 
 export function evaluateConversationLiveness(
@@ -339,7 +460,7 @@ export function evaluateConversationLiveness(
     rawUpdateTimeMs > 0 && (lastBusyAt <= 0 || rawUpdateTimeMs >= lastBusyAt)
       ? rawUpdateTimeMs
       : 0;
-  const exceedsInitialGrace = dispatchedAtMs > 0 && nowMs - dispatchedAtMs > itemGraceMs;
+  const exceedsInitialGrace = dispatchedAtMs > 0 && nowMs - dispatchedAtMs >= itemGraceMs;
 
   let episodeInactiveAt = prevFirstInactiveAt;
   if (validUpdateTimeMs > 0) {
@@ -527,19 +648,35 @@ export function detectStalledActiveLeasesForItem(
     });
     if (hasWatchdogHandled(db, { dedupKey, scopeKey: itemScope.scopeKey, number: item.number, subscriptionId: sub.id, slot, nonce })) continue;
 
+    const occ = findMatchingBusyOccupancy(db, {
+      subscriptionId: sub.id,
+      scopeKey: itemScope.scopeKey,
+      number: item.number,
+      slot,
+      unit: lease.unit || '',
+      hostAdapter,
+      sub,
+      nowMs,
+    });
     const dispatchLog = findDispatchedSessionLog(
       db,
       sub.id,
       itemScope.scopeKey,
       item.number,
       slot,
-      lease.unit || ''
+      lease.unit || '',
+      { occ, hostAdapter, sub }
     );
-    if (!dispatchLog) continue;
+    const effectiveConvId = String(
+      occ?.conversation_id || dispatchLog?.target_conversation_id || ''
+    ).trim();
+    if (!effectiveConvId) continue;
 
     const liveness = evaluateConversationLiveness(db, {
+      convId: effectiveConvId,
       convById,
       sub,
+      occ,
       item,
       lease,
       dispatchLog,
@@ -557,7 +694,7 @@ export function detectStalledActiveLeasesForItem(
       continue;
     }
 
-    stalled.push({ slot, lease, conv: liveness.conv, dispatchLog });
+    stalled.push({ slot, lease, conv: liveness.conv, occ, dispatchLog });
   }
 
   return stalled;

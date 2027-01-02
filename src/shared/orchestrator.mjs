@@ -61,8 +61,12 @@ import {
 import { resolveActiveHostAdapter } from './hosts/index.mjs';
 import { resolveScopeComponents } from './scope-key.mjs';
 import {
+  arbitrateSameSlotWatchdog,
   evaluateRetryRowEligibility,
+  reapScopedExpiredOccupancy,
   reconcileSlotLifecycle,
+  recordEffectiveSlotDispatch,
+  skipDuplicateSameSlotCandidate,
   syncControlBlockedStageEpoch,
 } from './slot-lifecycle.mjs';
 import { evaluateStallAndOccupancyAlerts } from './stall-alerts.mjs';
@@ -302,6 +306,7 @@ async function handleWatchdogRecovery(
     dispatched,
     watchdogResults,
     watchdogEscalations,
+    dispatchedSlotKeys = null,
   }
 ) {
   const itemScope = resolveOrchScope(item, sub);
@@ -531,7 +536,7 @@ async function handleWatchdogRecovery(
           reason,
           action: 'retry',
           retryAttempt: attempt,
-          conversationId: res.conversationId || postLog?.target_conversation_id || dispatchLog?.target_conversation_id || '',
+          conversationId: res.conversationId || postLog?.target_conversation_id || conv?.id || dispatchLog?.target_conversation_id || '',
           detail: summary,
         },
         nowMs,
@@ -555,6 +560,9 @@ async function handleWatchdogRecovery(
       maxTotalWatchdogRetries,
       ...res,
     };
+    recordEffectiveSlotDispatch(db, dispatchedSlotKeys, {
+      subscriptionId: sub.id, scopeKey, number: item.number, slot, res, triggerReason, eventKey: evKey, nowMs,
+    });
     dispatched.push(entry);
     watchdogResults.push(entry);
     return;
@@ -588,7 +596,7 @@ async function handleWatchdogRecovery(
       reason,
       action: alreadyEscalated ? 'superseded_escalated' : 'escalated',
       retryAttempt: priorRetries,
-      conversationId: dispatchLog?.target_conversation_id || '',
+      conversationId: conv?.id || dispatchLog?.target_conversation_id || '',
       detail: alertText,
     },
     nowMs
@@ -1693,11 +1701,11 @@ export async function evaluateAndDispatchRepo(
   }
 
   const dag = evaluateRepoDagFromDb(db, scopeKey, allRepoItems);
-  const { preReconcileOccByNumber } = reconcileSlotLifecycle(db, {
+  reconcileSlotLifecycle(db, {
     scopeKey, subs: rawRepoSubs, itemsByNumber, signalsByNumber, dag, convById,
     observations, dispatchEnabled: cfg.dispatchEnabled === true, nowMs, graceMs: explicitGraceMs, idleGraceSec: cfg?.leaseIdleGraceSec, hostAdapter,
   });
-  db.reapExpiredOccupancy(nowMs);
+  reapScopedExpiredOccupancy(db, scopeKey, nowMs);
 
   const activeOccupanciesForRepo = db.listActiveOccupancy({ scopeKey, nowMs });
   const activeOccupancyByNumber = new Map();
@@ -2117,6 +2125,7 @@ export async function evaluateAndDispatchRepo(
 
   // Sort globally by P0 > P1 > P2 > P3 then oldest updated first
   const sorted = sortCandidatesByPriority(dispatchCandidates);
+  const dispatchedSlotKeys = new Map();
 
   for (const cand of sorted) {
     if (cfg.dispatchEnabled !== true) {
@@ -2192,6 +2201,11 @@ export async function evaluateAndDispatchRepo(
     const multiSlot = targets.length > 1;
     let shouldCommitEpoch = false;
     for (const target of targets) {
+      if (skipDuplicateSameSlotCandidate(db, dispatchedSlotKeys, {
+        subscriptionId: cand.subscription.id, scopeKey, number: cand.item.number, slot: target.slot, exactEventKey: cand.exactEventKey, nowMs,
+      })) {
+        continue;
+      }
       const evKey =
         cand.exactEventKey ||
         buildSlotEventKey(cand.baseEventKey, target.slot, multiSlot);
@@ -2286,6 +2300,9 @@ export async function evaluateAndDispatchRepo(
         });
         blockedIdentityNumbers.add(blockNum);
       }
+      recordEffectiveSlotDispatch(db, dispatchedSlotKeys, {
+        subscriptionId: cand.subscription.id, scopeKey, number: cand.item.number, slot: target.slot, res, triggerReason: cand.triggerReason, eventKey: evKey, nowMs,
+      });
       if (
         res.dispatched === true ||
         Boolean(res.deliveryId) ||
@@ -2346,6 +2363,9 @@ export async function evaluateAndDispatchRepo(
   const watchdogEscalations = [];
   const sortedWatchdogs = sortCandidatesByPriority(watchdogTasks);
   for (const task of sortedWatchdogs) {
+    if (arbitrateSameSlotWatchdog(db, dispatchedSlotKeys, { task, scope: repoScope, nowMs })) {
+      continue;
+    }
     await handleWatchdogRecovery(db, cfg, subs, {
       ...task,
       maxRetries,
@@ -2361,6 +2381,7 @@ export async function evaluateAndDispatchRepo(
       dispatched,
       watchdogResults,
       watchdogEscalations,
+      dispatchedSlotKeys,
     });
   }
 
@@ -2430,7 +2451,7 @@ export async function evaluateAndDispatchRepo(
     let hasGatedRunning = false;
 
     const activeRuns = [
-      ...((preReconcileOccByNumber.get(num) || activeOccupancyByNumber.get(num) || []).map((occ) => ({
+      ...((activeOccupancyByNumber.get(num) || []).map((occ) => ({
         subscriptionId: occ?.subscription_id,
         unit: String(occ?.unit || '').trim(),
         requireUnit: false,
