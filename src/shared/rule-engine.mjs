@@ -134,14 +134,6 @@ export function resetReworkCounter(
     subscriptionId,
     scope,
     number,
-    'stage_rule_enter',
-    { isActive: false, epoch: currentEpoch },
-    nowMs
-  );
-  db.setLabelEpoch(
-    subscriptionId,
-    scope,
-    number,
     'stage_rule_rework_base',
     { isActive: false, epoch: currentEpoch },
     nowMs
@@ -292,6 +284,10 @@ export function matchesLabelCompoundRule(item, rules = {}) {
  * Stateful label epoch evaluation:
  * Handles enter (is_active 0 -> 1, epoch=1), exit (1 -> 0), rework re-entry (0 -> 1, epoch=2),
  * and fail-closed maxRework circuit breaker when reworkCount > maxRework.
+ *
+ * Trade-off (Non-Goal per #476 r3): relies on polling snapshot diffing (`is_active` 0 <-> 1).
+ * If a full round-trip (e.g. `stage:work -> stage:judge -> stage:work`) completes within a single
+ * polling interval, snapshots cannot observe that intermediate flip without timeline replay.
  */
 export function evaluateLabelTransition(
   db,
@@ -353,14 +349,6 @@ export function evaluateLabelTransition(
         scope,
         item.number,
         'stage_rule',
-        { isActive: true, epoch: nextEpoch },
-        nowMs
-      );
-      db.setLabelEpoch(
-        subscription.id,
-        scope,
-        item.number,
-        'stage_rule_enter',
         { isActive: true, epoch: nextEpoch },
         nowMs
       );
@@ -432,7 +420,7 @@ export function evaluateEventTriggers(
   subscription,
   item,
   events = [],
-  { selfLogin = '', minCreatedAtMs = 0, wakeMinCreatedAtMs = 0 } = {}
+  { selfLogin = '', minCreatedAtMs = 0 } = {}
 ) {
   if (!item || item.state !== 'open') return [];
   const itemKinds = Array.isArray(subscription.rules?.itemKinds) && subscription.rules.itemKinds.length > 0
@@ -464,7 +452,6 @@ export function evaluateEventTriggers(
 
   const triggers = [];
   const minCreatedAt = Number(minCreatedAtMs || 0);
-  const wakeMinCreatedAt = Math.max(minCreatedAt, Number(wakeMinCreatedAtMs || 0));
 
   for (const ev of events) {
     const evCreatedAtMs = Number(ev?.created_at_ms || 0);
@@ -476,28 +463,26 @@ export function evaluateEventTriggers(
     const authorLower = String(ev?.author_login || '').trim().toLowerCase();
     const isSelfAuthor = Boolean(authorLower && selfLoginSet.has(authorLower));
 
-    // 1. Explicit HTML wake markers (suppressed when already covered by wakeMinCreatedAt)
-    if (!(wakeMinCreatedAt > 0 && evCreatedAtMs <= wakeMinCreatedAt)) {
-      const markers = parseWakeMarkers(body);
-      for (const marker of markers) {
-        if (!watchAgentIds.has(marker.agentId)) continue;
-        if (isSelfAuthor) {
-          if (!allowSelfWakeMarkers) continue;
-          if (marker.fromUnit && marker.fromUnit.toLowerCase() === myUnitLower) continue;
-          if (isSelfAuthoredUnitLoop(ev, subscription)) continue;
-        }
-        const wakeScopeKey = resolveRuleScope(item, subscription)?.scopeKey || item.repo;
-        triggers.push({
-          kind: 'wake_marker',
-          eventUid: ev.event_uid,
-          agentId: marker.agentId,
-          delivery: marker.delivery,
-          authorLogin: ev.author_login || '',
-          createdAtMs: evCreatedAtMs,
-          eventKey: `wake:${subscription.id}:${wakeScopeKey}#${item.number}:${ev.event_uid}:${marker.agentId}:${marker.delivery}`,
-          summary: body.replace(/<!--[\s\S]*?-->/g, '').trim().slice(0, 240),
-        });
+    // 1. Explicit HTML wake markers
+    const markers = parseWakeMarkers(body);
+    for (const marker of markers) {
+      if (!watchAgentIds.has(marker.agentId)) continue;
+      if (isSelfAuthor) {
+        if (!allowSelfWakeMarkers) continue;
+        if (marker.fromUnit && marker.fromUnit.toLowerCase() === myUnitLower) continue;
+        if (isSelfAuthoredUnitLoop(ev, subscription)) continue;
       }
+      const wakeScopeKey = resolveRuleScope(item, subscription)?.scopeKey || item.repo;
+      triggers.push({
+        kind: 'wake_marker',
+        eventUid: ev.event_uid,
+        agentId: marker.agentId,
+        delivery: marker.delivery,
+        authorLogin: ev.author_login || '',
+        createdAtMs: evCreatedAtMs,
+        eventKey: `wake:${subscription.id}:${wakeScopeKey}#${item.number}:${ev.event_uid}:${marker.agentId}:${marker.delivery}`,
+        summary: body.replace(/<!--[\s\S]*?-->/g, '').trim().slice(0, 240),
+      });
     }
 
     // 2. Optional @handle mentions (always skip self-authored)
@@ -521,6 +506,100 @@ export function evaluateEventTriggers(
   }
 
   return triggers;
+}
+
+export function isStageOwningSubscription(subscription) {
+  const rules = subscription?.rules || {};
+  return (Array.isArray(rules.allLabels) && rules.allLabels.length > 0) ||
+    (Array.isArray(rules.anyLabels) && rules.anyLabels.length > 0);
+}
+
+export function isInvalidWakeDeliveryToken(delivery) {
+  const clean = String(delivery || '').trim();
+  return !clean || /^\.+$/.test(clean) || clean.includes('..');
+}
+
+export function parseWakeDispatchRow(row, events = []) {
+  const eventKey = String(row?.event_key || '').trim();
+  const reason = String(row?.rule_reason || '').trim();
+  const isWakeKey = eventKey.startsWith('wake:');
+  const reasonMatch = reason.match(/^wake:([a-zA-Z0-9_-]+):(.+)$/i);
+  if (!isWakeKey && !reasonMatch) return null;
+
+  let agentId = reasonMatch ? reasonMatch[1].toLowerCase() : '';
+  let delivery = reasonMatch ? reasonMatch[2].trim() : '';
+  let eventUid = '';
+
+  if (isWakeKey) {
+    const anchor = `#${Number(row?.number || 0)}:`;
+    const anchorIdx = eventKey.indexOf(anchor);
+    const slot = String(row?.slot || '').trim();
+    if (agentId && delivery) {
+      const tail = `:${agentId}:${delivery}`;
+      const slotTail = slot ? `${tail}:${slot}` : '';
+      const withoutTail =
+        slotTail && eventKey.endsWith(slotTail)
+          ? eventKey.slice(0, -slotTail.length)
+          : eventKey.endsWith(tail) ? eventKey.slice(0, -tail.length) : '';
+      if (withoutTail && anchorIdx >= 0 && withoutTail.length > anchorIdx + anchor.length) {
+        eventUid = withoutTail.slice(anchorIdx + anchor.length);
+      }
+    } else if (anchorIdx >= 0) {
+      let tailPart = eventKey.slice(anchorIdx + anchor.length);
+      if (slot && tailPart.endsWith(`:${slot}`)) {
+        const candidate = tailPart.slice(0, -(slot.length + 1));
+        if (slot !== 'default' || candidate.split(':').length >= 3) tailPart = candidate;
+      }
+      const parts = tailPart.split(':');
+      if (parts.length >= 3) {
+        delivery = parts.pop() || '';
+        agentId = (parts.pop() || '').toLowerCase();
+        eventUid = parts.join(':');
+      }
+    }
+  }
+
+  if (!agentId || !delivery) return null;
+  const sourceEvent = eventUid && Array.isArray(events)
+    ? events.find((e) => String(e?.event_uid || '') === eventUid) || null
+    : null;
+  return { agentId, delivery, eventUid, sourceEvent };
+}
+
+export function evaluateExistingWakeDispatchPolicy({ db, subscription, item, scopeKey, row, events = [] }) {
+  const parsed = parseWakeDispatchRow(row, events);
+  if (!parsed) return { suppress: false, defer: false };
+
+  const { agentId, delivery, sourceEvent } = parsed;
+  if (isInvalidWakeDeliveryToken(delivery)) {
+    return { suppress: true, defer: false, reason: 'invalid_wake_delivery', detail: `invalid_wake_delivery: wake_marker (${agentId}:${delivery}) rejected` };
+  }
+  if (sourceEvent) {
+    const stillPresent = parseWakeMarkers(String(sourceEvent.body || ''))
+      .some((m) => m.agentId === agentId && m.delivery === delivery);
+    if (!stillPresent) {
+      return { suppress: true, defer: false, reason: 'superseded_by_strict_wake_parse', detail: `superseded_by_strict_wake_parse: wake_marker (${agentId}:${delivery}) stripped by strict parser` };
+    }
+  }
+  const subRole = String(subscription?.role || '').trim().toLowerCase();
+  if (isStageOwningSubscription(subscription) && subRole !== 'control') {
+    const matchesStageRule = matchesLabelCompoundRule(item, subscription.rules);
+    const stageRuleRow = db?.getLabelEpoch?.(subscription.id, scopeKey, item.number, 'stage_rule');
+    const stageRuleEpoch = Number(stageRuleRow?.epoch || 0);
+    const stageRuleActive = Boolean(stageRuleRow?.is_active);
+    if (delivery === 'rework' && stageRuleEpoch > 0) {
+      return { suppress: true, defer: false, reason: 'superseded_by_stage_rule', detail: `superseded_by_stage_rule: wake_marker (${agentId}:${delivery}) suppressed by stage_rule` };
+    }
+    if (matchesStageRule && !stageRuleActive) {
+      return {
+        suppress: false,
+        defer: true,
+        reason: 'awaiting_stage_commit',
+        detail: `awaiting_stage_commit: wake_marker (${agentId}:${delivery}) deferred until stage_rule commits or exits`,
+      };
+    }
+  }
+  return { suppress: false, defer: false };
 }
 
 const WORKER_WAKE_AGENT_IDS = new Set(['worker', 'coder']);

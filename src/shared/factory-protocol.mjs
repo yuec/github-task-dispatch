@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { normalizeHandleArray, normalizeRepoSlug, ROLES } from './config.mjs';
-import { stripMarkdownCodeRegions } from './factory-protocol-markdown.mjs';
+import { stripMarkdownCodeRegions, stripMarkdownCodeRegionsStrict } from './factory-protocol-markdown.mjs';
 import { canCrossStageTakeOver, promoteConfirmedTakeoverRecords } from './lease-takeover.mjs';
 import { buildScopeId, parseScopeKey, resolveSubscriptionScopeKey } from './scope-key.mjs';
 import {
@@ -406,12 +406,14 @@ export function getExpiredLeases(events = [], nowMs = Date.now()) {
 
 export function parseWakeMarkers(text = '') {
   const markers = [];
-  const raw = stripMarkdownCodeRegions(text);
+  const raw = stripMarkdownCodeRegionsStrict(text, { stripBlockquotes: true });
   if (!raw) return markers;
   for (const m of raw.matchAll(WAKE_RE)) {
+    const delivery = String(m[2] || '').trim();
+    if (!delivery || /^\.+$/.test(delivery) || delivery.includes('..')) continue;
     markers.push({
       agentId: String(m[1] || '').toLowerCase(),
-      delivery: String(m[2] || '').trim(),
+      delivery,
       fromUnit: String(m[3] || '').trim(),
       raw: m[0],
     });

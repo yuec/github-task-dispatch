@@ -111,7 +111,6 @@ function seedIssueAndActiveLease(db, {
   db.upsertRepoItem(item, dispatchedAtMs);
   const scope = { scopeKey, gitHost: 'github.com', accountId: 'default', repo };
   db.setLabelEpoch(subId, scope, number, 'stage_rule', { isActive: true, epoch: 1 }, dispatchedAtMs);
-  db.setLabelEpoch(subId, scope, number, 'stage_rule_enter', { isActive: true, epoch: 1 }, dispatchedAtMs);
   const evKey = `rule:${subId}:${scopeKey}#${number}:e1`;
   db.claimDispatchEvent({
     eventKey: evKey,
