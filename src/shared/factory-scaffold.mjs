@@ -120,7 +120,7 @@ export function renderControlPlaybook(repo, cliCommand) {
 ## 状态机单一实体契约
 
 - **唯一载体规则**：任务生命周期标签（\`stage:*\` / \`rc:*\`）与各类上游返工标记，**一律以关联 Issue 为唯一真相源**；PR 仅承载评审正文、CI 检查与合并状态，严禁仅在 PR 上打回 \`stage:work\`，**也禁止在 PR 正文/评审/评论中粘贴或用反引号引用任何 \`wake:*\` 注释字面量（统一使用「返工标记」文字说明）**。
-- **PR 错贴告警处置**：若收到引擎发出的 PR 错贴 \`stage:work\` / \`wake:*\` 告警（\`pr_misplaced_work\`），须将 \`stage:work\` 与返工标记移至关联 Issue，并移除 PR 上的 \`stage:work\`。
+- **PR 错贴告警处置**：若收到引擎发出的 PR 错贴 \`stage:work\` / \`wake:*\` 告警（\`pr_misplaced_work\`），须区分信号类型处理：属阶段返工或错贴工作阶段的，仅在关联 Issue 恢复对应 \`stage:*\` 阶段标签并清理 PR 上的错贴 \`stage:work\` 标签，**禁止在关联 Issue 或 PR 上复制、迁移或新发旧返工标记**；若仅为非阶段类定向 \`wake:*\` 跟进（如 \`followup\`），则保留原意核查跟进，**不据此自动回退工作阶段**。
 
 ${renderApprovalModeGuidanceSection()}
 

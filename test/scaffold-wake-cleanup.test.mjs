@@ -246,6 +246,28 @@ test('regression: preserved playbook contracts remain intact across control, wor
   assert.equal(channelSkill.includes('merge-queue run'), false, 'dispatch-channel SKILL.md must not mention merge-queue run');
 });
 
+test('positive & negative: control.md PR misplaced work handling forbids migrating legacy rework markers and separates non-stage followups', () => {
+  const { byPath } = loadPlaybookMap();
+  const controlMd = byPath.get('factory/playbooks/control.md') || '';
+  const misplacedIdx = controlMd.indexOf('- **PR 错贴告警处置**');
+  const approvalIdx = controlMd.indexOf('## 审批模式策略（approvalMode）');
+  assert.ok(misplacedIdx > 0 && approvalIdx > misplacedIdx, 'control.md must contain PR 错贴告警处置 inside single-entity contract');
+
+  const misplacedSection = controlMd.slice(misplacedIdx, approvalIdx);
+  assert.match(misplacedSection, /pr_misplaced_work/);
+  assert.match(misplacedSection, /仅在关联\s*Issue\s*恢复对应\s*`?stage:\*`?\s*阶段标签并清理\s*PR\s*上的错贴\s*`?stage:work`?\s*标签/);
+  assert.match(misplacedSection, /禁止[^\n。]*复制、迁移或新发旧返工标记/);
+  assert.match(misplacedSection, /非阶段类定向\s*`?wake:\*`?\s*跟进/);
+  assert.match(misplacedSection, /保留原意[^\n。]*不据此自动回退工作阶段/);
+
+  // Negative assertion: must not instruct moving/copying legacy rework markers back to the linked Issue
+  assert.doesNotMatch(
+    controlMd,
+    /将\s*`?stage:work`?\s*与返工标记移至关联\s*Issue/,
+    'control.md must not instruct migrating legacy rework markers onto the linked Issue'
+  );
+});
+
 test('boundary: factory-scaffold.mjs line budget, zero U+00B7, zero real tokens, zero local username paths, and hygiene', () => {
   const scaffoldRel = 'src/shared/factory-scaffold.mjs';
   const scaffoldSrc = fs.readFileSync(path.join(PROJECT_ROOT, scaffoldRel), 'utf8');
