@@ -5,12 +5,15 @@ import { getDataDir } from './paths.mjs';
 
 export const HANDSHAKE_SIGNAL_FILENAME = '.handshake.seq';
 export const HANDSHAKE_EVENT_NAME = 'handshake';
+export const DEFAULT_HANDSHAKE_POLL_INTERVAL_MS = 150;
+const MAX_SEQ_SIGNATURE_BYTES = 256;
 
 export const handshakeEmitter = new EventEmitter();
 handshakeEmitter.setMaxListeners(50);
 
 let seqCounter = 0;
 const activeWatchers = new Set();
+const activePollers = new Set();
 
 function debugHandshakeFallback(context, err) {
   if (process.env.GTD_DEBUG === '1') {
@@ -108,6 +111,73 @@ export function emitHandshakeSignal({
   return { emitted: true, dataDir: dir, seq, fileWritten };
 }
 
+function normalizePollIntervalMs(pollIntervalMs) {
+  if (pollIntervalMs === undefined) {
+    return DEFAULT_HANDSHAKE_POLL_INTERVAL_MS;
+  }
+  if (typeof pollIntervalMs !== 'number' || !Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) {
+    return 0;
+  }
+  return Math.floor(pollIntervalMs);
+}
+
+function readSeqSignature(seqPath) {
+  let fd = null;
+  try {
+    fd = fs.openSync(seqPath, 'r');
+    const st = fs.fstatSync(fd, { bigint: true });
+    if (st.isFile() && st.size <= BigInt(MAX_SEQ_SIGNATURE_BYTES)) {
+      const byteLen = Number(st.size);
+      let content = '';
+      if (byteLen > 0) {
+        const buf = Buffer.allocUnsafe(byteLen);
+        let offset = 0;
+        while (offset < byteLen) {
+          const n = fs.readSync(fd, buf, offset, byteLen - offset, offset);
+          if (n <= 0) break;
+          offset += n;
+        }
+        content = buf.subarray(0, offset).toString('utf8');
+      }
+      return { ok: true, sig: `${st.ino}:${st.mtimeNs}:${st.size}:${content}` };
+    }
+    return { ok: true, sig: `${st.ino}:${st.mtimeNs}:${st.size}` };
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { ok: true, sig: null };
+    }
+    debugHandshakeFallback('pollHandshakeSignals', err);
+    return { ok: false };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (closeErr) {
+        debugHandshakeFallback('readSeqSignature.close', closeErr);
+      }
+    }
+  }
+}
+
+function safeReadSignalSignature(readFn, seqPath) {
+  try {
+    const res = readFn(seqPath);
+    if (!res || typeof res !== 'object' || res.ok === false) {
+      return { ok: false };
+    }
+    return {
+      ok: true,
+      sig: res.sig === undefined ? null : res.sig,
+    };
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { ok: true, sig: null };
+    }
+    debugHandshakeFallback('pollHandshakeSignals', err);
+    return { ok: false };
+  }
+}
+
 /**
  * Subscribe to both in-process `EventEmitter` events and data-directory `.handshake.seq` changes.
  */
@@ -117,10 +187,16 @@ export function watchHandshakeSignals({
   env = process.env,
   onSignal,
   fsWatchFn = fs.watch,
+  pollIntervalMs = DEFAULT_HANDSHAKE_POLL_INTERVAL_MS,
+  readSignalSignatureFn = readSeqSignature,
 } = {}) {
   const dir = resolveHandshakeDataDir({ dataDir, db, env });
+  const resolvedPollMs = normalizePollIntervalMs(pollIntervalMs);
+  const readSignatureFn = typeof readSignalSignatureFn === 'function' ? readSignalSignatureFn : readSeqSignature;
   let closed = false;
   let watcher = null;
+  let pollTimer = null;
+  let lastSeqSignature = null;
 
   const notify = (info) => {
     if (closed || typeof onSignal !== 'function') return;
@@ -151,6 +227,15 @@ export function watchHandshakeSignals({
     }
   };
 
+  const closePoller = () => {
+    if (!pollTimer) return false;
+    const target = pollTimer;
+    pollTimer = null;
+    clearInterval(target);
+    activePollers.delete(target);
+    return true;
+  };
+
   if (dir && typeof fsWatchFn === 'function') {
     try {
       if (!fs.existsSync(dir)) {
@@ -177,9 +262,33 @@ export function watchHandshakeSignals({
     }
   }
 
+  // Start synchronous `.handshake.seq` polling outside the `fs.watch` try-block so macOS FSEvents
+  // delays/drops or watcher failures never block cross-process wakeups.
+  if (!closed && dir && typeof fsWatchFn === 'function' && resolvedPollMs > 0) {
+    const seqPath = path.join(dir, HANDSHAKE_SIGNAL_FILENAME);
+    const baseline = safeReadSignalSignature(readSignatureFn, seqPath);
+    lastSeqSignature = baseline.ok ? baseline.sig : null;
+    pollTimer = setInterval(() => {
+      if (closed) return;
+      const next = safeReadSignalSignature(readSignatureFn, seqPath);
+      if (closed || !next.ok) return;
+      if (next.sig === null) {
+        lastSeqSignature = null;
+        return;
+      }
+      if (next.sig !== lastSeqSignature) {
+        lastSeqSignature = next.sig;
+        notify({ source: 'poll', dataDir: dir, filename: HANDSHAKE_SIGNAL_FILENAME });
+      }
+    }, resolvedPollMs);
+    pollTimer.unref?.();
+    activePollers.add(pollTimer);
+  }
+
   const close = () => {
     if (closed) return;
     closed = true;
+    closePoller();
     handshakeEmitter.off(HANDSHAKE_EVENT_NAME, onEmitter);
     closeWatcher();
   };
@@ -199,4 +308,11 @@ export function getHandshakeWatcherStats() {
     listeners: handshakeEmitter.listenerCount(HANDSHAKE_EVENT_NAME),
     watchers: activeWatchers.size,
   };
+}
+
+/**
+ * Return active `.handshake.seq` polling timer count for leak verification.
+ */
+export function getHandshakePollerCount() {
+  return activePollers.size;
 }
