@@ -60,6 +60,11 @@ import {
 } from './config.mjs';
 import { resolveActiveHostAdapter } from './hosts/index.mjs';
 import { resolveScopeComponents } from './scope-key.mjs';
+import {
+  evaluateRetryRowEligibility,
+  reconcileSlotLifecycle,
+  syncControlBlockedStageEpoch,
+} from './slot-lifecycle.mjs';
 import { evaluateStallAndOccupancyAlerts } from './stall-alerts.mjs';
 
 function resolveOrchScope(itemOrConfig, fallbackRepo = null) {
@@ -1207,6 +1212,7 @@ async function emitControlDependencyAlert(
         ...(hostRegistry ? { hostRegistry } : {}),
       });
       controlDispatchStatus = ctrlRes.status || '';
+      syncControlBlockedStageEpoch(db, { controlSub, scope, anchorItem, kind, ctrlRes, nowMs });
     }
   }
 
@@ -1603,9 +1609,6 @@ export async function evaluateAndDispatchRepo(
     };
   }
 
-  // Reap expired local occupancies first
-  db.reapExpiredOccupancy(nowMs);
-
   const maxRetries = resolveLeaseMaxRetries(cfg, repoConfig, maxLeaseRetries);
   const effectiveMaxTotalWatchdogRetries = resolveMaxTotalWatchdogRetries(
     cfg,
@@ -1690,6 +1693,12 @@ export async function evaluateAndDispatchRepo(
   }
 
   const dag = evaluateRepoDagFromDb(db, scopeKey, allRepoItems);
+  const { preReconcileOccByNumber } = reconcileSlotLifecycle(db, {
+    scopeKey, subs: rawRepoSubs, itemsByNumber, signalsByNumber, dag, convById,
+    observations, dispatchEnabled: cfg.dispatchEnabled === true, nowMs, graceMs: explicitGraceMs, idleGraceSec: cfg?.leaseIdleGraceSec, hostAdapter,
+  });
+  db.reapExpiredOccupancy(nowMs);
+
   const activeOccupanciesForRepo = db.listActiveOccupancy({ scopeKey, nowMs });
   const activeOccupancyByNumber = new Map();
   for (const occ of activeOccupanciesForRepo) {
@@ -1805,6 +1814,8 @@ export async function evaluateAndDispatchRepo(
           notifyFn,
           fetchFn,
           secretsPath,
+          hostAdapter,
+          hostRegistry,
           circuitBreaks,
           circuitBreakEscalations,
         });
@@ -1912,7 +1923,7 @@ export async function evaluateAndDispatchRepo(
             });
           }
         }
-        if (pushedQueued === 0 && subForEval.rules?.respectLeases !== false) {
+        if (subForEval.rules?.respectLeases !== false) {
           const matchingSubs = matchingLeaseSubsByNumber.get(item.number) || [subForEval];
           for (const expiredLease of signals.expiredLeases || []) {
             const slot = String(expiredLease.slot || 'default').trim() || 'default';
@@ -2193,6 +2204,7 @@ export async function evaluateAndDispatchRepo(
         triggerReason: cand.triggerReason,
         eventKey: evKey,
         summary: cand.summary,
+        trackOccupancy: String(cand.subscription?.role || '').trim().toLowerCase() !== 'control',
         secretsPath,
         beforeDispatch: async ({ subscription: subArg, target: targetArg, item: itemArg, nowMs: ts }) => {
           const scopedAuth = await verifyTargetScopedGithubAuth(db, cfg, {
@@ -2418,11 +2430,11 @@ export async function evaluateAndDispatchRepo(
     let hasGatedRunning = false;
 
     const activeRuns = [
-      ...(activeOccupancyByNumber.get(num) || []).map((occ) => ({
+      ...((preReconcileOccByNumber.get(num) || activeOccupancyByNumber.get(num) || []).map((occ) => ({
         subscriptionId: occ?.subscription_id,
         unit: String(occ?.unit || '').trim(),
         requireUnit: false,
-      })),
+      }))),
       ...Object.values(signals.activeLeases || {}).map((lease) => ({
         subscriptionId: lease?.subscriptionId,
         unit: String(lease?.unit || '').trim(),
@@ -2743,8 +2755,13 @@ export async function processDueRetries(
         continue;
       }
       const subRole = String(sub.role || '').trim().toLowerCase();
+      const retryGate = evaluateRetryRowEligibility(db, { row, sub, item, rowScopeKey });
+      if (!retryGate.eligible) {
+        db.updateDispatchStatus(row.event_key, 'skipped', { detail: retryGate.detail, nextRetryAt: 0 }, nowMs);
+        continue;
+      }
+      const retryReason = retryGate.retryReason;
       const rowRepoCfg = (cfg.repos || []).find((r) => (r.scopeKey ? r.scopeKey === rowScopeKey : r.repo === row.repo));
-      const retryReason = String(row.rule_reason || '');
       if (subRole === 'control' && resolveRepoApprovalPolicy(rowRepoCfg).autoMergeLowRisk && item.stage === 'stage:merge-queue' && !retryReason.startsWith('wake:') && !retryReason.startsWith('mention:') && retryReason !== 'auto_merge_queue_blocked') {
         db.updateDispatchStatus(row.event_key, 'skipped', { detail: 'Retry skipped (suppressed by approvalMode auto-merge)', nextRetryAt: 0 }, nowMs);
         continue;
@@ -2755,6 +2772,9 @@ export async function processDueRetries(
         continue;
       }
       const rowAllRepoSubs = (cfg.subscriptions || []).filter((s) => s && (s.scopeKey ? s.scopeKey === rowScopeKey : s.repo === row.repo));
+      if (shouldDeferCandidateBySpecialist({ subscription: sub, item }, null, { db, specialistSubs: rowAllRepoSubs.filter((s) => isEphemeralSpecialist(s)), nowMs })) {
+        continue;
+      }
       const events = db.listRepoEvents(rowScopeKey, row.number, { limit: null });
       const wakePolicy = evaluateExistingWakeDispatchPolicy({ db, subscription: sub, item, scopeKey: rowScopeKey, row, events });
       if (wakePolicy.suppress) {
@@ -2780,6 +2800,7 @@ export async function processDueRetries(
         triggerReason: row.rule_reason || 'retry',
         eventKey: row.event_key,
         ignoreCooldown: true,
+        trackOccupancy: subRole !== 'control',
         secretsPath,
         beforeDispatch: async ({ subscription: subArg, target: targetArg, item: itemArg, nowMs: ts }) => {
           const scopedAuth = await verifyTargetScopedGithubAuth(db, cfg, { repo: row.repo, subscription: subArg, target: targetArg, secretsPath, execFn, nowMs: ts });

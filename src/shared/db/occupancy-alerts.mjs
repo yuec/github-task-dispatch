@@ -179,6 +179,46 @@ export function peekExpiredOccupancyAlerts(conn, scopeInput) {
 }
 
 /**
+ * List all busy occupancy rows for a scope (including expired rows) without filtering by expires_at.
+ */
+export function listBusyOccupancyForScope(conn, scopeInput) {
+  const scopeKey = normalizeScopeKey(scopeInput);
+  if (!scopeKey) return [];
+  return conn
+    .prepare(
+      `SELECT * FROM worker_occupancy
+       WHERE scope_key = ? AND status = 'busy'
+       ORDER BY acquired_at ASC`
+    )
+    .all(scopeKey);
+}
+
+/**
+ * Silently delete terminal or waiting occupancy rows without writing expired_occupancy_alerts.
+ */
+export function silentlyReleaseOccupancyRows(conn, rows = []) {
+  const list = Array.isArray(rows) ? rows.filter(Boolean) : [];
+  if (list.length === 0) return 0;
+  return runInSavepoint(conn, 'gtd_silent_release_occ', () => {
+    const stmt = conn.prepare(
+      `DELETE FROM worker_occupancy
+       WHERE member_id = ? AND scope_key = ? AND number = ? AND slot = ?`
+    );
+    let deleted = 0;
+    for (const row of list) {
+      const res = stmt.run(
+        String(row.member_id || ''),
+        String(row.scope_key || ''),
+        Number(row.number || 0),
+        String(row.slot || 'default')
+      );
+      deleted += Number(res?.changes || 0);
+    }
+    return deleted;
+  });
+}
+
+/**
  * Query the true maximum repo_events.created_at_ms for an issue without the 200-row listRepoEvents limit.
  */
 export function getMaxRepoEventCreatedAtMs(conn, scopeInput, number) {

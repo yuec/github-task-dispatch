@@ -137,14 +137,58 @@ function resolveSessionActivityMs({
   return 0;
 }
 
-function findDispatchedEphemeralLog(db, subscriptionId, scopeKey, number, slot, leaseUnit = '') {
+export function buildSessionObservationKey({
+  convId = '',
+  nonce = '',
+  subscriptionId = '',
+  number = 0,
+  slot = 'default',
+  acquiredAt = 0,
+} = {}) {
+  const cleanConvId = String(convId || '').trim();
+  const cleanNonce = String(nonce || '').trim();
+  if (cleanNonce) {
+    return `${cleanConvId}:${cleanNonce}`;
+  }
+  const cleanSubId = String(subscriptionId || '').trim();
+  const cleanSlot = String(slot || 'default').trim() || 'default';
+  return `${cleanConvId}:occ:${cleanSubId}:${Number(number || 0)}:${cleanSlot}:${Number(acquiredAt || 0)}`;
+}
+
+export function isConversationHostMatch({
+  hostAdapter = null,
+  occ = null,
+  dispatchLog = null,
+  sub = null,
+  conv = null,
+} = {}) {
+  const probeHostId = String(hostAdapter?.id || '').trim().toLowerCase();
+  if (!probeHostId) return true;
+  const convHostId = String(conv?.hostId || '').trim().toLowerCase();
+  if (convHostId && convHostId !== probeHostId) return false;
+  const explicitTargetHostId = String(
+    occ?.target_host_id || dispatchLog?.target_host_id || ''
+  )
+    .trim()
+    .toLowerCase();
+  if (explicitTargetHostId) {
+    return explicitTargetHostId === probeHostId;
+  }
+  const subHostId = String(sub?.hostId || '').trim().toLowerCase();
+  if (subHostId && hostAdapter?.capabilities) {
+    return subHostId === probeHostId;
+  }
+  return true;
+}
+
+export function findDispatchedSessionLog(db, subscriptionId, scopeKey, number, slot, leaseUnit = '') {
+  if (typeof db?.listDispatchLogs !== 'function') return null;
   const logs = db.listDispatchLogs({ subscriptionId, scopeKey, number, limit: 40 });
   const targetSlot = String(slot || 'default').trim() || 'default';
   const matching = logs.filter(
     (l) =>
       l &&
       ['sent', 'started', 'queued'].includes(l.status) &&
-      l.route_mode === 'ephemeral' &&
       Boolean(String(l.target_conversation_id || '').trim()) &&
       (String(l.slot || 'default').trim() || 'default') === targetSlot
   );
@@ -155,10 +199,231 @@ function findDispatchedEphemeralLog(db, subscriptionId, scopeKey, number, slot, 
       (l) => String(l.unit || '').trim().toLowerCase() === cleanUnit
     );
     if (byUnit) return byUnit;
-    // Never cross-match a different pool member's ephemeral session to this lease unit
+    // Never cross-match a different pool member's session to this lease unit
     return matching.find((l) => !String(l.unit || '').trim()) || null;
   }
   return matching[0];
+}
+
+export function evaluateConversationLiveness(
+  _db,
+  {
+    convId = '',
+    conv = null,
+    convById = null,
+    sub = null,
+    occ = null,
+    item = null,
+    lease = null,
+    dispatchLog = null,
+    slot = 'default',
+    observations = null,
+    nowMs = Date.now(),
+    graceMs = undefined,
+    idleGraceSec = undefined,
+    hostAdapter = null,
+    getSessionActivityMs = undefined,
+  } = {}
+) {
+  const effectiveConvId = String(
+    convId || occ?.conversation_id || dispatchLog?.target_conversation_id || ''
+  ).trim();
+  const hasConvMap = convById instanceof Map && convById.size > 0;
+  if (!effectiveConvId || (!conv && !hasConvMap)) {
+    return {
+      state: 'unknown',
+      reason: 'missing_conversation',
+      convId: effectiveConvId,
+      conv: null,
+      obsKey: '',
+      itemGraceMs: 0,
+      dispatchedAtMs: 0,
+      activityMs: 0,
+      inactiveSinceMs: 0,
+      stalled: false,
+    };
+  }
+
+  if (!isConversationHostMatch({ hostAdapter, occ, dispatchLog, sub, conv })) {
+    return {
+      state: 'unknown',
+      reason: 'host_mismatch',
+      convId: effectiveConvId,
+      conv: null,
+      obsKey: '',
+      itemGraceMs: 0,
+      dispatchedAtMs: 0,
+      activityMs: 0,
+      inactiveSinceMs: 0,
+      stalled: false,
+    };
+  }
+
+  const resolvedConv = conv || convById.get(effectiveConvId) || null;
+  if (!resolvedConv || !isConversationHostMatch({ hostAdapter, occ, dispatchLog, sub, conv: resolvedConv })) {
+    return {
+      state: 'unknown',
+      reason: resolvedConv ? 'host_mismatch' : 'conversation_not_found',
+      convId: effectiveConvId,
+      conv: null,
+      obsKey: '',
+      itemGraceMs: 0,
+      dispatchedAtMs: 0,
+      activityMs: 0,
+      inactiveSinceMs: 0,
+      stalled: false,
+    };
+  }
+
+  const nonce = lease ? resolveLeaseNonce(lease) : '';
+  const obsKey = buildSessionObservationKey({
+    convId: effectiveConvId,
+    nonce,
+    subscriptionId: sub?.id || occ?.subscription_id || '',
+    number: item?.number || occ?.number || 0,
+    slot,
+    acquiredAt: occ?.acquired_at || 0,
+  });
+
+  if (isConversationRunStateBusy(resolvedConv.runState)) {
+    if (observations) {
+      observations[obsKey] = { lastBusyAt: nowMs, firstInactiveAt: 0, updatedAt: nowMs };
+    }
+    return {
+      state: 'busy',
+      reason: 'run_state_busy',
+      convId: effectiveConvId,
+      conv: resolvedConv,
+      obsKey,
+      itemGraceMs: 0,
+      dispatchedAtMs: 0,
+      activityMs: 0,
+      inactiveSinceMs: 0,
+      stalled: false,
+    };
+  }
+
+  if (!isConversationRunStateInactive(resolvedConv.runState)) {
+    return {
+      state: 'unknown',
+      reason: 'non_terminal_run_state',
+      convId: effectiveConvId,
+      conv: resolvedConv,
+      obsKey,
+      itemGraceMs: 0,
+      dispatchedAtMs: 0,
+      activityMs: 0,
+      inactiveSinceMs: 0,
+      stalled: false,
+    };
+  }
+
+  const normalizedRunState = String(resolvedConv.runState || '').trim().toUpperCase();
+  const isHardInactive = HARD_INACTIVE_RUN_STATE_RE.test(normalizedRunState);
+  const isSoftIdle = !isHardInactive && SOFT_IDLE_RUN_STATE_RE.test(normalizedRunState);
+  const itemGraceMs = resolveItemLivenessGraceMs(resolvedConv.runState, { graceMs, idleGraceSec });
+  const leaseActivityMs = lease
+    ? Math.max(Date.parse(lease.acquiredAt || '') || 0, Date.parse(lease.createdAt || '') || 0)
+    : 0;
+  const dispatchedAtMs = Math.max(
+    Number(dispatchLog?.updated_at || 0),
+    Number(occ?.acquired_at || 0),
+    leaseActivityMs
+  );
+
+  const prevObs = observations?.[obsKey] || null;
+  const lastBusyAt = Number(prevObs?.lastBusyAt || 0);
+  const prevFirstInactiveAt = Number(prevObs?.firstInactiveAt || 0);
+  const rawUpdateTimeMs = parseLivenessTimestampMs(resolvedConv.updateTime);
+  const validUpdateTimeMs =
+    rawUpdateTimeMs > 0 && (lastBusyAt <= 0 || rawUpdateTimeMs >= lastBusyAt)
+      ? rawUpdateTimeMs
+      : 0;
+  const exceedsInitialGrace = dispatchedAtMs > 0 && nowMs - dispatchedAtMs > itemGraceMs;
+
+  let episodeInactiveAt = prevFirstInactiveAt;
+  if (validUpdateTimeMs > 0) {
+    episodeInactiveAt = Math.max(prevFirstInactiveAt, validUpdateTimeMs);
+  } else if (episodeInactiveAt <= 0 && (lastBusyAt > 0 || exceedsInitialGrace)) {
+    episodeInactiveAt = nowMs;
+  }
+
+  if (observations && (episodeInactiveAt > 0 || lastBusyAt > 0)) {
+    // Persist the active episode's effective inactive start before grace early-returns so polling never regresses or double-waits.
+    observations[obsKey] = {
+      lastBusyAt,
+      firstInactiveAt: episodeInactiveAt,
+      updatedAt: nowMs,
+    };
+  }
+
+  if (dispatchedAtMs <= 0 || nowMs - dispatchedAtMs < itemGraceMs) {
+    return {
+      state: 'grace',
+      reason: 'within_dispatch_grace',
+      isHardInactive,
+      isSoftIdle,
+      convId: effectiveConvId,
+      conv: resolvedConv,
+      obsKey,
+      itemGraceMs,
+      dispatchedAtMs,
+      activityMs: 0,
+      inactiveSinceMs: dispatchedAtMs,
+      stalled: false,
+    };
+  }
+
+  let inactiveSinceMs = dispatchedAtMs;
+  if (episodeInactiveAt > 0) {
+    inactiveSinceMs = Math.max(dispatchedAtMs, episodeInactiveAt);
+  }
+
+  const activityMs = resolveSessionActivityMs({
+    convId: effectiveConvId,
+    conv: resolvedConv,
+    sub,
+    item,
+    lease,
+    slot,
+    hostAdapter,
+    getSessionActivityMs,
+  });
+  if (activityMs > 0) {
+    inactiveSinceMs = Math.max(inactiveSinceMs, activityMs);
+  }
+
+  if (nowMs - inactiveSinceMs < itemGraceMs) {
+    return {
+      state: 'grace',
+      reason: 'within_inactive_grace',
+      isHardInactive,
+      isSoftIdle,
+      convId: effectiveConvId,
+      conv: resolvedConv,
+      obsKey,
+      itemGraceMs,
+      dispatchedAtMs,
+      activityMs,
+      inactiveSinceMs,
+      stalled: false,
+    };
+  }
+
+  return {
+    state: 'inactive_expired',
+    reason: isHardInactive ? 'hard_inactive_expired' : 'soft_idle_expired',
+    isHardInactive,
+    isSoftIdle,
+    convId: effectiveConvId,
+    conv: resolvedConv,
+    obsKey,
+    itemGraceMs,
+    dispatchedAtMs,
+    activityMs,
+    inactiveSinceMs,
+    stalled: true,
+  };
 }
 
 export function isOwnLeaseEvent(ev, nonce) {
@@ -262,7 +527,7 @@ export function detectStalledActiveLeasesForItem(
     });
     if (hasWatchdogHandled(db, { dedupKey, scopeKey: itemScope.scopeKey, number: item.number, subscriptionId: sub.id, slot, nonce })) continue;
 
-    const dispatchLog = findDispatchedEphemeralLog(
+    const dispatchLog = findDispatchedSessionLog(
       db,
       sub.id,
       itemScope.scopeKey,
@@ -272,82 +537,27 @@ export function detectStalledActiveLeasesForItem(
     );
     if (!dispatchLog) continue;
 
-    const convId = String(dispatchLog.target_conversation_id || '').trim();
-    const conv = convById.get(convId);
-    if (!conv) continue;
-
-    const obsKey = `${convId}:${nonce}`;
-    const prevObs = observations[obsKey] || null;
-    if (isConversationRunStateBusy(conv.runState)) {
-      observations[obsKey] = { lastBusyAt: nowMs, firstInactiveAt: 0, updatedAt: nowMs };
-      continue;
-    }
-    if (!isConversationRunStateInactive(conv.runState)) {
-      continue;
-    }
-
-    const lastBusyAt = Number(prevObs?.lastBusyAt || 0);
-    const prevFirstInactiveAt = Number(prevObs?.firstInactiveAt || 0);
-    const rawUpdateTimeMs = parseLivenessTimestampMs(conv.updateTime);
-    const validUpdateTimeMs =
-      rawUpdateTimeMs > 0 && (lastBusyAt <= 0 || rawUpdateTimeMs >= lastBusyAt)
-        ? rawUpdateTimeMs
-        : 0;
-
-    let episodeInactiveAt = prevFirstInactiveAt;
-    if (validUpdateTimeMs > 0) {
-      episodeInactiveAt = Math.max(prevFirstInactiveAt, validUpdateTimeMs);
-    } else if (episodeInactiveAt <= 0 && lastBusyAt > 0) {
-      episodeInactiveAt = nowMs;
-    }
-
-    if (episodeInactiveAt > 0 || lastBusyAt > 0) {
-      // Persist the active episode's effective inactive start before grace early-returns so polling never regresses or double-waits.
-      observations[obsKey] = {
-        lastBusyAt,
-        firstInactiveAt: episodeInactiveAt,
-        updatedAt: nowMs,
-      };
-    }
-
-    const itemGraceMs = resolveItemLivenessGraceMs(conv.runState, { graceMs, idleGraceSec });
-    const leaseActivityMs = Math.max(
-      Date.parse(lease.acquiredAt || '') || 0,
-      Date.parse(lease.createdAt || '') || 0
-    );
-    const dispatchedAtMs = Math.max(Number(dispatchLog.updated_at || 0), leaseActivityMs);
-    if (dispatchedAtMs <= 0 || nowMs - dispatchedAtMs < itemGraceMs) {
-      continue;
-    }
-
-    let inactiveSinceMs = dispatchedAtMs;
-    if (episodeInactiveAt > 0) {
-      inactiveSinceMs = Math.max(dispatchedAtMs, episodeInactiveAt);
-    }
-
-    const activityMs = resolveSessionActivityMs({
-      convId,
-      conv,
+    const liveness = evaluateConversationLiveness(db, {
+      convById,
       sub,
       item,
       lease,
+      dispatchLog,
       slot,
+      observations,
+      nowMs,
+      graceMs,
+      idleGraceSec,
       hostAdapter,
       getSessionActivityMs,
     });
-    if (activityMs > 0) {
-      inactiveSinceMs = Math.max(inactiveSinceMs, activityMs);
-    }
+    if (!liveness.stalled || !liveness.conv) continue;
 
-    if (nowMs - inactiveSinceMs < itemGraceMs) {
+    if (hasProgressSinceDispatch(item, events, allRepoItems, liveness.dispatchedAtMs, nonce)) {
       continue;
     }
 
-    if (hasProgressSinceDispatch(item, events, allRepoItems, dispatchedAtMs, nonce)) {
-      continue;
-    }
-
-    stalled.push({ slot, lease, conv, dispatchLog });
+    stalled.push({ slot, lease, conv: liveness.conv, dispatchLog });
   }
 
   return stalled;

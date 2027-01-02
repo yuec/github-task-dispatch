@@ -572,3 +572,44 @@ export function settlePendingPaneDispatch(
     throw err;
   }
 }
+
+/**
+ * Write conversation_id and delivery_id back onto active worker_occupancy after a non-failed pane ACK,
+ * preserving occupancy on 'sent' while guarding against overwriting a newer slot round.
+ */
+export function syncOccupancyOnPaneAck(
+  conn,
+  settled,
+  { conversationId = '', sessionId = '', deliveryId = '' } = {}
+) {
+  if (!conn || !settled || settled.idempotent) return 0;
+  if (!['sent', 'queued', 'started', 'unconfirmed'].includes(settled.status)) return 0;
+  const effectiveDeliveryId = String(deliveryId || settled.delivery_id || '').trim();
+  const effectiveConvId =
+    settled.route_mode === 'ephemeral' && sessionId
+      ? String(sessionId).trim()
+      : String(conversationId || settled.target_conversation_id || '').trim();
+  const createdAt = Number(settled.created_at);
+  const hasValidCreatedAt = Number.isFinite(createdAt) && createdAt > 0;
+  const guardSql = hasValidCreatedAt
+    ? `AND (delivery_id = ? OR (delivery_id = '' AND acquired_at <= ?))`
+    : `AND delivery_id = ?`;
+  const params = [
+    effectiveConvId,
+    effectiveDeliveryId,
+    settled.subscription_id,
+    settled.scope_key,
+    Number(settled.number),
+    settled.slot || 'default',
+    effectiveDeliveryId,
+    ...(hasValidCreatedAt ? [createdAt] : []),
+  ];
+  const res = conn
+    .prepare(
+      `UPDATE worker_occupancy SET conversation_id = ?, delivery_id = ?
+       WHERE subscription_id = ? AND scope_key = ? AND number = ? AND slot = ? AND status = 'busy'
+         ${guardSql}`
+    )
+    .run(...params);
+  return Number(res?.changes || 0);
+}
