@@ -13,6 +13,7 @@ import {
 } from './rule-engine.mjs';
 import {
   evaluateConversationLiveness,
+  queryCurrentRoundDispatchLogs,
   resolveRoundDispatchLogs,
 } from './watchdog-liveness.mjs';
 
@@ -24,7 +25,6 @@ const ACTIVE_CROSS_STAGE_WAKE_STATUSES = new Set([
   'pane_claimed',
   'claimed',
 ]);
-const WAKE_ROUND_MATCH_SKEW_MS = 5_000;
 
 function isWakeOrMentionRow(row) {
   if (!row) return false;
@@ -55,44 +55,18 @@ function findActiveCrossStageWakeLog(
   { sub, scopeKey, number, slot, occ, stageRuleEpoch = 0, dispatchLog = null } = {}
 ) {
   if (isCrossStageWakeDispatchLog(dispatchLog, { stageRuleEpoch })) return dispatchLog;
-  if (!sub || typeof db?.listDispatchLogs !== 'function') return null;
-  const logs = db.listDispatchLogs({ subscriptionId: sub.id, scopeKey, number, limit: 40 });
-  const targetSlot = String(slot || 'default').trim() || 'default';
-  const cleanUnit = String(occ?.unit || '').trim().toLowerCase();
-  const occConvId = String(occ?.conversation_id || '').trim();
-  const occDelivId = String(occ?.delivery_id || '').trim();
-  const occHostId = String(occ?.target_host_id || '').trim().toLowerCase();
-  const occAcquiredAt = Number(occ?.acquired_at || 0);
-
-  const scoped = logs.filter((l) => {
-    if (!l || (String(l.slot || 'default').trim() || 'default') !== targetSlot) return false;
-    if (cleanUnit) {
-      const normalized = String(l.unit || '').trim().toLowerCase();
-      if (normalized !== cleanUnit && normalized !== '') return false;
-    }
-    const logHostId = String(l.target_host_id || '').trim().toLowerCase();
-    return !occHostId || !logHostId || occHostId === logHostId;
+  if (!sub) return null;
+  const rows = queryCurrentRoundDispatchLogs(db, {
+    subscriptionId: sub.id,
+    scopeKey,
+    number,
+    slot,
+    leaseUnit: occ?.unit || '',
+    occ,
+    statuses: ACTIVE_CROSS_STAGE_WAKE_STATUSES,
+    wakeOrMentionOnly: true,
   });
-  const exactUnit = cleanUnit
-    ? scoped.filter((l) => String(l.unit || '').trim().toLowerCase() === cleanUnit)
-    : scoped;
-  const byUnit = exactUnit.length > 0 ? exactUnit : scoped.filter((l) => !String(l.unit || '').trim());
-
-  return (
-    byUnit.find((l) => {
-      if (!ACTIVE_CROSS_STAGE_WAKE_STATUSES.has(String(l.status || '').trim())) return false;
-      const logConvId = String(l.target_conversation_id || '').trim();
-      const logDelivId = String(l.delivery_id || '').trim();
-      if (occDelivId) {
-        if (logDelivId !== occDelivId) return false;
-      } else {
-        if (occConvId && logConvId && logConvId !== occConvId) return false;
-        const logTs = Math.max(Number(l.updated_at || 0), Number(l.created_at || 0));
-        if (occAcquiredAt > 0 && logTs < occAcquiredAt - WAKE_ROUND_MATCH_SKEW_MS) return false;
-      }
-      return isCrossStageWakeDispatchLog(l, { stageRuleEpoch });
-    }) || null
-  );
+  return rows.find((l) => isCrossStageWakeDispatchLog(l, { stageRuleEpoch })) || null;
 }
 
 export const SLOT_LIFECYCLE_STATES = Object.freeze({

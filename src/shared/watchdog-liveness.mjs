@@ -184,18 +184,81 @@ export function isConversationHostMatch({
 const ROUND_MATCH_SKEW_MS = 5_000;
 const UNINJECTED_LOG_STATUSES = new Set(['pending_pane', 'pane_claimed', 'claimed']);
 const INJECTED_LOG_STATUSES = new Set(['sent', 'started', 'queued', 'unconfirmed']);
-
-function matchesUnitName(rowUnit, cleanUnit) {
-  if (!cleanUnit) return true;
-  const normalized = String(rowUnit || '').trim().toLowerCase();
-  return normalized === cleanUnit || normalized === '';
-}
+export const ACTIVE_ROUND_LOG_STATUSES = Object.freeze([...UNINJECTED_LOG_STATUSES, ...INJECTED_LOG_STATUSES]);
+const WAKE_OR_MENTION_PREFIXES = ['wake:', 'mention:'];
 
 function selectByUnitPreference(rows, cleanUnit, getUnit) {
   if (!cleanUnit) return rows;
   const exact = rows.filter((r) => String(getUnit(r) || '').trim().toLowerCase() === cleanUnit);
-  if (exact.length > 0) return exact;
-  return rows.filter((r) => !String(getUnit(r) || '').trim());
+  return exact.length > 0 ? exact : rows.filter((r) => !String(getUnit(r) || '').trim());
+}
+
+function isWakeOrMentionLog(row) {
+  const rr = String(row?.rule_reason || '').trim();
+  const ek = String(row?.event_key || '').trim();
+  return WAKE_OR_MENTION_PREFIXES.some((p) => rr.startsWith(p) || ek.startsWith(p));
+}
+
+/**
+ * Query dispatch_log for the current round via SQLite WHERE (excluding skipped/historical clutter).
+ */
+export function queryCurrentRoundDispatchLogs(db, opts = {}) {
+  const {
+    subscriptionId = '', scopeKey = '', number = 0, slot = 'default',
+    leaseUnit = '', occ = null, statuses = ACTIVE_ROUND_LOG_STATUSES, wakeOrMentionOnly = false,
+  } = opts || {};
+  const cleanSub = String(subscriptionId || '').trim();
+  const cleanScope = String(scopeKey || '').trim();
+  const num = Number(number || 0);
+  const statusList = Array.from(statuses || []).map((s) => String(s || '').trim()).filter(Boolean);
+  if (!db || !cleanSub || !cleanScope || !Number.isFinite(num) || num <= 0 || statusList.length === 0) return [];
+
+  const targetSlot = String(slot || 'default').trim() || 'default';
+  const cleanUnit = String(leaseUnit || '').trim().toLowerCase();
+  const occHostId = String(occ?.target_host_id || '').trim().toLowerCase();
+  const occDelivId = String(occ?.delivery_id || '').trim();
+  const occConvId = String(occ?.conversation_id || '').trim();
+  const occAcquiredAt = Number(occ?.acquired_at || 0);
+  const minTs = !occDelivId && Number.isFinite(occAcquiredAt) && occAcquiredAt > 0 ? occAcquiredAt - ROUND_MATCH_SKEW_MS : 0;
+
+  let rows = [];
+  if (typeof db?.conn?.prepare === 'function') {
+    const where = [
+      'subscription_id = ?', 'scope_key = ?', 'number = ?',
+      "COALESCE(NULLIF(TRIM(slot), ''), 'default') = ?",
+      `status IN (${statusList.map(() => '?').join(', ')})`,
+    ];
+    const params = [cleanSub, cleanScope, num, targetSlot, ...statusList];
+    if (cleanUnit) { where.push("LOWER(TRIM(COALESCE(unit, ''))) IN (?, '')"); params.push(cleanUnit); }
+    if (wakeOrMentionOnly) {
+      where.push("(substr(TRIM(COALESCE(rule_reason, '')), 1, 5) = 'wake:' OR substr(TRIM(COALESCE(rule_reason, '')), 1, 8) = 'mention:' OR substr(TRIM(COALESCE(event_key, '')), 1, 5) = 'wake:' OR substr(TRIM(COALESCE(event_key, '')), 1, 8) = 'mention:')");
+    }
+    if (occ) {
+      if (occHostId) { where.push("(LOWER(TRIM(COALESCE(target_host_id, ''))) = ? OR TRIM(COALESCE(target_host_id, '')) = '')"); params.push(occHostId); }
+      if (occDelivId) { where.push("TRIM(COALESCE(delivery_id, '')) = ?"); params.push(occDelivId); }
+      else {
+        if (occConvId) { where.push("(TRIM(COALESCE(target_conversation_id, '')) = ? OR TRIM(COALESCE(target_conversation_id, '')) = '')"); params.push(occConvId); }
+        if (minTs > 0) { where.push('(COALESCE(updated_at, 0) >= ? OR COALESCE(created_at, 0) >= ?)'); params.push(minTs, minTs); }
+      }
+    }
+    rows = db.conn.prepare(`SELECT * FROM dispatch_log WHERE ${where.join(' AND ')} ORDER BY updated_at DESC, id DESC`).all(...params);
+  } else if (typeof db?.listDispatchLogs === 'function') {
+    const statusSet = new Set(statusList);
+    rows = db.listDispatchLogs({ subscriptionId: cleanSub, scopeKey: cleanScope, number: num, limit: 1000 }).filter((l) => {
+      const unitVal = String(l?.unit || '').trim().toLowerCase();
+      if (!l || (String(l.slot || 'default').trim() || 'default') !== targetSlot || !statusSet.has(String(l.status || '').trim())) return false;
+      if (cleanUnit && unitVal !== cleanUnit && unitVal !== '') return false;
+      if (wakeOrMentionOnly && !isWakeOrMentionLog(l)) return false;
+      if (!occ) return true;
+      const logHost = String(l.target_host_id || '').trim().toLowerCase();
+      if (occHostId && logHost && logHost !== occHostId) return false;
+      if (occDelivId) return String(l.delivery_id || '').trim() === occDelivId;
+      const logConv = String(l.target_conversation_id || '').trim();
+      if (occConvId && logConv && logConv !== occConvId) return false;
+      return minTs <= 0 || Math.max(Number(l.updated_at || 0), Number(l.created_at || 0)) >= minTs;
+    });
+  }
+  return selectByUnitPreference(rows, cleanUnit, (l) => l.unit);
 }
 
 /**
@@ -256,65 +319,34 @@ export function resolveRoundDispatchLogs(
   leaseUnit = '',
   { occ = null } = {}
 ) {
-  if (typeof db?.listDispatchLogs !== 'function') {
-    return { pendingUninjected: false, dispatchLog: null };
-  }
-  const logs = db.listDispatchLogs({ subscriptionId, scopeKey, number, limit: 40 });
-  const targetSlot = String(slot || 'default').trim() || 'default';
-  const cleanUnit = String(leaseUnit || '').trim().toLowerCase();
-  const scoped = logs.filter(
-    (l) =>
-      l &&
-      (String(l.slot || 'default').trim() || 'default') === targetSlot &&
-      matchesUnitName(l.unit, cleanUnit)
-  );
-  const byUnit = selectByUnitPreference(scoped, cleanUnit, (l) => l.unit);
+  const byUnit = queryCurrentRoundDispatchLogs(db, {
+    subscriptionId,
+    scopeKey,
+    number,
+    slot,
+    leaseUnit,
+    occ,
+    statuses: ACTIVE_ROUND_LOG_STATUSES,
+  });
   if (byUnit.length === 0) return { pendingUninjected: false, dispatchLog: null };
 
-  const occConvId = String(occ?.conversation_id || '').trim();
-  const occDelivId = String(occ?.delivery_id || '').trim();
-  const occAcquiredAt = Number(occ?.acquired_at || 0);
-  const occHostId = String(occ?.target_host_id || '').trim().toLowerCase();
-  const matchesOccHost = (l) => {
-    const logHostId = String(l?.target_host_id || '').trim().toLowerCase();
-    return !occHostId || !logHostId || occHostId === logHostId;
-  };
-  const logTsMs = (l) => Math.max(Number(l?.updated_at || 0), Number(l?.created_at || 0));
-
   if (occ) {
-    const hasPendingUninjected = byUnit.some((l) => {
-      if (!UNINJECTED_LOG_STATUSES.has(l.status) || !matchesOccHost(l)) return false;
-      const logDelivId = String(l.delivery_id || '').trim();
-      const logConvId = String(l.target_conversation_id || '').trim();
-      if (occDelivId) return logDelivId === occDelivId;
-      if (occConvId && logConvId && logConvId !== occConvId) return false;
-      return occAcquiredAt <= 0 || logTsMs(l) >= occAcquiredAt - ROUND_MATCH_SKEW_MS;
-    });
-    if (hasPendingUninjected) return { pendingUninjected: true, dispatchLog: null };
-
+    if (byUnit.some((l) => UNINJECTED_LOG_STATUSES.has(l.status))) {
+      return { pendingUninjected: true, dispatchLog: null };
+    }
+    const occConvId = String(occ.conversation_id || '').trim();
+    const occDelivId = String(occ.delivery_id || '').trim();
     const injected =
       byUnit.find((l) => {
-        if (!INJECTED_LOG_STATUSES.has(l.status) || !matchesOccHost(l)) return false;
-        const logDelivId = String(l.delivery_id || '').trim();
+        if (!INJECTED_LOG_STATUSES.has(l.status)) return false;
         const logConvId = String(l.target_conversation_id || '').trim();
-        if (occDelivId) return logDelivId === occDelivId && Boolean(logConvId);
-        if (occConvId) {
-          return (
-            logConvId === occConvId &&
-            (occAcquiredAt <= 0 || logTsMs(l) >= occAcquiredAt - ROUND_MATCH_SKEW_MS)
-          );
-        }
-        return (
-          Boolean(logConvId) &&
-          (occAcquiredAt <= 0 || logTsMs(l) >= occAcquiredAt - ROUND_MATCH_SKEW_MS)
-        );
+        if (!logConvId) return false;
+        return occDelivId || !occConvId || logConvId === occConvId;
       }) || null;
     return { pendingUninjected: false, dispatchLog: injected };
   }
 
-  const newestActive = byUnit.find(
-    (l) => UNINJECTED_LOG_STATUSES.has(l.status) || INJECTED_LOG_STATUSES.has(l.status)
-  );
+  const newestActive = byUnit[0];
   if (!newestActive || UNINJECTED_LOG_STATUSES.has(newestActive.status)) {
     return {
       pendingUninjected: Boolean(newestActive && UNINJECTED_LOG_STATUSES.has(newestActive.status)),
@@ -325,18 +357,6 @@ export function resolveRoundDispatchLogs(
     pendingUninjected: false,
     dispatchLog: String(newestActive.target_conversation_id || '').trim() ? newestActive : null,
   };
-}
-
-export function findDispatchedSessionLog(
-  db,
-  subscriptionId,
-  scopeKey,
-  number,
-  slot,
-  leaseUnit = '',
-  opts = {}
-) {
-  return resolveRoundDispatchLogs(db, subscriptionId, scopeKey, number, slot, leaseUnit, opts).dispatchLog;
 }
 
 export function evaluateConversationLiveness(

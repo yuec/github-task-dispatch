@@ -2447,12 +2447,287 @@ test('Issue #477 Judge-R2-5: simple matchAllOpen dispatches non-executing waitin
   assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_KEY, number: 955, nowMs: T0 + 10_000 }).length, 1, 'Cross-stage wake on stage:judge must still track occupancy');
 });
 
+function seedSuppressedReworkComments(db, number, count, baseMs) {
+  const events = [];
+  for (let i = 1; i <= count; i += 1) {
+    const ts = baseMs + i * 10;
+    events.push({
+      event_uid: `comment:skip-${number}-${count}-${i}`,
+      event_type: 'comment',
+      author_login: 'octocat',
+      body: `<!-- wake:worker:rework -->\nsuppressed comment ${i}`,
+      created_at_iso: new Date(ts).toISOString(),
+      created_at_ms: ts,
+    });
+  }
+  db.upsertRepoEvents(SCOPE_KEY, number, events, baseMs + count * 10);
+}
+
+function countSkippedDispatchLogs(db, subId, number) {
+  return Number(
+    db.conn
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM dispatch_log WHERE subscription_id = ? AND scope_key = ? AND number = ? AND status = 'skipped'"
+      )
+      .get(subId, SCOPE_KEY, number)?.cnt || 0
+  );
+}
+
+test('Issue #477 Judge-R3-1: per-role pending_pane with old ERROR survives N=39, 40, 41 skipped dispatch_log rows', async (t) => {
+  for (const skipCount of [39, 40, 41]) {
+    const { db, secretsPath } = makeTempEnv(t, `gtd-r3-1-${skipCount}-`);
+    const perRoleSub = makeWorkerSub({ repo: REPO, scopeKey: SCOPE_KEY, routeMode: 'per-role', conversationId: 'conv-r3-pr-961' });
+    const cfg = makeCfg({ subscriptions: [perRoleSub] });
+    const { execFn } = createRecordingExec(`conv-r3-1-${skipCount}`);
+    const hostAdapter = createMockHostAdapter({ id: 'antigravity', execFn });
+    const convList = [{ id: 'conv-r3-pr-961', runState: 'RUN_STATE_ERROR', updateTime: new Date(T0 - 7 * MIN_MS).toISOString() }];
+
+    seedIssue(db, { number: 961, labels: ['stage:work', 'P1'], updatedAtMs: T0 - 7 * MIN_MS });
+    db.setLabelEpoch(perRoleSub.id, SCOPE_KEY, 961, 'stage_rule', { isActive: true, epoch: 1 }, T0 - 7 * MIN_MS);
+    seedDispatchLog(db, {
+      eventKey: `rule:${perRoleSub.id}:${SCOPE_KEY}#961:e0`,
+      subscriptionId: perRoleSub.id,
+      number: 961,
+      routeMode: 'per-role',
+      status: 'sent',
+      targetConversationId: 'conv-r3-pr-961',
+      createdAt: T0 - 7 * MIN_MS,
+    });
+    const pendingKey = `rule:${perRoleSub.id}:${SCOPE_KEY}#961:e1`;
+    seedDispatchLog(db, {
+      eventKey: pendingKey,
+      subscriptionId: perRoleSub.id,
+      number: 961,
+      routeMode: 'per-role',
+      status: 'pending_pane',
+      targetConversationId: 'conv-r3-pr-961',
+      createdAt: T0 - 4 * MIN_MS,
+    });
+    db.acquireOccupancy({
+      memberId: perRoleSub.id,
+      subscriptionId: perRoleSub.id,
+      scopeKey: SCOPE_KEY,
+      repo: REPO,
+      number: 961,
+      slot: 'default',
+      conversationId: 'conv-r3-pr-961',
+      deliveryId: '',
+      unit: 'Worker-A',
+      ttlMs: 45 * MIN_MS,
+      nowMs: T0 - 4 * MIN_MS,
+    });
+    seedSuppressedReworkComments(db, 961, skipCount, T0 - 3 * MIN_MS);
+
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0,
+      execFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: convList,
+    });
+    assert.equal(countSkippedDispatchLogs(db, perRoleSub.id, 961), skipCount, `Expected ${skipCount} skipped rows`);
+    assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_KEY, number: 961, nowMs: T0 }).length, 1, `N=${skipCount}: pending_pane must stay occupied on first tick`);
+    assert.equal(db.getDispatchByEventKey(pendingKey)?.status, 'pending_pane');
+
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + 30_000,
+      execFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: convList,
+    });
+    assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_KEY, number: 961, nowMs: T0 + 30_000 }).length, 1, `N=${skipCount}: pending_pane must remain occupied with ${skipCount} skipped logs already present`);
+    assert.equal(db.getDispatchByEventKey(pendingKey)?.status, 'pending_pane');
+  }
+});
+
+test('Issue #477 Judge-R3-2: Codex cross-stage followup (epoch=1 exited, queued) retains occupancy and maxConcurrent=1 across N=39, 40, 41 skipped rows', async (t) => {
+  for (const skipCount of [39, 40, 41]) {
+    const { db, secretsPath } = makeTempEnv(t, `gtd-r3-2-${skipCount}-`);
+    const workerSub = makeWorkerSub({ maxConcurrent: 1, respectLeases: true });
+    const cfg = makeCfg({ subscriptions: [workerSub] });
+    const { calls, execFn } = createRecordingExec(`conv-r3-2-${skipCount}`);
+    const hostAdapter = createMockHostAdapter({ id: 'antigravity', execFn });
+
+    seedIssue(db, { number: 971, state: 'open', labels: ['stage:judge', 'P1'], updatedAtMs: T0 - 2 * MIN_MS });
+    db.setLabelEpoch(workerSub.id, SCOPE_KEY, 971, 'stage_rule', { isActive: false, epoch: 1 }, T0 - 5 * MIN_MS);
+    seedDispatchLog(db, {
+      eventKey: `wake:${workerSub.id}:${SCOPE_KEY}#971:comment:971:worker:followup`,
+      subscriptionId: workerSub.id,
+      number: 971,
+      targetNodeId: 'node-codex',
+      targetHostId: 'codex',
+      ruleReason: 'wake:worker:followup',
+      status: 'queued',
+      targetConversationId: 'conv-codex-971',
+      deliveryId: 'pane-971-codex',
+      createdAt: T0 - 2 * MIN_MS,
+    });
+    db.acquireOccupancy({
+      memberId: `ephemeral:${workerSub.id}`,
+      subscriptionId: workerSub.id,
+      scopeKey: SCOPE_KEY,
+      repo: REPO,
+      number: 971,
+      slot: 'default',
+      conversationId: 'conv-codex-971',
+      deliveryId: 'pane-971-codex',
+      targetNodeId: 'node-codex',
+      targetHostId: 'codex',
+      unit: 'Worker-A',
+      ttlMs: 45 * MIN_MS,
+      nowMs: T0 - 2 * MIN_MS,
+    });
+    seedSuppressedReworkComments(db, 971, skipCount, T0 - MIN_MS);
+    seedIssue(db, { number: 972, state: 'open', labels: ['stage:work', 'P1'], updatedAtMs: T0 - MIN_MS });
+
+    const tick1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0,
+      execFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [],
+    });
+    assert.equal(countSkippedDispatchLogs(db, workerSub.id, 971), skipCount, `Expected ${skipCount} skipped rows`);
+    assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_KEY, number: 971, nowMs: T0 }).length, 1, `N=${skipCount}: Codex cross-stage followup must stay occupied`);
+    assert.equal(tick1.dispatched.find((d) => d.number === 972)?.status, 'queued_busy', `N=${skipCount}: maxConcurrent=1 must queue #972`);
+    assert.equal(calls.length, 0);
+
+    const tick2 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + 10_000,
+      execFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [],
+    });
+    const occAfter = db.listActiveOccupancy({ scopeKey: SCOPE_KEY, number: 971, nowMs: T0 + 10_000 });
+    assert.equal(occAfter.length, 1, `N=${skipCount}: Codex occupancy must persist on subsequent tick`);
+    assert.equal(occAfter[0]?.delivery_id, 'pane-971-codex');
+    assert.equal(tick2.dispatched.find((d) => d.number === 972)?.status, 'queued_busy');
+    assert.equal(calls.length, 0, `N=${skipCount}: host exec must not be called while slot is held`);
+
+    if (skipCount === 41) {
+      seedIssue(db, { number: 971, state: 'closed', labels: ['stage:done', 'P1'], updatedAtMs: T0 + 20_000 });
+      const tickClosed = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+        nowMs: T0 + 20_000,
+        execFn,
+        secretsPath,
+        hostAdapter,
+        localConversations: [],
+      });
+      assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_KEY, number: 971, nowMs: T0 + 20_000 }).length, 0, 'Closed task must still release occupancy');
+      assert.equal(tickClosed.dispatched.find((d) => d.number === 972)?.status, 'sent');
+      assert.equal(calls.length, 1);
+    }
+  }
+});
+
+test('Issue #477 Judge-R3-3: claim, settle, syncOccupancyOnPaneAck sent keeps 2m protection at 5s/65s and releases at 185s across N=39, 40, 41 skipped rows', async (t) => {
+  for (const skipCount of [39, 40, 41]) {
+    const { db, secretsPath } = makeTempEnv(t, `gtd-r3-3-${skipCount}-`);
+    const perRoleSub = makeWorkerSub({ repo: REPO, scopeKey: SCOPE_KEY, routeMode: 'per-role', conversationId: 'conv-r3-ack-981' });
+    const cfg = makeCfg({ subscriptions: [perRoleSub] });
+    const { execFn } = createRecordingExec(`conv-r3-3-${skipCount}`);
+    const hostAdapter = createMockHostAdapter({ id: 'antigravity', execFn });
+    const convList = [{ id: 'conv-r3-ack-981', runState: 'RUN_STATE_ERROR', updateTime: new Date(T0 - 7 * MIN_MS).toISOString() }];
+
+    seedIssue(db, { number: 981, labels: ['stage:work', 'P1'], updatedAtMs: T0 - 7 * MIN_MS });
+    db.setLabelEpoch(perRoleSub.id, SCOPE_KEY, 981, 'stage_rule', { isActive: true, epoch: 1 }, T0 - 7 * MIN_MS);
+    seedDispatchLog(db, {
+      eventKey: `rule:${perRoleSub.id}:${SCOPE_KEY}#981:e0`,
+      subscriptionId: perRoleSub.id,
+      number: 981,
+      routeMode: 'per-role',
+      status: 'sent',
+      targetConversationId: 'conv-r3-ack-981',
+      createdAt: T0 - 7 * MIN_MS,
+    });
+    seedDispatchLog(db, {
+      eventKey: `rule:${perRoleSub.id}:${SCOPE_KEY}#981:e1`,
+      subscriptionId: perRoleSub.id,
+      number: 981,
+      routeMode: 'per-role',
+      status: 'pending_pane',
+      targetConversationId: 'conv-r3-ack-981',
+      createdAt: T0 - 4 * MIN_MS,
+    });
+    db.acquireOccupancy({
+      memberId: perRoleSub.id,
+      subscriptionId: perRoleSub.id,
+      scopeKey: SCOPE_KEY,
+      repo: REPO,
+      number: 981,
+      slot: 'default',
+      conversationId: 'conv-r3-ack-981',
+      deliveryId: '',
+      unit: 'Worker-A',
+      ttlMs: 45 * MIN_MS,
+      nowMs: T0 - 4 * MIN_MS,
+    });
+
+    const claimed = claimPendingPaneDispatch(db.conn, {
+      scopeKey: SCOPE_KEY,
+      conversationId: 'conv-r3-ack-981',
+      routeModes: ['per-role'],
+      nowMs: T0,
+    });
+    assert.ok(claimed, `N=${skipCount}: expected pending_pane claim`);
+    const settled = settlePendingPaneDispatch(db.conn, {
+      eventKey: claimed.event_key,
+      deliveryId: claimed.delivery_id,
+      requireDeliveryId: true,
+      conversationId: 'conv-r3-ack-981',
+      status: 'sent',
+      success: true,
+      nowMs: T0,
+    });
+    assert.equal(settled?.status, 'sent');
+    assert.equal(
+      syncOccupancyOnPaneAck(db.conn, settled, { conversationId: 'conv-r3-ack-981', deliveryId: claimed.delivery_id }),
+      1
+    );
+
+    seedSuppressedReworkComments(db, 981, skipCount, T0 + 1_000);
+
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + 5_000,
+      execFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: convList,
+    });
+    assert.equal(countSkippedDispatchLogs(db, perRoleSub.id, 981), skipCount, `Expected ${skipCount} skipped rows`);
+    assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_KEY, number: 981, nowMs: T0 + 5_000 }).length, 1, `N=${skipCount}: 5s post-ACK must hold occupancy`);
+
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + 65_000,
+      execFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: convList,
+    });
+    assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_KEY, number: 981, nowMs: T0 + 65_000 }).length, 1, `N=${skipCount}: 65s post-ACK must preserve 2m grace`);
+
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: T0 + 185_000,
+      execFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: convList,
+    });
+    assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_KEY, number: 981, nowMs: T0 + 185_000 }).length, 0, `N=${skipCount}: 185s post-ACK must release after 2m grace`);
+  }
+});
+
 test('Issue #477 module & line-budget contract: slot-lifecycle.mjs exports required API and hot-zone files stay within limits', async () => {
   const slotLifecyclePath = path.join(PROJECT_ROOT, 'src/shared/slot-lifecycle.mjs');
   assert.equal(fs.existsSync(slotLifecyclePath), true, 'src/shared/slot-lifecycle.mjs must exist');
   const mod = await import('../src/shared/slot-lifecycle.mjs');
   assert.equal(typeof mod.classifySlotLifecycle, 'function', 'must export classifySlotLifecycle');
   assert.equal(typeof mod.reconcileSlotLifecycle, 'function', 'must export reconcileSlotLifecycle');
+  const liveMod = await import('../src/shared/watchdog-liveness.mjs');
+  assert.equal(typeof liveMod.queryCurrentRoundDispatchLogs, 'function', 'must export queryCurrentRoundDispatchLogs');
+  assert.equal('findDispatchedSessionLog' in liveMod, false, 'dead wrapper findDispatchedSessionLog must be removed');
 
   const budgets = [
     ['src/shared/slot-lifecycle.mjs', 800],
