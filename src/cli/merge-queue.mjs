@@ -6,7 +6,6 @@ import { resolveTaskThreadAnchor } from '../shared/channels/engine/anchoring.mjs
 import { buildSingleAccountBlockedMessage, resolveRepoApprovalPolicy } from '../shared/approval-mode.mjs';
 import { normalizeGithubAccountId, normalizeRepoSlug } from '../shared/config.mjs';
 import {
-  buildIsolatedGitEnv,
   extractGithubEnvCredentials,
   redactGithubSecrets,
   resolveGithubAccountEnv,
@@ -35,12 +34,19 @@ import { resolveConfiguredRepoScope, resolveLocalPathForRepo } from '../shared/o
 import { getGhResolution, getGitResolution } from '../shared/paths.mjs';
 import { parseGitRemoteUrl } from '../shared/scope-key.mjs';
 import { getStrFlag } from './commands.mjs';
+import {
+  buildMergeQueueGitEnv, buildSlackReceiptText, MERGE_QUEUE_WORKTREE_FLAGS, openMergeQueueRuntime,
+  parseMergeQueueWorktreeFlags, planMergeQueueWorktreePrune, runPostMergeWorktreePrune,
+} from './merge-queue-worktree.mjs';
 
 const execFileAsync = promisify(execFile);
 const SHA_40_RE = /^[0-9a-f]{40}$/;
 const EXPECTED_MCP_TOOL_COUNT = 5;
 const MAX_MCP_TOOL_NAME_LEN = 30;
-const ALLOWED_FLAGS = new Set(['repo', 'number', 'dry-run', 'sync', 'notify', 'account', 'gh-account', 'sub', 'subscription', 'local-path', 'parent', 'scope-key', 'help']);
+const ALLOWED_FLAGS = new Set([
+  'repo', 'number', 'dry-run', 'sync', 'notify', 'account', 'gh-account', 'sub', 'subscription', 'local-path', 'parent', 'scope-key', 'help',
+  ...MERGE_QUEUE_WORKTREE_FLAGS,
+]);
 
 function failResult(code, error, extra = {}, knownSecrets = []) {
   const msg = error instanceof Error ? error.message : String(error || 'Unknown error');
@@ -260,7 +266,8 @@ async function inspectLocalMainContext({ db, cfg, slug, expectedGitHost, scopeKe
   if (!trimmed || !fs.existsSync(trimmed) || !fs.statSync(trimmed).isDirectory()) {
     return { ok: false, code: 'LOCAL_PATH_NOT_FOUND', error: `Could not resolve local checkout for ${slug}; pass --local-path <dir>` };
   }
-  return verifyLocalMainDir({ absLocalPath: path.resolve(trimmed), slug, expectedGitHost, env, runner, gitBin });
+  const checkEnv = readOnly ? { ...env, GIT_OPTIONAL_LOCKS: '0' } : env;
+  return verifyLocalMainDir({ absLocalPath: path.resolve(trimmed), slug, expectedGitHost, env: checkEnv, runner, gitBin });
 }
 
 async function fetchParentEvaluation(slug, parentNumber, childIssueNumber, ghOpts) {
@@ -449,35 +456,6 @@ async function runLocalSyncAndInstall({ absLocalPath, slug, expectedGitHost, mer
   return report;
 }
 
-function buildSlackReceiptText({ slug, issueNumber, prNumber, mergedSha, specRev, parentState, noSync, syncReport }) {
-  const lines = [
-    `[Merge Queue] ${slug} #${issueNumber} (PR #${prNumber}) 已合入 main`,
-    `- mergedSha: \`${mergedSha}\``,
-    `- Spec-Rev: \`${specRev}\` | Issue #${issueNumber}: \`stage:done\``,
-  ];
-  if (parentState?.parentClosed) {
-    lines.push(
-      parentState.parentLabelUpdateError
-        ? `- 父跟踪单 #${parentState.parentNumber}: 已汇总关闭，但标记 \`stage:done\` 失败 (${parentState.parentLabelUpdateError})`
-        : `- 父跟踪单 #${parentState.parentNumber}: 已汇总关闭并标记 \`stage:done\``
-    );
-  } else if (parentState?.parentCloseSkipped && parentState.parentCloseReason !== 'no_parent_specified') {
-    lines.push(`- 父跟踪单收口跳过: ${parentState.parentCloseReason}`);
-  }
-  if (noSync) {
-    lines.push('- 本机插件同步: 已跳过 (--no-sync)');
-  } else if (syncReport) {
-    const syncedSummary = syncReport.synced
-      .map((e) => `${e.hostId} (app.html ${e.appHtmlSize} B, MCP ${e.toolCount} tools, maxLen=${e.maxToolNameLength})`)
-      .join('; ');
-    const skippedSummary = syncReport.skipped.length > 0 ? syncReport.skipped.map((s) => s.hostId).join(', ') : 'none';
-    lines.push(`- 本机插件同步完成: ${syncedSummary}`);
-    lines.push(`- 未安装跳过: ${skippedSummary}`);
-    lines.push('- 请重启/重载一次对应已同步桌面宿主（Antigravity / Codex / DeepSeek Harness），使 Sidecar、MCP Server 与侧栏面板加载新包。');
-  }
-  return lines.join('\n');
-}
-
 function resolveNotificationTarget(db, { controlSub, scopeKey, slug, issueNumber, prObj }) {
   const ch = controlSub?.humanChannel;
   if (!controlSub || !ch?.enabled || !ch.provider || !ch.accountId || !ch.channelId) {
@@ -609,12 +587,13 @@ async function evaluateAllPreMergeGates({ cfg, slug, scopeKey = '', repoConfig =
 }
 
 export async function runMergeQueueCliCommand({
-  db, cfg, flags = {}, extraPos = [], cwd = process.cwd(), env = process.env, execFn = null, secretsPath = '', blockSingleAccount = false, onBeforeMerge = null,
+  db, cfg, flags = {}, extraPos = [], cwd = process.cwd(), env = process.env, execFn = null, secretsPath = '', configPath = '', blockSingleAccount = false, onBeforeMerge = null,
 } = {}) {
   for (const key of Object.keys(flags)) {
     if (!ALLOWED_FLAGS.has(key)) throw new Error(`Unknown option "--${key}" for merge-queue run`);
   }
   if (extraPos.length > 0) throw new Error(`Unexpected positional arguments for merge-queue run: ${extraPos.join(' ')}`);
+  const { pruneWorktree, deleteBranches } = parseMergeQueueWorktreeFlags(flags);
 
   const rawRepoFlag = getStrFlag(flags, 'repo') || '';
   const slug = normalizeRepoSlug(rawRepoFlag);
@@ -638,159 +617,179 @@ export async function runMergeQueueCliCommand({
   const explicitLocalPath = (getStrFlag(flags, 'local-path') || '').trim();
   const scopeKeyFlag = (getStrFlag(flags, 'scope-key') || '').trim();
   const runner = typeof execFn === 'function' ? execFn : execFileAsync;
-
-  const explicitSub = explicitSubId ? (cfg?.subscriptions || []).find((s) => s && s.id === explicitSubId) || null : null;
-  if (explicitSubId && !explicitSub) return failResult('SUBSCRIPTION_NOT_FOUND', `Subscription not found: ${explicitSubId}`);
-
-  const resolvedScope = resolveConfiguredRepoScope(cfg, {
-    repo: rawRepoFlag, scopeKey: scopeKeyFlag, gitHost: repoFlagHost, subscriptionId: explicitSubId, allowUnconfigured: true,
-  });
-  const scopeKey = resolvedScope?.scopeKey || '';
-  const controlSub = findControlSubscription(cfg, { slug, scopeKey, explicitSub });
-
-  let auth;
+  const runtime = openMergeQueueRuntime({ db, cfg, configPath, env, dryRun });
   try {
-    auth = await resolveGithubAuth(cfg, { slug, resolvedScope, explicitSub, controlSub, explicitAccountId, secretsPath, runner });
-  } catch (err) {
-    return failResult(err?.code || 'github_account_auth_failed', err);
-  }
-  const { creds, knownSecrets, ghOpts } = auth;
-  const gitBin = getGitResolution({ env }).bin;
-  const ghBin = getGhResolution({ env }).bin;
-  const gitEnv = creds ? buildIsolatedGitEnv({ token: creds.token, host: creds.host, ghBin, baseEnv: env }) : { ...env };
+    const { cfg: activeCfg, db: activeDb, configPath: activeConfigPath, dbPath: activeDbPath, dbExistedBefore, inMemoryDb } = runtime;
+    const explicitSub = explicitSubId ? (activeCfg?.subscriptions || []).find((s) => s && s.id === explicitSubId) || null : null;
+    if (explicitSubId && !explicitSub) return failResult('SUBSCRIPTION_NOT_FOUND', `Subscription not found: ${explicitSubId}`);
 
-  const expectedGitHost = (resolvedScope?.isConfigured || scopeKeyFlag || repoFlagHost)
-    ? (resolvedScope?.scope?.gitHost || 'github.com')
-    : (creds?.host || resolvedScope?.scope?.gitHost || 'github.com');
-
-  let localMain = null;
-  if (!noSync) {
-    localMain = await inspectLocalMainContext({
-      db, cfg, slug, expectedGitHost, scopeKey, explicitLocalPath, cwd, env: gitEnv, runner, gitBin, readOnly: dryRun,
+    const resolvedScope = resolveConfiguredRepoScope(activeCfg, {
+      repo: rawRepoFlag, scopeKey: scopeKeyFlag, gitHost: repoFlagHost, subscriptionId: explicitSubId, allowUnconfigured: true,
     });
-    if (!localMain.ok) return failResult(localMain.code, localMain.error, {}, knownSecrets);
-  }
+    const scopeKey = resolvedScope?.scopeKey || '';
+    const controlSub = findControlSubscription(activeCfg, { slug, scopeKey, explicitSub });
 
-  const gates = await evaluateAllPreMergeGates({ cfg, slug, scopeKey, repoConfig: resolvedScope?.repoConfig || null, issueNumber, ghOpts, knownSecrets });
-  if (!gates.ok) return gates.res;
-  const { issue, prNumber, fullPr, judgeGate, specGate } = gates;
-  const prMeta = { prNumber, headRefOid: String(fullPr.headRefOid || ''), singleAccountMode: Boolean(judgeGate.singleAccountMode) };
-
-  const notifyPlan = noNotify
-    ? { canNotify: false, reason: 'no_notify_flag' }
-    : resolveNotificationTarget(db, { controlSub, scopeKey, slug, issueNumber, prObj: fullPr });
-
-  if (dryRun) {
-    const parentPlan = parentNumber
-      ? await fetchParentEvaluation(slug, parentNumber, issueNumber, ghOpts).catch((err) => ({ ok: false, code: 'PARENT_FETCH_FAILED', error: err?.message || String(err) }))
-      : { ok: false, code: 'no_parent_specified' };
-    return {
-      ok: true,
-      exitCode: 0,
-      data: {
-        ok: true, dryRun: true, repo: slug, number: issueNumber, prNumber, headRefOid: fullPr.headRefOid,
-        specRev: specGate.rev, judgeLogin: judgeGate.judgeLogin, noSync, noNotify,
-        syncPlan: noSync ? { skipped: true, reason: 'no_sync_flag' } : { skipped: false, localPath: localMain.localPath },
-        parentPlan,
-        notifyPlan: notifyPlan.canNotify
-          ? { skipped: false, channelId: notifyPlan.anchor.channel_id || controlSub.humanChannel.channelId, threadId: notifyPlan.anchor.thread_id }
-          : { skipped: true, reason: notifyPlan.reason },
-      },
-      text: '',
-    };
-  }
-
-  if (blockSingleAccount === true && prMeta.singleAccountMode) {
-    return failResult('AUTO_MERGE_SINGLE_ACCOUNT_BLOCKED', buildSingleAccountBlockedMessage(prNumber), prMeta, knownSecrets);
-  }
-  if (typeof onBeforeMerge === 'function') {
-    const pre = await onBeforeMerge({
-      issueNumber, ...prMeta, approvalPolicy: gates.approvalPolicy, files: gates.files, filesTruncated: gates.filesTruncated,
-    });
-    if (pre && pre.ok === false) {
-      const extra = pre.matchedFiles ? { ...prMeta, matchedFiles: pre.matchedFiles } : prMeta;
-      return failResult(pre.code || 'AUTO_MERGE_SKIPPED', pre.error || 'Auto-merge skipped', extra, knownSecrets);
-    }
-  }
-
-  try {
-    await runGh(['pr', 'merge', String(prNumber), '--repo', slug, '--squash', '--match-head-commit', fullPr.headRefOid], ghOpts);
-  } catch (err) {
-    return failResult('PR_MERGE_FAILED', err, prMeta, knownSecrets);
-  }
-
-  let mergedSha = '';
-  try {
-    const { stdout: mergedOut } = await runGh(['pr', 'view', String(prNumber), '--repo', slug, '--json', 'mergeCommit,state'], ghOpts);
-    const mergedData = JSON.parse(mergedOut || '{}');
-    mergedSha = String(mergedData?.mergeCommit?.oid || '').trim();
-    if (String(mergedData?.state || '').toUpperCase() !== 'MERGED' || !SHA_40_RE.test(mergedSha)) {
-      return failResult('MERGE_COMMIT_UNAVAILABLE', `PR #${prNumber} did not report MERGED state and 40-char mergeCommit.oid`, { ...prMeta, partial: true, mergedSha: mergedSha || null, failedStep: 'merge_readback' }, knownSecrets);
-    }
-  } catch (err) {
-    return failResult('MERGE_COMMIT_UNAVAILABLE', err, { ...prMeta, partial: true, mergedSha: null, failedStep: 'merge_readback' }, knownSecrets);
-  }
-
-  try {
-    const removeSet = new Set(
-      extractLabelNames(issue.labels).filter((l) => l === 'stage:merge-queue' || l.startsWith('rc:') || (l.startsWith('stage:') && l !== 'stage:done'))
-    );
-    removeSet.add('stage:merge-queue');
-    const editArgs = ['issue', 'edit', String(issueNumber), '--repo', slug, '--add-label', 'stage:done'];
-    for (const label of removeSet) editArgs.push('--remove-label', label);
-    await runGh(editArgs, ghOpts);
-  } catch (err) {
-    return failResult('ISSUE_LABEL_UPDATE_FAILED', err, { ...prMeta, partial: true, mergedSha, failedStep: 'label' }, knownSecrets);
-  }
-
-  const parentState = await tryCloseParentTrackingIssue(slug, parentNumber, mergedSha, issueNumber, ghOpts, knownSecrets);
-
-  let syncReport = null;
-  if (!noSync) {
+    let auth;
     try {
-      syncReport = await runLocalSyncAndInstall({
-        absLocalPath: localMain.localPath, slug, expectedGitHost, mergedSha, env, gitEnv, runner, gitBin,
-      });
+      auth = await resolveGithubAuth(activeCfg, { slug, resolvedScope, explicitSub, controlSub, explicitAccountId, secretsPath, runner });
     } catch (err) {
-      return failResult('SYNC_INSTALL_FAILED', err, {
-        ...prMeta, partial: true, mergedSha, failedStep: 'sync', ...(err?.code ? { syncErrorCode: err.code } : {}), ...parentState,
-      }, knownSecrets);
+      return failResult(err?.code || 'github_account_auth_failed', err);
     }
-  }
+    const { creds, knownSecrets, ghOpts } = auth;
+    const gitBin = getGitResolution({ env }).bin;
+    const ghBin = getGhResolution({ env }).bin;
+    const gitEnv = buildMergeQueueGitEnv({ creds, ghBin, env, dryRun });
 
-  let notifySkipped = noNotify;
-  let notifySkipReason = noNotify ? 'no_notify_flag' : '';
-  let notifyResult = null;
-  if (!noNotify) {
-    if (!notifyPlan.canNotify) {
-      notifySkipped = true;
-      notifySkipReason = notifyPlan.reason;
-    } else {
-      const receiptText = buildSlackReceiptText({ slug, issueNumber, prNumber, mergedSha, specRev: specGate.rev, parentState, noSync, syncReport });
+    const expectedGitHost = (resolvedScope?.isConfigured || scopeKeyFlag || repoFlagHost)
+      ? (resolvedScope?.scope?.gitHost || 'github.com')
+      : (creds?.host || resolvedScope?.scope?.gitHost || 'github.com');
+
+    let localMain = null;
+    if (!noSync) {
+      localMain = await inspectLocalMainContext({
+        db: activeDb, cfg: activeCfg, slug, expectedGitHost, scopeKey, explicitLocalPath, cwd, env: gitEnv, runner, gitBin, readOnly: dryRun,
+      });
+      if (!localMain.ok) return failResult(localMain.code, localMain.error, {}, knownSecrets);
+    }
+
+    const gates = await evaluateAllPreMergeGates({ cfg: activeCfg, slug, scopeKey, repoConfig: resolvedScope?.repoConfig || null, issueNumber, ghOpts, knownSecrets });
+    if (!gates.ok) return gates.res;
+    const { issue, prNumber, fullPr, judgeGate, specGate } = gates;
+    const prMeta = { prNumber, headRefOid: String(fullPr.headRefOid || ''), singleAccountMode: Boolean(judgeGate.singleAccountMode) };
+
+    const notifyPlan = noNotify
+      ? { canNotify: false, reason: 'no_notify_flag' }
+      : resolveNotificationTarget(activeDb, { controlSub, scopeKey, slug, issueNumber, prObj: fullPr });
+
+    if (dryRun) {
+      const parentPlan = parentNumber
+        ? await fetchParentEvaluation(slug, parentNumber, issueNumber, ghOpts).catch((err) => ({ ok: false, code: 'PARENT_FETCH_FAILED', error: err?.message || String(err) }))
+        : { ok: false, code: 'no_parent_specified' };
+      const worktreePrunePlan = await planMergeQueueWorktreePrune({
+        noSync, pruneWorktree, deleteBranches, rawRepoFlag, slug, issueNumber, localMain, scopeKey, explicitSubId,
+        cfg: activeCfg, db: activeDb, dbPath: activeDbPath, dbExistedBefore, inMemoryDb,
+        auth, cwd, env, runner, configPath: activeConfigPath, secretsPath, knownSecrets,
+      });
+      return {
+        ok: true,
+        exitCode: 0,
+        data: {
+          ok: true, dryRun: true, repo: slug, number: issueNumber, prNumber, headRefOid: fullPr.headRefOid,
+          specRev: specGate.rev, judgeLogin: judgeGate.judgeLogin, noSync, noNotify,
+          syncPlan: noSync ? { skipped: true, reason: 'no_sync_flag' } : { skipped: false, localPath: localMain.localPath },
+          worktreePrunePlan,
+          parentPlan,
+          notifyPlan: notifyPlan.canNotify
+            ? { skipped: false, channelId: notifyPlan.anchor.channel_id || controlSub.humanChannel.channelId, threadId: notifyPlan.anchor.thread_id }
+            : { skipped: true, reason: notifyPlan.reason },
+        },
+        text: '',
+      };
+    }
+
+    if (blockSingleAccount === true && prMeta.singleAccountMode) {
+      return failResult('AUTO_MERGE_SINGLE_ACCOUNT_BLOCKED', buildSingleAccountBlockedMessage(prNumber), prMeta, knownSecrets);
+    }
+    if (typeof onBeforeMerge === 'function') {
+      const pre = await onBeforeMerge({
+        issueNumber, ...prMeta, approvalPolicy: gates.approvalPolicy, files: gates.files, filesTruncated: gates.filesTruncated,
+      });
+      if (pre && pre.ok === false) {
+        const extra = pre.matchedFiles ? { ...prMeta, matchedFiles: pre.matchedFiles } : prMeta;
+        return failResult(pre.code || 'AUTO_MERGE_SKIPPED', pre.error || 'Auto-merge skipped', extra, knownSecrets);
+      }
+    }
+
+    try {
+      await runGh(['pr', 'merge', String(prNumber), '--repo', slug, '--squash', '--match-head-commit', fullPr.headRefOid], ghOpts);
+    } catch (err) {
+      return failResult('PR_MERGE_FAILED', err, prMeta, knownSecrets);
+    }
+
+    let mergedSha = '';
+    try {
+      const { stdout: mergedOut } = await runGh(['pr', 'view', String(prNumber), '--repo', slug, '--json', 'mergeCommit,state'], ghOpts);
+      const mergedData = JSON.parse(mergedOut || '{}');
+      mergedSha = String(mergedData?.mergeCommit?.oid || '').trim();
+      if (String(mergedData?.state || '').toUpperCase() !== 'MERGED' || !SHA_40_RE.test(mergedSha)) {
+        return failResult('MERGE_COMMIT_UNAVAILABLE', `PR #${prNumber} did not report MERGED state and 40-char mergeCommit.oid`, { ...prMeta, partial: true, mergedSha: mergedSha || null, failedStep: 'merge_readback' }, knownSecrets);
+      }
+    } catch (err) {
+      return failResult('MERGE_COMMIT_UNAVAILABLE', err, { ...prMeta, partial: true, mergedSha: null, failedStep: 'merge_readback' }, knownSecrets);
+    }
+
+    try {
+      const removeSet = new Set(
+        extractLabelNames(issue.labels).filter((l) => l === 'stage:merge-queue' || l.startsWith('rc:') || (l.startsWith('stage:') && l !== 'stage:done'))
+      );
+      removeSet.add('stage:merge-queue');
+      const editArgs = ['issue', 'edit', String(issueNumber), '--repo', slug, '--add-label', 'stage:done'];
+      for (const label of removeSet) editArgs.push('--remove-label', label);
+      await runGh(editArgs, ghOpts);
+    } catch (err) {
+      return failResult('ISSUE_LABEL_UPDATE_FAILED', err, { ...prMeta, partial: true, mergedSha, failedStep: 'label' }, knownSecrets);
+    }
+
+    const parentState = await tryCloseParentTrackingIssue(slug, parentNumber, mergedSha, issueNumber, ghOpts, knownSecrets);
+
+    let syncReport = null;
+    if (!noSync) {
       try {
-        notifyResult = await opChannelSend(db, cfg, {
-          subscriptionId: notifyPlan.sub.id, text: receiptText,
-          channelId: notifyPlan.anchor.channel_id || notifyPlan.sub.humanChannel.channelId,
-          threadId: notifyPlan.anchor.thread_id, repo: slug, issueNumber, noDecision: true,
+        syncReport = await runLocalSyncAndInstall({
+          absLocalPath: localMain.localPath, slug, expectedGitHost, mergedSha, env, gitEnv, runner, gitBin,
         });
-        if (!notifyResult || notifyResult.ok === false) throw new Error(notifyResult?.error || 'Channel send returned ok=false');
       } catch (err) {
-        return failResult('CHANNEL_NOTIFY_FAILED', err, {
-          ...prMeta, partial: true, mergedSha, failedStep: 'notify', ...parentState, ...(syncReport ? { sync: syncReport } : {}),
+        return failResult('SYNC_INSTALL_FAILED', err, {
+          ...prMeta, partial: true, mergedSha, failedStep: 'sync', ...(err?.code ? { syncErrorCode: err.code } : {}), ...parentState,
         }, knownSecrets);
       }
     }
-  }
 
-  return {
-    ok: true, exitCode: 0,
-    data: {
-      ok: true, dryRun: false, repo: slug, number: issueNumber, prNumber, headRefOid: fullPr.headRefOid, mergedSha,
-      singleAccountMode: prMeta.singleAccountMode, specRev: specGate.rev, judgeLogin: judgeGate.judgeLogin, ...parentState, syncSkipped: noSync,
-      ...(syncReport ? { sync: syncReport } : {}),
-      notifySkipped, ...(notifySkipReason ? { notifySkipReason } : {}),
-      ...(notifyResult ? { notify: { ok: true, channelId: notifyResult.channelId || '', messageId: notifyResult.messageId || '' } } : {}),
-    },
-    text: '',
-  };
+    const worktreePrune = await runPostMergeWorktreePrune({
+      noSync, pruneWorktree, deleteBranches, rawRepoFlag, slug, issueNumber, localMain, scopeKey, explicitSubId,
+      cfg: activeCfg, db: activeDb, dbPath: activeDbPath, dbExistedBefore, inMemoryDb,
+      auth, cwd, env, runner, configPath: activeConfigPath, secretsPath, knownSecrets,
+    });
+
+    let notifySkipped = noNotify;
+    let notifySkipReason = noNotify ? 'no_notify_flag' : '';
+    let notifyResult = null;
+    if (!noNotify) {
+      if (!notifyPlan.canNotify) {
+        notifySkipped = true;
+        notifySkipReason = notifyPlan.reason;
+      } else {
+        const receiptText = buildSlackReceiptText({
+          slug, issueNumber, prNumber, mergedSha, specRev: specGate.rev, parentState, noSync, syncReport, worktreePrune, knownSecrets,
+        });
+        try {
+          notifyResult = await opChannelSend(activeDb, activeCfg, {
+            subscriptionId: notifyPlan.sub.id, text: receiptText,
+            channelId: notifyPlan.anchor.channel_id || notifyPlan.sub.humanChannel.channelId,
+            threadId: notifyPlan.anchor.thread_id, repo: slug, issueNumber, noDecision: true,
+          });
+          if (!notifyResult || notifyResult.ok === false) throw new Error(notifyResult?.error || 'Channel send returned ok=false');
+        } catch (err) {
+          return failResult('CHANNEL_NOTIFY_FAILED', err, {
+            ...prMeta, partial: true, mergedSha, failedStep: 'notify', ...parentState, ...(syncReport ? { sync: syncReport } : {}), worktreePrune,
+          }, knownSecrets);
+        }
+      }
+    }
+
+    return {
+      ok: true, exitCode: 0,
+      data: {
+        ok: true, dryRun: false, repo: slug, number: issueNumber, prNumber, headRefOid: fullPr.headRefOid, mergedSha,
+        singleAccountMode: prMeta.singleAccountMode, specRev: specGate.rev, judgeLogin: judgeGate.judgeLogin, ...parentState, syncSkipped: noSync,
+        ...(syncReport ? { sync: syncReport } : {}),
+        worktreePrune,
+        notifySkipped, ...(notifySkipReason ? { notifySkipReason } : {}),
+        ...(notifyResult ? { notify: { ok: true, channelId: notifyResult.channelId || '', messageId: notifyResult.messageId || '' } } : {}),
+      },
+      text: '',
+    };
+  } finally {
+    runtime.close();
+  }
 }

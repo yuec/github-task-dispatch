@@ -279,17 +279,28 @@ function runFakeGhHandler(args, state, io) {
     }
     if (pathname.endsWith('/pulls')) {
       const perPage = Math.max(1, Number(urlObj.searchParams.get('per_page') || '30'));
-      const open = state.prs.filter((p) => String(p.state || 'OPEN').toUpperCase() === 'OPEN');
+      const stateParam = String(urlObj.searchParams.get('state') || 'open').toLowerCase();
+      const filtered = stateParam === 'closed'
+        ? state.prs.filter((p) => ['MERGED', 'CLOSED'].includes(String(p.state || '').toUpperCase()))
+        : state.prs.filter((p) => String(p.state || 'OPEN').toUpperCase() === 'OPEN');
       const start = (page - 1) * perPage;
-      const slice = open.slice(start, start + perPage).map((p) => ({
+      const slice = filtered.slice(start, start + perPage).map((p) => ({
         ...p,
-        state: 'open',
+        state: stateParam === 'closed' ? 'closed' : 'open',
+        merged_at: p.merged_at || (String(p.state || '').toUpperCase() === 'MERGED' ? '2027-01-02T00:00:00Z' : null),
+        merge_commit_sha: p.mergeCommit?.oid || p.merge_commit_sha || '',
         user: { login: p.author?.login || 'worker-bot' },
         head: { ref: p.headRefName || (`work/pr-${p.number}`), sha: p.headRefOid },
         base: { ref: p.baseRefName || 'main' },
         html_url: p.url || (`https://github.com/${state.repo}/pull/${p.number}`),
       }));
       return emitApi(200, slice, includeHeaders);
+    }
+    if (pathname.endsWith('/issues')) {
+      const openIssues = Object.values(state.issues || {})
+        .filter((it) => String(it?.state || 'open').toLowerCase() === 'open')
+        .map(toRestIssue);
+      return emitApi(200, page === 1 ? openIssues : [], includeHeaders);
     }
     const issueMatch = pathname.match(/\/issues\/(\d+)$/);
     if (issueMatch) {

@@ -137,7 +137,7 @@ export const COMMAND_HELP = {
   ].join('\n'),
   'merge-queue': [
     'merge-queue commands:',
-    '  merge-queue run --repo <owner/repo> --number <n> [--parent <m>] [--sub <id>] [--account <id>] [--local-path <dir>] [--dry-run] [--no-sync] [--no-notify]',
+    '  merge-queue run --repo <owner/repo> --number <n> [--parent <m>] [--sub <id>] [--account <id>] [--local-path <dir>] [--dry-run] [--no-sync] [--no-notify] [--no-prune-worktree | --prune-worktree] [--delete-branches]',
   ].join('\n'),
   worktree: [
     'worktree commands:',

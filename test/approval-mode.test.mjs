@@ -38,7 +38,7 @@ const HARD_FLOOR_EXACT_PATHS = [
   'plugin.json', 'mcp_config.json', 'hooks.json', 'rules/agents.md',
   'scripts/install-local.mjs', 'scripts/install-preflight.mjs', 'scripts/codex-plugin.mjs',
   'scripts/static-hygiene.mjs', 'scripts/file-size-baseline.json', 'bin/dispatch.mjs',
-  'src/shared/factory-scaffold.mjs', 'src/shared/merge-queue-gates.mjs', 'src/cli/merge-queue.mjs',
+  'src/shared/factory-scaffold.mjs', 'src/shared/merge-queue-gates.mjs', 'src/cli/merge-queue.mjs', 'src/cli/merge-queue-worktree.mjs',
   'src/shared/auto-merge-queue.mjs', 'src/shared/config.mjs', 'src/sidecar/daemon.mjs',
   // Explicitly added hard floor paths in #449 r3
   'src/shared/approval-mode.mjs', 'src/server/actions/repo.mjs', 'src/shared/operations/repos.mjs',

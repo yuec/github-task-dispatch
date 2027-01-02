@@ -102,6 +102,7 @@ export const BOOLEAN_FLAGS = new Set([
   'apply',
   'allow-pending-inbox',
   'write-md',
+  'prune-worktree',
   'delete-branches',
   'help',
 ]);

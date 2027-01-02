@@ -10,7 +10,7 @@ import {
 import { runGh } from '../shared/github-sync.mjs';
 import { parseGhApiHttpOutput } from '../shared/github-sync-helpers.mjs';
 import { resolveConfiguredRepoScope, resolveLocalPathForRepo } from '../shared/operations/repos.mjs';
-import { getConfigPath, getGhResolution, getGitResolution } from '../shared/paths.mjs';
+import { getDataDir, getGhResolution, getGitResolution } from '../shared/paths.mjs';
 import { parseGitRemoteUrl } from '../shared/scope-key.mjs';
 import {
   SHA_40_RE, acquireHeadLocks, acquireWorktreesAddMutex, buildWorktreePruneResult, checkWorktreeStructuralGuards,
@@ -543,6 +543,7 @@ async function executeApplyForItem({
  */
 export async function runWorktreePruneCommand({
   flags = {}, extraPos = [], cwd = process.cwd(), env = process.env, execFn = null, configPath = '', secretsPath = '',
+  cfg: injectedCfg = null, dbPath: injectedDbPath = '', accountId: injectedAccountId = '',
 } = {}) {
   const {
     dryRun, deleteBranches, rawRepo, rawScopeKey, explicitSubId, explicitAccountId, explicitLocalPath, filterIssue,
@@ -550,7 +551,7 @@ export async function runWorktreePruneCommand({
   const runner = typeof execFn === 'function' ? execFn : execFileAsync;
   const ghBin = getGhResolution({ env }).bin;
   const gitBin = getGitResolution({ env }).bin;
-  const cfg = loadConfig(configPath || getConfigPath());
+  const cfg = injectedCfg || loadConfig(configPath || path.join(getDataDir({ env, create: !dryRun }), 'config.json'));
   let explicitSub = null;
   if (explicitSubId.trim()) {
     explicitSub = (cfg?.subscriptions || []).find((s) => s && s.id === explicitSubId.trim()) || null;
@@ -563,7 +564,7 @@ export async function runWorktreePruneCommand({
   const canonicalSlug = resolvedScope.repo;
   const scopeKey = resolvedScope.scopeKey;
   const expectedGitHost = resolvedScope.scope?.gitHost || 'github.com';
-  const dbPath = resolveDbFilePath({ env, configPath });
+  const dbPath = resolveDbFilePath({ env, configPath, dbPath: injectedDbPath });
   const { roDb, close: closeReadOnlyDb } = openReadOnlyDispatchDb(dbPath);
   let knownSecrets = [];
   try {
@@ -575,7 +576,8 @@ export async function runWorktreePruneCommand({
       throw new Error(`Could not resolve local checkout for ${canonicalSlug}; pass --local-path <dir>`);
     }
     const primaryRealPath = fs.realpathSync(path.resolve(trimmedPath));
-    const auth = await resolveScopedGithubAuth(cfg, { slug: canonicalSlug, resolvedScope, explicitSub, explicitAccountId, secretsPath, runner });
+    const effectiveAccountId = explicitAccountId || String(injectedAccountId || '').trim();
+    const auth = await resolveScopedGithubAuth(cfg, { slug: canonicalSlug, resolvedScope, explicitSub, explicitAccountId: effectiveAccountId, secretsPath, runner });
     knownSecrets = auth.knownSecrets;
     const gitEnv = buildIsolatedPruneGitEnv({ creds: auth.creds, env, ghBin });
     const topLevelRaw = await execGit(runner, gitBin, primaryRealPath, ['rev-parse', '--show-toplevel'], gitEnv);

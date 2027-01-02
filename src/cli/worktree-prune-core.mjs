@@ -62,11 +62,12 @@ export function parseWorktreePruneArgs({ flags = {}, extraPos = [] } = {}) {
 /**
  * Resolve `dispatch.db` path without creating directories or modifying files.
  */
-export function resolveDbFilePath({ env = process.env, configPath = '' } = {}) {
+export function resolveDbFilePath({ env = process.env, configPath = '', dbPath = '' } = {}) {
+  if (dbPath && dbPath !== ':memory:') return path.resolve(String(dbPath).trim());
+  if (configPath) return path.join(path.dirname(path.resolve(configPath)), 'dispatch.db');
   const explicitDataDir = String(env.GITHUB_TASK_DISPATCH_DATA_DIR || '').trim();
   if (explicitDataDir) return path.join(path.resolve(explicitDataDir), 'dispatch.db');
-  if (configPath) return path.join(path.dirname(path.resolve(configPath)), 'dispatch.db');
-  return path.join(getDataDir({ env }), 'dispatch.db');
+  return path.join(getDataDir({ env, create: false }), 'dispatch.db');
 }
 
 function isSqliteWalHeader(dbPath) {
@@ -122,6 +123,7 @@ export function openReadOnlyDispatchDb(dbPath) {
   };
 
   try {
+    conn.exec('PRAGMA busy_timeout = 5000;');
     const tables = new Set(
       conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()
         .map((row) => String(row?.name || '')).filter(Boolean)
