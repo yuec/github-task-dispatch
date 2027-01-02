@@ -162,7 +162,7 @@ export function computeEffectiveReworkCount({ nextEpoch, baseEpoch, watchdogRetr
 }
 
 /**
- * Atomically persist `stage_rule`, `stage_rule_enter`, and `stage_rule_watchdog_retries`
+ * Atomically persist `stage_rule` and `stage_rule_watchdog_retries`
  * inside a SQLite SAVEPOINT (or sequential setLabelEpoch fallback for mock DBs).
  */
 export function recordWatchdogRetryEpochs(
@@ -177,7 +177,6 @@ export function recordWatchdogRetryEpochs(
     const prevWatchdog = getWatchdogRetryCount(db, subscriptionId, scope, number);
     const totalWatchdogRetries = prevWatchdog + delta;
     db.setLabelEpoch(subscriptionId, scope, number, 'stage_rule', { isActive: true, epoch: nEpoch }, nowMs);
-    db.setLabelEpoch(subscriptionId, scope, number, 'stage_rule_enter', { isActive: true, epoch: nEpoch }, nowMs);
     db.setLabelEpoch(subscriptionId, scope, number, WATCHDOG_RETRY_EPOCH_KEY, { isActive: true, epoch: totalWatchdogRetries }, nowMs);
     return totalWatchdogRetries;
   };
@@ -599,7 +598,6 @@ function classifyWatchdogOriginState(
   const curStageRule = db.getLabelEpoch(subscriptionId, scope, num, 'stage_rule');
   const curEpoch = Number(curStageRule?.epoch || 0);
   const curActive = Boolean(curStageRule?.is_active);
-  const curEnterRow = db.getLabelEpoch(subscriptionId, scope, num, 'stage_rule_enter');
   const curBaseRow = db.getLabelEpoch(subscriptionId, scope, num, 'stage_rule_rework_base');
   const curBaseEpoch = Number(curBaseRow?.epoch || 0);
   const curBaseAt = Number(curBaseRow?.last_transition_at || 0);
@@ -620,8 +618,7 @@ function classifyWatchdogOriginState(
   const legacyMoved =
     !hasOriginRow &&
     dispatchTs > 0 &&
-    (Number(curStageRule?.last_transition_at || 0) > dispatchTs ||
-      Number(curEnterRow?.last_transition_at || 0) > dispatchTs);
+    Number(curStageRule?.last_transition_at || 0) > dispatchTs;
   const visitChanged = stageExited || visitEpochMoved || legacyMoved;
   return { wasReset, visitChanged, stale: wasReset || visitChanged, curEpoch };
 }

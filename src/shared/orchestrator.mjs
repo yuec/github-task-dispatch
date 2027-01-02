@@ -129,60 +129,50 @@ const LIVENESS_OBSERVATIONS_KV = 'lease_liveness_observations';
 const DAG_ALERT_DEDUP_KV = 'dag_alert_dedup';
 const PR_MISPLACED_WORK_ALERT_DEDUP_KV = 'pr_misplaced_work_alert_dedup';
 
-function resolveStageRuleEnterWatermarkMs(db, subscriptionId, scopeKey, number) {
-  const enterRow = db.getLabelEpoch(
-    subscriptionId,
-    scopeKey,
-    number,
-    'stage_rule_enter'
-  );
-  const enterTs = Number(enterRow?.last_transition_at || 0);
-  const stageRuleRow = db.getLabelEpoch(
-    subscriptionId,
-    scopeKey,
-    number,
-    'stage_rule'
-  );
-  // Active stage_rule.last_transition_at reflects enter/reentry/watchdog; exited stage_rule
-  // reflects stage_exit and must never suppress wake markers posted after leaving the stage.
-  const activeStageTs = stageRuleRow?.is_active
-    ? Number(stageRuleRow?.last_transition_at || 0)
-    : 0;
-  let watermark = Math.max(enterTs, activeStageTs);
+function isStageOwningSubscription(subscription) {
+  const rules = subscription?.rules || {};
+  const allLabels = Array.isArray(rules.allLabels) ? rules.allLabels : [];
+  const anyLabels = Array.isArray(rules.anyLabels) ? rules.anyLabels : [];
+  return allLabels.length > 0 || anyLabels.length > 0;
+}
+
+function persistSupersededWakeMarker(
+  db,
+  { subscription, item, scope, trig, reason = 'superseded_by_stage_rule', nowMs }
+) {
   if (
-    watermark <= 0 &&
-    !stageRuleRow?.is_active &&
-    Number(stageRuleRow?.epoch || 0) > 0 &&
-    typeof db.listDispatchLogs === 'function'
+    typeof db?.claimDispatchEvent !== 'function' ||
+    typeof db?.updateDispatchStatus !== 'function'
   ) {
-    const epochPrefix = `rule:${subscriptionId}:${scopeKey}#${number}:e${Number(stageRuleRow.epoch)}`;
-    const logs = db.listDispatchLogs({
-      subscriptionId,
-      scopeKey,
-      number,
-      eventKeyPrefix: epochPrefix,
-      limit: 1000,
-    });
-    for (const log of logs) {
-      const key = String(log?.event_key || '');
-      if (key !== epochPrefix && !key.startsWith(`${epochPrefix}:`)) continue;
-      if (
-        [
-          'sent',
-          'notified',
-          'pending_pane',
-          'pane_claimed',
-          'queued_busy',
-          'queued',
-          'started',
-          'unconfirmed',
-        ].includes(log?.status)
-      ) {
-        watermark = Math.max(watermark, Number(log?.created_at || 0));
-      }
-    }
+    return false;
   }
-  return watermark;
+  const claimed = db.claimDispatchEvent({
+    eventKey: trig.eventKey,
+    subscriptionId: subscription.id,
+    scopeKey: scope.scopeKey,
+    gitHost: scope.gitHost,
+    accountId: scope.accountId,
+    repo: scope.repo,
+    number: item.number,
+    unit: String(subscription.unit || ''),
+    slot: 'default',
+    routeMode: String(subscription.routeMode || ''),
+    ruleReason: reason,
+    modelRequested: String(subscription.model || 'inherit'),
+    promptPreview: String(trig.summary || ''),
+    nowMs,
+  });
+  if (!claimed) return false;
+  db.updateDispatchStatus(
+    trig.eventKey,
+    'skipped',
+    {
+      detail: `${reason}: wake_marker (${trig.agentId}:${trig.delivery}) suppressed by stage_rule`,
+      nextRetryAt: 0,
+    },
+    nowMs
+  );
+  return true;
 }
 
 function buildSlotEventKey(baseEventKey, slot, multiSlot = false) {
@@ -1809,9 +1799,10 @@ export async function evaluateAndDispatchRepo(
         String(subForEval.role || '').trim().toLowerCase() === 'control' &&
         effectiveStage === 'stage:merge-queue';
 
+      let transitionCand = null;
       if (transition.triggered) {
         if (!suppressControlMergeQueue) {
-          candidates.push({
+          transitionCand = {
             subscription: subForEval,
             item,
             signals,
@@ -1819,11 +1810,13 @@ export async function evaluateAndDispatchRepo(
             baseEventKey: transition.eventKey,
             isLabelTransition: true,
             transitionEpoch: transition.epoch,
+            suppressedWakeTriggers: [],
             summary:
               transition.reason === 'stage_enter' || transition.reason === 'stage_reentry'
                 ? ''
                 : `${signals.stage || 'rule'} matched (${transition.reason})`,
-          });
+          };
+          candidates.push(transitionCand);
         }
       } else if (matchesLabelCompoundRule(item, subForEval.rules)) {
         if (queuedByNumber.has(item.number)) {
@@ -1936,22 +1929,39 @@ export async function evaluateAndDispatchRepo(
         item.number,
         'stage_rule_rework_base'
       );
-      const wakeWatermarkMs = resolveStageRuleEnterWatermarkMs(
-        db,
-        subForEval.id,
-        scopeKey,
-        item.number
-      );
       const evTriggers = evaluateEventTriggers(subForEval, item, events, {
         selfLogin: Array.from(selfLogins),
         minCreatedAtMs: Number(reworkBaseRow?.last_transition_at || 0),
-        wakeMinCreatedAtMs: wakeWatermarkMs,
       });
+      const subRole = String(subForEval.role || '').trim().toLowerCase();
+      const stageOwning = isStageOwningSubscription(subForEval);
+      const matchesStageRule = matchesLabelCompoundRule(item, subForEval.rules);
       for (const trig of evTriggers) {
-        if (transition.triggered && !suppressControlMergeQueue && trig.kind === 'wake_marker') {
+        if (db.hasProcessedDispatchForPrefix(trig.eventKey)) {
           continue;
         }
-        if (db.hasProcessedDispatchForPrefix(trig.eventKey)) {
+        if (transition.triggered && !suppressControlMergeQueue && trig.kind === 'wake_marker') {
+          if (transitionCand) {
+            transitionCand.suppressedWakeTriggers.push(trig);
+          }
+          continue;
+        }
+        if (
+          stageOwning &&
+          subRole !== 'control' &&
+          trig.kind === 'wake_marker' &&
+          trig.delivery === 'rework' &&
+          (matchesStageRule || !transition.triggered)
+        ) {
+          if (cfg.dispatchEnabled === true) {
+            persistSupersededWakeMarker(db, {
+              subscription: subForEval,
+              item,
+              scope: repoScope,
+              trig,
+              nowMs,
+            });
+          }
           continue;
         }
         candidates.push({
@@ -2227,14 +2237,15 @@ export async function evaluateAndDispatchRepo(
         { isActive: true, epoch: cand.transitionEpoch },
         nowMs
       );
-      db.setLabelEpoch(
-        cand.subscription.id,
-        scopeKey,
-        cand.item.number,
-        'stage_rule_enter',
-        { isActive: true, epoch: cand.transitionEpoch },
-        nowMs
-      );
+      for (const trig of cand.suppressedWakeTriggers || []) {
+        persistSupersededWakeMarker(db, {
+          subscription: cand.subscription,
+          item: freshItem,
+          scope: repoScope,
+          trig,
+          nowMs,
+        });
+      }
     }
   }
 

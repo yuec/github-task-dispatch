@@ -685,10 +685,11 @@ test('orchestrator suppresses stale wake:worker on stage_reentry and subsequent 
     assert.equal(tick3Workers[0].status, 'sent');
     const reentryLog = db.getDispatchByEventKey('rule:sub:worker-pool:github.com|default|acme/app#291:e2');
     assert.equal(reentryLog?.rule_reason, 'stage_reentry');
-    assert.equal(
-      db.getDispatchByEventKey('wake:sub:worker-pool:github.com|default|acme/app#291:comment:rework-1:worker:rework'),
-      null
+    const suppressedRework = db.getDispatchByEventKey(
+      'wake:sub:worker-pool:github.com|default|acme/app#291:comment:rework-1:worker:rework'
     );
+    assert.equal(suppressedRework?.status, 'skipped');
+    assert.equal(suppressedRework?.rule_reason, 'superseded_by_stage_rule');
 
     // 4. AC-3: While staying in stage:work, strictly newer wake:worker:followup AND cross-stage wake:control both fire
     db.releaseOccupancy({ subscriptionId: 'sub:worker-pool', scopeKey, number: 291 });
@@ -840,7 +841,7 @@ test('AC-3: Control exiting stage:spec to stage:work still delivers post-enter c
       const tick20 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 20_000, execFn, hostAdapter });
       assert.equal(tick20.dispatched.length, 0);
       assert.equal(db.getLabelEpoch(controlSub.id, scopeKey, 291, 'stage_rule').is_active, 0);
-      assert.equal(db.getLabelEpoch(controlSub.id, scopeKey, 291, 'stage_rule_enter').last_transition_at, t0);
+      assert.equal(db.getLabelEpoch(controlSub.id, scopeKey, 291, 'stage_rule_enter').epoch, 0);
 
       if (commentSyncTiming === 'on_subsequent_poll') {
         syncCommentAt12s();

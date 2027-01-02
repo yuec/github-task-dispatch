@@ -364,16 +364,15 @@ test('recordWatchdogRetryEpochs uses atomic SAVEPOINT, prevents 0->2 drift, roll
   });
   assert.equal(afterJump, 2);
   assert.equal(env.db.getLabelEpoch(subId, scope, 10, 'stage_rule').epoch, 2);
-  assert.equal(env.db.getLabelEpoch(subId, scope, 10, 'stage_rule_enter').epoch, 2);
+  assert.equal(env.db.getLabelEpoch(subId, scope, 10, 'stage_rule_enter').epoch, 0);
   assert.equal(env.db.getLabelEpoch(subId, scope, 10, WATCHDOG_RETRY_EPOCH_KEY).epoch, 2);
   assert.deepEqual(
     computeEffectiveReworkCount({ nextEpoch: 3, baseEpoch: 0, watchdogRetries: afterJump }),
     { effectiveRunEpoch: 1, reworkCount: 0 }
   );
 
-  // 2. Atomic SAVEPOINT rollback + paired RELEASE when 3rd write throws
+  // 2. Atomic SAVEPOINT rollback + paired RELEASE when 2nd write throws
   env.db.setLabelEpoch(subId, scope, 11, 'stage_rule', { isActive: true, epoch: 1 }, 2000);
-  env.db.setLabelEpoch(subId, scope, 11, 'stage_rule_enter', { isActive: true, epoch: 1 }, 2000);
   env.db.setLabelEpoch(subId, scope, 11, WATCHDOG_RETRY_EPOCH_KEY, { isActive: true, epoch: 1 }, 2000);
 
   const sqlCalls = [];
@@ -418,7 +417,7 @@ test('recordWatchdogRetryEpochs uses atomic SAVEPOINT, prevents 0->2 drift, roll
 
   // No partial writes persisted and no dangling savepoint left open
   assert.equal(env.db.getLabelEpoch(subId, scope, 11, 'stage_rule').epoch, 1);
-  assert.equal(env.db.getLabelEpoch(subId, scope, 11, 'stage_rule_enter').epoch, 1);
+  assert.equal(env.db.getLabelEpoch(subId, scope, 11, 'stage_rule_enter').epoch, 0);
   assert.equal(env.db.getLabelEpoch(subId, scope, 11, WATCHDOG_RETRY_EPOCH_KEY).epoch, 1);
   env.db.conn.exec('SAVEPOINT verify_clean_sp');
   env.db.conn.exec('RELEASE verify_clean_sp');
@@ -444,7 +443,7 @@ test('recordWatchdogRetryEpochs uses atomic SAVEPOINT, prevents 0->2 drift, roll
   });
   assert.equal(mockTotal, 3);
   assert.equal(store.get('stage_rule')?.epoch, 4);
-  assert.equal(store.get('stage_rule_enter')?.epoch, 4);
+  assert.equal(store.get('stage_rule_enter'), undefined);
   assert.equal(store.get(WATCHDOG_RETRY_EPOCH_KEY)?.epoch, 3);
 });
 
@@ -1368,9 +1367,9 @@ test('fault injection on lease_watchdog_log insert rolls back all epochs atomica
     /judge log fault/
   );
 
-  // All 3 epoch updates rolled back with lease_watchdog_log insert failure
+  // All epoch updates rolled back with lease_watchdog_log insert failure
   assert.equal(dbA.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule').epoch, 1);
-  assert.equal(dbA.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_enter').epoch, 1);
+  assert.equal(dbA.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_enter').epoch, 0);
   assert.equal(dbA.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_watchdog_retries').epoch, 0);
   assert.equal(dbA.listLeaseWatchdogLogs({ scopeKey, number: issue, subscriptionId: workerSubId }).length, 0);
   assert.equal(h.getConvSeq(), 2);

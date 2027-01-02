@@ -53,7 +53,7 @@ test('stripMarkdownCodeRegions ignores fenced code blocks and inline backticks w
   assert.match(stripped, /<!-- wake:worker:real-adjacent from=Judge -->/);
   assert.match(stripped, /<!-- wake:worker:between-paras from=Judge -->/);
 
-  // Unclosed fence must not swallow trailing real control comments
+  // Unclosed fence must strip wake markers fail-closed while stripMarkdownCodeRegions preserves human-override
   const unclosedFence = [
     '```ts',
     'const broken = 1;',
@@ -61,10 +61,7 @@ test('stripMarkdownCodeRegions ignores fenced code blocks and inline backticks w
     '<!-- factory:human-override -->',
   ].join('\n');
   const markers = parseWakeMarkers(unclosedFence);
-  assert.deepEqual(
-    markers.map((m) => `${m.agentId}:${m.delivery}:${m.fromUnit}`),
-    ['worker:after-unclosed-fence:Judge']
-  );
+  assert.deepEqual(markers, []);
   assert.equal(hasHumanOverride(unclosedFence), true);
 
   // Isolated unclosed backtick on same line or with escaped backtick must not swallow real marker

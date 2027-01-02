@@ -707,29 +707,37 @@ test('preserved contracts: wakeMinCreatedAtMs is ignored while reworkBaseRow min
   });
   const { execFn, hostAdapter } = makeExecRecorder();
 
-  const tEnter = T0 + 500;
-  const tEnterSec = Math.floor(tEnter / 1000) * 1000;
-  upsertIssue(db, { number: 701, labels: ['stage:work', 'P1'], ts: tEnter });
-  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tEnter, execFn, hostAdapter, secretsPath });
-  db.releaseOccupancy({ subscriptionId: workerSub.id, scopeKey: SCOPE_KEY, number: 701 });
+  for (const [offset, spec] of [
+    { suffix: 'followup', body: '<!-- wake:worker:followup from=Control -->\nfollowup same sec', assertFn: (keys) => keys.some((k) => k.endsWith(':worker:followup')), msg: 'same-second followup must fire' },
+    { suffix: 'clarify', body: '<!-- wake:worker:clarify from=Control -->\nclarify same sec', assertFn: (keys) => keys.some((k) => k.endsWith(':worker:clarify')), msg: 'same-second clarify must fire' },
+    { suffix: 'mention', body: '@worker-bot check same sec', assertFn: (keys) => keys.some((k) => k.startsWith('mention:') && k.endsWith(':worker-bot')), msg: '@mention must fire' },
+  ].entries()) {
+    const num = 701 + offset;
+    const tEnter = T0 + 500;
+    const tEnterSec = Math.floor(tEnter / 1000) * 1000;
+    upsertIssue(db, { number: num, labels: ['stage:work', 'P1'], ts: tEnter });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tEnter, execFn, hostAdapter, secretsPath });
+    db.releaseOccupancy({ subscriptionId: workerSub.id, scopeKey: SCOPE_KEY, number: num });
 
-  addComment(db, {
-    number: 701,
-    uid: 'comment:legal-same-sec',
-    author: 'control-bot',
-    body: '<!-- wake:worker:followup from=Control -->\n<!-- wake:worker:clarify from=Control -->\n@worker-bot check',
-    createdAtMs: tEnterSec,
-  });
-  const tick2 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
-    nowMs: tEnter + 5_000,
-    execFn,
-    hostAdapter,
-    secretsPath,
-  });
-  const sentKeys = tick2.dispatched.filter((d) => d.subscriptionId === workerSub.id && d.status === 'sent').map((d) => d.eventKey);
-  assert.ok(sentKeys.some((k) => k.endsWith(':worker:followup')), 'same-second followup must fire');
-  assert.ok(sentKeys.some((k) => k.endsWith(':worker:clarify')), 'same-second clarify must fire');
-  assert.ok(sentKeys.some((k) => k.startsWith('mention:') && k.endsWith(':worker-bot')), '@mention must fire');
+    addComment(db, {
+      number: num,
+      uid: `comment:legal-same-sec-${spec.suffix}`,
+      author: 'control-bot',
+      body: spec.body,
+      createdAtMs: tEnterSec,
+    });
+    const tick2 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: tEnter + 5_000,
+      execFn,
+      hostAdapter,
+      secretsPath,
+    });
+    const sentKeys = tick2.dispatched
+      .filter((d) => d.subscriptionId === workerSub.id && d.number === num && d.status === 'sent')
+      .map((d) => d.eventKey);
+    assert.ok(spec.assertFn(sentKeys), spec.msg);
+    db.releaseOccupancy({ subscriptionId: workerSub.id, scopeKey: SCOPE_KEY, number: num });
+  }
 });
 
 test('boundary: watermark symbols removed, rework-watchdog decoupled from stage_rule_enter, and file line budgets hold', (t) => {
@@ -758,7 +766,14 @@ test('boundary: watermark symbols removed, rework-watchdog decoupled from stage_
   assert.equal(total, 1);
   assert.equal(db.getLabelEpoch('sub:worker', scope, 800, 'stage_rule')?.epoch, 2);
   assert.equal(db.getLabelEpoch('sub:worker', scope, 800, WATCHDOG_RETRY_EPOCH_KEY)?.epoch, 1);
-  assert.equal(db.getLabelEpoch('sub:worker', scope, 800, 'stage_rule_enter'), null, 'must not write stage_rule_enter');
+  assert.equal(db.getLabelEpoch('sub:worker', scope, 800, 'stage_rule_enter')?.epoch, 0, 'must not write stage_rule_enter');
+  assert.equal(
+    db.conn
+      .prepare("SELECT * FROM label_epochs WHERE subscription_id = ? AND number = ? AND rule_key = 'stage_rule_enter'")
+      .get('sub:worker', 800),
+    undefined,
+    'must not insert stage_rule_enter row'
+  );
 
   assert.ok(countFileLines(protoSrc) <= 1000, `factory-protocol.mjs <= 1000 (got ${countFileLines(protoSrc)})`);
   assert.ok(countFileLines(orchSrc) <= 3510, `orchestrator.mjs <= 3510 (got ${countFileLines(orchSrc)})`);
