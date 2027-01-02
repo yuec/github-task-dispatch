@@ -238,12 +238,84 @@ async function checkBranchCheckoutState(branch, ctx, ownLockedGitDirs = null, wo
   return { checkedOut: false, reason: '' };
 }
 
+function makePruneFailedEntry(item, error, extra = {}) {
+  return {
+    path: item.wtPath, wtPath: item.wtPath, branch: item.branch, issueNumber: item.issueNumber,
+    error, unlinkedNodeModulesSymlink: Boolean(item.disposableNodeModulesSymlink), symlinkRestored: false, ...extra,
+  };
+}
+
+function recordBranchLockReleaseFailure({ item, errors, ctx, failed }) {
+  const safeMsgs = errors.map((err) => redactGithubSecrets(err?.message || String(err), { knownSecrets: ctx.knownSecrets }));
+  item.eligible = false;
+  item.reason = 'failed';
+  if (!item.reasonDetail) item.reasonDetail = 'lock_release_failed';
+  item.action = 'failed';
+  failed.push(makePruneFailedEntry(item, `lock/mutex cleanup failed: ${safeMsgs.join('; ')}`, { lockReleaseFailed: true }));
+}
+
+async function deleteVerifiedBranchUnderLocks({ item, ctx, branchRef, lockRes, wtMutex, deletedBranches, failed }) {
+  let pre;
+  try {
+    pre = await checkBranchCheckoutState(item.branch, ctx, lockRes.lockedDirSet, wtMutex.worktreesDir);
+  } catch (err) {
+    item.branchDeleteSkipped = redactGithubSecrets(err?.message || 'worktree_list_failed', { knownSecrets: ctx.knownSecrets });
+    return { fatalAbort: false };
+  }
+  if (pre.checkedOut) { item.branchDeleteSkipped = pre.reason; return { fatalAbort: false }; }
+
+  try {
+    await execGit(ctx.runner, ctx.gitBin, ctx.primaryRealPath, ['update-ref', '-d', branchRef, item.headOid], ctx.gitEnv);
+  } catch (err) {
+    item.branchDeleteSkipped = redactGithubSecrets(err?.message || 'cas_delete_rejected', { knownSecrets: ctx.knownSecrets });
+    return { fatalAbort: false };
+  }
+
+  let post = { checkedOut: true, reason: 'post_verify_failed' };
+  try {
+    post = await checkBranchCheckoutState(item.branch, ctx, lockRes.lockedDirSet, wtMutex.worktreesDir);
+  } catch (err) {
+    post = { checkedOut: true, reason: redactGithubSecrets(err?.message || 'post_verify_failed', { knownSecrets: ctx.knownSecrets }) };
+  }
+  if (post.checkedOut) {
+    let restoreError = '';
+    try {
+      await execGit(ctx.runner, ctx.gitBin, ctx.primaryRealPath, ['update-ref', branchRef, item.headOid, '0'.repeat(40)], ctx.gitEnv);
+      const verifiedOid = await execGit(ctx.runner, ctx.gitBin, ctx.primaryRealPath, ['rev-parse', '--verify', '--quiet', branchRef], ctx.gitEnv);
+      if (verifiedOid !== item.headOid) restoreError = `restored_oid_mismatch:${verifiedOid || 'missing'}`;
+    } catch (restoreErr) {
+      restoreError = redactGithubSecrets(restoreErr?.message || 'branch_restore_failed', { knownSecrets: ctx.knownSecrets });
+    }
+    if (restoreError) {
+      item.eligible = false;
+      item.reason = 'failed';
+      item.reasonDetail = 'branch_restore_failed';
+      item.action = 'failed';
+      item.branchDeleteSkipped = restoreError;
+      failed.push(makePruneFailedEntry(item, `branch delete restore failed (${post.reason}): ${restoreError}`, { branchRestoreFailed: true }));
+      return { fatalAbort: true };
+    }
+    item.branchDeleteSkipped = post.reason;
+    return { fatalAbort: false };
+  }
+  item.branchDeleted = true;
+  deletedBranches.push({ branch: item.branch, ref: branchRef, headOid: item.headOid });
+  return { fatalAbort: false };
+}
+
 async function trySafeDeleteBranch({ item, ctx, deletedBranches, failed }) {
   if (!item.branch || item.branch === 'main' || !SHA_40_RE.test(item.headOid)) return { fatalAbort: false };
   const wtMutex = acquireWorktreesAddMutex(ctx.primaryGitCommonDir);
-  if (!wtMutex.ok) { item.branchDeleteSkipped = wtMutex.reason; return { fatalAbort: false }; }
+  if (!wtMutex.ok) {
+    item.branchDeleteSkipped = wtMutex.reason;
+    if (!wtMutex.rollbackErrors?.length) return { fatalAbort: false };
+    recordBranchLockReleaseFailure({ item, errors: wtMutex.rollbackErrors, ctx, failed });
+    return { fatalAbort: true };
+  }
 
   const branchRef = `refs/heads/${item.branch}`;
+  let fatalAbort = false;
+  const releaseErrors = [];
   try {
     let gitDirs = null;
     try {
@@ -251,73 +323,31 @@ async function trySafeDeleteBranch({ item, ctx, deletedBranches, failed }) {
       gitDirs = await resolveAllWorktreeGitDirs(entries, ctx);
     } catch (err) {
       item.branchDeleteSkipped = redactGithubSecrets(err?.message || 'worktree_list_failed', { knownSecrets: ctx.knownSecrets });
-      return { fatalAbort: false };
     }
-    if (!gitDirs || hasUnexpectedWorktreeAdminEntry(wtMutex.worktreesDir, new Set(gitDirs))) {
+    if (!item.branchDeleteSkipped && (!gitDirs || hasUnexpectedWorktreeAdminEntry(wtMutex.worktreesDir, new Set(gitDirs)))) {
       item.branchDeleteSkipped = !gitDirs ? 'worktree_gitdir_unresolvable' : 'worktree_list_changed';
-      return { fatalAbort: false };
-    }
-    const lockRes = acquireHeadLocks(gitDirs);
-    if (!lockRes.ok) { item.branchDeleteSkipped = lockRes.reason; return { fatalAbort: false }; }
-
-    try {
-      let pre;
-      try {
-        pre = await checkBranchCheckoutState(item.branch, ctx, lockRes.lockedDirSet, wtMutex.worktreesDir);
-      } catch (err) {
-        item.branchDeleteSkipped = redactGithubSecrets(err?.message || 'worktree_list_failed', { knownSecrets: ctx.knownSecrets });
-        return { fatalAbort: false };
-      }
-      if (pre.checkedOut) { item.branchDeleteSkipped = pre.reason; return { fatalAbort: false }; }
-
-      try {
-        await execGit(ctx.runner, ctx.gitBin, ctx.primaryRealPath, ['update-ref', '-d', branchRef, item.headOid], ctx.gitEnv);
-      } catch (err) {
-        item.branchDeleteSkipped = redactGithubSecrets(err?.message || 'cas_delete_rejected', { knownSecrets: ctx.knownSecrets });
-        return { fatalAbort: false };
-      }
-
-      let post = { checkedOut: true, reason: 'post_verify_failed' };
-      try {
-        post = await checkBranchCheckoutState(item.branch, ctx, lockRes.lockedDirSet, wtMutex.worktreesDir);
-      } catch (err) {
-        post = { checkedOut: true, reason: redactGithubSecrets(err?.message || 'post_verify_failed', { knownSecrets: ctx.knownSecrets }) };
-      }
-      if (post.checkedOut) {
-        let restoreError = '';
+    } else if (!item.branchDeleteSkipped) {
+      const lockRes = acquireHeadLocks(gitDirs);
+      if (!lockRes.ok) {
+        item.branchDeleteSkipped = lockRes.reason;
+        if (lockRes.rollbackErrors?.length) releaseErrors.push(...lockRes.rollbackErrors);
+      } else {
         try {
-          await execGit(ctx.runner, ctx.gitBin, ctx.primaryRealPath, ['update-ref', branchRef, item.headOid, '0'.repeat(40)], ctx.gitEnv);
-          const verifiedOid = await execGit(ctx.runner, ctx.gitBin, ctx.primaryRealPath, ['rev-parse', '--verify', '--quiet', branchRef], ctx.gitEnv);
-          if (verifiedOid !== item.headOid) restoreError = `restored_oid_mismatch:${verifiedOid || 'missing'}`;
-        } catch (restoreErr) {
-          restoreError = redactGithubSecrets(restoreErr?.message || 'branch_restore_failed', { knownSecrets: ctx.knownSecrets });
+          const delRes = await deleteVerifiedBranchUnderLocks({ item, ctx, branchRef, lockRes, wtMutex, deletedBranches, failed });
+          if (delRes.fatalAbort) fatalAbort = true;
+        } finally {
+          releaseErrors.push(...releaseHeadLocks(lockRes.locks));
         }
-        if (restoreError) {
-          item.eligible = false;
-          item.reason = 'failed';
-          item.reasonDetail = 'branch_restore_failed';
-          item.action = 'failed';
-          item.branchDeleteSkipped = restoreError;
-          failed.push({
-            path: item.wtPath, wtPath: item.wtPath, branch: item.branch, issueNumber: item.issueNumber,
-            error: `branch delete restore failed (${post.reason}): ${restoreError}`,
-            unlinkedNodeModulesSymlink: Boolean(item.disposableNodeModulesSymlink),
-            symlinkRestored: false, branchRestoreFailed: true,
-          });
-          return { fatalAbort: true };
-        }
-        item.branchDeleteSkipped = post.reason;
-        return { fatalAbort: false };
       }
-      item.branchDeleted = true;
-      deletedBranches.push({ branch: item.branch, ref: branchRef, headOid: item.headOid });
-      return { fatalAbort: false };
-    } finally {
-      releaseHeadLocks(lockRes.locks);
     }
   } finally {
-    releaseWorktreesAddMutex(wtMutex);
+    releaseErrors.push(...releaseWorktreesAddMutex(wtMutex));
   }
+  if (releaseErrors.length > 0) {
+    recordBranchLockReleaseFailure({ item, errors: releaseErrors, ctx, failed });
+    fatalAbort = true;
+  }
+  return { fatalAbort };
 }
 
 function checkEntryDbAndIdentity({ item, entry, entryIdx, dbState, gitDirReal, gitCommonDirReal, ctx }) {
@@ -495,22 +525,11 @@ async function executeApplyForItem({
   } catch (err) {
     let symlinkRestored = false;
     if (unlinkedNodeModulesSymlink) {
-      try {
-        fs.symlinkSync(origTarget, nmPath);
-        symlinkRestored = true;
-      } catch (restoreErr) {
-        symlinkRestored = Boolean(restoreErr && false);
-      }
+      try { fs.symlinkSync(origTarget, nmPath); symlinkRestored = true; } catch (restoreErr) { symlinkRestored = Boolean(restoreErr && false); }
     }
     const safeErr = redactGithubSecrets(err?.message || String(err), { knownSecrets: ctx.knownSecrets });
-    item.eligible = false;
-    item.reason = 'failed';
-    item.reasonDetail = safeErr;
-    item.action = 'failed';
-    failed.push({
-      path: item.wtPath, wtPath: item.wtPath, branch: item.branch, issueNumber: item.issueNumber,
-      error: safeErr, unlinkedNodeModulesSymlink, symlinkRestored,
-    });
+    item.eligible = false; item.reason = 'failed'; item.reasonDetail = safeErr; item.action = 'failed';
+    failed.push(makePruneFailedEntry(item, safeErr, { unlinkedNodeModulesSymlink, symlinkRestored }));
     return;
   }
 
@@ -751,15 +770,8 @@ export async function runWorktreePruneCommand({
             continue;
           }
           if (remainingPaths.has(item.wtPath)) {
-            item.eligible = false;
-            item.reason = 'failed';
-            item.reasonDetail = 'prunable_still_registered';
-            item.action = 'failed';
-            failed.push({
-              path: item.wtPath, wtPath: item.wtPath, branch: item.branch, issueNumber: item.issueNumber,
-              error: 'prunable worktree still present after git worktree prune',
-              unlinkedNodeModulesSymlink: false, symlinkRestored: false,
-            });
+            item.eligible = false; item.reason = 'failed'; item.reasonDetail = 'prunable_still_registered'; item.action = 'failed';
+            failed.push(makePruneFailedEntry(item, 'prunable worktree still present after git worktree prune'));
             continue;
           }
           recordRemovedWorktree({ item, unlinkedNodeModulesSymlink: false, primaryRealPath, removed, removedParentDirs });

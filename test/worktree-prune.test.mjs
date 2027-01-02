@@ -2087,3 +2087,374 @@ test('regression (Judge Round 4): git worktree add is mutually exclusive with --
   assert.equal(gitSync(sbF.primaryDir, ['rev-parse', '--verify', `refs/heads/${wtF.branch}`]), wtF.headOid);
   assert.equal(gitSync(sbF.primaryDir, ['log', '-g', '--format=%H:%gs', `refs/heads/${wtF.branch}`]), reflogF);
 });
+
+test('regression (Judge Round 5 - 1): worktrees mutex preserves special mode bits (02775, 01775, 03775) across success, skip, rollback, and controls', async (t) => {
+  // Success path: 02775, 01775, 03775 all preserved after --apply --delete-branches with a remaining detached worktree.
+  for (const [idx, specialMode] of [0o2775, 0o1775, 0o3775].entries()) {
+    const sb = makeSandbox(t);
+    const num = 500 + idx;
+    const wt = sb.addWorktree({ dir: `work-issue-${num}/sample-repo`, branch: `work/issue-${num}`, commitFile: `f${num}.txt` });
+    sb.mergeIntoOriginMain(`work/issue-${num}`);
+    const det = path.join(sb.baseDir, `det-${num}`);
+    gitSync(sb.primaryDir, ['worktree', 'add', '--detach', det, sb.baseSha]);
+    const wtDir = path.join(sb.primaryDir, '.git', 'worktrees');
+    fs.chmodSync(wtDir, specialMode);
+    seedV8Db(sb.dbPath, { items: [{ number: num, state: 'closed' }] });
+
+    const res = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+      env: sb.makeEnv(),
+      cwd: sb.baseDir,
+      execFn: sb.createFakeExec({ closedIssues: [{ number: num, state: 'closed' }], issueByNumber: { [num]: { number: num, state: 'closed' } } }).execFn,
+      configPath: sb.configPath,
+      secretsPath: sb.secretsPath,
+    });
+    assert.equal(res.exitCode, 0);
+    assert.deepEqual(res.data.deletedBranches.map((b) => b.branch), [`work/issue-${num}`]);
+    assert.equal(fs.existsSync(wt.path), false);
+    assert.equal(fs.statSync(wtDir).mode & 0o7777, specialMode, `mode ${specialMode.toString(8)} must be preserved after branch delete`);
+  }
+
+  // Skip path (external HEAD.lock on detached worktree) & control commands (--dry-run --delete-branches, --apply alone) preserve 03775 and external lock.
+  for (const modeBits of [0o2775, 0o1775, 0o3775]) {
+    const sbSkip = makeSandbox(t);
+    const wtSkip = sbSkip.addWorktree({ dir: 'work-issue-510/sample-repo', branch: 'work/issue-510', commitFile: 'f510.txt' });
+    sbSkip.mergeIntoOriginMain('work/issue-510');
+    const detSkip = path.join(sbSkip.baseDir, 'det-510');
+    gitSync(sbSkip.primaryDir, ['worktree', 'add', '--detach', detSkip, sbSkip.baseSha]);
+    const detGitDir = path.resolve(detSkip, gitSync(detSkip, ['rev-parse', '--git-dir']));
+    const extHeadLock = path.join(detGitDir, 'HEAD.lock');
+    fs.writeFileSync(extHeadLock, 'external-lock\n', 'utf8');
+    const wtDirSkip = path.join(sbSkip.primaryDir, '.git', 'worktrees');
+    fs.chmodSync(wtDirSkip, modeBits);
+    seedV8Db(sbSkip.dbPath, { items: [{ number: 510, state: 'closed' }] });
+    const fakeExec = sbSkip.createFakeExec({ closedIssues: [{ number: 510, state: 'closed' }], issueByNumber: { 510: { number: 510, state: 'closed' } } }).execFn;
+
+    const dryRes = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--dry-run', '--delete-branches'], {
+      env: sbSkip.makeEnv(), cwd: sbSkip.baseDir, execFn: fakeExec, configPath: sbSkip.configPath, secretsPath: sbSkip.secretsPath,
+    });
+    assert.equal(dryRes.exitCode, 0);
+    assert.equal(fs.statSync(wtDirSkip).mode & 0o7777, modeBits);
+
+    const skipRes = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+      env: sbSkip.makeEnv(), cwd: sbSkip.baseDir, execFn: fakeExec, configPath: sbSkip.configPath, secretsPath: sbSkip.secretsPath,
+    });
+    assert.equal(skipRes.exitCode, 0);
+    assert.equal(findItemByPath(skipRes.data.items, wtSkip.path)?.branchDeleteSkipped, 'head_lock_active');
+    assert.equal(skipRes.data.deletedBranches.length, 0);
+    assert.equal(fs.statSync(wtDirSkip).mode & 0o7777, modeBits, `skip path must preserve ${modeBits.toString(8)}`);
+    assert.equal(fs.readFileSync(extHeadLock, 'utf8'), 'external-lock\n', 'external HEAD.lock must remain untouched');
+    assert.equal(fs.existsSync(path.join(sbSkip.primaryDir, '.git', 'worktrees.lock')), false);
+  }
+
+  // Control: --apply without --delete-branches preserves 03775.
+  const sbApplyOnly = makeSandbox(t);
+  sbApplyOnly.addWorktree({ dir: 'work-issue-511/sample-repo', branch: 'work/issue-511', commitFile: 'f511.txt' });
+  sbApplyOnly.mergeIntoOriginMain('work/issue-511');
+  gitSync(sbApplyOnly.primaryDir, ['worktree', 'add', '--detach', path.join(sbApplyOnly.baseDir, 'det-511'), sbApplyOnly.baseSha]);
+  const wtDirApplyOnly = path.join(sbApplyOnly.primaryDir, '.git', 'worktrees');
+  fs.chmodSync(wtDirApplyOnly, 0o3775);
+  seedV8Db(sbApplyOnly.dbPath, { items: [{ number: 511, state: 'closed' }] });
+  const applyOnlyRes = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply'], {
+    env: sbApplyOnly.makeEnv(),
+    cwd: sbApplyOnly.baseDir,
+    execFn: sbApplyOnly.createFakeExec({ closedIssues: [{ number: 511, state: 'closed' }], issueByNumber: { 511: { number: 511, state: 'closed' } } }).execFn,
+    configPath: sbApplyOnly.configPath,
+    secretsPath: sbApplyOnly.secretsPath,
+  });
+  assert.equal(applyOnlyRes.exitCode, 0);
+  assert.equal(fs.statSync(wtDirApplyOnly).mode & 0o7777, 0o3775);
+
+  // Rollback path when probe fails (e.g. mkdirSync succeeds during lock probe) & pre-check un-restorable dir skips before chmodSync.
+  const sbRollback = makeSandbox(t);
+  const wtRb = sbRollback.addWorktree({ dir: 'work-issue-512/sample-repo', branch: 'work/issue-512', commitFile: 'f512.txt' });
+  sbRollback.mergeIntoOriginMain('work/issue-512');
+  gitSync(sbRollback.primaryDir, ['worktree', 'add', '--detach', path.join(sbRollback.baseDir, 'det-512'), sbRollback.baseSha]);
+  const wtDirRb = path.join(sbRollback.primaryDir, '.git', 'worktrees');
+  fs.chmodSync(wtDirRb, 0o2775);
+  seedV8Db(sbRollback.dbPath, { items: [{ number: 512, state: 'closed' }] });
+  const origMkdirSync = fs.mkdirSync;
+  const origRmdirSync = fs.rmdirSync;
+  t.after(() => { fs.mkdirSync = origMkdirSync; fs.rmdirSync = origRmdirSync; });
+  fs.mkdirSync = function patchedMkdirSync(p, opts) {
+    if (String(p).includes('.gtd-probe-')) return undefined;
+    return origMkdirSync.call(fs, p, opts);
+  };
+  fs.rmdirSync = function patchedRmdirSync(p, opts) {
+    if (String(p).includes('.gtd-probe-')) return undefined;
+    return origRmdirSync.call(fs, p, opts);
+  };
+  const rbRes = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sbRollback.makeEnv(),
+    cwd: sbRollback.baseDir,
+    execFn: sbRollback.createFakeExec({ closedIssues: [{ number: 512, state: 'closed' }], issueByNumber: { 512: { number: 512, state: 'closed' } } }).execFn,
+    configPath: sbRollback.configPath,
+    secretsPath: sbRollback.secretsPath,
+  });
+  fs.mkdirSync = origMkdirSync;
+  fs.rmdirSync = origRmdirSync;
+  assert.equal(rbRes.exitCode, 0);
+  assert.equal(findItemByPath(rbRes.data.items, wtRb.path)?.branchDeleteSkipped, 'worktree_add_mutex_unavailable');
+  assert.equal(fs.statSync(wtDirRb).mode & 0o7777, 0o2775, 'rollback path must restore special mode bits');
+
+  const sbUnowned = makeSandbox(t);
+  const wtUnowned = sbUnowned.addWorktree({ dir: 'work-issue-513/sample-repo', branch: 'work/issue-513', commitFile: 'f513.txt' });
+  sbUnowned.mergeIntoOriginMain('work/issue-513');
+  gitSync(sbUnowned.primaryDir, ['worktree', 'add', '--detach', path.join(sbUnowned.baseDir, 'det-513'), sbUnowned.baseSha]);
+  const wtDirUnowned = path.join(sbUnowned.primaryDir, '.git', 'worktrees');
+  fs.chmodSync(wtDirUnowned, 0o2775);
+  seedV8Db(sbUnowned.dbPath, { items: [{ number: 513, state: 'closed' }] });
+  const origLstatSync = fs.lstatSync;
+  const origChmodSync = fs.chmodSync;
+  let chmodCalledOnWtDir = false;
+  t.after(() => { fs.lstatSync = origLstatSync; fs.chmodSync = origChmodSync; });
+  fs.lstatSync = function patchedLstat(p, opts) {
+    const st = origLstatSync.call(fs, p, opts);
+    if (realIfExists(p) === realIfExists(wtDirUnowned)) {
+      const fakeSt = Object.create(Object.getPrototypeOf(st));
+      Object.assign(fakeSt, st, { uid: (process.geteuid?.() ?? 1000) + 999 });
+      return fakeSt;
+    }
+    return st;
+  };
+  fs.chmodSync = function patchedChmod(p, mode) {
+    if (realIfExists(p) === realIfExists(wtDirUnowned)) chmodCalledOnWtDir = true;
+    return origChmodSync.call(fs, p, mode);
+  };
+  const unownedRes = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sbUnowned.makeEnv(),
+    cwd: sbUnowned.baseDir,
+    execFn: sbUnowned.createFakeExec({ closedIssues: [{ number: 513, state: 'closed' }], issueByNumber: { 513: { number: 513, state: 'closed' } } }).execFn,
+    configPath: sbUnowned.configPath,
+    secretsPath: sbUnowned.secretsPath,
+  });
+  fs.lstatSync = origLstatSync;
+  fs.chmodSync = origChmodSync;
+  assert.equal(unownedRes.exitCode, 0);
+  assert.equal(chmodCalledOnWtDir, false, 'must skip before modifying worktrees dir when restore cannot be guaranteed');
+  assert.equal(findItemByPath(unownedRes.data.items, wtUnowned.path)?.branchDeleteSkipped, 'worktree_add_mutex_unavailable');
+  assert.equal(fs.statSync(wtDirUnowned).mode & 0o7777, 0o2775);
+});
+
+test('regression (Judge Round 5 - 2): lock/mutex release and rollback failures abort fatally, preserve original errors and deletion facts, and halt subsequent ops', async (t) => {
+  const makeEio = (msg = 'EIO: simulated i/o error') => Object.assign(new Error(msg), { code: 'EIO' });
+
+  // Part 1: Single candidate with EIO on restore chmodSync, HEAD.lock unlinkSync, or worktrees.lock unlinkSync.
+  for (const faultKind of ['chmod_restore', 'unlink_head_lock', 'unlink_wt_lock']) {
+    const sb = makeSandbox(t);
+    const wt = sb.addWorktree({ dir: 'work-issue-601/sample-repo', branch: 'work/issue-601', commitFile: 'f601.txt' });
+    sb.mergeIntoOriginMain('work/issue-601');
+    const det = path.join(sb.baseDir, 'det-601');
+    gitSync(sb.primaryDir, ['worktree', 'add', '--detach', det, sb.baseSha]);
+    const wtPrunable = sb.addWorktree({ dir: 'work-issue-602/sample-repo', branch: 'work/issue-602', commitFile: 'f602.txt' });
+    sb.mergeIntoOriginMain('work/issue-602');
+    fs.rmSync(wtPrunable.path, { recursive: true, force: true });
+    seedV8Db(sb.dbPath, { items: [601, 602].map((n) => ({ number: n, state: 'closed' })) });
+
+    const wtDir = path.join(sb.primaryDir, '.git', 'worktrees');
+    const wtLock = path.join(sb.primaryDir, '.git', 'worktrees.lock');
+    const origChmod = fs.chmodSync;
+    const origUnlink = fs.unlinkSync;
+    t.after(() => {
+      fs.chmodSync = origChmod;
+      fs.unlinkSync = origUnlink;
+      try { origChmod.call(fs, wtDir, 0o755); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+      try { origUnlink.call(fs, wtLock); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+      for (const lockP of [path.join(sb.primaryDir, '.git', 'HEAD.lock'), path.join(wt.gitDir, 'HEAD.lock')]) {
+        try { origUnlink.call(fs, lockP); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+      }
+    });
+
+    if (faultKind === 'chmod_restore') {
+      fs.chmodSync = function patchedChmod(p, mode) {
+        if (realIfExists(p) === realIfExists(wtDir) && (mode & 0o200) !== 0) throw makeEio('EIO: simulated chmod restore failure');
+        return origChmod.call(fs, p, mode);
+      };
+    } else if (faultKind === 'unlink_head_lock') {
+      fs.unlinkSync = function patchedUnlink(p) {
+        if (path.basename(String(p)) === 'HEAD.lock') throw makeEio('EIO: simulated HEAD.lock unlink failure');
+        return origUnlink.call(fs, p);
+      };
+    } else if (faultKind === 'unlink_wt_lock') {
+      fs.unlinkSync = function patchedUnlink(p) {
+        if (realIfExists(p) === realIfExists(wtLock)) throw makeEio('EIO: simulated worktrees.lock unlink failure');
+        return origUnlink.call(fs, p);
+      };
+    }
+
+    const res = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+      env: sb.makeEnv(),
+      cwd: sb.baseDir,
+      execFn: sb.createFakeExec({ closedIssues: [601, 602].map((n) => ({ number: n, state: 'closed' })), issueByNumber: { 601: { number: 601, state: 'closed' }, 602: { number: 602, state: 'closed' } } }).execFn,
+      configPath: sb.configPath,
+      secretsPath: sb.secretsPath,
+    });
+    fs.chmodSync = origChmod;
+    fs.unlinkSync = origUnlink;
+    try {
+      assert.equal(res.exitCode, 1, `${faultKind}: must exit 1`);
+      assert.equal(res.ok, false, `${faultKind}: must return ok=false`);
+      assert.equal(res.data.ok, false);
+      assert.equal(res.data.failed.length, 1);
+      assert.equal(res.data.failed[0].lockReleaseFailed, true);
+      assert.match(res.data.failed[0].error, /lock\/mutex cleanup failed:.*EIO/i);
+      assert.equal(res.data.removed.length, 1, `${faultKind}: deletion fact in removed[] must be preserved`);
+      assert.equal(res.data.deletedBranches.length, 1, `${faultKind}: branch deletion fact in deletedBranches[] must be preserved`);
+      assert.equal(res.data.stalePruned, false, `${faultKind}: global prune must be aborted`);
+      assert.equal(res.data.stalePruneSkippedReason, 'aborted_after_fatal_error');
+      assert.equal(fs.existsSync(wtPrunable.gitDir), true, `${faultKind}: prunable gitDir must stay untouched`);
+      if (faultKind === 'chmod_restore') {
+        assert.equal(fs.statSync(wtDir).mode & 0o7777, 0o555);
+        assert.equal(fs.existsSync(wtLock), false);
+      }
+    } finally {
+      try { origChmod.call(fs, wtDir, 0o755); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+    }
+  }
+
+  // Part 2: Two candidates (+ prunable #613) with fault on 1st candidate release OR partial HEAD lock rollback.
+  for (const faultKind of ['chmod_restore', 'unlink_head_lock', 'unlink_wt_lock', 'partial_head_rollback']) {
+    const sb = makeSandbox(t);
+    const wt1 = sb.addWorktree({ dir: 'work-issue-611/sample-repo', branch: 'work/issue-611', commitFile: 'f611.txt' });
+    sb.mergeIntoOriginMain('work/issue-611');
+    const wt2 = sb.addWorktree({ dir: 'work-issue-612/sample-repo', branch: 'work/issue-612', commitFile: 'f612.txt' });
+    sb.mergeIntoOriginMain('work/issue-612');
+    const wtPrunable = sb.addWorktree({ dir: 'work-issue-613/sample-repo', branch: 'work/issue-613', commitFile: 'f613.txt' });
+    sb.mergeIntoOriginMain('work/issue-613');
+    fs.rmSync(wtPrunable.path, { recursive: true, force: true });
+    const det = path.join(sb.baseDir, 'det-610');
+    gitSync(sb.primaryDir, ['worktree', 'add', '--detach', det, sb.baseSha]);
+    const detGitDir = path.resolve(det, gitSync(det, ['rev-parse', '--git-dir']));
+    const extDetLock = path.join(detGitDir, 'HEAD.lock');
+    if (faultKind === 'partial_head_rollback') {
+      fs.writeFileSync(extDetLock, 'external-det-lock\n', 'utf8');
+    }
+    seedV8Db(sb.dbPath, { items: [611, 612, 613].map((n) => ({ number: n, state: 'closed' })) });
+
+    const wtDir = path.join(sb.primaryDir, '.git', 'worktrees');
+    const wtLock = path.join(sb.primaryDir, '.git', 'worktrees.lock');
+    const primaryHeadLock = path.join(sb.primaryDir, '.git', 'HEAD.lock');
+    const origChmod = fs.chmodSync;
+    const origUnlink = fs.unlinkSync;
+    t.after(() => {
+      fs.chmodSync = origChmod;
+      fs.unlinkSync = origUnlink;
+      try { origChmod.call(fs, wtDir, 0o755); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+      for (const lockP of [wtLock, extDetLock, primaryHeadLock, path.join(wt2.gitDir, 'HEAD.lock')]) {
+        try { origUnlink.call(fs, lockP); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+      }
+    });
+
+    if (faultKind === 'chmod_restore') {
+      fs.chmodSync = function patchedChmod(p, mode) {
+        if (realIfExists(p) === realIfExists(wtDir) && (mode & 0o200) !== 0) throw makeEio('EIO: restore chmod fail');
+        return origChmod.call(fs, p, mode);
+      };
+    } else if (faultKind === 'unlink_head_lock') {
+      fs.unlinkSync = function patchedUnlink(p) {
+        if (path.basename(String(p)) === 'HEAD.lock') throw makeEio('EIO: head lock unlink fail');
+        return origUnlink.call(fs, p);
+      };
+    } else if (faultKind === 'unlink_wt_lock') {
+      fs.unlinkSync = function patchedUnlink(p) {
+        if (realIfExists(p) === realIfExists(wtLock)) throw makeEio('EIO: wt lock unlink fail');
+        return origUnlink.call(fs, p);
+      };
+    } else if (faultKind === 'partial_head_rollback') {
+      fs.unlinkSync = function patchedUnlink(p) {
+        if (realIfExists(p) === realIfExists(primaryHeadLock)) throw makeEio('EIO: partial head rollback unlink fail');
+        return origUnlink.call(fs, p);
+      };
+    }
+
+    const res = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+      env: sb.makeEnv(),
+      cwd: sb.baseDir,
+      execFn: sb.createFakeExec({
+        closedIssues: [611, 612, 613].map((n) => ({ number: n, state: 'closed' })),
+        issueByNumber: { 611: { number: 611, state: 'closed' }, 612: { number: 612, state: 'closed' }, 613: { number: 613, state: 'closed' } },
+      }).execFn,
+      configPath: sb.configPath,
+      secretsPath: sb.secretsPath,
+    });
+    fs.chmodSync = origChmod;
+    fs.unlinkSync = origUnlink;
+    try {
+      assert.equal(res.exitCode, 1, `${faultKind}: 2-candidate must exit 1`);
+      assert.equal(res.data.ok, false);
+      assert.equal(res.data.failed.length, 1);
+      assert.equal(res.data.failed[0].lockReleaseFailed, true);
+      assert.equal(res.data.removed.length, 1, `${faultKind}: only 1st candidate should be removed`);
+      assert.equal(res.data.removed[0].issueNumber, 611);
+      assert.equal(fs.existsSync(wt2.path), true, `${faultKind}: 2nd candidate must remain untouched after fatalAbort`);
+      assert.equal(gitSync(sb.primaryDir, ['rev-parse', '--verify', `refs/heads/${wt2.branch}`]), wt2.headOid);
+      assert.equal(findItemByPath(res.data.items, wt2.path)?.reason, 'skip-verify-failed');
+      assert.equal(findItemByPath(res.data.items, wt2.path)?.reasonDetail, 'aborted_after_fatal_error');
+      assert.equal(res.data.stalePruned, false);
+      assert.equal(res.data.stalePruneSkippedReason, 'aborted_after_fatal_error');
+      assert.equal(fs.existsSync(wtPrunable.gitDir), true);
+      if (faultKind === 'partial_head_rollback') {
+        assert.equal(res.data.deletedBranches.length, 0);
+        assert.equal(findItemByPath(res.data.items, wt1.path)?.branchDeleteSkipped, 'head_lock_active', 'original skip reason must be preserved');
+        assert.equal(fs.readFileSync(extDetLock, 'utf8'), 'external-det-lock\n', 'external HEAD.lock must remain protected');
+        assert.equal(fs.statSync(wtDir).mode & 0o7777, 0o755, 'worktrees dir permissions must still be restored');
+        assert.equal(fs.existsSync(wtLock), false);
+      } else {
+        assert.equal(res.data.deletedBranches.length, 1);
+      }
+    } finally {
+      try { origChmod.call(fs, wtDir, 0o755); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+    }
+  }
+
+  // Part 3: Combined branchRestoreFailed + release failure preserves BOTH errors in failed[] and original reasonDetail.
+  const sbCombo = makeSandbox(t);
+  const wtC1 = sbCombo.addWorktree({ dir: 'work-issue-621/sample-repo', branch: 'work/issue-621', commitFile: 'f621.txt' });
+  sbCombo.mergeIntoOriginMain('work/issue-621');
+  const wtC2 = sbCombo.addWorktree({ dir: 'work-issue-622/sample-repo', branch: 'work/issue-622', commitFile: 'f622.txt' });
+  sbCombo.mergeIntoOriginMain('work/issue-622');
+  const detC = path.join(sbCombo.baseDir, 'det-620');
+  gitSync(sbCombo.primaryDir, ['worktree', 'add', '--detach', detC, sbCombo.baseSha]);
+  const detCGitDir = path.resolve(detC, gitSync(detC, ['rev-parse', '--git-dir']));
+  seedV8Db(sbCombo.dbPath, { items: [621, 622].map((n) => ({ number: n, state: 'closed' })) });
+  const refLockC = path.join(sbCombo.primaryDir, '.git', 'refs', 'heads', 'work', 'issue-621.lock');
+  const wtLockC = path.join(sbCombo.primaryDir, '.git', 'worktrees.lock');
+  const origUnlinkC = fs.unlinkSync;
+  t.after(() => {
+    fs.unlinkSync = origUnlinkC;
+    for (const p of [refLockC, wtLockC]) {
+      try { origUnlinkC.call(fs, p); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+    }
+  });
+  let triggerWtLockEio = false;
+  fs.unlinkSync = function patchedUnlinkCombo(p) {
+    if (triggerWtLockEio && realIfExists(p) === realIfExists(wtLockC)) throw makeEio('EIO: combo wt lock unlink fail');
+    return origUnlinkC.call(fs, p);
+  };
+  const { execFn: execCombo } = sbCombo.createFakeExec(
+    { closedIssues: [621, 622].map((n) => ({ number: n, state: 'closed' })), issueByNumber: { 621: { number: 621, state: 'closed' }, 622: { number: 622, state: 'closed' } } },
+    {
+      gitOverride: async (args, opts) => {
+        if (args[0] === 'update-ref' && args[1] === '-d' && args[2] === 'refs/heads/work/issue-621') {
+          const out = await execFileAsync(REAL_GIT, args, opts);
+          fs.mkdirSync(path.dirname(refLockC), { recursive: true });
+          fs.writeFileSync(refLockC, 'other-writer\n', 'utf8');
+          fs.writeFileSync(path.join(detCGitDir, 'HEAD'), 'ref: refs/heads/work/issue-621\n', 'utf8');
+          triggerWtLockEio = true;
+          return out;
+        }
+        return undefined;
+      },
+    }
+  );
+  const resCombo = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sbCombo.makeEnv(), cwd: sbCombo.baseDir, execFn: execCombo, configPath: sbCombo.configPath, secretsPath: sbCombo.secretsPath,
+  });
+  fs.unlinkSync = origUnlinkC;
+  assert.equal(resCombo.exitCode, 1);
+  assert.equal(resCombo.data.ok, false);
+  assert.equal(resCombo.data.failed.length, 2, 'must preserve both branchRestoreFailed and lockReleaseFailed entries');
+  assert.equal(resCombo.data.failed.some((f) => f.branchRestoreFailed === true), true);
+  assert.equal(resCombo.data.failed.some((f) => f.lockReleaseFailed === true), true);
+  assert.equal(findItemByPath(resCombo.data.items, wtC1.path)?.reasonDetail, 'branch_restore_failed');
+  assert.equal(fs.existsSync(wtC2.path), true);
+});

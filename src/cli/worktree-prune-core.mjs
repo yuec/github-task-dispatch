@@ -214,11 +214,27 @@ export function acquireHeadLocks(gitDirs) {
       locks.push({ dir, lockPath, fd });
       lockedDirSet.add(dir);
     } catch (err) {
-      releaseHeadLocks(locks);
-      return { ok: false, reason: err?.code === 'EEXIST' ? 'head_lock_active' : 'head_lock_failed', locks: [], lockedDirSet: new Set() };
+      const rollbackErrors = releaseHeadLocks(locks);
+      return {
+        ok: false,
+        reason: err?.code === 'EEXIST' ? 'head_lock_active' : 'head_lock_failed',
+        rollbackErrors,
+        locks: [],
+        lockedDirSet: new Set(),
+      };
     }
   }
-  return { ok: true, reason: '', locks, lockedDirSet };
+  return { ok: true, reason: '', rollbackErrors: [], locks, lockedDirSet };
+}
+
+function canGuaranteeDirModeRestore(st, origMode) {
+  if (typeof process.geteuid !== 'function') return true;
+  const euid = process.geteuid();
+  if (euid !== 0 && st.uid !== euid) return false;
+  if (euid !== 0 && (origMode & 0o2000) !== 0 && typeof process.getgroups === 'function') {
+    if (st.gid !== process.getegid?.() && !process.getgroups().includes(st.gid)) return false;
+  }
+  return true;
 }
 
 /**
@@ -229,7 +245,15 @@ export function releaseWorktreesAddMutex(mutex) {
   if (!mutex) return errors;
   const runStep = (fn) => { try { fn(); } catch (err) { errors.push(err); } };
   if (mutex.worktreesDir) {
-    runStep(() => fs.chmodSync(mutex.worktreesDir, mutex.origMode ?? 0o755));
+    if (typeof mutex.origMode === 'number') {
+      runStep(() => {
+        fs.chmodSync(mutex.worktreesDir, mutex.origMode);
+        if (!mutex.createdDir) {
+          const restored = fs.lstatSync(mutex.worktreesDir).mode & 0o7777;
+          if (restored !== mutex.origMode) throw new Error(`worktrees_mode_restore_mismatch:${restored.toString(8)}!=${mutex.origMode.toString(8)}`);
+        }
+      });
+    }
     if (mutex.createdDir) runStep(() => fs.rmdirSync(mutex.worktreesDir));
   }
   if (typeof mutex.fd === 'number') runStep(() => fs.closeSync(mutex.fd));
@@ -245,29 +269,36 @@ export function acquireWorktreesAddMutex(gitCommonDir) {
   const worktreesDir = path.join(gitCommonDir, 'worktrees');
   let fd;
   try { fd = fs.openSync(lockPath, 'wx'); } catch (err) {
-    return { ok: false, reason: err?.code === 'EEXIST' ? 'worktree_lock_active' : 'worktree_add_mutex_unavailable' };
+    return {
+      ok: false, reason: err?.code === 'EEXIST' ? 'worktree_lock_active' : 'worktree_add_mutex_unavailable', rollbackErrors: [],
+    };
   }
   let createdDir = false;
   let chmodApplied = false;
-  let origMode = 0o755;
+  let origMode = null;
   const fail = (reason, restoreDir = false) => {
-    releaseWorktreesAddMutex({ lockPath, fd, worktreesDir: restoreDir ? worktreesDir : '', createdDir, origMode });
-    return { ok: false, reason };
+    const rollbackErrors = releaseWorktreesAddMutex({
+      lockPath, fd, worktreesDir: restoreDir ? worktreesDir : '', createdDir, origMode,
+    });
+    return { ok: false, reason, rollbackErrors };
   };
   try {
     let st = null;
     try { st = fs.lstatSync(worktreesDir); } catch (err) { if (err?.code !== 'ENOENT') return fail('worktree_add_mutex_unavailable'); }
     if (st) {
       if (st.isSymbolicLink() || !st.isDirectory()) return fail('worktree_add_mutex_unavailable');
-      origMode = st.mode & 0o777;
+      origMode = st.mode & 0o7777;
       if ((origMode & 0o200) === 0) return fail('worktree_lock_active');
+      if (!canGuaranteeDirModeRestore(st, origMode)) return fail('worktree_add_mutex_unavailable');
     } else {
       fs.mkdirSync(worktreesDir, { mode: 0o755 });
       createdDir = true;
-      origMode = fs.lstatSync(worktreesDir).mode & 0o777;
+      origMode = fs.lstatSync(worktreesDir).mode & 0o7777;
     }
-    fs.chmodSync(worktreesDir, origMode & 0o555);
+    const lockedModeTarget = origMode & 0o7555;
+    fs.chmodSync(worktreesDir, lockedModeTarget);
     chmodApplied = true;
+    if ((fs.lstatSync(worktreesDir).mode & 0o7777) !== lockedModeTarget) return fail('worktree_add_mutex_unavailable', true);
     const probePath = path.join(worktreesDir, `.gtd-probe-${process.pid}-${Date.now()}`);
     try {
       fs.mkdirSync(probePath);
@@ -276,7 +307,7 @@ export function acquireWorktreesAddMutex(gitCommonDir) {
     } catch (probeErr) {
       if (probeErr?.code !== 'EACCES' && probeErr?.code !== 'EPERM') return fail('worktree_add_mutex_unavailable', true);
     }
-    return { ok: true, reason: '', lockPath, fd, worktreesDir, createdDir, origMode };
+    return { ok: true, reason: '', rollbackErrors: [], lockPath, fd, worktreesDir, createdDir, origMode };
   } catch (err) {
     return fail(err ? 'worktree_add_mutex_unavailable' : 'worktree_add_mutex_unavailable', createdDir || chmodApplied);
   }
@@ -296,13 +327,8 @@ export function hasUnexpectedWorktreeAdminEntry(worktreesDir, expectedGitDirSet)
  */
 export function realIfExists(targetPath) {
   const resolved = path.resolve(String(targetPath || ''));
-  try {
-    return fs.realpathSync(resolved);
-  } catch (err) {
-    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
-      return resolved;
-    }
-    return resolved;
+  try { return fs.realpathSync(resolved); } catch (err) {
+    return err?.code === 'ENOENT' || err?.code === 'ENOTDIR' ? resolved : resolved;
   }
 }
 
@@ -410,31 +436,23 @@ export function evaluateWorktreeDirtiness(rawPorcelainZ, wtPath, primaryRealPath
   const nmPath = path.join(wtPath, 'node_modules');
   const primaryNmPath = path.join(primaryRealPath, 'node_modules');
   let linkStat;
-  try {
-    linkStat = fs.lstatSync(nmPath);
-  } catch (err) {
+  try { linkStat = fs.lstatSync(nmPath); } catch (err) {
     return dirtyResult(err?.code === 'ENOENT' ? 'missing_symlink' : 'lstat_failed');
   }
   if (!linkStat.isSymbolicLink()) return dirtyResult('not_symlink');
 
   let origTarget = '';
-  try {
-    origTarget = fs.readlinkSync(nmPath);
-  } catch (err) {
+  try { origTarget = fs.readlinkSync(nmPath); } catch (err) {
     return dirtyResult(`readlink_failed:${err?.code || 'unknown'}`);
   }
 
   let targetReal = '';
-  try {
-    targetReal = fs.realpathSync(nmPath);
-  } catch (err) {
+  try { targetReal = fs.realpathSync(nmPath); } catch (err) {
     return dirtyResult(`broken_symlink:${err?.code || 'unknown'}`);
   }
 
   let primaryNmReal = '';
-  try {
-    primaryNmReal = fs.realpathSync(primaryNmPath);
-  } catch (err) {
+  try { primaryNmReal = fs.realpathSync(primaryNmPath); } catch (err) {
     return dirtyResult(`missing_primary_node_modules:${err?.code || 'unknown'}`);
   }
 
@@ -457,13 +475,9 @@ export function extractIssueRefsFromText(text = '', excludeNumber = 0, repoSlug 
   const refRe = /(?:(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)|(?<![A-Za-z0-9_/#-]))#(\d+)\b/g;
   for (const match of cleaned.matchAll(refRe)) {
     const matchedSlug = String(match[1] || '').trim().toLowerCase();
-    if (matchedSlug && (!normalizedSlug || matchedSlug !== normalizedSlug)) {
-      continue;
-    }
+    if (matchedSlug && (!normalizedSlug || matchedSlug !== normalizedSlug)) continue;
     const num = Number(match[2]);
-    if (Number.isSafeInteger(num) && num > 0 && num !== excludeNumber) {
-      seen.add(num);
-    }
+    if (Number.isSafeInteger(num) && num > 0 && num !== excludeNumber) seen.add(num);
   }
   return [...seen];
 }
@@ -511,9 +525,7 @@ export function hasActiveOrInvalidLease(activeLeases, nowMs = Date.now()) {
   if (hasActiveLease(activeLeases, nowMs)) return true;
   for (const rec of Object.values(activeLeases)) {
     if (!rec || typeof rec !== 'object' || Array.isArray(rec)) continue;
-    if (rec.status === 'active') {
-      if (parseStrictLeaseExpiryMs(rec.expiresAt) <= 0) return true;
-    }
+    if (rec.status === 'active' && parseStrictLeaseExpiryMs(rec.expiresAt) <= 0) return true;
   }
   return false;
 }
@@ -548,12 +560,8 @@ export function hasActiveOrInvalidCommentLeases(comments = [], nowMs = Date.now(
     }
   }
 
-  if (hasActiveOrInvalidLease(extractItemSignals({ labels: [] }, comments, nowMs).activeLeases, nowMs)) {
-    return true;
-  }
-  for (const slotMap of activeBySlot.values()) {
-    if (slotMap.size > 0) return true;
-  }
+  if (hasActiveOrInvalidLease(extractItemSignals({ labels: [] }, comments, nowMs).activeLeases, nowMs)) return true;
+  for (const slotMap of activeBySlot.values()) { if (slotMap.size > 0) return true; }
   return false;
 }
 
@@ -612,14 +620,10 @@ export function tryRemoveEmptyWorktreeParentDir(parentDir, primaryRealPath) {
     path.join(path.dirname(primaryRealPath), `${path.basename(primaryRealPath)}-worktrees`)
   );
   let st;
-  try {
-    st = fs.lstatSync(parentDir);
-  } catch (err) {
+  try { st = fs.lstatSync(parentDir); } catch (err) {
     return { removed: false, keptReason: err?.code === 'ENOENT' ? 'missing' : `lstat_${err?.code || 'error'}` };
   }
-  if (st.isSymbolicLink() || !st.isDirectory()) {
-    return { removed: false, keptReason: st.isSymbolicLink() ? 'symlink' : 'not_directory' };
-  }
+  if (st.isSymbolicLink() || !st.isDirectory()) return { removed: false, keptReason: st.isSymbolicLink() ? 'symlink' : 'not_directory' };
 
   const parentReal = realIfExists(parentDir);
   const forbiddenRoots = new Set([
