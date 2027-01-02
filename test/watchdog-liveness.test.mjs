@@ -746,6 +746,9 @@ test('orchestrator and runTickOnce integrate soft-idle grace, compound hard stop
   assert.match(softPrompt, /total=\d+\/\d+/);
   assert.equal(softPrompt.includes(os.homedir()), false);
 
+  // Clear #301 local occupancy before testing #302 on the same single-slot Worker-A subscription
+  db.releaseOccupancy({ subscriptionId: sub.id, scopeKey, number: 301, slot: 'default' });
+
   // Issue #302: compound hard state STOPPED_IDLE triggers at 130s with hard termination wording
   const hardConvId = 'conv-e2e-hard-302';
   seedIssueAndActiveLease(db, {
@@ -771,6 +774,9 @@ test('orchestrator and runTickOnce integrate soft-idle grace, compound hard stop
   assert.match(hardPrompt, /会话异常终止/);
   assert.doesNotMatch(hardPrompt, /会话疑似异常退出/);
   assert.doesNotMatch(hardPrompt, /软空闲超时/);
+
+  // Clear #302 local occupancy before testing #303 on the same single-slot Worker-A subscription
+  db.releaseOccupancy({ subscriptionId: sub.id, scopeKey, number: 302, slot: 'default' });
 
   // Issue #303: runTickOnce honors cfg.leaseIdleGraceSec = 900
   const tickConvId = 'conv-e2e-tick-303';
