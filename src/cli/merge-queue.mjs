@@ -6,7 +6,6 @@ import { resolveTaskThreadAnchor } from '../shared/channels/engine/anchoring.mjs
 import { buildSingleAccountBlockedMessage, resolveRepoApprovalPolicy } from '../shared/approval-mode.mjs';
 import { normalizeGithubAccountId, normalizeRepoSlug } from '../shared/config.mjs';
 import {
-  buildIsolatedGitEnv,
   extractGithubEnvCredentials,
   redactGithubSecrets,
   resolveGithubAccountEnv,
@@ -36,7 +35,7 @@ import { getGhResolution, getGitResolution } from '../shared/paths.mjs';
 import { parseGitRemoteUrl } from '../shared/scope-key.mjs';
 import { getStrFlag } from './commands.mjs';
 import {
-  buildSlackReceiptText, MERGE_QUEUE_WORKTREE_FLAGS, openMergeQueueRuntime,
+  buildMergeQueueGitEnv, buildSlackReceiptText, MERGE_QUEUE_WORKTREE_FLAGS, openMergeQueueRuntime,
   parseMergeQueueWorktreeFlags, planMergeQueueWorktreePrune, runPostMergeWorktreePrune,
 } from './merge-queue-worktree.mjs';
 
@@ -267,7 +266,8 @@ async function inspectLocalMainContext({ db, cfg, slug, expectedGitHost, scopeKe
   if (!trimmed || !fs.existsSync(trimmed) || !fs.statSync(trimmed).isDirectory()) {
     return { ok: false, code: 'LOCAL_PATH_NOT_FOUND', error: `Could not resolve local checkout for ${slug}; pass --local-path <dir>` };
   }
-  return verifyLocalMainDir({ absLocalPath: path.resolve(trimmed), slug, expectedGitHost, env, runner, gitBin });
+  const checkEnv = readOnly ? { ...env, GIT_OPTIONAL_LOCKS: '0' } : env;
+  return verifyLocalMainDir({ absLocalPath: path.resolve(trimmed), slug, expectedGitHost, env: checkEnv, runner, gitBin });
 }
 
 async function fetchParentEvaluation(slug, parentNumber, childIssueNumber, ghOpts) {
@@ -638,7 +638,7 @@ export async function runMergeQueueCliCommand({
     const { creds, knownSecrets, ghOpts } = auth;
     const gitBin = getGitResolution({ env }).bin;
     const ghBin = getGhResolution({ env }).bin;
-    const gitEnv = creds ? buildIsolatedGitEnv({ token: creds.token, host: creds.host, ghBin, baseEnv: env }) : { ...env };
+    const gitEnv = buildMergeQueueGitEnv({ creds, ghBin, env, dryRun });
 
     const expectedGitHost = (resolvedScope?.isConfigured || scopeKeyFlag || repoFlagHost)
       ? (resolvedScope?.scope?.gitHost || 'github.com')

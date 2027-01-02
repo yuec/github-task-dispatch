@@ -4,12 +4,22 @@ import { loadConfig } from '../shared/config.mjs';
 import { DispatchDb } from '../shared/db.mjs';
 import { getRepoItem } from '../shared/db/layer1-repos.mjs';
 import { getTaskChannelThread } from '../shared/db/task-threads.mjs';
-import { redactGithubSecrets } from '../shared/github-accounts.mjs';
+import { buildIsolatedGitEnv, redactGithubSecrets } from '../shared/github-accounts.mjs';
 import { getDataDir } from '../shared/paths.mjs';
 import { openReadOnlyDispatchDb, resolveDbFilePath } from './worktree-prune-core.mjs';
 import { runWorktreePruneCommand } from './worktree-prune.mjs';
 
 export const MERGE_QUEUE_WORKTREE_FLAGS = Object.freeze(['prune-worktree', 'delete-branches']);
+
+/**
+ * Build git subprocess environment for `merge-queue run`, disabling optional locks during `--dry-run`.
+ */
+export function buildMergeQueueGitEnv({ creds = null, ghBin = '', env = process.env, dryRun = false } = {}) {
+  const baseEnv = creds
+    ? buildIsolatedGitEnv({ token: creds.token, host: creds.host, ghBin, baseEnv: env })
+    : { ...env };
+  return dryRun ? { ...baseEnv, GIT_OPTIONAL_LOCKS: '0' } : baseEnv;
+}
 
 function makeNullReadOnlyDb(dbPath = '') {
   return {
