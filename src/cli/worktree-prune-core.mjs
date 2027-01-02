@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { hasActiveLease, parseStrictLeaseExpiryMs } from '../shared/agent-state-leases.mjs';
+import { listActiveOccupancy } from '../shared/db/layer2-subscriptions.mjs';
 import { extractItemSignals, parseLeaseRecords } from '../shared/factory-protocol.mjs';
 import { getDataDir } from '../shared/paths.mjs';
 import { stripMarkdownForMarkers } from '../shared/spec-rev.mjs';
@@ -61,20 +62,12 @@ export function parseWorktreePruneArgs({ flags = {}, extraPos = [] } = {}) {
   const explicitSubId = getStrFlag(flags, 'sub', 'subscription') || '';
   const explicitAccountId = getStrFlag(flags, 'account', 'gh-account') || '';
   const explicitLocalPath = getStrFlag(flags, 'local-path') || '';
-
   if (!rawRepo.trim() && !rawScopeKey.trim() && !explicitSubId.trim()) {
     throw new Error('--repo <owner/repo> is required for worktree prune');
   }
-
   return {
-    dryRun: !wantsApply,
-    deleteBranches: flags['delete-branches'] === true,
-    rawRepo,
-    rawScopeKey,
-    explicitSubId,
-    explicitAccountId,
-    explicitLocalPath,
-    filterIssue,
+    dryRun: !wantsApply, deleteBranches: flags['delete-branches'] === true,
+    rawRepo, rawScopeKey, explicitSubId, explicitAccountId, explicitLocalPath, filterIssue,
   };
 }
 
@@ -212,6 +205,57 @@ export function loadCachedRepoItems(conn, scopeKey) {
     });
   }
   return byNumber;
+}
+
+/**
+ * Open `dispatch.db` read-only and snapshot active occupancy and cached `repo_items` for `scopeKey`.
+ */
+export function readDbProtectionState(dbPath, scopeKey, nowMs = Date.now()) {
+  const { conn, close } = openReadOnlyDispatchDb(dbPath);
+  try {
+    const activeOccupancySet = new Set(
+      listActiveOccupancy(conn, { scopeKey, nowMs })
+        .map((row) => Number(row?.number))
+        .filter((n) => Number.isSafeInteger(n) && n > 0)
+    );
+    const cachedItemsByNumber = loadCachedRepoItems(conn, scopeKey);
+    return { activeOccupancySet, cachedItemsByNumber };
+  } finally {
+    close();
+  }
+}
+
+/**
+ * Close and remove `HEAD.lock` file descriptors previously created by `acquireHeadLocks`.
+ */
+export function releaseHeadLocks(locks) {
+  const errors = [];
+  for (let i = locks.length - 1; i >= 0; i -= 1) {
+    const lock = locks[i];
+    try { fs.closeSync(lock.fd); } catch (err) { errors.push(err); }
+    try { fs.unlinkSync(lock.lockPath); } catch (err) { errors.push(err); }
+  }
+  return errors;
+}
+
+/**
+ * Exclusively create `HEAD.lock` across all worktree gitDirs so checkout and ref delete are serialized.
+ */
+export function acquireHeadLocks(gitDirs) {
+  const locks = [];
+  const lockedDirSet = new Set();
+  for (const dir of [...new Set(gitDirs)]) {
+    const lockPath = path.join(dir, 'HEAD.lock');
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      locks.push({ dir, lockPath, fd });
+      lockedDirSet.add(dir);
+    } catch (err) {
+      releaseHeadLocks(locks);
+      return { ok: false, reason: err?.code === 'EEXIST' ? 'head_lock_active' : 'head_lock_failed', locks: [], lockedDirSet: new Set() };
+    }
+  }
+  return { ok: true, reason: '', locks, lockedDirSet };
 }
 
 /**
@@ -564,12 +608,8 @@ export function tryRemoveEmptyWorktreeParentDir(parentDir, primaryRealPath) {
     fs.rmdirSync(parentReal);
     return { removed: true, path: parentReal };
   } catch (err) {
-    if (err?.code === 'ENOTEMPTY' || err?.code === 'EEXIST') {
-      return { removed: false, keptReason: 'not_empty' };
-    }
-    if (err?.code === 'ENOENT') {
-      return { removed: false, keptReason: 'missing' };
-    }
+    if (err?.code === 'ENOTEMPTY' || err?.code === 'EEXIST') return { removed: false, keptReason: 'not_empty' };
+    if (err?.code === 'ENOENT') return { removed: false, keptReason: 'missing' };
     return { removed: false, keptReason: `rmdir_${err?.code || 'error'}`, error: err?.message || String(err) };
   }
 }
@@ -577,7 +617,7 @@ export function tryRemoveEmptyWorktreeParentDir(parentDir, primaryRealPath) {
 /**
  * Compute planned branch deletions in `--dry-run`, excluding branches checked out in non-eligible worktrees.
  */
-export function computePlannedBranchDeletes({ eligibleItems, allEntries, deleteBranches, filterIssue }) {
+export function computePlannedBranchDeletes({ eligibleItems, allEntries, deleteBranches, filterIssue, hasProtectedPrunable = false }) {
   if (!deleteBranches) return [];
   const eligiblePathSet = new Set(eligibleItems.map((it) => it.wtPath));
   const protectedBranches = new Set(
@@ -588,7 +628,7 @@ export function computePlannedBranchDeletes({ eligibleItems, allEntries, deleteB
     .filter((it) => {
       if (!it.branch || it.branch === 'main' || protectedBranches.has(it.branch)) return false;
       if (!SHA_40_RE.test(it.headOid) || seen.has(it.branch)) return false;
-      if (it.prunable && filterIssue !== null) return false;
+      if (it.prunable && (filterIssue !== null || hasProtectedPrunable)) return false;
       seen.add(it.branch);
       return true;
     })
@@ -630,27 +670,14 @@ export function finalizeSkippedItem(item, reason, reasonDetail = '') {
  * Evaluate the 3-tier merge proof across candidates that survived pre-merge safety checks.
  */
 export async function evaluateThreeTierMergeProofs({
-  candidates,
-  hasOriginMain,
-  mergedMainPrs,
-  closedPrsTruncated,
-  canonicalSlug = '',
-  commitExists,
-  isAncestor,
+  candidates, hasOriginMain, mergedMainPrs, closedPrsTruncated, canonicalSlug = '', commitExists, isAncestor,
 }) {
   const verifiedWorkHeadsByIssue = new Map();
   const sensorCandidates = [];
 
   for (const item of candidates) {
-    if (!hasOriginMain) {
-      finalizeSkippedItem(item, 'skip-unmerged', 'missing_origin_main');
-      continue;
-    }
-    if (!(await commitExists(item.headOid))) {
-      finalizeSkippedItem(item, 'skip-verify-failed', 'missing_head_commit');
-      continue;
-    }
-
+    if (!hasOriginMain) { finalizeSkippedItem(item, 'skip-unmerged', 'missing_origin_main'); continue; }
+    if (!(await commitExists(item.headOid))) { finalizeSkippedItem(item, 'skip-verify-failed', 'missing_head_commit'); continue; }
     let tier = 0;
     let missingMergeCommit = false;
     if (await isAncestor(item.headOid, 'refs/remotes/origin/main')) {
@@ -661,23 +688,14 @@ export async function evaluateThreeTierMergeProofs({
         const headSha = String(pr.head?.sha || '').trim();
         const mergeSha = String(pr.merge_commit_sha || '').trim();
         if (headRef !== item.branch || headSha !== item.headOid) continue;
-        if (!(await commitExists(mergeSha))) {
-          missingMergeCommit = true;
-          continue;
-        }
-        if (await isAncestor(mergeSha, 'refs/remotes/origin/main')) {
-          tier = 2;
-          break;
-        }
+        if (!(await commitExists(mergeSha))) { missingMergeCommit = true; continue; }
+        if (await isAncestor(mergeSha, 'refs/remotes/origin/main')) { tier = 2; break; }
       }
     }
-
     if (tier > 0) {
       item.mergeProofTier = tier;
       if (item.role === 'work') {
-        if (!verifiedWorkHeadsByIssue.has(item.issueNumber)) {
-          verifiedWorkHeadsByIssue.set(item.issueNumber, new Set());
-        }
+        if (!verifiedWorkHeadsByIssue.has(item.issueNumber)) verifiedWorkHeadsByIssue.set(item.issueNumber, new Set());
         verifiedWorkHeadsByIssue.get(item.issueNumber).add(item.headOid);
       }
     } else if (item.role === 'sensor') {
@@ -700,35 +718,20 @@ export async function evaluateThreeTierMergeProofs({
       if (linked.length !== 1 || linked[0] !== item.issueNumber) continue;
       const headSha = String(pr.head?.sha || '').trim();
       const mergeSha = String(pr.merge_commit_sha || '').trim();
-      if (!(await commitExists(mergeSha))) {
-        missingMergeCommit = true;
-        continue;
-      }
+      if (!(await commitExists(mergeSha))) { missingMergeCommit = true; continue; }
       if (await isAncestor(mergeSha, 'refs/remotes/origin/main')) {
-        if (!(await commitExists(headSha))) {
-          missingPrHead = true;
-          continue;
-        }
+        if (!(await commitExists(headSha))) { missingPrHead = true; continue; }
         targetShas.add(headSha);
       }
     }
-
     let tier3Passed = false;
     for (const targetSha of targetShas) {
-      if (await isAncestor(item.headOid, targetSha)) {
-        tier3Passed = true;
-        break;
-      }
+      if (await isAncestor(item.headOid, targetSha)) { tier3Passed = true; break; }
     }
-    if (tier3Passed) {
-      item.mergeProofTier = 3;
-    } else if (missingMergeCommit) {
-      finalizeSkippedItem(item, 'skip-verify-failed', 'missing_merge_commit');
-    } else if (missingPrHead) {
-      finalizeSkippedItem(item, 'skip-verify-failed', 'missing_pr_head_commit');
-    } else {
-      finalizeSkippedItem(item, 'skip-unmerged', closedPrsTruncated ? 'pr_history_truncated' : 'unmerged');
-    }
+    if (tier3Passed) item.mergeProofTier = 3;
+    else if (missingMergeCommit) finalizeSkippedItem(item, 'skip-verify-failed', 'missing_merge_commit');
+    else if (missingPrHead) finalizeSkippedItem(item, 'skip-verify-failed', 'missing_pr_head_commit');
+    else finalizeSkippedItem(item, 'skip-unmerged', closedPrsTruncated ? 'pr_history_truncated' : 'unmerged');
   }
 }
 
@@ -736,20 +739,8 @@ export async function evaluateThreeTierMergeProofs({
  * Assemble the structured 19-field `dispatch worktree prune` JSON payload.
  */
 export function buildWorktreePruneResult({
-  dryRun,
-  canonicalSlug,
-  scopeKey,
-  primaryRealPath,
-  filterIssue,
-  items,
-  eligibleItems,
-  removed,
-  failed,
-  stalePruned,
-  stalePruneSkippedReason,
-  deletedBranches,
-  plannedBranchDeletes,
-  removedParentDirs,
+  dryRun, canonicalSlug, scopeKey, primaryRealPath, filterIssue, items, eligibleItems,
+  removed, failed, stalePruned, stalePruneSkippedReason, deletedBranches, plannedBranchDeletes, removedParentDirs,
 }) {
   const candidateItems = items.filter((it) => !it.isPrimaryMain);
   const skipped = candidateItems.filter((it) => it.reason.startsWith('skip-'));
@@ -759,11 +750,8 @@ export function buildWorktreePruneResult({
     reasonCounts[key] = (reasonCounts[key] || 0) + 1;
   }
   const ok = failed.length === 0;
-
   return {
-    ok,
-    exitCode: ok ? 0 : 1,
-    text: '',
+    ok, exitCode: ok ? 0 : 1, text: '',
     data: {
       ok, dryRun, repo: canonicalSlug, scopeKey, localPath: primaryRealPath, filterIssue,
       total: candidateItems.length, removed, skipped, failed,

@@ -1414,32 +1414,43 @@ test('regression (Judge-6): missing local merge_commit_sha returns skip-verify-f
   assert.equal(findItemByPath(res.data.items, wtSensorMissing.path)?.reasonDetail, 'missing_merge_commit');
 });
 
-test('regression (Judge Round 2 - 1): --delete-branches protects branch switched during symbolic-ref or update-ref in primary or detached worktree', async (t) => {
-  // Subcase A: switch primary during symbolic-ref; Subcase B: switch detached worktree during symbolic-ref;
-  // Subcase C: switch detached worktree right before update-ref -d (post-verify + CAS restore);
-  // Controls: normal delete succeeds, OID move preserved by CAS.
+test('regression (Judge Round 2 - 1): --delete-branches serializes checkout protection via HEAD.lock, preserves original reflog, and keeps CAS OID guard', async (t) => {
+  // Subcase A: primary switches right after worktree remove (before HEAD.lock) -> checked_out_in_worktree & reflog preserved;
+  // Subcase B: detached worktree holds pre-existing HEAD.lock -> head_lock_active & reflog preserved;
+  // Subcase C: concurrent switch in primary & detached worktree during symbolic-ref / before update-ref -d is blocked by HEAD.lock (no dangling HEAD);
+  // Controls: normal delete succeeds, OID move preserved by CAS and reflog kept.
   const sb = makeSandbox(t);
-  const wtPrimaryRace = sb.addWorktree({ dir: 'work-issue-101/sample-repo', branch: 'work/issue-101', commitFile: 'f101.txt' });
+  const wtPreSwitch = sb.addWorktree({ dir: 'work-issue-101/sample-repo', branch: 'work/issue-101', commitFile: 'f101.txt' });
   sb.mergeIntoOriginMain('work/issue-101');
-  const wtDetachedRace = sb.addWorktree({ dir: 'work-issue-102/sample-repo', branch: 'work/issue-102', commitFile: 'f102.txt' });
+  const wtPreHeadLock = sb.addWorktree({ dir: 'work-issue-102/sample-repo', branch: 'work/issue-102', commitFile: 'f102.txt' });
   sb.mergeIntoOriginMain('work/issue-102');
-  const wtUpdateRefRace = sb.addWorktree({ dir: 'work-issue-103/sample-repo', branch: 'work/issue-103', commitFile: 'f103.txt' });
+  const wtBlockedSwitch = sb.addWorktree({ dir: 'work-issue-103/sample-repo', branch: 'work/issue-103', commitFile: 'f103.txt' });
   sb.mergeIntoOriginMain('work/issue-103');
   const wtNormalDel = sb.addWorktree({ dir: 'work-issue-104/sample-repo', branch: 'work/issue-104', commitFile: 'f104.txt' });
   sb.mergeIntoOriginMain('work/issue-104');
   const wtOidMove = sb.addWorktree({ dir: 'work-issue-105/sample-repo', branch: 'work/issue-105', commitFile: 'f105.txt' });
   sb.mergeIntoOriginMain('work/issue-105');
 
+  const reflog101Before = gitSync(sb.primaryDir, ['log', '-g', '--format=%H:%gs', 'refs/heads/work/issue-101']);
+  const reflog102Before = gitSync(sb.primaryDir, ['log', '-g', '--format=%H:%gs', 'refs/heads/work/issue-102']);
   const detachedA = path.join(sb.baseDir, 'detached-a');
   gitSync(sb.primaryDir, ['worktree', 'add', '--detach', detachedA, sb.baseSha]);
+  const detAGitDir = path.resolve(detachedA, gitSync(detachedA, ['rev-parse', '--git-dir']));
   const detachedB = path.join(sb.baseDir, 'detached-b');
   gitSync(sb.primaryDir, ['worktree', 'add', '--detach', detachedB, sb.baseSha]);
 
   seedV8Db(sb.dbPath, { items: [101, 102, 103, 104, 105].map((n) => ({ number: n, state: 'closed' })) });
 
-  let symCalls = 0;
+  let switchedPre = false;
+  let placedDetALock = false;
+  let blockedPrimarySwitchErr = '';
+  let blockedDetBSwitchErr = '';
   let moved105 = false;
-  let switched103 = false;
+  const detALockPath = path.join(detAGitDir, 'HEAD.lock');
+  t.after(() => {
+    try { fs.unlinkSync(detALockPath); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+  });
+
   const { execFn } = sb.createFakeExec(
     {
       closedIssues: [101, 102, 103, 104, 105].map((n) => ({ number: n, state: 'closed' })),
@@ -1447,19 +1458,29 @@ test('regression (Judge Round 2 - 1): --delete-branches protects branch switched
     },
     {
       gitOverride: async (args, opts) => {
-        if (args[0] === 'symbolic-ref' && args.includes('--quiet') && args.includes('HEAD')) {
+        if (args[0] === 'worktree' && args[1] === 'remove' && args.some((a) => realIfExists(a) === wtPreSwitch.path)) {
           const out = await execFileAsync(REAL_GIT, args, opts);
-          symCalls += 1;
-          if (symCalls === 1) {
+          if (!switchedPre) {
+            switchedPre = true;
             gitSync(sb.primaryDir, ['switch', 'work/issue-101']);
-          } else if (symCalls === 2) {
-            gitSync(detachedA, ['switch', 'work/issue-102']);
           }
           return out;
         }
-        if (args[0] === 'update-ref' && args[1] === '-d' && args[2] === 'refs/heads/work/issue-103' && !switched103) {
-          switched103 = true;
-          gitSync(detachedB, ['switch', 'work/issue-103']);
+        if (args[0] === 'worktree' && args[1] === 'remove' && args.some((a) => realIfExists(a) === wtPreHeadLock.path)) {
+          const out = await execFileAsync(REAL_GIT, args, opts);
+          if (!placedDetALock) {
+            placedDetALock = true;
+            fs.writeFileSync(detALockPath, 'busy\n', 'utf8');
+          }
+          return out;
+        }
+        if (args[0] === 'worktree' && args[1] === 'remove' && args.some((a) => realIfExists(a) === wtBlockedSwitch.path)) {
+          if (placedDetALock && fs.existsSync(detALockPath)) fs.unlinkSync(detALockPath);
+          return undefined;
+        }
+        if (args[0] === 'update-ref' && args[1] === '-d' && args[2] === 'refs/heads/work/issue-103') {
+          try { gitSync(sb.primaryDir, ['switch', 'work/issue-103']); } catch (err) { blockedPrimarySwitchErr = String(err?.stderr || err?.message); }
+          try { gitSync(detachedB, ['switch', 'work/issue-103']); } catch (err) { blockedDetBSwitchErr = String(err?.stderr || err?.message); }
         }
         if (args[0] === 'update-ref' && args[1] === '-d' && args[2] === 'refs/heads/work/issue-105' && !moved105) {
           moved105 = true;
@@ -1475,14 +1496,17 @@ test('regression (Judge Round 2 - 1): --delete-branches protects branch switched
   });
   assert.equal(res.exitCode, 0);
   assert.equal(res.data.removed.length, 5);
-  assert.deepEqual(res.data.deletedBranches.map((b) => b.branch), ['work/issue-104']);
-  assert.equal(findItemByPath(res.data.items, wtPrimaryRace.path)?.branchDeleteSkipped, 'checked_out_in_worktree');
-  assert.equal(findItemByPath(res.data.items, wtDetachedRace.path)?.branchDeleteSkipped, 'checked_out_in_worktree');
-  assert.equal(findItemByPath(res.data.items, wtUpdateRefRace.path)?.branchDeleteSkipped, 'checked_out_in_worktree');
+  assert.deepEqual(res.data.deletedBranches.map((b) => b.branch).sort(), ['work/issue-103', 'work/issue-104']);
+  assert.equal(findItemByPath(res.data.items, wtPreSwitch.path)?.branchDeleteSkipped, 'checked_out_in_worktree');
+  assert.equal(findItemByPath(res.data.items, wtPreHeadLock.path)?.branchDeleteSkipped, 'head_lock_active');
   assert.equal(Boolean(findItemByPath(res.data.items, wtOidMove.path)?.branchDeleteSkipped), true);
-  assert.equal(gitSync(sb.primaryDir, ['rev-parse', '--verify', 'HEAD']), wtPrimaryRace.headOid);
-  assert.equal(gitSync(detachedA, ['rev-parse', '--verify', 'HEAD']), wtDetachedRace.headOid);
-  assert.equal(gitSync(detachedB, ['rev-parse', '--verify', 'HEAD']), wtUpdateRefRace.headOid);
+  assert.match(blockedPrimarySwitchErr, /HEAD\.lock/);
+  assert.match(blockedDetBSwitchErr, /HEAD\.lock/);
+  assert.equal(gitSync(sb.primaryDir, ['rev-parse', '--verify', 'HEAD']), wtPreSwitch.headOid);
+  assert.equal(gitSync(sb.primaryDir, ['log', '-g', '--format=%H:%gs', 'refs/heads/work/issue-101']), reflog101Before);
+  assert.equal(gitSync(sb.primaryDir, ['rev-parse', '--verify', 'refs/heads/work/issue-102']), wtPreHeadLock.headOid);
+  assert.equal(gitSync(sb.primaryDir, ['log', '-g', '--format=%H:%gs', 'refs/heads/work/issue-102']), reflog102Before);
+  assert.equal(gitSync(detachedB, ['rev-parse', '--verify', 'HEAD']), sb.baseSha, 'detachedB must not become dangling HEAD');
   assert.equal(gitSync(sb.primaryDir, ['rev-parse', '--verify', 'refs/heads/work/issue-105']), sb.baseSha);
 });
 
@@ -1631,4 +1655,241 @@ test('regression (Judge Round 2 - 3): Tier 3 classifies missing local pr.head.sh
   });
   assert.equal(resValid.exitCode, 0);
   assert.equal(findItemByPath(resValid.data.items, wtMissingHead.path)?.reason, 'prune-ready');
+});
+
+test('regression (Judge Round 3 - 1): unrecoverable branch restore failure records failed, exits 1, and stops subsequent destructive ops', async (t) => {
+  const sb = makeSandbox(t);
+  const wtFirst = sb.addWorktree({ dir: 'work-issue-301/sample-repo', branch: 'work/issue-301', commitFile: 'f301.txt' });
+  sb.mergeIntoOriginMain('work/issue-301');
+  const wtSecond = sb.addWorktree({ dir: 'work-issue-302/sample-repo', branch: 'work/issue-302', commitFile: 'f302.txt' });
+  sb.mergeIntoOriginMain('work/issue-302');
+  fs.symlinkSync(path.join(sb.primaryDir, 'node_modules'), path.join(wtSecond.path, 'node_modules'));
+  const wtPrunable = sb.addWorktree({ dir: 'work-issue-303/sample-repo', branch: 'work/issue-303', commitFile: 'f303.txt' });
+  sb.mergeIntoOriginMain('work/issue-303');
+  fs.rmSync(wtPrunable.path, { recursive: true, force: true });
+
+  seedV8Db(sb.dbPath, { items: [301, 302, 303].map((n) => ({ number: n, state: 'closed' })) });
+
+  const refLockPath = path.join(sb.primaryDir, '.git', 'refs', 'heads', 'work', 'issue-301.lock');
+  t.after(() => {
+    try { fs.unlinkSync(refLockPath); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+  });
+
+  let deleted301 = false;
+  const { execFn } = sb.createFakeExec(
+    {
+      closedIssues: [301, 302, 303].map((n) => ({ number: n, state: 'closed' })),
+      issueByNumber: Object.fromEntries([301, 302, 303].map((n) => [n, { number: n, state: 'closed' }])),
+    },
+    {
+      gitOverride: async (args, opts) => {
+        if (args[0] === 'update-ref' && args[1] === '-d' && args[2] === 'refs/heads/work/issue-301') {
+          const out = await execFileAsync(REAL_GIT, args, opts);
+          deleted301 = true;
+          // Simulate a new worktree checking out the deleted branch and another writer holding the ref lock during restore.
+          const newWt = path.join(sb.baseDir, 'late-wt-301');
+          fs.mkdirSync(path.dirname(refLockPath), { recursive: true });
+          fs.writeFileSync(refLockPath, 'other-writer\n', 'utf8');
+          fs.mkdirSync(newWt, { recursive: true });
+          gitSync(sb.primaryDir, ['worktree', 'add', '--detach', newWt, sb.baseSha]);
+          const newGitDir = path.resolve(newWt, gitSync(newWt, ['rev-parse', '--git-dir']));
+          fs.writeFileSync(path.join(newGitDir, 'HEAD'), 'ref: refs/heads/work/issue-301\n', 'utf8');
+          return out;
+        }
+        return undefined;
+      },
+    }
+  );
+
+  const res = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sb.makeEnv(), cwd: sb.baseDir, execFn, configPath: sb.configPath, secretsPath: sb.secretsPath,
+  });
+  assert.equal(deleted301, true);
+  assert.equal(res.exitCode, 1, 'unrecoverable branch restore failure must exit 1');
+  assert.equal(res.ok, false);
+  assert.equal(res.data.ok, false);
+  assert.equal(res.data.failed.length, 1);
+  assert.equal(res.data.failed[0].branch, 'work/issue-301');
+  assert.equal(res.data.failed[0].branchRestoreFailed, true);
+  assert.match(res.data.failed[0].error, /branch delete restore failed/i);
+  assert.equal(res.data.deletedBranches.length, 0);
+  assert.equal(fs.existsSync(wtSecond.path), true, 'subsequent worktree must not be removed after fatal error');
+  assert.equal(fs.lstatSync(path.join(wtSecond.path, 'node_modules')).isSymbolicLink(), true);
+  assert.equal(gitSync(sb.primaryDir, ['rev-parse', '--verify', 'refs/heads/work/issue-302']), wtSecond.headOid);
+  assert.equal(res.data.stalePruned, false);
+  assert.equal(res.data.stalePruneSkippedReason, 'aborted_after_fatal_error');
+  assert.equal(fs.existsSync(wtPrunable.gitDir), true, 'prunable gitDir must stay untouched after fatal abort');
+
+  // Subcase B: primary repo HEAD points to deleted branch when restore fails due to .lock -> exits 1 and halts remaining items.
+  const sbP = makeSandbox(t);
+  const wtP1 = sbP.addWorktree({ dir: 'work-issue-311/sample-repo', branch: 'work/issue-311', commitFile: 'f311.txt' });
+  sbP.mergeIntoOriginMain('work/issue-311');
+  const wtP2 = sbP.addWorktree({ dir: 'work-issue-312/sample-repo', branch: 'work/issue-312', commitFile: 'f312.txt' });
+  sbP.mergeIntoOriginMain('work/issue-312');
+  seedV8Db(sbP.dbPath, { items: [311, 312].map((n) => ({ number: n, state: 'closed' })) });
+  const pLockPath = path.join(sbP.primaryDir, '.git', 'refs', 'heads', 'work', 'issue-311.lock');
+  t.after(() => {
+    try { fs.unlinkSync(pLockPath); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+  });
+  const { execFn: execFnP } = sbP.createFakeExec(
+    {
+      closedIssues: [311, 312].map((n) => ({ number: n, state: 'closed' })),
+      issueByNumber: { 311: { number: 311, state: 'closed' }, 312: { number: 312, state: 'closed' } },
+    },
+    {
+      gitOverride: async (args, opts) => {
+        if (args[0] === 'update-ref' && args[1] === '-d' && args[2] === 'refs/heads/work/issue-311') {
+          const out = await execFileAsync(REAL_GIT, args, opts);
+          fs.mkdirSync(path.dirname(pLockPath), { recursive: true });
+          fs.writeFileSync(pLockPath, 'other-writer\n', 'utf8');
+          fs.writeFileSync(path.join(sbP.primaryDir, '.git', 'HEAD'), 'ref: refs/heads/work/issue-311\n', 'utf8');
+          return out;
+        }
+        return undefined;
+      },
+    }
+  );
+  const resP = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sbP.makeEnv(), cwd: sbP.baseDir, execFn: execFnP, configPath: sbP.configPath, secretsPath: sbP.secretsPath,
+  });
+  assert.equal(resP.exitCode, 1);
+  assert.equal(resP.data.ok, false);
+  assert.equal(resP.data.failed.length, 1);
+  assert.equal(resP.data.failed[0].branch, 'work/issue-311');
+  assert.equal(resP.data.failed[0].branchRestoreFailed, true);
+  assert.equal(resP.data.deletedBranches.length, 0);
+  assert.equal(fs.existsSync(wtP2.path), true);
+  assert.equal(gitSync(sbP.primaryDir, ['rev-parse', '--verify', 'refs/heads/work/issue-312']), wtP2.headOid);
+  assert.throws(() => gitSync(sbP.primaryDir, ['rev-parse', '--verify', 'HEAD']));
+  assert.equal(Boolean(findItemByPath(resP.data.items, wtP1.path)?.reason === 'failed'), true);
+});
+
+test('regression (Judge Round 3 - 2): global prune completes all remote checks before taking fresh local snapshot across all 3 race timings', async (t) => {
+  // Timing 1: #207 & #208 both merged & prunable; comments order #207, #208, #207, #208; on 4th read (#208) write occupancy for #207.
+  const sb1 = makeSandbox(t);
+  const wt1_207 = sb1.addWorktree({ dir: 'work-issue-207/sample-repo', branch: 'work/issue-207', commitFile: 'f207.txt' });
+  sb1.mergeIntoOriginMain('work/issue-207');
+  fs.rmSync(wt1_207.path, { recursive: true, force: true });
+  const wt1_208 = sb1.addWorktree({ dir: 'work-issue-208/sample-repo', branch: 'work/issue-208', commitFile: 'f208.txt' });
+  sb1.mergeIntoOriginMain('work/issue-208');
+  fs.rmSync(wt1_208.path, { recursive: true, force: true });
+  seedV8Db(sb1.dbPath, { items: [{ number: 207, state: 'closed' }, { number: 208, state: 'closed' }] });
+
+  const commentSeq1 = [];
+  const { execFn: execFn1 } = sb1.createFakeExec(
+    {
+      closedIssues: [{ number: 207, state: 'closed' }, { number: 208, state: 'closed' }],
+      issueByNumber: { 207: { number: 207, state: 'closed' }, 208: { number: 208, state: 'closed' } },
+    },
+    {
+      onCommentsFetched: (num) => {
+        commentSeq1.push(num);
+        if (commentSeq1.length === 4 && num === 208) {
+          const occConn = new DatabaseSync(sb1.dbPath);
+          try {
+            occConn.prepare(`
+              INSERT INTO worker_occupancy (
+                member_id, subscription_id, scope_key, git_host, account_id, repo, number,
+                slot, unit, acquired_at, expires_at, status
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run('Worker-A', 'sub:acme__sample-repo:worker', SCOPE_KEY, 'github.com', 'default', REPO_SLUG, 207, 'default', 'Worker-A', FIXED_NOW, FIXED_NOW + 600_000, 'busy');
+          } finally {
+            occConn.close();
+          }
+        }
+      },
+    }
+  );
+  const res1 = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sb1.makeEnv(), cwd: sb1.baseDir, execFn: execFn1, configPath: sb1.configPath, secretsPath: sb1.secretsPath,
+  });
+  assert.deepEqual(commentSeq1, [207, 208, 207, 208]);
+  assert.equal(res1.exitCode, 0);
+  assert.equal(res1.data.stalePruned, false);
+  assert.equal(res1.data.stalePruneSkippedReason, 'prunable_protected');
+  assert.equal(res1.data.removed.length, 0);
+  assert.equal(findItemByBranch(res1.data.items, 'work/issue-207')?.reason, 'skip-occupancy-active');
+  assert.equal(fs.existsSync(wt1_207.gitDir), true);
+  assert.equal(fs.existsSync(wt1_208.gitDir), true);
+  assert.equal(gitSync(sb1.primaryDir, ['rev-parse', '--verify', 'refs/heads/work/issue-207']), wt1_207.headOid);
+  assert.equal(gitSync(sb1.primaryDir, ['rev-parse', '--verify', 'refs/heads/work/issue-208']), wt1_208.headOid);
+  assert.equal(res1.data.deletedBranches.length, 0);
+
+  // Timing 2: #207 merged & prunable, #208 open; on 2nd read of #207 comments, move #208 dir away.
+  const sb2 = makeSandbox(t);
+  const wt2_207 = sb2.addWorktree({ dir: 'work-issue-207/sample-repo', branch: 'work/issue-207', commitFile: 'f207.txt' });
+  sb2.mergeIntoOriginMain('work/issue-207');
+  fs.rmSync(wt2_207.path, { recursive: true, force: true });
+  const wt2_208 = sb2.addWorktree({ dir: 'work-issue-208/sample-repo', branch: 'work/issue-208', commitFile: 'f208.txt' });
+  seedV8Db(sb2.dbPath, { items: [{ number: 207, state: 'closed' }, { number: 208, state: 'open' }] });
+
+  let reads207_2 = 0;
+  const { execFn: execFn2 } = sb2.createFakeExec(
+    {
+      openIssues: [{ number: 208, state: 'open' }],
+      closedIssues: [{ number: 207, state: 'closed' }],
+      issueByNumber: { 207: { number: 207, state: 'closed' }, 208: { number: 208, state: 'open' } },
+    },
+    {
+      onCommentsFetched: (num) => {
+        if (num === 207) {
+          reads207_2 += 1;
+          if (reads207_2 === 2) fs.renameSync(wt2_208.path, path.join(sb2.baseDir, 'moved-208'));
+        }
+      },
+    }
+  );
+  const res2 = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sb2.makeEnv(), cwd: sb2.baseDir, execFn: execFn2, configPath: sb2.configPath, secretsPath: sb2.secretsPath,
+  });
+  assert.equal(res2.exitCode, 0);
+  assert.equal(res2.data.stalePruned, false);
+  assert.equal(res2.data.stalePruneSkippedReason, 'prunable_protected');
+  assert.equal(res2.data.reasonCounts['skip-issue-open'], 1);
+  assert.equal(res2.data.removed.length, 0);
+  assert.equal(fs.existsSync(wt2_208.gitDir), true, 'open #208 gitDir must be preserved');
+  assert.equal(fs.existsSync(wt2_207.gitDir), true, '#207 gitDir must be preserved when global prune skipped');
+  assert.equal(gitSync(sb2.primaryDir, ['rev-parse', '--verify', 'refs/heads/work/issue-207']), wt2_207.headOid);
+  assert.equal(gitSync(sb2.primaryDir, ['rev-parse', '--verify', 'refs/heads/work/issue-208']), wt2_208.headOid);
+
+  // Timing 3: #207 initially prunable; on 2nd read of #207 comments, restore dir, switch to personal (same OID), move dir away again.
+  const sb3 = makeSandbox(t);
+  const wt3_207 = sb3.addWorktree({ dir: 'work-issue-207/sample-repo', branch: 'work/issue-207', commitFile: 'f207.txt' });
+  sb3.mergeIntoOriginMain('work/issue-207');
+  const tempParked = path.join(sb3.baseDir, 'parked-207');
+  fs.renameSync(wt3_207.path, tempParked);
+  seedV8Db(sb3.dbPath, { items: [{ number: 207, state: 'closed' }] });
+
+  let reads207_3 = 0;
+  const { execFn: execFn3 } = sb3.createFakeExec(
+    {
+      closedIssues: [{ number: 207, state: 'closed' }],
+      issueByNumber: { 207: { number: 207, state: 'closed' } },
+    },
+    {
+      onCommentsFetched: (num) => {
+        if (num === 207) {
+          reads207_3 += 1;
+          if (reads207_3 === 2) {
+            fs.renameSync(tempParked, wt3_207.path);
+            gitSync(wt3_207.path, ['switch', '-c', 'personal']);
+            fs.renameSync(wt3_207.path, tempParked);
+          }
+        }
+      },
+    }
+  );
+  const res3 = await runCli(['worktree', 'prune', '--repo', REPO_SLUG, '--apply', '--delete-branches'], {
+    env: sb3.makeEnv(), cwd: sb3.baseDir, execFn: execFn3, configPath: sb3.configPath, secretsPath: sb3.secretsPath,
+  });
+  assert.equal(res3.exitCode, 0);
+  assert.equal(res3.data.stalePruned, false);
+  assert.equal(res3.data.stalePruneSkippedReason, 'prunable_protected');
+  assert.equal(res3.data.removed.length, 0);
+  assert.equal(findItemByPath(res3.data.items, wt3_207.path)?.reason, 'skip-unparseable-issue');
+  assert.equal(findItemByPath(res3.data.items, wt3_207.path)?.reasonDetail, 'toctou_unparseable-issue');
+  assert.equal(fs.existsSync(wt3_207.gitDir), true, 're-branched prunable gitDir must be preserved');
+  assert.equal(gitSync(sb3.primaryDir, ['rev-parse', '--verify', 'refs/heads/work/issue-207']), wt3_207.headOid);
+  assert.equal(gitSync(sb3.primaryDir, ['rev-parse', '--verify', 'refs/heads/personal']), wt3_207.headOid);
+  assert.equal(res3.data.deletedBranches.length, 0);
 });
