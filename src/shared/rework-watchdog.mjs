@@ -6,6 +6,7 @@ import { redactSensitiveText } from './github-projects-helpers.mjs';
 import { resolveScopeComponents } from './scope-key.mjs';
 
 export const WATCHDOG_RETRY_EPOCH_KEY = 'stage_rule_watchdog_retries';
+export const WATCHDOG_STALE_RETRY_EPOCH_KEY = 'stage_rule_watchdog_stale_retries';
 export const DEFAULT_LEASE_MAX_RETRIES = 2;
 export const DEFAULT_MAX_TOTAL_WATCHDOG_RETRIES = 6;
 
@@ -136,6 +137,15 @@ export function getWatchdogRetryCount(db, subscriptionId, scope, number) {
   const row = db.getLabelEpoch(subscriptionId, scope, number, WATCHDOG_RETRY_EPOCH_KEY);
   const n = Number(row?.epoch || 0);
   return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Read total cumulative watchdog retry count (epoch-coupled + cross-round settled stale retries).
+ */
+export function getTotalWatchdogRetryCount(db, subscriptionId, scope, number) {
+  const staleRow = db.getLabelEpoch(subscriptionId, scope, number, WATCHDOG_STALE_RETRY_EPOCH_KEY);
+  const stale = Number(staleRow?.epoch || 0);
+  return getWatchdogRetryCount(db, subscriptionId, scope, number) + (Number.isFinite(stale) && stale > 0 ? stale : 0);
 }
 
 /**
@@ -547,7 +557,7 @@ export function buildWatchdogInFlightEntry(
   const priorRetries = db.countActiveLeaseWatchdogRetries({
     scopeKey: itemScope.scopeKey, number, subscriptionId: sub.id, slot,
   });
-  const totalWatchdogRetries = getWatchdogRetryCount(db, sub.id, itemScope, number);
+  const totalWatchdogRetries = getTotalWatchdogRetryCount(db, sub.id, itemScope, number);
   return {
     subscriptionId: sub.id, scopeKey: itemScope.scopeKey, repo, number,
     watchdogReason: reason, watchdogAction: 'already_processed', retryAttempt: priorRetries + 1,
@@ -697,7 +707,7 @@ export function resolveWatchdogBudgetState(
     return { alreadyHandled: true };
   }
   const priorRetries = db.countActiveLeaseWatchdogRetries({ scopeKey, number, subscriptionId, slot }) + inFlightSameSlot;
-  const totalWatchdogRetries = getWatchdogRetryCount(db, subscriptionId, scope, number) + inFlightTotal;
+  const totalWatchdogRetries = getTotalWatchdogRetryCount(db, subscriptionId, scope, number) + inFlightTotal;
   return {
     alreadyHandled: false,
     priorRetries,
@@ -720,38 +730,49 @@ export function commitWatchdogRetryOutcome(
   const ts = Number(nowMs) || Date.now();
   const cleanKey = String(watchdogEntry?.dedupKey || '').trim();
   const hasConn = typeof db?.conn?.exec === 'function' && typeof db?.conn?.prepare === 'function';
+  const scopeParts = hasConn
+    ? requireScopeParts(watchdogEntry?.scopeKey ? watchdogEntry : scope, 'commitWatchdogRetryOutcome')
+    : null;
   const runOutcome = (clearFn, hasLogFn, writeLogFn) => {
-    if (cleanKey && hasLogFn()) {
+    if (hasLogFn()) {
       clearFn();
-      return { committed: false, superseded: false, alreadyHandled: true, totalWatchdogRetries: getWatchdogRetryCount(db, subscriptionId, scope, num) };
+      return { committed: false, superseded: false, alreadyHandled: true, totalWatchdogRetries: getTotalWatchdogRetryCount(db, subscriptionId, scope, num) };
     }
     const originState = classifyWatchdogOriginState(db, {
       subscriptionId, scope, number: num, hasOriginRow, prevEpoch, prevActive, prevWatchdog,
       expectedBaseEpoch, expectedBaseAt, dispatchTimestampMs,
     });
     if (originState.stale) {
+      if (!originState.wasReset) {
+        const curStale = Math.max(0, Number(db.getLabelEpoch(subscriptionId, scope, num, WATCHDOG_STALE_RETRY_EPOCH_KEY)?.epoch || 0));
+        db.setLabelEpoch?.(
+          subscriptionId, scope, num, WATCHDOG_STALE_RETRY_EPOCH_KEY,
+          { isActive: true, epoch: curStale + 1 }, ts
+        );
+      }
       writeLogFn(true);
       clearFn();
-      return { committed: false, superseded: true, alreadyHandled: false, totalWatchdogRetries: getWatchdogRetryCount(db, subscriptionId, scope, num) };
+      return { committed: false, superseded: true, alreadyHandled: false, totalWatchdogRetries: getTotalWatchdogRetryCount(db, subscriptionId, scope, num) };
     }
     const pEpoch = Number(prevEpoch || 0);
     const curEpoch = originState.curEpoch;
     const effectiveNextEpoch =
       pEpoch === 0 && curEpoch === 0 ? Math.max(1, Number(nextEpoch || 0)) : Math.max(Number(nextEpoch || 0), curEpoch + 1);
-    const totalWatchdogRetries = recordWatchdogRetryEpochs(db, {
+    recordWatchdogRetryEpochs(db, {
       subscriptionId, scope, number: num, prevEpoch: curEpoch, nextEpoch: effectiveNextEpoch, nowMs: ts,
     });
     writeLogFn(false);
     clearFn();
-    return { committed: true, superseded: false, alreadyHandled: false, totalWatchdogRetries };
+    return { committed: true, superseded: false, alreadyHandled: false, totalWatchdogRetries: getTotalWatchdogRetryCount(db, subscriptionId, scope, num) };
   };
-  if (hasConn) {
-    const scopeParts = requireScopeParts(watchdogEntry?.scopeKey ? watchdogEntry : scope, 'commitWatchdogRetryOutcome');
+  if (scopeParts) {
     return runConnTx(db.conn, 'sp_watchdog_commit', ({ commit, rollback }) => {
       try {
         const out = runOutcome(
           () => deleteWatchdogOriginInConn(db.conn, subscriptionId, scopeParts.scopeKey, num, originRuleKey),
-          () => hasWatchdogLogInConn(db.conn, cleanKey),
+          () => (cleanKey && hasWatchdogLogInConn(db.conn, cleanKey)) || (Boolean(watchdogEntry?.nonce) && hasWatchdogLogForNonceInConn(
+            db.conn, scopeParts.scopeKey, num, subscriptionId, watchdogEntry.slot || 'default', watchdogEntry.nonce
+          )),
           (superseded) => insertWatchdogLogInTx(db.conn, scopeParts, subscriptionId, num, watchdogEntry, superseded, ts)
         );
         commit();
@@ -764,7 +785,7 @@ export function commitWatchdogRetryOutcome(
   }
   return runOutcome(
     () => clearWatchdogDispatchOrigin(db, { subscriptionId, scope, number: num, originRuleKey }),
-    () => Boolean(db.hasLeaseWatchdogHandled?.(cleanKey)),
+    () => Boolean(cleanKey && db.hasLeaseWatchdogHandled?.(cleanKey)),
     (superseded) => { if (!superseded) db.recordLeaseWatchdog?.(watchdogEntry, ts); }
   );
 }

@@ -6,6 +6,7 @@ import {
 import { normalizeRepoSlug, resolveScopeComponents } from './scope-key.mjs';
 import {
   WATCHDOG_RETRY_EPOCH_KEY,
+  WATCHDOG_STALE_RETRY_EPOCH_KEY,
   computeEffectiveReworkCount,
   getWatchdogRetryCount,
 } from './rework-watchdog.mjs';
@@ -158,6 +159,14 @@ export function resetReworkCounter(
     scope,
     number,
     WATCHDOG_RETRY_EPOCH_KEY,
+    { isActive: false, epoch: 0 },
+    nowMs
+  );
+  db.setLabelEpoch(
+    subscriptionId,
+    scope,
+    number,
+    WATCHDOG_STALE_RETRY_EPOCH_KEY,
     { isActive: false, epoch: 0 },
     nowMs
   );
