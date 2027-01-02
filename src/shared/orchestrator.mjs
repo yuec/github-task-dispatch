@@ -60,6 +60,16 @@ import {
 } from './config.mjs';
 import { resolveActiveHostAdapter } from './hosts/index.mjs';
 import { resolveScopeComponents } from './scope-key.mjs';
+import {
+  arbitrateSameSlotWatchdog,
+  evaluateRetryRowEligibility,
+  reapScopedExpiredOccupancy,
+  reconcileSlotLifecycle,
+  recordEffectiveSlotDispatch,
+  shouldTrackDispatchOccupancy,
+  skipDuplicateSameSlotCandidate,
+  syncControlBlockedStageEpoch,
+} from './slot-lifecycle.mjs';
 import { evaluateStallAndOccupancyAlerts } from './stall-alerts.mjs';
 
 function resolveOrchScope(itemOrConfig, fallbackRepo = null) {
@@ -297,6 +307,7 @@ async function handleWatchdogRecovery(
     dispatched,
     watchdogResults,
     watchdogEscalations,
+    dispatchedSlotKeys = null,
   }
 ) {
   const itemScope = resolveOrchScope(item, sub);
@@ -526,7 +537,7 @@ async function handleWatchdogRecovery(
           reason,
           action: 'retry',
           retryAttempt: attempt,
-          conversationId: res.conversationId || postLog?.target_conversation_id || dispatchLog?.target_conversation_id || '',
+          conversationId: res.conversationId || postLog?.target_conversation_id || conv?.id || dispatchLog?.target_conversation_id || '',
           detail: summary,
         },
         nowMs,
@@ -550,6 +561,9 @@ async function handleWatchdogRecovery(
       maxTotalWatchdogRetries,
       ...res,
     };
+    recordEffectiveSlotDispatch(db, dispatchedSlotKeys, {
+      subscriptionId: sub.id, scopeKey, number: item.number, slot, res, triggerReason, eventKey: evKey, nowMs,
+    });
     dispatched.push(entry);
     watchdogResults.push(entry);
     return;
@@ -583,7 +597,7 @@ async function handleWatchdogRecovery(
       reason,
       action: alreadyEscalated ? 'superseded_escalated' : 'escalated',
       retryAttempt: priorRetries,
-      conversationId: dispatchLog?.target_conversation_id || '',
+      conversationId: conv?.id || dispatchLog?.target_conversation_id || '',
       detail: alertText,
     },
     nowMs
@@ -1207,6 +1221,7 @@ async function emitControlDependencyAlert(
         ...(hostRegistry ? { hostRegistry } : {}),
       });
       controlDispatchStatus = ctrlRes.status || '';
+      syncControlBlockedStageEpoch(db, { controlSub, scope, anchorItem, kind, ctrlRes, nowMs });
     }
   }
 
@@ -1603,9 +1618,6 @@ export async function evaluateAndDispatchRepo(
     };
   }
 
-  // Reap expired local occupancies first
-  db.reapExpiredOccupancy(nowMs);
-
   const maxRetries = resolveLeaseMaxRetries(cfg, repoConfig, maxLeaseRetries);
   const effectiveMaxTotalWatchdogRetries = resolveMaxTotalWatchdogRetries(
     cfg,
@@ -1690,6 +1702,13 @@ export async function evaluateAndDispatchRepo(
   }
 
   const dag = evaluateRepoDagFromDb(db, scopeKey, allRepoItems);
+  reconcileSlotLifecycle(db, {
+    scopeKey, subs: rawRepoSubs, itemsByNumber, eventsByNumber, signalsByNumber, dag, convById,
+    observations, dispatchEnabled: cfg.dispatchEnabled === true, nowMs, graceMs: explicitGraceMs, idleGraceSec: cfg?.leaseIdleGraceSec, hostAdapter,
+    buildTakeoverOpts: (it) => buildOrchTakeoverOpts(it, rawRepoSubs, nowMs),
+  });
+  reapScopedExpiredOccupancy(db, scopeKey, nowMs);
+
   const activeOccupanciesForRepo = db.listActiveOccupancy({ scopeKey, nowMs });
   const activeOccupancyByNumber = new Map();
   for (const occ of activeOccupanciesForRepo) {
@@ -1805,6 +1824,8 @@ export async function evaluateAndDispatchRepo(
           notifyFn,
           fetchFn,
           secretsPath,
+          hostAdapter,
+          hostRegistry,
           circuitBreaks,
           circuitBreakEscalations,
         });
@@ -1912,7 +1933,7 @@ export async function evaluateAndDispatchRepo(
             });
           }
         }
-        if (pushedQueued === 0 && subForEval.rules?.respectLeases !== false) {
+        if (subForEval.rules?.respectLeases !== false) {
           const matchingSubs = matchingLeaseSubsByNumber.get(item.number) || [subForEval];
           for (const expiredLease of signals.expiredLeases || []) {
             const slot = String(expiredLease.slot || 'default').trim() || 'default';
@@ -2106,6 +2127,7 @@ export async function evaluateAndDispatchRepo(
 
   // Sort globally by P0 > P1 > P2 > P3 then oldest updated first
   const sorted = sortCandidatesByPriority(dispatchCandidates);
+  const dispatchedSlotKeys = new Map();
 
   for (const cand of sorted) {
     if (cfg.dispatchEnabled !== true) {
@@ -2181,6 +2203,11 @@ export async function evaluateAndDispatchRepo(
     const multiSlot = targets.length > 1;
     let shouldCommitEpoch = false;
     for (const target of targets) {
+      if (skipDuplicateSameSlotCandidate(db, dispatchedSlotKeys, {
+        subscriptionId: cand.subscription.id, scopeKey, number: cand.item.number, slot: target.slot, exactEventKey: cand.exactEventKey, nowMs,
+      })) {
+        continue;
+      }
       const evKey =
         cand.exactEventKey ||
         buildSlotEventKey(cand.baseEventKey, target.slot, multiSlot);
@@ -2193,6 +2220,7 @@ export async function evaluateAndDispatchRepo(
         triggerReason: cand.triggerReason,
         eventKey: evKey,
         summary: cand.summary,
+        trackOccupancy: shouldTrackDispatchOccupancy(cand.subscription, freshItem, freshSignals),
         secretsPath,
         beforeDispatch: async ({ subscription: subArg, target: targetArg, item: itemArg, nowMs: ts }) => {
           const scopedAuth = await verifyTargetScopedGithubAuth(db, cfg, {
@@ -2274,6 +2302,9 @@ export async function evaluateAndDispatchRepo(
         });
         blockedIdentityNumbers.add(blockNum);
       }
+      recordEffectiveSlotDispatch(db, dispatchedSlotKeys, {
+        subscriptionId: cand.subscription.id, scopeKey, number: cand.item.number, slot: target.slot, res, triggerReason: cand.triggerReason, eventKey: evKey, nowMs,
+      });
       if (
         res.dispatched === true ||
         Boolean(res.deliveryId) ||
@@ -2334,6 +2365,9 @@ export async function evaluateAndDispatchRepo(
   const watchdogEscalations = [];
   const sortedWatchdogs = sortCandidatesByPriority(watchdogTasks);
   for (const task of sortedWatchdogs) {
+    if (arbitrateSameSlotWatchdog(db, dispatchedSlotKeys, { task, scope: repoScope, nowMs })) {
+      continue;
+    }
     await handleWatchdogRecovery(db, cfg, subs, {
       ...task,
       maxRetries,
@@ -2349,6 +2383,7 @@ export async function evaluateAndDispatchRepo(
       dispatched,
       watchdogResults,
       watchdogEscalations,
+      dispatchedSlotKeys,
     });
   }
 
@@ -2418,11 +2453,11 @@ export async function evaluateAndDispatchRepo(
     let hasGatedRunning = false;
 
     const activeRuns = [
-      ...(activeOccupancyByNumber.get(num) || []).map((occ) => ({
+      ...((activeOccupancyByNumber.get(num) || []).map((occ) => ({
         subscriptionId: occ?.subscription_id,
         unit: String(occ?.unit || '').trim(),
         requireUnit: false,
-      })),
+      }))),
       ...Object.values(signals.activeLeases || {}).map((lease) => ({
         subscriptionId: lease?.subscriptionId,
         unit: String(lease?.unit || '').trim(),
@@ -2743,8 +2778,13 @@ export async function processDueRetries(
         continue;
       }
       const subRole = String(sub.role || '').trim().toLowerCase();
+      const retryGate = evaluateRetryRowEligibility(db, { row, sub, item, rowScopeKey });
+      if (!retryGate.eligible) {
+        db.updateDispatchStatus(row.event_key, 'skipped', { detail: retryGate.detail, nextRetryAt: 0 }, nowMs);
+        continue;
+      }
+      const retryReason = retryGate.retryReason;
       const rowRepoCfg = (cfg.repos || []).find((r) => (r.scopeKey ? r.scopeKey === rowScopeKey : r.repo === row.repo));
-      const retryReason = String(row.rule_reason || '');
       if (subRole === 'control' && resolveRepoApprovalPolicy(rowRepoCfg).autoMergeLowRisk && item.stage === 'stage:merge-queue' && !retryReason.startsWith('wake:') && !retryReason.startsWith('mention:') && retryReason !== 'auto_merge_queue_blocked') {
         db.updateDispatchStatus(row.event_key, 'skipped', { detail: 'Retry skipped (suppressed by approvalMode auto-merge)', nextRetryAt: 0 }, nowMs);
         continue;
@@ -2755,6 +2795,9 @@ export async function processDueRetries(
         continue;
       }
       const rowAllRepoSubs = (cfg.subscriptions || []).filter((s) => s && (s.scopeKey ? s.scopeKey === rowScopeKey : s.repo === row.repo));
+      if (shouldDeferCandidateBySpecialist({ subscription: sub, item }, null, { db, specialistSubs: rowAllRepoSubs.filter((s) => isEphemeralSpecialist(s)), nowMs })) {
+        continue;
+      }
       const events = db.listRepoEvents(rowScopeKey, row.number, { limit: null });
       const wakePolicy = evaluateExistingWakeDispatchPolicy({ db, subscription: sub, item, scopeKey: rowScopeKey, row, events });
       if (wakePolicy.suppress) {
@@ -2780,6 +2823,7 @@ export async function processDueRetries(
         triggerReason: row.rule_reason || 'retry',
         eventKey: row.event_key,
         ignoreCooldown: true,
+        trackOccupancy: shouldTrackDispatchOccupancy(sub, item, signals),
         secretsPath,
         beforeDispatch: async ({ subscription: subArg, target: targetArg, item: itemArg, nowMs: ts }) => {
           const scopedAuth = await verifyTargetScopedGithubAuth(db, cfg, { repo: row.repo, subscription: subArg, target: targetArg, secretsPath, execFn, nowMs: ts });

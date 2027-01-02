@@ -65,17 +65,27 @@ function evictOldestExpiredAlerts(store, maxEntries = MAX_EXPIRED_OCCUPANCY_ALER
  * Capture expired busy occupancy rows into KV atomically via SAVEPOINT before deleting them.
  * Released rows are deleted without emitting expired occupancy alerts.
  */
-export function reapExpiredOccupancyWithAlerts(conn, nowMs = Date.now()) {
+export function reapExpiredOccupancyWithAlerts(conn, nowMs = Date.now(), opts = {}) {
   const ts = Number(nowMs) || Date.now();
+  const cleanScopeKey = normalizeScopeKey(opts?.scopeKey ?? opts?.scope_key ?? '');
   return runInSavepoint(conn, 'gtd_reap_expired_occ', () => {
-    const expiredBusyRows = conn
-      .prepare(
-        `SELECT member_id, subscription_id, scope_key, git_host, account_id, repo, number, slot,
-                conversation_id, delivery_id, unit, acquired_at, expires_at
-         FROM worker_occupancy
-         WHERE status = 'busy' AND expires_at <= ?`
-      )
-      .all(ts);
+    const expiredBusyRows = cleanScopeKey
+      ? conn
+          .prepare(
+            `SELECT member_id, subscription_id, scope_key, git_host, account_id, repo, number, slot,
+                    conversation_id, delivery_id, unit, acquired_at, expires_at
+             FROM worker_occupancy
+             WHERE scope_key = ? AND status = 'busy' AND expires_at <= ?`
+          )
+          .all(cleanScopeKey, ts)
+      : conn
+          .prepare(
+            `SELECT member_id, subscription_id, scope_key, git_host, account_id, repo, number, slot,
+                    conversation_id, delivery_id, unit, acquired_at, expires_at
+             FROM worker_occupancy
+             WHERE status = 'busy' AND expires_at <= ?`
+          )
+          .all(ts);
 
     if (expiredBusyRows.length > 0) {
       const rawStore = getKv(conn, EXPIRED_OCCUPANCY_ALERTS_KV, {});
@@ -114,9 +124,13 @@ export function reapExpiredOccupancyWithAlerts(conn, nowMs = Date.now()) {
       setKv(conn, EXPIRED_OCCUPANCY_ALERTS_KV, nextStore, ts);
     }
 
-    const res = conn
-      .prepare(`DELETE FROM worker_occupancy WHERE status = 'released' OR expires_at <= ?`)
-      .run(ts);
+    const res = cleanScopeKey
+      ? conn
+          .prepare(`DELETE FROM worker_occupancy WHERE scope_key = ? AND (status = 'released' OR expires_at <= ?)`)
+          .run(cleanScopeKey, ts)
+      : conn
+          .prepare(`DELETE FROM worker_occupancy WHERE status = 'released' OR expires_at <= ?`)
+          .run(ts);
     return Number(res?.changes || 0);
   });
 }
@@ -176,6 +190,61 @@ export function peekExpiredOccupancyAlerts(conn, scopeInput) {
     }
   }
   return sortAlertEntries(matched);
+}
+
+/**
+ * List all busy occupancy rows for a scope (including expired rows) without filtering by expires_at.
+ */
+export function listBusyOccupancyForScope(conn, scopeInput) {
+  const scopeKey = normalizeScopeKey(scopeInput);
+  if (!scopeKey) return [];
+  return conn
+    .prepare(
+      `SELECT * FROM worker_occupancy
+       WHERE scope_key = ? AND status = 'busy'
+       ORDER BY acquired_at ASC`
+    )
+    .all(scopeKey);
+}
+
+/**
+ * Silently delete terminal or waiting occupancy rows without writing expired_occupancy_alerts.
+ */
+export function silentlyReleaseOccupancyRows(conn, rows = []) {
+  const list = Array.isArray(rows) ? rows.filter(Boolean) : [];
+  if (list.length === 0) return 0;
+  return runInSavepoint(conn, 'gtd_silent_release_occ', () => {
+    const stmt = conn.prepare(
+      `DELETE FROM worker_occupancy
+       WHERE member_id = ?
+         AND subscription_id = ?
+         AND scope_key = ?
+         AND number = ?
+         AND slot = ?
+         AND acquired_at = ?
+         AND expires_at = ?
+         AND COALESCE(conversation_id, '') = ?
+         AND COALESCE(delivery_id, '') = ?
+         AND status = 'busy'`
+    );
+    let deleted = 0;
+    for (const row of list) {
+      if (row.status && row.status !== 'busy') continue;
+      const res = stmt.run(
+        String(row.member_id || ''),
+        String(row.subscription_id || ''),
+        String(row.scope_key || ''),
+        Number(row.number || 0),
+        String(row.slot || 'default'),
+        Number(row.acquired_at || 0),
+        Number(row.expires_at || 0),
+        String(row.conversation_id ?? ''),
+        String(row.delivery_id ?? '')
+      );
+      deleted += Number(res?.changes || 0);
+    }
+    return deleted;
+  });
 }
 
 /**

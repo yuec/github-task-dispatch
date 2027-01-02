@@ -5,6 +5,7 @@ import {
 } from '../../shared/cluster/scope-mapping.mjs';
 import { loadConfig } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
+import { syncOccupancyOnPaneAck } from '../../shared/db/pane-dispatch.mjs';
 import { openInSystemBrowser } from '../../shared/hosts/index.mjs';
 import { resolveConversationRepo } from '../../shared/operations.mjs';
 import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
@@ -400,17 +401,24 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
       const db = getSharedDb();
       const targetNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
       const targetHostId = String(hostAdapter?.id || '').trim();
+      const convId = stateRuntime.resolveCallConversationIdentity(db, extra).convId;
       const result = db.settlePendingPaneDispatch({
         eventKey: args.eventKey,
         deliveryId: args.deliveryId || '',
         requireDeliveryId: true,
-        conversationId: stateRuntime.resolveCallConversationIdentity(db, extra).convId,
+        conversationId: convId,
         nodeId: targetNodeId,
         hostId: targetHostId,
         ...(args.status ? { status: args.status } : {}),
         success: Boolean(args.success),
         detail: args.detail || '',
       });
+      if (result) {
+        syncOccupancyOnPaneAck(db.conn, result, {
+          conversationId: convId,
+          deliveryId: args.deliveryId || result.delivery_id || '',
+        });
+      }
       return jsonToolResponse({
         ok: Boolean(result),
         status: result?.status || '',
