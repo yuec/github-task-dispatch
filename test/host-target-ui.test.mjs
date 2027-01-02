@@ -293,11 +293,21 @@ test('src/ui/lib/status.ts drops DeepSeek copy and handles offline target hosts 
   assert.match(`${readiness.state} ${readiness.label}`, /offline|离线/i);
   assert.notEqual(readiness.state, 'ready');
 
-  // Host-only target: offline when cluster hostRuntimes is populated without match, but NOT false-positive when hostRuntimes is empty.
+  // Host-only target: offline when hostRuntimes is an array (including empty []) without active match, unless hostRuntimes is omitted, target is empty, or target matches online centerHostId.
   const hostOnlySub = makeSub({ routeMode: 'ephemeral', nodeId: '', hostId: 'missing-ide' });
   const otherOnlineRuntime = makeRuntime({ nodeId: 'node:center1111', hostId: 'active-ide', online: true });
   assert.equal(ui.isTargetHostOffline(hostOnlySub, [otherOnlineRuntime]), true);
-  assert.equal(ui.isTargetHostOffline(hostOnlySub, []), false);
+  assert.equal(ui.isTargetHostOffline(hostOnlySub, []), true);
+  assert.equal(ui.isTargetHostOffline(hostOnlySub, undefined), false);
+  assert.equal(ui.isTargetHostOffline(makeSub({ routeMode: 'ephemeral', nodeId: '', hostId: '' }), []), false);
+  assert.equal(
+    ui.isTargetHostOffline(
+      makeSub({ routeMode: 'ephemeral', nodeId: '', hostId: 'active-ide' }),
+      [],
+      { centerHostId: 'active-ide', controlOnline: true }
+    ),
+    false
+  );
 });
 
 test('HostTargetSelect uses single dynamic selector, no hardcoded host IDs, and does not falsely mark un-heartbeated adapters online', async (t) => {

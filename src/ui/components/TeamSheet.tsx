@@ -133,17 +133,18 @@ export function TeamSheet({
   onOpenCreateCustom,
 }: TeamSheetProps) {
   const effectiveCenterNodeId = centerNodeId || controlNodeId || '';
-  const targetCtx = { centerNodeId: effectiveCenterNodeId, centerHostId, controlOnline };
+  const effectiveCenterHostId = centerHostId || (!isThinClient ? localHostId || '' : '');
+  const targetCtx = { centerNodeId: effectiveCenterNodeId, centerHostId: effectiveCenterHostId, controlOnline };
   const repoMismatchList = listRepoIdentityMismatches(identityMismatches);
 
   const bindingContext = {
-    ...targetCtx, centerHostId, hostRuntimes, localNodeId, localHostId, isThinClient,
+    ...targetCtx, hostRuntimes, localNodeId, localHostId, isThinClient,
     thisWindowConvId: thisWindow.convId,
   };
 
   const displaySubs = React.useMemo(
-    () => mergeTeamSubscriptions(subscriptions, ephemeralSpecialists, centerHostId),
-    [subscriptions, ephemeralSpecialists, centerHostId]
+    () => mergeTeamSubscriptions(subscriptions, ephemeralSpecialists, effectiveCenterHostId),
+    [subscriptions, ephemeralSpecialists, effectiveCenterHostId]
   );
 
   return (

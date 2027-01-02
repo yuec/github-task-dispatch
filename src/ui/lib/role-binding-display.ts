@@ -82,6 +82,7 @@ export function isHostPluginAlive(
     const ttl = Number(r.ttlMs);
     if (Number.isFinite(hb) && Number.isFinite(ttl) && ttl > 0) {
       if (hb + ttl <= nowMs) return false;
+      if (r.online === false && r.runtimeAvailable !== false) return false;
       return r.status === 'online' || r.online === true;
     }
   }
@@ -101,15 +102,37 @@ export function resolveHostAvailability(
 ): HostAvailabilityResult {
   const cleanNode = String(target?.nodeId || '').trim();
   const cleanHost = String(target?.hostId || '').trim();
+  const cleanHostLower = cleanHost.toLowerCase();
   const centerNodeId = String(ctx?.centerNodeId || '').trim();
+  const centerHostId = String(ctx?.centerHostId || '').trim();
+  const centerHostLower = centerHostId.toLowerCase();
   const nowMs = ctx?.nowMs ?? Date.now();
   if ((!cleanNode && !cleanHost) || !Array.isArray(hostRuntimes)) {
     return ONLINE_AVAILABILITY;
   }
-  const isOnlineCenter = ctx?.controlOnline !== false && Boolean(cleanNode) && cleanNode === centerNodeId;
-  const matched = hostRuntimes.filter(
-    (r) => (!cleanNode || r.nodeId === cleanNode) && (!cleanHost || r.hostId === cleanHost)
-  );
+  const controlIsOnline = ctx?.controlOnline !== false;
+  const isTargetCenterNode = Boolean(cleanNode) && Boolean(centerNodeId) && cleanNode === centerNodeId;
+  const isTargetCenterHost =
+    !cleanNode &&
+    Boolean(cleanHostLower) &&
+    Boolean(centerHostLower) &&
+    cleanHostLower === centerHostLower;
+  const isLocalCenterRow = (r: HostRuntimeItem): boolean => {
+    const rNode = String(r?.nodeId || '').trim();
+    return !rNode || (Boolean(centerNodeId) && rNode === centerNodeId);
+  };
+  const matched = hostRuntimes.filter((r) => {
+    if (!r || typeof r !== 'object') return false;
+    const rNode = String(r.nodeId || '').trim();
+    const rHostLower = String(r.hostId || '').trim().toLowerCase();
+    if (cleanNode) {
+      return rNode === cleanNode && (!cleanHostLower || rHostLower === cleanHostLower);
+    }
+    if (isTargetCenterHost) {
+      return isLocalCenterRow(r) && rHostLower === cleanHostLower;
+    }
+    return rHostLower === cleanHostLower;
+  });
   if (matched.length > 0) {
     const aliveMatches = matched.filter((r) => isHostPluginAlive(r, nowMs));
     if (aliveMatches.length > 0) {
@@ -119,19 +142,20 @@ export function resolveHostAvailability(
         ? { state: 'online', offline: false, runtimeUnavailable: false, lastHeartbeatAt: latestHb }
         : { state: 'runtime_unavailable', offline: false, runtimeUnavailable: true, lastHeartbeatAt: latestHb };
     }
-    if (isOnlineCenter) {
+    // Keep compatibility for explicit nodeId bound to online Center even when a cached heartbeat passes TTL;
+    // hostId-only Center fallback must NOT override an explicit local offline/expired heartbeat entry.
+    if (controlIsOnline && isTargetCenterNode) {
       return ONLINE_AVAILABILITY;
     }
     const latestHb = Math.max(0, ...matched.map((r) => Number(r.lastHeartbeatAt || 0) || 0));
     return { state: 'offline', offline: true, runtimeUnavailable: false, lastHeartbeatAt: latestHb };
   }
-  if (isOnlineCenter) {
+  if (controlIsOnline && (isTargetCenterNode || isTargetCenterHost)) {
     return ONLINE_AVAILABILITY;
   }
-  const offline = Boolean(cleanNode) || (Boolean(cleanHost) && hostRuntimes.length > 0);
   return {
-    state: offline ? 'offline' : 'online',
-    offline,
+    state: 'offline',
+    offline: true,
     runtimeUnavailable: false,
     lastHeartbeatAt: 0,
   };
@@ -238,7 +262,12 @@ function resolveRoleHostInternal({
     }
   }
 
-  const ctx: TargetHostCheckContext = { centerNodeId: cleanCenterNodeId, controlOnline, nowMs };
+  const ctx: TargetHostCheckContext = {
+    centerNodeId: cleanCenterNodeId,
+    centerHostId: cleanCenterHostId,
+    controlOnline,
+    nowMs,
+  };
   const explicitAvailability = resolveHostAvailability({ nodeId: rawNodeId, hostId: rawHostId }, hostRuntimes, ctx);
 
   // 1. Explicit target configuration takes precedence over inferred/bound defaults.
@@ -378,7 +407,7 @@ function resolveCenterDefaultRuntimeAvailability(
   const avail = resolveHostAvailability(
     { nodeId: cleanCenterNodeId, hostId: cleanCenterHostId },
     hostRuntimes,
-    { centerNodeId: cleanCenterNodeId, controlOnline, nowMs }
+    { centerNodeId: cleanCenterNodeId, centerHostId: cleanCenterHostId, controlOnline, nowMs }
   );
   return avail.runtimeUnavailable ? avail : ONLINE_AVAILABILITY;
 }

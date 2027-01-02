@@ -419,7 +419,7 @@ function resolveDeskHostTarget(desk: Desk, office: OfficeProps) {
     localHostId: office.localHostId,
     isThinClient: office.isThinClient,
     centerNodeId: office.centerNodeId,
-    centerHostId: office.centerHostId,
+    centerHostId: office.centerHostId || (!office.isThinClient ? office.localHostId || '' : ''),
     hostRuntimes: office.hostRuntimes,
     controlOnline: office.controlOnline,
   });

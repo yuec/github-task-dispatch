@@ -2002,7 +2002,7 @@ test('Issue #307 AC-1/AC-2/AC-3: Center local rebind omitting nodeId overrides s
   assert.equal(standaloneDb.getKv('last_bind_event', null)?.nodeId, undefined);
   assert.equal(standaloneDb.getKv('last_bind_event', null)?.hostId, 'antigravity');
   assert.equal(
-    ui.isTargetHostOffline(standaloneAfterUi, [], { centerNodeId: '', controlOnline: true }),
+    ui.isTargetHostOffline(standaloneAfterUi, [], { centerNodeId: '', centerHostId: 'antigravity', controlOnline: true }),
     false
   );
 

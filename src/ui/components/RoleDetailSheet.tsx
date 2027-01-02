@@ -167,10 +167,10 @@ export function RoleDetailSheet({
   const ephemeral = isEphemeralRole(sub);
   const effectiveCenterNodeId = centerNodeId || controlNodeId || '';
   const effectiveCenterHostId = centerHostId || (!isThinClient ? hostInfo?.id || '' : '');
-  const targetCtx = { centerNodeId: effectiveCenterNodeId, centerHostId, controlOnline };
+  const targetCtx = { centerNodeId: effectiveCenterNodeId, centerHostId: effectiveCenterHostId, controlOnline };
   const readiness = sub ? getRoleReadiness(sub, bindingWait, hostRuntimes, targetCtx) : null;
   const bindingContext = {
-    ...targetCtx, centerHostId, hostRuntimes, localNodeId, localHostId: hostInfo?.id,
+    ...targetCtx, hostRuntimes, localNodeId, localHostId: hostInfo?.id,
     isThinClient, thisWindowConvId,
   };
   const display = sub && describeRoleBindingDisplay({ sub, ...bindingContext });
@@ -379,7 +379,7 @@ export function RoleDetailSheet({
                               hostInfo,
                               availableHostAdapters,
                               centerNodeId: effectiveCenterNodeId,
-                              centerHostId,
+                              centerHostId: effectiveCenterHostId,
                             })
                           : '';
 
@@ -508,7 +508,7 @@ export function RoleDetailSheet({
                           hostInfo,
                           availableHostAdapters,
                           centerNodeId: effectiveCenterNodeId,
-                          centerHostId,
+                          centerHostId: effectiveCenterHostId,
                         })
                       : '';
                     return (
@@ -763,7 +763,7 @@ export function RoleDetailSheet({
       <UnbindConfirmAlertDialog
         target={confirmUnbind}
         conversationTitles={conversationTitles}
-        unbindContext={unbindContext ?? { centerNodeId: effectiveCenterNodeId, centerHostId, hostRuntimes, availableHostAdapters, hostInfo, isThinClient }}
+        unbindContext={unbindContext ?? { centerNodeId: effectiveCenterNodeId, centerHostId: effectiveCenterHostId, hostRuntimes, availableHostAdapters, hostInfo, isThinClient }}
         disabled={readonly || unbinding}
         onCancel={() => setConfirmUnbind(null)}
         onOpenChange={(open) => !open && setConfirmUnbind(null)}
