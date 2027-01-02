@@ -573,3 +573,190 @@ test('scope boundary: !matchesStageRule && epoch===0 never writes superseded_by_
   assert.equal(histRow?.rule_reason, 'superseded_by_stage_rule');
   closeDb(db);
 });
+
+test('awaiting first stage commit (cooldown, claim_backoff, github_account_auth_failed): evaluateAndDispatchRepo -> processDueRetries preserves retry without preemptive send, sends on uncommitted exit, converges on commit, and blocks epoch>0 replay', async (t) => {
+  const scenarios = [
+    { name: 'cooldown', delivery: 'rework', arm: 'exit', cooldownSec: 60 },
+    { name: 'cooldown', delivery: 'rework', arm: 'commit', cooldownSec: 60 },
+    { name: 'cooldown', delivery: 'followup', arm: 'exit', cooldownSec: 60 },
+    { name: 'claim_backoff', delivery: 'rework', arm: 'exit', cooldownSec: 0 },
+    { name: 'claim_backoff', delivery: 'rework', arm: 'commit', cooldownSec: 0 },
+    { name: 'github_account_auth_failed', delivery: 'rework', arm: 'exit', cooldownSec: 0 },
+    { name: 'github_account_auth_failed', delivery: 'rework', arm: 'commit', cooldownSec: 0 },
+  ];
+
+  for (const [idx, sc] of scenarios.entries()) {
+    const isAuth = sc.name === 'github_account_auth_failed';
+    const isClaim = sc.name === 'claim_backoff';
+    const { secretsPath, openDb, closeDb } = makeTempDbPath(t, `gtd-cwc-await-${idx}-`);
+    const workerSub = makeWorkerSub({
+      cooldownSec: sc.cooldownSec,
+      respectLeases: false,
+      claimReadback: false,
+    });
+    const judgeSub = makeJudgeSub();
+    const cfg = normalizeConfig({
+      dispatchEnabled: true,
+      notifyDesktop: false,
+      repos: [{ repo: 'acme/app', enabled: true }],
+      subscriptions: [workerSub, judgeSub],
+    });
+
+    let seq = 0;
+    let failWakeExec = false;
+    let failLeasePost = false;
+    let currentLabels = ['stage:judge', 'P1'];
+    const postedComments = [];
+    const dispatchExec = async () => {
+      if (failWakeExec) throw new Error('simulated transient 503');
+      seq += 1;
+      return { stdout: JSON.stringify({ conversationId: `conv-await-${idx}-${seq}` }), stderr: '' };
+    };
+    const hostAdapter = createMockHostAdapter({ execFn: dispatchExec });
+    const execFn = async (bin, args) => {
+      const apiPath = args.find((a) => String(a).startsWith('/repos/') || String(a).startsWith('repos/')) || '';
+      if (isClaim && apiPath) {
+        if (args.includes('POST') && apiPath.includes('/comments')) {
+          if (failLeasePost) throw new Error('simulated GitHub 502 during lease claim');
+          const bodyArg = args.find((a) => String(a).startsWith('body=')) || '';
+          const rawBody = bodyArg.slice('body='.length);
+          const entry = {
+            id: 900 + postedComments.length,
+            body: rawBody,
+            created_at: new Date(T0).toISOString(),
+            user: { login: 'worker-bot' },
+            html_url: `https://github.com/acme/app/issues/1#issuecomment-${900 + postedComments.length}`,
+          };
+          postedComments.push(entry);
+          return { stdout: JSON.stringify(entry), stderr: '' };
+        }
+        if (apiPath.includes('/comments')) {
+          return { stdout: JSON.stringify(postedComments), stderr: '' };
+        }
+        return {
+          stdout: JSON.stringify({
+            number: 70 + idx,
+            state: 'open',
+            title: `Convergence #${70 + idx}`,
+            labels: currentLabels.map((name) => ({ name })),
+            assignees: [],
+            updated_at: new Date(T0).toISOString(),
+          }),
+          stderr: '',
+        };
+      }
+      return dispatchExec(bin, args);
+    };
+
+    const db = openDb();
+    const issueNum = 70 + idx;
+    const t1 = T0 + 1_000;
+    // t=0s: Issue starts in stage:judge (Judge enters cleanly, Worker epoch=0); t=1s: wake:worker:<delivery> fails transiently -> natural retry at t=16s
+    upsertIssue(db, { number: issueNum, labels: ['stage:judge', 'P1'], ts: T0 });
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0, execFn, hostAdapter, secretsPath });
+    db.releaseOccupancy({ subscriptionId: judgeSub.id, scopeKey: SCOPE_KEY, number: issueNum });
+    addComment(db, {
+      number: issueNum,
+      uid: `comment:init-${idx}`,
+      author: 'judge-bot',
+      body: `<!-- wake:worker:${sc.delivery} from=Judge -->\nnatural transient failure`,
+      createdAtMs: t1,
+    });
+    failWakeExec = true;
+    await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t1, execFn, hostAdapter, secretsPath });
+    failWakeExec = false;
+    const wakeKey = `wake:${workerSub.id}:${SCOPE_KEY}#${issueNum}:comment:init-${idx}:worker:${sc.delivery}`;
+    const initRow = db.getDispatchByEventKey(wakeKey);
+    assert.equal(initRow?.status, 'failed', `${sc.name}/${sc.arm}: initial wake must fail transiently`);
+    assert.equal(initRow?.next_retry_at, t1 + 15_000);
+    db.releaseOccupancy({ subscriptionId: judgeSub.id, scopeKey: SCOPE_KEY, number: issueNum });
+
+    if (sc.name === 'cooldown') {
+      // t=8.5s: clarify succeeds -> starts 60s Worker cooldown, then releases occupancy
+      addComment(db, {
+        number: issueNum,
+        uid: `comment:clarify-${idx}`,
+        author: 'control-bot',
+        body: '<!-- wake:worker:clarify from=Control -->\ncooldown anchor',
+        createdAtMs: T0 + 8_500,
+      });
+      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 8_500, execFn, hostAdapter, secretsPath });
+      db.releaseOccupancy({ subscriptionId: workerSub.id, scopeKey: SCOPE_KEY, number: issueNum });
+    }
+
+    // t=15.5s: move to stage:work; configure blocker for stage_enter (epoch remains 0)
+    const workerInCfg = cfg.subscriptions.find((s) => s.id === workerSub.id);
+    if (isClaim) {
+      workerInCfg.rules.respectLeases = true;
+      workerInCfg.rules.claimReadback = true;
+      failLeasePost = true;
+    }
+    if (isAuth) workerInCfg.githubAccountId = 'ghacct:missing01';
+    currentLabels = ['stage:work', 'P1'];
+    upsertIssue(db, { number: issueNum, labels: currentLabels, ts: T0 + 15_500 });
+
+    const tDue = T0 + 16_000;
+    const pollTick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tDue, execFn, hostAdapter, secretsPath });
+    const stageOutcome = pollTick.dispatched.find((d) => d.subscriptionId === workerSub.id);
+    const expectedStatus = isAuth ? 'failed' : sc.name;
+    assert.equal(stageOutcome?.status, expectedStatus, `${sc.name}/${sc.arm}: expected ${expectedStatus}`);
+    assert.equal(Number(db.getLabelEpoch(workerSub.id, SCOPE_KEY, issueNum, 'stage_rule')?.epoch || 0), 0);
+
+    // Same-tick processDueRetries must defer (not skip and not preemptively send!)
+    const retryDuringAwait = await processDueRetries(db, cfg, { nowMs: tDue, execFn, hostAdapter, secretsPath });
+    assert.equal(retryDuringAwait.length, 0, `${sc.name}/${sc.arm}: must not preemptively dispatch while awaiting commit`);
+    const rowAfterAwait = db.getDispatchByEventKey(wakeKey);
+    assert.equal(rowAfterAwait?.status, 'failed', `${sc.name}/${sc.arm}: must preserve failed retryable status`);
+    assert.equal(rowAfterAwait?.next_retry_at, tDue, `${sc.name}/${sc.arm}: must preserve next_retry_at`);
+
+    // Unblock transient fault / cooldown after window
+    failLeasePost = false;
+    if (isAuth) workerInCfg.githubAccountId = '';
+    const tAfter = sc.name === 'cooldown' ? T0 + 75_000 : T0 + 20_000;
+
+    if (sc.arm === 'exit') {
+      // Leave stage:work back to stage:judge without ever committing stage_enter
+      currentLabels = ['stage:judge', 'P1'];
+      upsertIssue(db, { number: issueNum, labels: currentLabels, ts: T0 + 17_000 });
+      await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tAfter, execFn, hostAdapter, secretsPath });
+      assert.equal(Number(db.getLabelEpoch(workerSub.id, SCOPE_KEY, issueNum, 'stage_rule')?.epoch || 0), 0);
+      const retried = await processDueRetries(db, cfg, { nowMs: tAfter, execFn, hostAdapter, secretsPath });
+      assert.equal(retried.filter((r) => r.eventKey === wakeKey && r.status === 'sent').length, 1, `${sc.name}/${sc.delivery}: must send after uncommitted exit`);
+      assert.equal(db.getDispatchByEventKey(wakeKey)?.status, 'sent');
+    } else {
+      // Stay in stage:work and commit e1 -> original wake converges to skipped / superseded_by_stage_rule
+      const commitTick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: tAfter, execFn, hostAdapter, secretsPath });
+      assert.equal(commitTick.dispatched.find((d) => d.subscriptionId === workerSub.id)?.status, 'sent');
+      assert.equal(db.getLabelEpoch(workerSub.id, SCOPE_KEY, issueNum, 'stage_rule')?.epoch, 1);
+      const converged = db.getDispatchByEventKey(wakeKey);
+      assert.equal(converged?.status, 'skipped', `${sc.name}: committed e1 must converge wake to skipped`);
+      assert.equal(converged?.next_retry_at, 0);
+      const retryAfterCommit = await processDueRetries(db, cfg, { nowMs: tAfter, execFn, hostAdapter, secretsPath });
+      assert.equal(retryAfterCommit.length, 0);
+    }
+    closeDb(db);
+  }
+
+  // Anti-replay contrast: once stage_rule epoch > 0 (entered e1 then exited to stage:judge), failed rework retry stays skipped
+  const { secretsPath, openDb, closeDb } = makeTempDbPath(t, 'gtd-cwc-hist-');
+  const workerSub = makeWorkerSub({ cooldownSec: 0, respectLeases: false });
+  const judgeSub = makeJudgeSub();
+  const cfg = normalizeConfig({ dispatchEnabled: true, notifyDesktop: false, repos: [{ repo: 'acme/app', enabled: true }], subscriptions: [workerSub, judgeSub] });
+  const { execFn, hostAdapter } = makeExecRecorder();
+  const db = openDb();
+  upsertIssue(db, { number: 88, labels: ['stage:work', 'P1'], ts: T0 });
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0, execFn, hostAdapter, secretsPath });
+  db.releaseOccupancy({ subscriptionId: workerSub.id, scopeKey: SCOPE_KEY, number: 88 });
+  upsertIssue(db, { number: 88, labels: ['stage:judge', 'P1'], ts: T0 + 10_000 });
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: T0 + 10_000, execFn, hostAdapter, secretsPath });
+  assert.equal(db.getLabelEpoch(workerSub.id, SCOPE_KEY, 88, 'stage_rule')?.epoch, 1);
+
+  const histKey = `wake:${workerSub.id}:${SCOPE_KEY}#88:comment:hist-rw:worker:rework`;
+  addComment(db, { number: 88, uid: 'comment:hist-rw', author: 'judge-bot', body: '<!-- wake:worker:rework from=Judge -->\nhist', createdAtMs: T0 + 11_000 });
+  recordLegacyFailedRetry(db, { eventKey: histKey, subId: workerSub.id, number: 88, ruleReason: 'wake:worker:rework', nowMs: T0 + 11_500, nextRetryAt: T0 + 15_000 });
+  const histRetried = await processDueRetries(db, cfg, { nowMs: T0 + 16_000, execFn, hostAdapter, secretsPath });
+  assert.equal(histRetried.length, 0);
+  assert.equal(db.getDispatchByEventKey(histKey)?.status, 'skipped');
+  assert.equal(db.getDispatchByEventKey(histKey)?.next_retry_at, 0);
+  closeDb(db);
+});

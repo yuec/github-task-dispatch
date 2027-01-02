@@ -568,28 +568,38 @@ export function parseWakeDispatchRow(row, events = []) {
 
 export function evaluateExistingWakeDispatchPolicy({ db, subscription, item, scopeKey, row, events = [] }) {
   const parsed = parseWakeDispatchRow(row, events);
-  if (!parsed) return { suppress: false };
+  if (!parsed) return { suppress: false, defer: false };
 
   const { agentId, delivery, sourceEvent } = parsed;
   if (isInvalidWakeDeliveryToken(delivery)) {
-    return { suppress: true, reason: 'invalid_wake_delivery', detail: `invalid_wake_delivery: wake_marker (${agentId}:${delivery}) rejected` };
+    return { suppress: true, defer: false, reason: 'invalid_wake_delivery', detail: `invalid_wake_delivery: wake_marker (${agentId}:${delivery}) rejected` };
   }
   if (sourceEvent) {
     const stillPresent = parseWakeMarkers(String(sourceEvent.body || ''))
       .some((m) => m.agentId === agentId && m.delivery === delivery);
     if (!stillPresent) {
-      return { suppress: true, reason: 'superseded_by_strict_wake_parse', detail: `superseded_by_strict_wake_parse: wake_marker (${agentId}:${delivery}) stripped by strict parser` };
+      return { suppress: true, defer: false, reason: 'superseded_by_strict_wake_parse', detail: `superseded_by_strict_wake_parse: wake_marker (${agentId}:${delivery}) stripped by strict parser` };
     }
   }
   const subRole = String(subscription?.role || '').trim().toLowerCase();
-  if (isStageOwningSubscription(subscription) && subRole !== 'control' && delivery === 'rework') {
+  if (isStageOwningSubscription(subscription) && subRole !== 'control') {
     const matchesStageRule = matchesLabelCompoundRule(item, subscription.rules);
-    const stageRuleEpoch = Number(db?.getLabelEpoch?.(subscription.id, scopeKey, item.number, 'stage_rule')?.epoch || 0);
-    if (matchesStageRule || stageRuleEpoch > 0) {
-      return { suppress: true, reason: 'superseded_by_stage_rule', detail: `superseded_by_stage_rule: wake_marker (${agentId}:${delivery}) suppressed by stage_rule` };
+    const stageRuleRow = db?.getLabelEpoch?.(subscription.id, scopeKey, item.number, 'stage_rule');
+    const stageRuleEpoch = Number(stageRuleRow?.epoch || 0);
+    const stageRuleActive = Boolean(stageRuleRow?.is_active);
+    if (delivery === 'rework' && stageRuleEpoch > 0) {
+      return { suppress: true, defer: false, reason: 'superseded_by_stage_rule', detail: `superseded_by_stage_rule: wake_marker (${agentId}:${delivery}) suppressed by stage_rule` };
+    }
+    if (matchesStageRule && !stageRuleActive) {
+      return {
+        suppress: false,
+        defer: true,
+        reason: 'awaiting_stage_commit',
+        detail: `awaiting_stage_commit: wake_marker (${agentId}:${delivery}) deferred until stage_rule commits or exits`,
+      };
     }
   }
-  return { suppress: false };
+  return { suppress: false, defer: false };
 }
 
 const WORKER_WAKE_AGENT_IDS = new Set(['worker', 'coder']);

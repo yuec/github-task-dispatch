@@ -1892,6 +1892,9 @@ export async function evaluateAndDispatchRepo(
               }
               continue;
             }
+            if (wakePolicy.defer) {
+              continue;
+            }
             pushedQueued += 1;
             candidates.push({
               subscription: subForEval,
@@ -2730,6 +2733,9 @@ export async function processDueRetries(
         { detail: wakePolicy.detail, nextRetryAt: 0 },
         nowMs
       );
+      continue;
+    }
+    if (wakePolicy.defer) {
       continue;
     }
     const signals = extractItemSignals(item, events, nowMs, buildOrchTakeoverOpts(item, rowAllRepoSubs, nowMs));
