@@ -76,25 +76,34 @@ function resolveItemLivenessGraceMs(runState, { graceMs = undefined, idleGraceSe
 }
 
 /**
+ * Sanitize conversation ID for recovery summary so invalid/path-like IDs never leak into prompts.
+ */
+function sanitizeRecoveryConvId(convId) {
+  if (typeof convId !== 'string') return '';
+  const trimmed = convId.trim();
+  if (!trimmed) return '';
+  return SAFE_CONV_ID_RE.test(trimmed) ? trimmed : '[redacted]';
+}
+
+/**
  * Read secondary transcript mtimeMs only for Antigravity hosts with strict convId and symlink/dir guards.
  */
 function readAntigravityTranscriptActivityMs(convId) {
   if (typeof convId !== 'string' || !SAFE_CONV_ID_RE.test(convId)) {
     return 0;
   }
-  const transcriptPath = path.join(
-    os.homedir(),
-    '.gemini',
-    'antigravity',
-    'brain',
-    convId,
-    '.system_generated',
-    'logs',
-    'transcript.jsonl'
-  );
+  const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+  const convDir = path.join(brainDir, convId);
+  const sysGenDir = path.join(convDir, '.system_generated');
+  const logsDir = path.join(sysGenDir, 'logs');
+  const transcriptPath = path.join(logsDir, 'transcript.jsonl');
   try {
+    for (const dirPath of [convDir, sysGenDir, logsDir]) {
+      const dirStat = fs.lstatSync(dirPath);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return 0;
+    }
     const st = fs.lstatSync(transcriptPath);
-    if (!st.isFile()) return 0;
+    if (st.isSymbolicLink() || !st.isFile()) return 0;
     return Number.isFinite(st.mtimeMs) && st.mtimeMs > 0 ? st.mtimeMs : 0;
   } catch {
     // Missing or inaccessible Antigravity transcript; rely on primary session timestamps.
@@ -199,7 +208,8 @@ export function buildWatchdogRecoverySummary({
     const isHardStop = HARD_INACTIVE_RUN_STATE_RE.test(normalizedRunState);
     const isSoftIdle = !isHardStop && SOFT_IDLE_RUN_STATE_RE.test(normalizedRunState);
     const causeLabel = isSoftIdle ? '软空闲超时' : '会话异常终止';
-    detail = `${causeLabel} (conversation=${conv?.id || ''}, runState=${conv?.runState || ''})`;
+    const safeConvId = sanitizeRecoveryConvId(conv?.id);
+    detail = `${causeLabel} (conversation=${safeConvId}, runState=${conv?.runState || ''})`;
   } else {
     detail = `租约已过期 (expiresAt=${lease?.expiresAt || ''})`;
   }
@@ -276,6 +286,19 @@ export function detectStalledActiveLeasesForItem(
       continue;
     }
 
+    const updateTimeMs = parseLivenessTimestampMs(conv.updateTime);
+    let firstInactiveAt = 0;
+    if (updateTimeMs <= 0 && prevObs && Number(prevObs.lastBusyAt || 0) > 0) {
+      // Record the first busy->inactive transition before grace-window early returns so polling never double-waits.
+      firstInactiveAt =
+        Number(prevObs.firstInactiveAt || 0) > 0 ? Number(prevObs.firstInactiveAt) : nowMs;
+      observations[obsKey] = {
+        lastBusyAt: Number(prevObs.lastBusyAt),
+        firstInactiveAt,
+        updatedAt: nowMs,
+      };
+    }
+
     const itemGraceMs = resolveItemLivenessGraceMs(conv.runState, { graceMs, idleGraceSec });
     const leaseActivityMs = Math.max(
       Date.parse(lease.acquiredAt || '') || 0,
@@ -286,18 +309,10 @@ export function detectStalledActiveLeasesForItem(
       continue;
     }
 
-    const updateTimeMs = parseLivenessTimestampMs(conv.updateTime);
     let inactiveSinceMs = dispatchedAtMs;
     if (updateTimeMs > 0) {
       inactiveSinceMs = Math.max(dispatchedAtMs, updateTimeMs);
-    } else if (prevObs && Number(prevObs.lastBusyAt || 0) > 0) {
-      const firstInactiveAt =
-        Number(prevObs.firstInactiveAt || 0) > 0 ? Number(prevObs.firstInactiveAt) : nowMs;
-      observations[obsKey] = {
-        lastBusyAt: Number(prevObs.lastBusyAt),
-        firstInactiveAt,
-        updatedAt: nowMs,
-      };
+    } else if (firstInactiveAt > 0) {
       inactiveSinceMs = Math.max(dispatchedAtMs, firstInactiveAt);
     }
 

@@ -814,6 +814,454 @@ test('orchestrator and runTickOnce integrate soft-idle grace, compound hard stop
   assert.equal(tickAfter.dispatchResults[0].watchdogReason, 'session_dead');
 });
 
+test('continuous polling after busy->inactive transition without updateTime honors exact dispatch and transition boundaries', async (t) => {
+  const scenarios = [
+    {
+      name: 'RUN_STATE_IDLE default (600s)',
+      issueNumber: 401,
+      runState: 'RUN_STATE_IDLE',
+      graceMs: 600_000,
+      extraCfg: {},
+      expectedLabel: /软空闲超时/,
+    },
+    {
+      name: 'STOPPED_IDLE default (120s)',
+      issueNumber: 402,
+      runState: 'STOPPED_IDLE',
+      graceMs: 120_000,
+      extraCfg: {},
+      expectedLabel: /会话异常终止/,
+    },
+    {
+      name: 'ERROR default (120s)',
+      issueNumber: 403,
+      runState: 'ERROR',
+      graceMs: 120_000,
+      extraCfg: {},
+      expectedLabel: /会话异常终止/,
+    },
+    {
+      name: 'DONE with leaseIdleGraceSec=900',
+      issueNumber: 404,
+      runState: 'DONE',
+      graceMs: 900_000,
+      extraCfg: { leaseIdleGraceSec: 900 },
+      expectedLabel: /软空闲超时/,
+    },
+    {
+      name: 'COMPLETED with global leaseLivenessGraceSec=30',
+      issueNumber: 405,
+      runState: 'COMPLETED',
+      graceMs: 30_000,
+      extraCfg: { leaseLivenessGraceSec: 30 },
+      expectedLabel: /软空闲超时/,
+    },
+  ];
+
+  for (const sc of scenarios) {
+    const { dir, db, secretsPath } = makeTempEnv(t, `gtd-wd-poll-${sc.issueNumber}-`);
+    const { cfg, repoCfg, sub, scopeKey } = makeRepoAndCfg({
+      dir,
+      repo: `acme/poll-${sc.issueNumber}`,
+      extraCfg: sc.extraCfg,
+    });
+    const t0 = Date.parse('2027-01-02T04:00:00.000Z');
+    const convId = `conv-poll-${sc.issueNumber}`;
+    seedIssueAndActiveLease(db, {
+      scopeKey,
+      repo: repoCfg.repo,
+      subId: sub.id,
+      number: sc.issueNumber,
+      nonce: `poll-n-${sc.issueNumber}`,
+      convId,
+      dispatchedAtMs: t0,
+      acquiredAtMs: t0 + 5_000,
+      expiresAtMs: t0 + 90 * 60_000,
+    });
+    const prompts = [];
+    let convSeq = 0;
+    const execFn = async (_bin, args) => {
+      if (args[0] === 'new-conversation') {
+        convSeq += 1;
+        prompts.push(String(args.at(-1) || ''));
+        return { stdout: JSON.stringify({ conversationId: `conv-poll-next-${sc.issueNumber}-${convSeq}` }), stderr: '' };
+      }
+      if (args[0] === 'auth') return { stdout: 'Logged in to github.com account octocat', stderr: '' };
+      return { stdout: JSON.stringify({ login: 'octocat' }), stderr: '' };
+    };
+    const hostAdapter = createMockHostAdapter({ id: 'antigravity' });
+
+    // 6s: busy
+    const busyTick = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0 + 6_000,
+      execFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [{ id: convId, runState: 'RUN_STATE_RUNNING' }],
+    });
+    assert.equal(busyTick.dispatched.length, 0, `${sc.name}: busy tick must not hand off`);
+
+    // 10s -> (5s + grace - 1ms) -> (5s + grace) -> (10s + grace - 1ms): all MUST stay alive
+    const preBoundaryOffsets = [
+      10_000,
+      Math.min(5_000 + sc.graceMs - 1, 10_000 + sc.graceMs - 1),
+      5_000 + sc.graceMs,
+      10_000 + sc.graceMs - 1,
+    ];
+    for (const offset of preBoundaryOffsets) {
+      const aliveRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+        nowMs: t0 + offset,
+        execFn,
+        secretsPath,
+        hostAdapter,
+        localConversations: [{ id: convId, runState: sc.runState }],
+      });
+      assert.equal(aliveRes.dispatched.length, 0, `${sc.name}: must stay alive at +${offset}ms`);
+    }
+
+    // Exactly at 10s + grace: MUST hand off once
+    const handoffRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0 + 10_000 + sc.graceMs,
+      execFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [{ id: convId, runState: sc.runState }],
+    });
+    assert.equal(handoffRes.dispatched.length, 1, `${sc.name}: must hand off at +${10_000 + sc.graceMs}ms`);
+    assert.equal(handoffRes.dispatched[0].watchdogReason, 'session_dead');
+    assert.match(prompts.at(-1) || '', sc.expectedLabel);
+
+    // Next poll must NOT hand off a second time
+    const repeatRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0 + 15_000 + sc.graceMs,
+      execFn,
+      secretsPath,
+      hostAdapter,
+      localConversations: [{ id: convId, runState: sc.runState }],
+    });
+    assert.equal(repeatRes.dispatched.length, 0, `${sc.name}: must hand off only once`);
+  }
+
+  // Re-busy reset regression & controls (with updateTime vs never-busy)
+  const { dir: rDir, db: rDb, secretsPath: rSecrets } = makeTempEnv(t, 'gtd-wd-rebusy-');
+  const { cfg: rCfg, repoCfg: rRepoCfg, sub: rSub, scopeKey: rScopeKey } = makeRepoAndCfg({
+    dir: rDir,
+    repo: 'acme/rebusy-repo',
+  });
+  const t0 = Date.parse('2027-01-02T05:00:00.000Z');
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity' });
+  let rSeq = 0;
+  const rExecFn = async (_bin, args) => {
+    if (args[0] === 'new-conversation') {
+      rSeq += 1;
+      return { stdout: JSON.stringify({ conversationId: `conv-rebusy-next-${rSeq}` }), stderr: '' };
+    }
+    if (args[0] === 'auth') return { stdout: 'Logged in to github.com account octocat', stderr: '' };
+    return { stdout: JSON.stringify({ login: 'octocat' }), stderr: '' };
+  };
+
+  // Case A: busy(6s) -> idle(10s) -> busy(400s) -> idle(450s) => resets grace to 450s + 600s = 1050s
+  seedIssueAndActiveLease(rDb, {
+    scopeKey: rScopeKey,
+    repo: rRepoCfg.repo,
+    subId: rSub.id,
+    number: 410,
+    nonce: 'rebusy-n1',
+    convId: 'conv-rebusy-410',
+    dispatchedAtMs: t0,
+    acquiredAtMs: t0 + 5_000,
+    expiresAtMs: t0 + 90 * 60_000,
+  });
+  for (const [offset, runState] of [
+    [6_000, 'RUN_STATE_RUNNING'],
+    [10_000, 'RUN_STATE_IDLE'],
+    [300_000, 'RUN_STATE_IDLE'],
+    [400_000, 'RUN_STATE_RUNNING'],
+    [450_000, 'RUN_STATE_IDLE'],
+    [610_000, 'RUN_STATE_IDLE'],
+    [1_049_999, 'RUN_STATE_IDLE'],
+  ]) {
+    const res = await evaluateAndDispatchRepo(rDb, rCfg, rRepoCfg, {
+      nowMs: t0 + offset,
+      execFn: rExecFn,
+      secretsPath: rSecrets,
+      hostAdapter,
+      localConversations: [{ id: 'conv-rebusy-410', runState }],
+    });
+    assert.equal(res.dispatched.length, 0, `re-busy sequence must stay alive at +${offset}ms`);
+  }
+  const rebusyTriggered = await evaluateAndDispatchRepo(rDb, rCfg, rRepoCfg, {
+    nowMs: t0 + 1_050_000,
+    execFn: rExecFn,
+    secretsPath: rSecrets,
+    hostAdapter,
+    localConversations: [{ id: 'conv-rebusy-410', runState: 'RUN_STATE_IDLE' }],
+  });
+  assert.equal(rebusyTriggered.dispatched.length, 1);
+
+  rDb.releaseOccupancy({ subscriptionId: rSub.id, scopeKey: rScopeKey, number: 410, slot: 'default' });
+
+  // Case B (control): accurate updateTime at 10s triggers at 610s even after busy(6s)
+  seedIssueAndActiveLease(rDb, {
+    scopeKey: rScopeKey,
+    repo: rRepoCfg.repo,
+    subId: rSub.id,
+    number: 411,
+    nonce: 'rebusy-n2',
+    convId: 'conv-update-411',
+    dispatchedAtMs: t0,
+    acquiredAtMs: t0 + 5_000,
+    expiresAtMs: t0 + 90 * 60_000,
+  });
+  const updateIso = new Date(t0 + 10_000).toISOString();
+  for (const [offset, runState, updateTime] of [
+    [6_000, 'RUN_STATE_RUNNING', undefined],
+    [10_000, 'RUN_STATE_IDLE', updateIso],
+    [609_999, 'RUN_STATE_IDLE', updateIso],
+  ]) {
+    const res = await evaluateAndDispatchRepo(rDb, rCfg, rRepoCfg, {
+      nowMs: t0 + offset,
+      execFn: rExecFn,
+      secretsPath: rSecrets,
+      hostAdapter,
+      localConversations: [{ id: 'conv-update-411', runState, ...(updateTime ? { updateTime } : {}) }],
+    });
+    assert.equal(res.dispatched.length, 0);
+  }
+  const updateTriggered = await evaluateAndDispatchRepo(rDb, rCfg, rRepoCfg, {
+    nowMs: t0 + 610_000,
+    execFn: rExecFn,
+    secretsPath: rSecrets,
+    hostAdapter,
+    localConversations: [{ id: 'conv-update-411', runState: 'RUN_STATE_IDLE', updateTime: updateIso }],
+  });
+  assert.equal(updateTriggered.dispatched.length, 1);
+
+  rDb.releaseOccupancy({ subscriptionId: rSub.id, scopeKey: rScopeKey, number: 411, slot: 'default' });
+
+  // Case C (control): never observed busy + no updateTime triggers at dispatchedAt + 600s = 605s
+  seedIssueAndActiveLease(rDb, {
+    scopeKey: rScopeKey,
+    repo: rRepoCfg.repo,
+    subId: rSub.id,
+    number: 412,
+    nonce: 'rebusy-n3',
+    convId: 'conv-neverbusy-412',
+    dispatchedAtMs: t0,
+    acquiredAtMs: t0 + 5_000,
+    expiresAtMs: t0 + 90 * 60_000,
+  });
+  const neverBusyBefore = await evaluateAndDispatchRepo(rDb, rCfg, rRepoCfg, {
+    nowMs: t0 + 604_999,
+    execFn: rExecFn,
+    secretsPath: rSecrets,
+    hostAdapter,
+    localConversations: [{ id: 'conv-neverbusy-412', runState: 'RUN_STATE_IDLE' }],
+  });
+  assert.equal(neverBusyBefore.dispatched.length, 0);
+  const neverBusyAt = await evaluateAndDispatchRepo(rDb, rCfg, rRepoCfg, {
+    nowMs: t0 + 605_000,
+    execFn: rExecFn,
+    secretsPath: rSecrets,
+    hostAdapter,
+    localConversations: [{ id: 'conv-neverbusy-412', runState: 'RUN_STATE_IDLE' }],
+  });
+  assert.equal(neverBusyAt.dispatched.length, 1);
+});
+
+test('antigravity probe rejects symlinked session directory and intermediate subdirectories via evaluateAndDispatchRepo', async (t) => {
+  const { dir, db, secretsPath } = makeTempEnv(t, 'gtd-wd-dirlink-');
+  const { cfg, repoCfg, sub, scopeKey } = makeRepoAndCfg({ dir, repo: 'acme/symlink-dir-repo' });
+  const t0 = Date.parse('2027-01-02T06:00:00.000Z');
+  const nowMs = t0 + 790_000;
+  const updateTime = new Date(t0).toISOString();
+  const hostAdapter = createMockHostAdapter({ id: 'antigravity' });
+
+  // Active other session updated 10s ago
+  const otherConvId = 'conv-other-active-session';
+  writeAntigravityTranscript(otherConvId, nowMs - 10_000);
+  const otherBrainConvDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', otherConvId);
+
+  let seq = 0;
+  const execFn = async (_bin, args) => {
+    if (args[0] === 'new-conversation') {
+      seq += 1;
+      return { stdout: JSON.stringify({ conversationId: `conv-dirlink-next-${seq}` }), stderr: '' };
+    }
+    if (args[0] === 'auth') return { stdout: 'Logged in to github.com account octocat', stderr: '' };
+    return { stdout: JSON.stringify({ login: 'octocat' }), stderr: '' };
+  };
+
+  // 1) Session root dir itself is a symlink to another active session dir -> MUST be ignored and hand off
+  const rootSymlinkConvId = 'conv-root-dir-symlink';
+  const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+  fs.mkdirSync(brainDir, { recursive: true });
+  fs.symlinkSync(otherBrainConvDir, path.join(brainDir, rootSymlinkConvId));
+  seedIssueAndActiveLease(db, {
+    scopeKey,
+    repo: repoCfg.repo,
+    subId: sub.id,
+    number: 501,
+    nonce: 'dirlink-n1',
+    convId: rootSymlinkConvId,
+    dispatchedAtMs: t0,
+  });
+  const rootSymlinkRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+    nowMs,
+    execFn,
+    secretsPath,
+    hostAdapter,
+    localConversations: [{ id: rootSymlinkConvId, runState: 'RUN_STATE_IDLE', updateTime }],
+  });
+  assert.equal(rootSymlinkRes.dispatched.length, 1);
+  assert.equal(rootSymlinkRes.dispatched[0].watchdogReason, 'session_dead');
+  db.releaseOccupancy({ subscriptionId: sub.id, scopeKey, number: 501, slot: 'default' });
+
+  // 2) .system_generated dir is a symlink -> MUST be ignored and hand off
+  const sysGenSymlinkConvId = 'conv-sysgen-dir-symlink';
+  const sysGenParent = path.join(brainDir, sysGenSymlinkConvId);
+  fs.mkdirSync(sysGenParent, { recursive: true });
+  fs.symlinkSync(path.join(otherBrainConvDir, '.system_generated'), path.join(sysGenParent, '.system_generated'));
+  seedIssueAndActiveLease(db, {
+    scopeKey,
+    repo: repoCfg.repo,
+    subId: sub.id,
+    number: 502,
+    nonce: 'dirlink-n2',
+    convId: sysGenSymlinkConvId,
+    dispatchedAtMs: t0,
+  });
+  const sysGenSymlinkRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+    nowMs,
+    execFn,
+    secretsPath,
+    hostAdapter,
+    localConversations: [{ id: sysGenSymlinkConvId, runState: 'RUN_STATE_IDLE', updateTime }],
+  });
+  assert.equal(sysGenSymlinkRes.dispatched.length, 1);
+  db.releaseOccupancy({ subscriptionId: sub.id, scopeKey, number: 502, slot: 'default' });
+
+  // 3) logs dir is a symlink -> MUST be ignored and hand off
+  const logsSymlinkConvId = 'conv-logs-dir-symlink';
+  const logsParent = path.join(brainDir, logsSymlinkConvId, '.system_generated');
+  fs.mkdirSync(logsParent, { recursive: true });
+  fs.symlinkSync(path.join(otherBrainConvDir, '.system_generated', 'logs'), path.join(logsParent, 'logs'));
+  seedIssueAndActiveLease(db, {
+    scopeKey,
+    repo: repoCfg.repo,
+    subId: sub.id,
+    number: 503,
+    nonce: 'dirlink-n3',
+    convId: logsSymlinkConvId,
+    dispatchedAtMs: t0,
+  });
+  const logsSymlinkRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+    nowMs,
+    execFn,
+    secretsPath,
+    hostAdapter,
+    localConversations: [{ id: logsSymlinkConvId, runState: 'RUN_STATE_IDLE', updateTime }],
+  });
+  assert.equal(logsSymlinkRes.dispatched.length, 1);
+  db.releaseOccupancy({ subscriptionId: sub.id, scopeKey, number: 503, slot: 'default' });
+
+  // 4) Control: real session dir + real fresh transcript keeps session alive; Codex host still ignores it
+  seedIssueAndActiveLease(db, {
+    scopeKey,
+    repo: repoCfg.repo,
+    subId: sub.id,
+    number: 504,
+    nonce: 'dirlink-n4',
+    convId: otherConvId,
+    dispatchedAtMs: t0,
+  });
+  const realAliveRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+    nowMs,
+    execFn,
+    secretsPath,
+    hostAdapter,
+    localConversations: [{ id: otherConvId, runState: 'RUN_STATE_IDLE', updateTime }],
+  });
+  assert.equal(realAliveRes.dispatched.length, 0);
+  const codexRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+    nowMs,
+    execFn,
+    secretsPath,
+    hostAdapter: createMockHostAdapter({ id: 'codex' }),
+    localConversations: [{ id: otherConvId, runState: 'RUN_STATE_IDLE', updateTime }],
+  });
+  assert.equal(codexRes.dispatched.length, 1);
+});
+
+test('recovery summary and final new-conversation prompt omit or redact invalid path-like conversation IDs', async (t) => {
+  const { buildWatchdogRecoverySummary } = await loadWatchdogLiveness();
+  const { dir, db, secretsPath } = makeTempEnv(t, 'gtd-wd-redact-');
+  const { cfg, repoCfg, sub, scopeKey } = makeRepoAndCfg({ dir, repo: 'acme/redact-repo' });
+  const t0 = Date.parse('2027-01-02T07:00:00.000Z');
+  const syntheticSegment = 'synthetic-secret-segment-466';
+  const invalidAbsConvId = path.join(dir, syntheticSegment, 'conv-abs-leak-check');
+
+  // Unit assertion on buildWatchdogRecoverySummary
+  const summaryText = buildWatchdogRecoverySummary({
+    reason: 'session_dead',
+    lease: { expiresAt: new Date(t0 + 90 * 60_000).toISOString() },
+    conv: { id: invalidAbsConvId, runState: 'RUN_STATE_IDLE' },
+    unit: 'Worker-A',
+    slot: 'default',
+    nonce: 'redact-u1',
+    attempt: 1,
+    maxRetries: 2,
+    totalWatchdogRetries: 1,
+    maxTotalWatchdogRetries: 6,
+  });
+  assert.equal(summaryText.startsWith(EXPECTED_SUMMARY_PREFIX), true);
+  assert.equal(/软空闲超时/.test(summaryText), true);
+  assert.equal(/visit=1\/2/.test(summaryText), true);
+  assert.equal(/total=2\/6/.test(summaryText), true);
+  assert.equal(summaryText.includes(invalidAbsConvId), false);
+  assert.equal(summaryText.includes(dir), false);
+  assert.equal(summaryText.includes(syntheticSegment), false);
+  assert.equal(summaryText.includes('conv-abs-leak-check'), false);
+
+  // E2E assertion on final new-conversation prompt emitted by evaluateAndDispatchRepo
+  seedIssueAndActiveLease(db, {
+    scopeKey,
+    repo: repoCfg.repo,
+    subId: sub.id,
+    number: 601,
+    nonce: 'redact-e2e-1',
+    convId: invalidAbsConvId,
+    dispatchedAtMs: t0,
+  });
+  const prompts = [];
+  const execFn = async (_bin, args) => {
+    if (args[0] === 'new-conversation') {
+      prompts.push(String(args.at(-1) || ''));
+      return { stdout: JSON.stringify({ conversationId: 'conv-redact-next-1' }), stderr: '' };
+    }
+    if (args[0] === 'auth') return { stdout: 'Logged in to github.com account octocat', stderr: '' };
+    return { stdout: JSON.stringify({ login: 'octocat' }), stderr: '' };
+  };
+  const res = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+    nowMs: t0 + 700_000,
+    execFn,
+    secretsPath,
+    hostAdapter: createMockHostAdapter({ id: 'antigravity' }),
+    localConversations: [{ id: invalidAbsConvId, runState: 'RUN_STATE_IDLE', updateTime: new Date(t0 + 10_000).toISOString() }],
+  });
+  assert.equal(res.dispatched.length, 1);
+  assert.equal(res.dispatched[0].watchdogReason, 'session_dead');
+  const finalPrompt = prompts.at(-1) || '';
+  assert.equal(finalPrompt.includes(EXPECTED_SUMMARY_PREFIX), true);
+  assert.equal(/软空闲超时/.test(finalPrompt), true);
+  assert.equal(/visit=\d+\/\d+/.test(finalPrompt), true);
+  assert.equal(/total=\d+\/\d+/.test(finalPrompt), true);
+  assert.equal(finalPrompt.includes(invalidAbsConvId), false);
+  assert.equal(finalPrompt.includes(dir), false);
+  assert.equal(finalPrompt.includes(syntheticSegment), false);
+  assert.equal(finalPrompt.includes('conv-abs-leak-check'), false);
+});
+
 test('structure and size caps: watchdog-liveness extracted, orchestrator <= 3510, watchdog-liveness <= 800, agent-state <= 1000', () => {
   const orchPath = path.join(PROJECT_ROOT, 'src/shared/orchestrator.mjs');
   const livenessPath = path.join(PROJECT_ROOT, 'src/shared/watchdog-liveness.mjs');
