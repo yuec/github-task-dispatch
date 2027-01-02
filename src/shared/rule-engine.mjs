@@ -284,6 +284,10 @@ export function matchesLabelCompoundRule(item, rules = {}) {
  * Stateful label epoch evaluation:
  * Handles enter (is_active 0 -> 1, epoch=1), exit (1 -> 0), rework re-entry (0 -> 1, epoch=2),
  * and fail-closed maxRework circuit breaker when reworkCount > maxRework.
+ *
+ * Trade-off (Non-Goal per #476 r3): relies on polling snapshot diffing (`is_active` 0 <-> 1).
+ * If a full round-trip (e.g. `stage:work -> stage:judge -> stage:work`) completes within a single
+ * polling interval, snapshots cannot observe that intermediate flip without timeline replay.
  */
 export function evaluateLabelTransition(
   db,
@@ -502,6 +506,90 @@ export function evaluateEventTriggers(
   }
 
   return triggers;
+}
+
+export function isStageOwningSubscription(subscription) {
+  const rules = subscription?.rules || {};
+  return (Array.isArray(rules.allLabels) && rules.allLabels.length > 0) ||
+    (Array.isArray(rules.anyLabels) && rules.anyLabels.length > 0);
+}
+
+export function isInvalidWakeDeliveryToken(delivery) {
+  const clean = String(delivery || '').trim();
+  return !clean || /^\.+$/.test(clean) || clean.includes('..');
+}
+
+export function parseWakeDispatchRow(row, events = []) {
+  const eventKey = String(row?.event_key || '').trim();
+  const reason = String(row?.rule_reason || '').trim();
+  const isWakeKey = eventKey.startsWith('wake:');
+  const reasonMatch = reason.match(/^wake:([a-zA-Z0-9_-]+):(.+)$/i);
+  if (!isWakeKey && !reasonMatch) return null;
+
+  let agentId = reasonMatch ? reasonMatch[1].toLowerCase() : '';
+  let delivery = reasonMatch ? reasonMatch[2].trim() : '';
+  let eventUid = '';
+
+  if (isWakeKey) {
+    const anchor = `#${Number(row?.number || 0)}:`;
+    const anchorIdx = eventKey.indexOf(anchor);
+    const slot = String(row?.slot || '').trim();
+    if (agentId && delivery) {
+      const tail = `:${agentId}:${delivery}`;
+      const slotTail = slot ? `${tail}:${slot}` : '';
+      const withoutTail =
+        slotTail && eventKey.endsWith(slotTail)
+          ? eventKey.slice(0, -slotTail.length)
+          : eventKey.endsWith(tail) ? eventKey.slice(0, -tail.length) : '';
+      if (withoutTail && anchorIdx >= 0 && withoutTail.length > anchorIdx + anchor.length) {
+        eventUid = withoutTail.slice(anchorIdx + anchor.length);
+      }
+    } else if (anchorIdx >= 0) {
+      let tailPart = eventKey.slice(anchorIdx + anchor.length);
+      if (slot && tailPart.endsWith(`:${slot}`)) {
+        const candidate = tailPart.slice(0, -(slot.length + 1));
+        if (slot !== 'default' || candidate.split(':').length >= 3) tailPart = candidate;
+      }
+      const parts = tailPart.split(':');
+      if (parts.length >= 3) {
+        delivery = parts.pop() || '';
+        agentId = (parts.pop() || '').toLowerCase();
+        eventUid = parts.join(':');
+      }
+    }
+  }
+
+  if (!agentId || !delivery) return null;
+  const sourceEvent = eventUid && Array.isArray(events)
+    ? events.find((e) => String(e?.event_uid || '') === eventUid) || null
+    : null;
+  return { agentId, delivery, eventUid, sourceEvent };
+}
+
+export function evaluateExistingWakeDispatchPolicy({ db, subscription, item, scopeKey, row, events = [] }) {
+  const parsed = parseWakeDispatchRow(row, events);
+  if (!parsed) return { suppress: false };
+
+  const { agentId, delivery, sourceEvent } = parsed;
+  if (isInvalidWakeDeliveryToken(delivery)) {
+    return { suppress: true, reason: 'invalid_wake_delivery', detail: `invalid_wake_delivery: wake_marker (${agentId}:${delivery}) rejected` };
+  }
+  if (sourceEvent) {
+    const stillPresent = parseWakeMarkers(String(sourceEvent.body || ''))
+      .some((m) => m.agentId === agentId && m.delivery === delivery);
+    if (!stillPresent) {
+      return { suppress: true, reason: 'superseded_by_strict_wake_parse', detail: `superseded_by_strict_wake_parse: wake_marker (${agentId}:${delivery}) stripped by strict parser` };
+    }
+  }
+  const subRole = String(subscription?.role || '').trim().toLowerCase();
+  if (isStageOwningSubscription(subscription) && subRole !== 'control' && delivery === 'rework') {
+    const matchesStageRule = matchesLabelCompoundRule(item, subscription.rules);
+    const stageRuleEpoch = Number(db?.getLabelEpoch?.(subscription.id, scopeKey, item.number, 'stage_rule')?.epoch || 0);
+    if (matchesStageRule || stageRuleEpoch > 0) {
+      return { suppress: true, reason: 'superseded_by_stage_rule', detail: `superseded_by_stage_rule: wake_marker (${agentId}:${delivery}) suppressed by stage_rule` };
+    }
+  }
+  return { suppress: false };
 }
 
 const WORKER_WAKE_AGENT_IDS = new Set(['worker', 'coder']);

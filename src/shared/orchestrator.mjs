@@ -98,8 +98,10 @@ import {
 import {
   detectMisplacedPrWorkSignals,
   evaluateEventTriggers,
+  evaluateExistingWakeDispatchPolicy,
   evaluateLabelTransition,
   getPriorityRank,
+  isStageOwningSubscription,
   matchesAssigneeRule,
   matchesLabelCompoundRule,
   recordReworkCircuitBreak,
@@ -129,11 +131,16 @@ const LIVENESS_OBSERVATIONS_KV = 'lease_liveness_observations';
 const DAG_ALERT_DEDUP_KV = 'dag_alert_dedup';
 const PR_MISPLACED_WORK_ALERT_DEDUP_KV = 'pr_misplaced_work_alert_dedup';
 
-function isStageOwningSubscription(subscription) {
-  const rules = subscription?.rules || {};
-  const allLabels = Array.isArray(rules.allLabels) ? rules.allLabels : [];
-  const anyLabels = Array.isArray(rules.anyLabels) ? rules.anyLabels : [];
-  return allLabels.length > 0 || anyLabels.length > 0;
+const SUPERSEDABLE_PENDING_STATUSES = new Set([
+  'queued_busy',
+  'claim_backoff',
+  'unconfigured',
+]);
+
+function isPendingSupersedableRow(row) {
+  if (!row) return false;
+  if (SUPERSEDABLE_PENDING_STATUSES.has(row.status)) return true;
+  return row.status === 'failed' && Number(row.next_retry_at || 0) > 0;
 }
 
 function persistSupersededWakeMarker(
@@ -145,6 +152,36 @@ function persistSupersededWakeMarker(
     typeof db?.updateDispatchStatus !== 'function'
   ) {
     return false;
+  }
+  const detail = `${reason}: wake_marker (${trig.agentId}:${trig.delivery}) suppressed by stage_rule`;
+  const expectedReason = `wake:${trig.agentId}:${trig.delivery}`;
+  const existingRows =
+    typeof db?.listDispatchLogs === 'function'
+      ? db
+          .listDispatchLogs({
+            subscriptionId: subscription.id,
+            scopeKey: scope.scopeKey,
+            number: item.number,
+            eventKeyPrefix: trig.eventKey,
+            limit: 100,
+          })
+          .filter(
+            (row) =>
+              row.event_key === trig.eventKey ||
+              (row.event_key.startsWith(`${trig.eventKey}:`) &&
+                (!row.rule_reason ||
+                  row.rule_reason === expectedReason ||
+                  (row.slot && row.event_key === `${trig.eventKey}:${row.slot}`)))
+          )
+      : [];
+  if (existingRows.length > 0) {
+    let updated = false;
+    for (const row of existingRows) {
+      if (!isPendingSupersedableRow(row)) continue;
+      db.updateDispatchStatus(row.event_key, 'skipped', { detail, nextRetryAt: 0 }, nowMs);
+      updated = true;
+    }
+    return updated;
   }
   const claimed = db.claimDispatchEvent({
     eventKey: trig.eventKey,
@@ -163,15 +200,7 @@ function persistSupersededWakeMarker(
     nowMs,
   });
   if (!claimed) return false;
-  db.updateDispatchStatus(
-    trig.eventKey,
-    'skipped',
-    {
-      detail: `${reason}: wake_marker (${trig.agentId}:${trig.delivery}) suppressed by stage_rule`,
-      nextRetryAt: 0,
-    },
-    nowMs
-  );
+  db.updateDispatchStatus(trig.eventKey, 'skipped', { detail, nextRetryAt: 0 }, nowMs);
   return true;
 }
 
@@ -1802,6 +1831,11 @@ export async function evaluateAndDispatchRepo(
       let transitionCand = null;
       if (transition.triggered) {
         if (!suppressControlMergeQueue) {
+          const suppressedQueuedWakeLogs = (queuedByNumber.get(item.number) || []).filter(
+            (ql) =>
+              String(ql?.event_key || '').startsWith('wake:') ||
+              String(ql?.rule_reason || '').startsWith('wake:')
+          );
           transitionCand = {
             subscription: subForEval,
             item,
@@ -1811,6 +1845,7 @@ export async function evaluateAndDispatchRepo(
             isLabelTransition: true,
             transitionEpoch: transition.epoch,
             suppressedWakeTriggers: [],
+            suppressedQueuedWakeLogs,
             summary:
               transition.reason === 'stage_enter' || transition.reason === 'stage_reentry'
                 ? ''
@@ -1819,6 +1854,7 @@ export async function evaluateAndDispatchRepo(
           candidates.push(transitionCand);
         }
       } else if (matchesLabelCompoundRule(item, subForEval.rules)) {
+        let pushedQueued = 0;
         if (queuedByNumber.has(item.number)) {
           // Re-attempt previously queued_busy slots when workers free up
           for (const ql of queuedByNumber.get(item.number)) {
@@ -1837,6 +1873,26 @@ export async function evaluateAndDispatchRepo(
               );
               continue;
             }
+            const wakePolicy = evaluateExistingWakeDispatchPolicy({
+              db,
+              subscription: subForEval,
+              item,
+              scopeKey,
+              row: ql,
+              events,
+            });
+            if (wakePolicy.suppress) {
+              if (cfg.dispatchEnabled === true) {
+                db.updateDispatchStatus(
+                  ql.event_key,
+                  'skipped',
+                  { detail: wakePolicy.detail, nextRetryAt: 0 },
+                  nowMs
+                );
+              }
+              continue;
+            }
+            pushedQueued += 1;
             candidates.push({
               subscription: subForEval,
               item,
@@ -1848,7 +1904,8 @@ export async function evaluateAndDispatchRepo(
               summary: `Retrying queued task (${signals.stage || 'rule'})`,
             });
           }
-        } else if (subForEval.rules?.respectLeases !== false) {
+        }
+        if (pushedQueued === 0 && subForEval.rules?.respectLeases !== false) {
           const matchingSubs = matchingLeaseSubsByNumber.get(item.number) || [subForEval];
           for (const expiredLease of signals.expiredLeases || []) {
             const slot = String(expiredLease.slot || 'default').trim() || 'default';
@@ -1936,10 +1993,10 @@ export async function evaluateAndDispatchRepo(
       const subRole = String(subForEval.role || '').trim().toLowerCase();
       const stageOwning = isStageOwningSubscription(subForEval);
       const matchesStageRule = matchesLabelCompoundRule(item, subForEval.rules);
+      const stageRuleEpoch = Number(
+        db.getLabelEpoch(subForEval.id, scopeKey, item.number, 'stage_rule')?.epoch || 0
+      );
       for (const trig of evTriggers) {
-        if (db.hasProcessedDispatchForPrefix(trig.eventKey)) {
-          continue;
-        }
         if (transition.triggered && !suppressControlMergeQueue && trig.kind === 'wake_marker') {
           if (transitionCand) {
             transitionCand.suppressedWakeTriggers.push(trig);
@@ -1951,7 +2008,7 @@ export async function evaluateAndDispatchRepo(
           subRole !== 'control' &&
           trig.kind === 'wake_marker' &&
           trig.delivery === 'rework' &&
-          (matchesStageRule || !transition.triggered)
+          (matchesStageRule || stageRuleEpoch > 0)
         ) {
           if (cfg.dispatchEnabled === true) {
             persistSupersededWakeMarker(db, {
@@ -1962,6 +2019,9 @@ export async function evaluateAndDispatchRepo(
               nowMs,
             });
           }
+          continue;
+        }
+        if (db.hasProcessedDispatchForPrefix(trig.eventKey)) {
           continue;
         }
         candidates.push({
@@ -2245,6 +2305,20 @@ export async function evaluateAndDispatchRepo(
           trig,
           nowMs,
         });
+      }
+      for (const ql of cand.suppressedQueuedWakeLogs || []) {
+        const latest = db.getDispatchByEventKey(ql.event_key);
+        if (isPendingSupersedableRow(latest)) {
+          db.updateDispatchStatus(
+            ql.event_key,
+            'skipped',
+            {
+              detail: `superseded_by_stage_rule: queued wake (${ql.rule_reason || ql.event_key}) converged on ${cand.triggerReason}`,
+              nextRetryAt: 0,
+            },
+            nowMs
+          );
+        }
       }
     }
   }
@@ -2641,6 +2715,23 @@ export async function processDueRetries(
       (s) => s && (s.scopeKey ? s.scopeKey === rowScopeKey : s.repo === row.repo)
     );
     const events = db.listRepoEvents(rowScopeKey, row.number, { limit: null });
+    const wakePolicy = evaluateExistingWakeDispatchPolicy({
+      db,
+      subscription: sub,
+      item,
+      scopeKey: rowScopeKey,
+      row,
+      events,
+    });
+    if (wakePolicy.suppress) {
+      db.updateDispatchStatus(
+        row.event_key,
+        'skipped',
+        { detail: wakePolicy.detail, nextRetryAt: 0 },
+        nowMs
+      );
+      continue;
+    }
     const signals = extractItemSignals(item, events, nowMs, buildOrchTakeoverOpts(item, rowAllRepoSubs, nowMs));
     if (isCandidateDagDependencyGated({ subscription: sub, item, signals })) {
       const dag = evaluateRepoDagFromDb(db, rowScopeKey);
