@@ -2219,3 +2219,262 @@ test('budget lock protects live in-flight dispatch across 299999/300000/300001ms
   assert.equal(crashRes.escalations.filter((e) => e.kind === 'lease_watchdog_exhausted').length, 1);
   assert.equal(h2.getConvSeq(), 1);
 });
+
+test('same-stage in-flight claimed N1 and late sent receipt keep budget after N2 advances epoch without epoch regression or rework squeeze', async (t) => {
+  for (const mode of ['claimed-cap2', 'claimed-cap6', 'late-sent-cap2', 'late-sent-cap6']) {
+    const maxTotal = mode.endsWith('cap2') ? 2 : 6;
+    const isLateSent = mode.startsWith('late-sent');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `gtd-rw-same-${mode}-`));
+    const dbPath = path.join(dir, 'dispatch.db');
+    const secretsPath = path.join(dir, 'channel-secrets.json');
+    const dbA = new DispatchDb(dbPath);
+    const dbB = new DispatchDb(dbPath);
+    const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dir;
+    t.after(() => {
+      dbA.close();
+      dbB.close();
+      if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+      else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    const repo = `acme/rw-same-${mode}`;
+    const scopeKey = `github.com|default|${repo}`;
+    const workerSubId = `sub:${repo.replace('/', '__')}:worker`;
+    const cfg = makeWorkerControlCfg(repo, { localPath: dir, maxRework: 3 });
+    const h = makeHarness({ dir, secretsPath, repo });
+
+    let ts = 1_799_600_000_000;
+    let eventId = 1300;
+    const issue = 481;
+
+    upsertIssue(dbA, { scopeKey, repo, number: issue, labels: ['stage:work', 'P2'], ts });
+    await evaluateAndDispatchRepo(dbA, cfg, cfg.repos[0], {
+      nowMs: ts, execFn: h.execFn, fetchFn: h.fetchFn, notifyFn: h.notifyFn, secretsPath,
+      maxLeaseRetries: 2, maxTotalWatchdogRetries: maxTotal, localConversations: [],
+    });
+    assert.equal(h.getConvSeq(), 1);
+
+    // N1 expires; TEMP TRIGGER fail_status keeps dispatch_log at 'claimed' after host succeeds
+    const acq1 = ts + 5_000;
+    const exp1 = acq1 + 30_000;
+    dbA.upsertRepoEvents(scopeKey, issue, [
+      makeLeaseEvent({ issue, nonce: 'same-n1', acquiredAtMs: acq1, expiresAtMs: exp1, status: 'active', eventId: ++eventId }),
+    ]);
+    ts = exp1 + 60_000;
+
+    dbA.conn.exec(`
+      CREATE TEMP TRIGGER fail_status BEFORE UPDATE OF status ON dispatch_log
+      WHEN OLD.event_key LIKE 'watchdog:%' AND OLD.status='claimed'
+      BEGIN SELECT RAISE(ABORT, 'judge dispatch fault'); END;
+    `);
+    await assert.rejects(
+      () => evaluateAndDispatchRepo(dbA, cfg, cfg.repos[0], {
+        nowMs: ts, execFn: h.execFn, fetchFn: h.fetchFn, notifyFn: h.notifyFn, secretsPath,
+        maxLeaseRetries: 2, maxTotalWatchdogRetries: maxTotal, localConversations: [],
+      }),
+      /judge dispatch fault/
+    );
+    dbA.conn.exec('DROP TRIGGER fail_status;');
+    assert.equal(h.getConvSeq(), 2);
+
+    // Release N1, expire N2 on Connection B -> N2 succeeds and advances stage_rule 1 -> 2, watchdog = 1
+    const acq2 = ts + 5_000;
+    const exp2 = acq2 + 30_000;
+    dbB.upsertRepoEvents(scopeKey, issue, [
+      makeLeaseEvent({ issue, nonce: 'same-n1', status: 'released', expiresAtMs: ts + 2_000, eventId: ++eventId }),
+      makeLeaseEvent({ issue, nonce: 'same-n2', acquiredAtMs: acq2, expiresAtMs: exp2, status: 'active', eventId: ++eventId }),
+    ]);
+    ts = exp2 + 60_000;
+    const resN2 = await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+      nowMs: ts, execFn: h.execFn, fetchFn: h.fetchFn, notifyFn: h.notifyFn, secretsPath,
+      maxLeaseRetries: 2, maxTotalWatchdogRetries: maxTotal, localConversations: [],
+    });
+    assert.equal(resN2.dispatched.length, 1);
+    assert.equal(resN2.dispatched[0].status, 'sent');
+    assert.equal(h.getConvSeq(), 3);
+    assert.equal(dbB.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule').epoch, 2);
+    assert.equal(dbB.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_watchdog_retries').epoch, 1);
+
+    if (isLateSent) {
+      dbB.updateDispatchStatus(
+        `watchdog:${workerSubId}:${scopeKey}#${issue}:default:same-n1:retry`,
+        'sent',
+        { detail: 'late host confirmation', nextRetryAt: 0 },
+        ts + 1_000
+      );
+    }
+
+    // Release N2, expire N3 in same stage:work -> MUST block N3 and trigger lease_watchdog_exhausted
+    const acq3 = ts + 5_000;
+    const exp3 = acq3 + 30_000;
+    dbB.upsertRepoEvents(scopeKey, issue, [
+      makeLeaseEvent({ issue, nonce: 'same-n2', status: 'released', expiresAtMs: ts + 2_000, eventId: ++eventId }),
+      makeLeaseEvent({ issue, nonce: 'same-n3', acquiredAtMs: acq3, expiresAtMs: exp3, status: 'active', eventId: ++eventId }),
+    ]);
+    ts = exp3 + 60_000;
+    const resN3 = await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+      nowMs: ts, execFn: h.execFn, fetchFn: h.fetchFn, notifyFn: h.notifyFn, secretsPath,
+      maxLeaseRetries: 2, maxTotalWatchdogRetries: maxTotal, localConversations: [],
+    });
+    assert.equal(resN3.dispatched.length, 0, `${mode}: N3 must NOT dispatch`);
+    assert.equal(h.getConvSeq(), 3, `${mode}: host must only receive initial + N1 + N2`);
+    const esc = resN3.escalations.filter((e) => e.kind === 'lease_watchdog_exhausted');
+    assert.equal(esc.length, 1, `${mode}: must emit lease_watchdog_exhausted`);
+    assert.equal(esc[0].retries, 2);
+    assert.equal(esc[0].totalWatchdogRetries, 2);
+    assert.equal(dbB.listActiveOccupancy({ subscriptionId: workerSubId, scopeKey, number: issue }).length, 0);
+
+    if (isLateSent) {
+      const wdLogs = dbB.listLeaseWatchdogLogs({ scopeKey, number: issue, subscriptionId: workerSubId });
+      const n1Log = wdLogs.find((r) => r.nonce === 'same-n1');
+      assert.ok(n1Log && n1Log.action === 'retry' && Number(n1Log.superseded) === 0, `${mode}: late N1 must settle with superseded=0`);
+      assert.equal(dbB.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule').epoch, 3, `${mode}: epoch must advance monotonically without regression`);
+      assert.equal(dbB.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_watchdog_retries').epoch, 2);
+
+      // Verify real rework count is NOT squeezed when transitioning to judge -> work
+      dbB.upsertRepoEvents(scopeKey, issue, [
+        makeLeaseEvent({ issue, nonce: 'same-n3', status: 'released', expiresAtMs: ts + 1_000, eventId: ++eventId }),
+      ]);
+      ts += 5_000;
+      upsertIssue(dbB, { scopeKey, repo, number: issue, labels: ['stage:judge', 'P2'], ts });
+      await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+        nowMs: ts, execFn: h.execFn, fetchFn: h.fetchFn, notifyFn: h.notifyFn, secretsPath,
+        maxLeaseRetries: 2, maxTotalWatchdogRetries: maxTotal, localConversations: [],
+      });
+      ts += 5_000;
+      upsertIssue(dbB, { scopeKey, repo, number: issue, labels: ['stage:work', 'P2'], ts });
+      const reentry = await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+        nowMs: ts, execFn: h.execFn, fetchFn: h.fetchFn, notifyFn: h.notifyFn, secretsPath,
+        maxLeaseRetries: 2, maxTotalWatchdogRetries: maxTotal, localConversations: [],
+      });
+      assert.equal(reentry.dispatched.filter((d) => d.subscriptionId === workerSubId).length, 1);
+      assert.equal(reentry.escalations.filter((e) => e.kind === 'rework_limit_exceeded').length, 0);
+      assert.equal(dbB.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule').epoch, 4);
+    }
+  }
+});
+
+test('cross-round default 2/6 cap preserves in-flight N1 cumulative budget across judge rounds ([1,1,1,1,1,1,0]) and resets per-visit cap', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-rw-xround-2-6-'));
+  const dbPath = path.join(dir, 'dispatch.db');
+  const secretsPath = path.join(dir, 'channel-secrets.json');
+  const dbA = new DispatchDb(dbPath);
+  const dbB = new DispatchDb(dbPath);
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dir;
+  t.after(() => {
+    dbA.close();
+    dbB.close();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const repo = 'acme/rw-xround-2-6';
+  const scopeKey = `github.com|default|${repo}`;
+  const workerSubId = `sub:${repo.replace('/', '__')}:worker`;
+  const cfg = makeWorkerControlCfg(repo, { localPath: dir, maxRework: 3 });
+  const h = makeHarness({ dir, secretsPath, repo });
+
+  let ts = 1_799_800_000_000;
+  let eventId = 1400;
+  const issue = 482;
+  const sessionDeltas = [];
+
+  upsertIssue(dbA, { scopeKey, repo, number: issue, labels: ['stage:work', 'P2'], ts });
+  await evaluateAndDispatchRepo(dbA, cfg, cfg.repos[0], {
+    nowMs: ts, execFn: h.execFn, fetchFn: h.fetchFn, notifyFn: h.notifyFn, secretsPath, localConversations: [],
+  });
+  assert.equal(h.getConvSeq(), 1);
+
+  // Round 1: N1 hits TEMP TRIGGER fail_status -> stays claimed (session delta = 1)
+  const acq1 = ts + 5_000;
+  const exp1 = acq1 + 30_000;
+  dbA.upsertRepoEvents(scopeKey, issue, [
+    makeLeaseEvent({ issue, nonce: 'xr-n1', acquiredAtMs: acq1, expiresAtMs: exp1, status: 'active', eventId: ++eventId }),
+  ]);
+  ts = exp1 + 60_000;
+  dbA.conn.exec(`
+    CREATE TEMP TRIGGER fail_status BEFORE UPDATE OF status ON dispatch_log
+    WHEN OLD.event_key LIKE 'watchdog:%' AND OLD.status='claimed'
+    BEGIN SELECT RAISE(ABORT, 'judge dispatch fault'); END;
+  `);
+  const beforeN1 = h.getConvSeq();
+  await assert.rejects(
+    () => evaluateAndDispatchRepo(dbA, cfg, cfg.repos[0], {
+      nowMs: ts, execFn: h.execFn, fetchFn: h.fetchFn, notifyFn: h.notifyFn, secretsPath, localConversations: [],
+    }),
+    /judge dispatch fault/
+  );
+  dbA.conn.exec('DROP TRIGGER fail_status;');
+  sessionDeltas.push(h.getConvSeq() - beforeN1);
+
+  const runRetry = async (prevNonce, nextNonce) => {
+    const acq = ts + 5_000;
+    const exp = acq + 30_000;
+    dbB.upsertRepoEvents(scopeKey, issue, [
+      makeLeaseEvent({ issue, nonce: prevNonce, status: 'released', expiresAtMs: ts + 2_000, eventId: ++eventId }),
+      makeLeaseEvent({ issue, nonce: nextNonce, acquiredAtMs: acq, expiresAtMs: exp, status: 'active', eventId: ++eventId }),
+    ]);
+    ts = exp + 60_000;
+    const before = h.getConvSeq();
+    const res = await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+      nowMs: ts, execFn: h.execFn, fetchFn: h.fetchFn, notifyFn: h.notifyFn, secretsPath, localConversations: [],
+    });
+    sessionDeltas.push(h.getConvSeq() - before);
+    return res;
+  };
+  const cycleJudgeToWork = async (releaseNonce) => {
+    dbB.upsertRepoEvents(scopeKey, issue, [
+      makeLeaseEvent({ issue, nonce: releaseNonce, status: 'released', expiresAtMs: ts + 2_000, eventId: ++eventId }),
+    ]);
+    ts += 5_000;
+    upsertIssue(dbB, { scopeKey, repo, number: issue, labels: ['stage:judge', 'P2'], ts });
+    await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+      nowMs: ts, execFn: h.execFn, fetchFn: h.fetchFn, notifyFn: h.notifyFn, secretsPath, localConversations: [],
+    });
+    ts += 5_000;
+    upsertIssue(dbB, { scopeKey, repo, number: issue, labels: ['stage:work', 'P2'], ts });
+    await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+      nowMs: ts, execFn: h.execFn, fetchFn: h.fetchFn, notifyFn: h.notifyFn, secretsPath, localConversations: [],
+    });
+  };
+
+  // Round 1 N2 -> judge -> Round 2 (N3, N4) -> judge -> Round 3 (N5, N6) -> judge -> Round 4 (N7)
+  await runRetry('xr-n1', 'xr-n2');
+  await cycleJudgeToWork('xr-n2');
+  await runRetry('xr-n2', 'xr-n3');
+  await runRetry('xr-n3', 'xr-n4');
+  await cycleJudgeToWork('xr-n4');
+  await runRetry('xr-n4', 'xr-n5');
+  await runRetry('xr-n5', 'xr-n6');
+  await cycleJudgeToWork('xr-n6');
+  const resN7 = await runRetry('xr-n6', 'xr-n7');
+
+  assert.deepEqual(sessionDeltas, [1, 1, 1, 1, 1, 1, 0]);
+  assert.equal(resN7.dispatched.length, 0);
+  const esc7 = resN7.escalations.filter((e) => e.kind === 'lease_watchdog_exhausted');
+  assert.equal(esc7.length, 1);
+  assert.equal(esc7[0].retries, 0);
+  assert.equal(esc7[0].totalWatchdogRetries, 6);
+  assert.equal(dbB.listActiveOccupancy({ subscriptionId: workerSubId, scopeKey, number: issue }).length, 0);
+  assert.equal(dbB.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_watchdog_retries').epoch, 5);
+
+  // Explicit resetReworkCounter clears stale claimed N1 + cumulative count, allowing fresh round
+  dbB.upsertRepoEvents(scopeKey, issue, [
+    makeLeaseEvent({ issue, nonce: 'xr-n7', status: 'released', expiresAtMs: ts + 2_000, eventId: ++eventId }),
+  ]);
+  ts += 5_000;
+  resetReworkCounter(dbB, { subscriptionId: workerSubId, scopeKey, repo, number: issue, nowMs: ts });
+  assert.equal(dbB.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_watchdog_retries').epoch, 0);
+  ts += 5_000;
+  await evaluateAndDispatchRepo(dbB, cfg, cfg.repos[0], {
+    nowMs: ts, execFn: h.execFn, fetchFn: h.fetchFn, notifyFn: h.notifyFn, secretsPath, localConversations: [],
+  });
+  const afterReset = await runRetry('xr-n7', 'xr-n8');
+  assert.equal(afterReset.dispatched.length, 1);
+  assert.equal(afterReset.dispatched[0].status, 'sent');
+  assert.equal(dbB.getLabelEpoch(workerSubId, scopeKey, issue, 'stage_rule_watchdog_retries').epoch, 1);
+});

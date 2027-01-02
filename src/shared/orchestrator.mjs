@@ -500,7 +500,7 @@ async function handleWatchdogRecovery(
     }
 
     const attempt = priorRetries + 1;
-    const { isRecoveryPending, originRuleKey, prevEpoch, prevActive, expectedBaseEpoch, expectedBaseAt, dispatchTimestampMs, recoveryResult } = attemptCtx;
+    const { isRecoveryPending, hasOriginRow, originRuleKey, prevEpoch, prevActive, prevWatchdog, expectedBaseEpoch, expectedBaseAt, dispatchTimestampMs, recoveryResult } = attemptCtx;
     const nextEpoch = Math.max(1, prevEpoch) + 1;
     const triggerReason = reason === 'session_dead' ? 'session_dead_retry' : 'lease_expired_retry';
     const summary = buildWatchdogRecoverySummary({ reason, lease, conv, unit, slot, nonce, attempt, maxRetries });
@@ -521,6 +521,7 @@ async function handleWatchdogRecovery(
         originRuleKey,
         prevEpoch,
         prevActive,
+        prevWatchdog,
         expectedBaseEpoch,
         expectedBaseAt,
       });
@@ -625,9 +626,11 @@ async function handleWatchdogRecovery(
         subscriptionId: sub.id,
         scope: itemScope,
         number: item.number,
+        hasOriginRow,
         prevEpoch,
         nextEpoch,
         prevActive,
+        prevWatchdog,
         expectedBaseEpoch,
         expectedBaseAt,
         dispatchTimestampMs: effectiveDispatchTs,
